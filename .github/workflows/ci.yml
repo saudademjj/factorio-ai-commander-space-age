@@ -10,9 +10,10 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels its older run. Every push to main keeps its own run.
+# A new push to a pull request cancels its older run. Every other run gets its own group, so no push to main
+# is cancelled or replaced while an earlier run is still going.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -26,7 +27,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Dependencies, including the bundled HiGHS solver, are rebuilt only when Cargo.lock changes.
+      - name: Read the compiler version
+        id: rustc
+        shell: bash
+        run: echo "version=$(rustc -V | tr -c 'A-Za-z0-9.\n' '-')" >> "$GITHUB_OUTPUT"
+
+      # Dependencies, including the bundled HiGHS solver, are rebuilt only when the compiler or Cargo.lock changes.
       - uses: actions/cache@v6
         with:
           path: |
@@ -34,8 +40,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             rust/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-
 
       - name: Build
         working-directory: rust
@@ -54,6 +60,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Same toolchain as rust/scripts/cargo.ps1 uses on a runner with MSVC.
+      - name: Read the compiler version
+        id: rustc
+        shell: bash
+        run: echo "version=$(rustc +stable-x86_64-pc-windows-msvc -V | tr -c 'A-Za-z0-9.\n' '-')" >> "$GITHUB_OUTPUT"
+
       - uses: actions/cache@v6
         with:
           path: |
@@ -61,8 +73,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             rust/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-
 
       - name: Build native Windows binaries
         run: pwsh -NoProfile -File rust/scripts/cargo.ps1 build --release --locked --bins
