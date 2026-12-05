@@ -6,19 +6,20 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[![CI](https://img.shields.io/github/actions/workflow/status/saudademjj/factorio-ai-commander-space-age/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/saudademjj/factorio-ai-commander-space-age/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/saudademjj/factorio-ai-commander-space-age?style=flat-square&label=Release&color=0D6B4E)](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-1E52B8?style=flat-square)](LICENSE)
-[![Factorio 2.1](https://img.shields.io/badge/Factorio-2.1%20%2B%20Space%20Age-E39827?style=flat-square)](https://factorio.com)
-[![Rust](https://img.shields.io/badge/Rust-stable-B7410E?style=flat-square&logo=rust&logoColor=fff)](https://www.rust-lang.org)
-[![MCP](https://img.shields.io/badge/MCP-server-6E56CF?style=flat-square)](https://modelcontextprotocol.io)
-[![PRs welcome](https://img.shields.io/badge/PRs-welcome-2EA043?style=flat-square)](CONTRIBUTING.md)
+[![CI](https://img.shields.io/github/actions/workflow/status/saudademjj/factorio-ai-commander-space-age/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=fff&labelColor=0F172A)](https://github.com/saudademjj/factorio-ai-commander-space-age/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/saudademjj/factorio-ai-commander-space-age?style=flat-square&color=D97706&labelColor=0F172A)](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)
+[![Factorio 2.1 + Space Age](https://img.shields.io/badge/Factorio-2.1%20%2B%20Space%20Age-D97706?style=flat-square&labelColor=0F172A)](https://factorio.com)
+[![Rust](https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=fff)](https://www.rust-lang.org)
+[![Lua](https://img.shields.io/badge/Lua-2C2D72?style=flat-square&logo=lua&logoColor=fff)](mod/factorio_ai_bridge)
+[![MCP](https://img.shields.io/badge/MCP-0F172A?style=flat-square)](https://modelcontextprotocol.io)
+[![MIT](https://img.shields.io/badge/MIT-0F172A?style=flat-square)](LICENSE)
+[![PRs welcome](https://img.shields.io/badge/PRs-welcome-0D6B4E?style=flat-square&labelColor=0F172A)](CONTRIBUTING.md)
 
 **[Download](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)** · **[Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)** · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Tools Reference](docs/TOOLS.md) · [Building](docs/BUILDING.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
-Type `@ai build 30/min red science` in game chat—or connect from Claude Code, Cursor, or any MCP client—and watch an in-game engineer plan ratios, route belts, and place entities without cheats. Shipped as a single native Rust binary (`fai`) paired with the lightweight `factorio_ai_bridge` Lua mod.
+Type `@ai build 30/min red science` in game chat—or connect from Claude Code, Cursor, or any MCP client—and watch an in-game engineer plan ratios, route belts, and place entities without cheats. It ships as native Rust executables (`fai`, `fai-mcp` and a few helpers) with no runtime to install, plus the lightweight `factorio_ai_bridge` Lua mod.
 
 ## Why Rust
 
