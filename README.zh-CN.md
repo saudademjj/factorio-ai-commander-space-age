@@ -7,6 +7,7 @@
 [English](README.md) · **简体中文**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/saudademjj/factorio-ai-commander-space-age/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/saudademjj/factorio-ai-commander-space-age/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/saudademjj/factorio-ai-commander-space-age?style=flat-square&label=Release&color=0D6B4E)](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1E52B8?style=flat-square)](LICENSE)
 [![Factorio 2.1](https://img.shields.io/badge/Factorio-2.1%20%2B%20Space%20Age-E39827?style=flat-square)](https://factorio.com)
 [![Rust](https://img.shields.io/badge/Rust-stable-B7410E?style=flat-square&logo=rust&logoColor=fff)](https://www.rust-lang.org)
@@ -78,8 +79,8 @@ Rust 版包含 Python 版全部 14 个工具，另外新增 1 个；在对比用
 
 ### Windows 启动器（最简单）
 
-1. 构建 Windows 包（见 [docs/BUILDING.md](docs/BUILDING.md)），或等 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases)
-   页面发布后直接下载。
+1. 从 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) 页面下载
+   `factorio-ai-commander-space-age-<版本>-windows-x64.zip`，或者自己构建（见 [docs/BUILDING.md](docs/BUILDING.md)）。
 2. 解压 ZIP，双击 **`fai-launcher.exe`**。
 3. 选择在本机开服或连接已有服务器，填入模型 API Key，点启动。
 4. 进入游戏，输入 `@ai` 加上你的需求。

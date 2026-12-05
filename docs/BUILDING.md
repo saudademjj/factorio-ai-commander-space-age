@@ -39,10 +39,14 @@ rust/target/release/fai check-mod
 | Command | Output |
 |---|---|
 | `fai pack-mod --out dist` | `factorio_ai_bridge_<version>.zip` in the official mod format |
-| `fai pack-windows --out dist` | Windows x64 package: the executables, the mod, the config template, setup scripts and these docs |
-| `fai pack-release --out dist --windows-package <zip>` | Full source archive, optionally including a Windows package |
+| `fai pack-windows --out dist` | `factorio-ai-commander-space-age-<version>-windows-x64.zip`: the executables, the mod, the config template, setup scripts and these docs |
+| `fai pack-release --out dist --windows-package <zip>` | `factorio-ai-commander-space-age-<version>-full.zip`: the full source, optionally including a Windows package |
 
-After a release build, `rust/scripts/package-windows-preview.ps1 -OutDirectory dist` runs `fai pack-windows` on the built executables.
+The program packages use the version in `rust/Cargo.toml`; the mod zip uses the version in the mod's `info.json`.
+After a release build, `rust/scripts/package-windows.ps1 -OutDirectory dist` runs `fai pack-windows` on the built executables.
+
+Pushing a tag `v<version>` that matches `rust/Cargo.toml` runs the release workflow, which builds these packages on
+Windows and publishes them on the [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) page.
 
 ## Recipe solver: HiGHS or COPT
 

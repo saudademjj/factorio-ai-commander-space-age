@@ -1,5 +1,5 @@
 use super::argparse::Args;
-use super::cli::{mod_src, read_mod_info, walk_files};
+use super::cli::{mod_src, walk_files};
 use super::config::repo_root;
 use super::utils::{atomic_write_text, Error, Result};
 use sha2::{Digest, Sha256};
@@ -8,7 +8,9 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-const PROJECT: &str = "factorio-ai-commander";
+const PROJECT: &str = "factorio-ai-commander-space-age";
+// Program and source packages carry the crate version; the mod zip keeps its own version.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BINARIES: [&str; 6] = [
     "fai",
     "fai-setup",
@@ -30,20 +32,6 @@ const SOURCE_FILES: [&str; 9] = [
     "SECURITY.md",
 ];
 type Entries = BTreeMap<String, PathBuf>;
-
-fn version() -> Result<String> {
-    let info = read_mod_info(&mod_src())?;
-    info["version"]
-        .as_str()
-        .filter(|version| {
-            !version.is_empty()
-                && version
-                    .split('.')
-                    .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-        })
-        .map(str::to_owned)
-        .ok_or_else(|| Error::Value("Mod info.json 版本无效".into()))
-}
 
 fn archive_path(path: &Path) -> Result<String> {
     let parts = path
@@ -208,8 +196,7 @@ pub(super) fn windows(args: &Args) -> Result<i32> {
             );
         }
     }
-    let version = version()?;
-    let name = format!("fai-rust-windows-x64-mod-{version}-migration-preview.zip");
+    let name = format!("{PROJECT}-{VERSION}-windows-x64.zip");
     let path = out_dir(args).join(&name);
     make_zip(&path, &files)?;
     let hash = digest(File::open(&path)?)?;
@@ -263,7 +250,7 @@ pub(super) fn source(args: &Args) -> Result<i32> {
         verify(Path::new(path), &files)?;
         println!("{path}: 已核对 {} 个归档文件", files.len());
     } else {
-        let path = out_dir(args).join(format!("{PROJECT}-{}-full.zip", version()?));
+        let path = out_dir(args).join(format!("{PROJECT}-{VERSION}-full.zip"));
         make_zip(&path, &files)?;
         println!("{}", path.display());
     }
