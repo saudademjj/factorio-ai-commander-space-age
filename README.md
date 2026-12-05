@@ -45,15 +45,10 @@ Both versions hand the linear program to the same HiGHS solver, so the ratio gap
 
 ## How it works
 
-```mermaid
-flowchart LR
-  player["Players<br/>@ai in game chat"] --> mod["factorio_ai_bridge<br/>Lua mod in the game"]
-  mod <-->|RCON| core["Rust core<br/>15 tools · planner · world ledger"]
-  core <--> agent["fai-agent"]
-  agent <--> llm["LLM provider"]
-  client["MCP client<br/>Claude Code, Cursor, …"] -->|stdio| mcp["fai-mcp"] --> core
-  style core fill:#E39827,stroke:#B45309,color:#0B1220
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+  <img src="docs/assets/architecture-light.svg" alt="How Factorio AI Commander connects Factorio, the Lua mod, the Rust core, fai-agent, LLMs, and MCP clients" width="100%" />
+</picture>
 
 The layering and state model are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

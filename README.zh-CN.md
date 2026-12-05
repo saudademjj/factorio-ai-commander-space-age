@@ -45,15 +45,10 @@
 
 ## 工作方式
 
-```mermaid
-flowchart LR
-  player["玩家<br/>聊天输入 @ai"] --> mod["factorio_ai_bridge<br/>游戏内 Lua 模组"]
-  mod <-->|RCON| core["Rust 核心<br/>15 个工具 · 规划器 · 世界账本"]
-  core <--> agent["fai-agent"]
-  agent <--> llm["大模型"]
-  client["MCP 客户端<br/>Claude Code、Cursor 等"] -->|stdio| mcp["fai-mcp"] --> core
-  style core fill:#E39827,stroke:#B45309,color:#0B1220
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-zh-dark.svg" />
+  <img src="docs/assets/architecture-zh-light.svg" alt="Factorio AI Commander 工作方式：游戏内 Lua 模组、RCON、Rust 核心、fai-agent、大模型与 MCP 客户端的连接关系" width="100%" />
+</picture>
 
 分层和状态同步的细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
