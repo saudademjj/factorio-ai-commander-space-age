@@ -52,9 +52,11 @@ flowchart LR
 
 ## 快速上手
 
+分步指南、配置参考和故障排查见 [Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)（含[简体中文速查](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87)）。
+
 ### 方式一：Windows 图形启动器（最简单）
 
-从 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) 下载 `factorio-ai-commander-space-age-<版本>-windows-x64.zip`（或按 [docs/BUILDING.md](docs/BUILDING.md) 自行编译），解压后双击 `fai-launcher.exe` 即可一键安装模组、配置模型密钥并连接存档。图文说明见 [docs/WINDOWS_LAUNCHER.zh-TW.md](docs/WINDOWS_LAUNCHER.zh-TW.md)（英文版见 [docs/WINDOWS_LAUNCHER.md](docs/WINDOWS_LAUNCHER.md)）。
+从 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) 下载 `factorio-ai-commander-space-age-<版本>-windows-x64.zip`（或按 [docs/BUILDING.md](docs/BUILDING.md) 自行编译），解压后双击 `fai-launcher.exe`。它会在本机带着模组开服，或连接已有服务器，并用你的 DeepSeek API Key 启动 Agent。要用其他模型，请走命令行。图文说明见 [docs/WINDOWS_LAUNCHER.zh-TW.md](docs/WINDOWS_LAUNCHER.zh-TW.md)（英文版见 [docs/WINDOWS_LAUNCHER.md](docs/WINDOWS_LAUNCHER.md)）。
 
 ### 方式二：命令行启动（Windows / Linux）
 
@@ -148,7 +150,14 @@ claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- 
 | Google Gemini | `gemini` | `GEMINI_API_KEY` 或 `GOOGLE_API_KEY` |
 | OpenRouter | `auto`（或指定 `--base-url https://openrouter.ai/api/v1`） | `OPENROUTER_API_KEY` |
 | OpenCode Go | `opencode-go` | `OPENCODE_API_KEY` |
-| 任意兼容 OpenAI 接口服务 | `openai` 搭配 `--base-url` | `FAI_LLM_API_KEY` |
+| 任意兼容 OpenAI 接口服务 | `openai` 搭配接口地址 | `FAI_LLM_API_KEY`，或 `--api-key` |
+
+使用自定义接口时，地址和 key 要用同一种方式设置：
+- 都用环境变量：`FAI_LLM_BASE_URL` 和 `FAI_LLM_API_KEY`；
+- 都写在 `config.toml` 里；
+- 都在命令行传：`--base-url` 和 `--api-key`。
+
+接口地址一变，之前配置的 key 就会被丢弃，所以只设 `FAI_LLM_API_KEY`、地址却用 `--base-url` 传的话，请求里不会带 key。
 
 </details>
 

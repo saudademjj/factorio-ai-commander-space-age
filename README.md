@@ -52,9 +52,12 @@ Read the full layering and state model in [docs/ARCHITECTURE.md](docs/ARCHITECTU
 
 ## Quick Start
 
+Step-by-step guides, the configuration reference and troubleshooting are in the
+[Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki).
+
 ### Option 1: Windows Launcher (Easiest)
 
-Download `factorio-ai-commander-space-age-<version>-windows-x64.zip` from [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) (or build from source via [docs/BUILDING.md](docs/BUILDING.md)), extract it and launch `fai-launcher.exe` to install the mod, pick your model provider, and connect to your hosted save. Full walkthrough: [docs/WINDOWS_LAUNCHER.md](docs/WINDOWS_LAUNCHER.md).
+Download `factorio-ai-commander-space-age-<version>-windows-x64.zip` from [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) (or build from source via [docs/BUILDING.md](docs/BUILDING.md)), extract it and launch `fai-launcher.exe`. It hosts a server with the mod on this PC, or connects to an existing one, and starts the agent with your DeepSeek API key. For other providers, use the command line. Full walkthrough: [docs/WINDOWS_LAUNCHER.md](docs/WINDOWS_LAUNCHER.md).
 
 ### Option 2: Command Line (Windows or Linux)
 
@@ -148,7 +151,11 @@ claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- 
 | Google Gemini | `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
 | OpenRouter | `auto` (or `--base-url https://openrouter.ai/api/v1`) | `OPENROUTER_API_KEY` |
 | OpenCode Go | `opencode-go` | `OPENCODE_API_KEY` |
-| OpenAI-compatible | `openai` with `--base-url` | `FAI_LLM_API_KEY` |
+| OpenAI-compatible | `openai` with a base URL | `FAI_LLM_API_KEY`, or `--api-key` |
+
+For a custom endpoint, set the URL and the key the same way: `FAI_LLM_BASE_URL` with `FAI_LLM_API_KEY`, both in
+`config.toml`, or `--base-url` with `--api-key`. When the URL changes, a key configured for the old one is dropped, so
+`FAI_LLM_API_KEY` together with `--base-url` sends no key.
 
 </details>
 
