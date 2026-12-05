@@ -2,7 +2,7 @@
 
 # Factorio AI Commander
 
-**《异星工厂 2.1》与太空时代（Space Age）里的 AI 工程师队友：自己规划工厂，自己动手建造。用 Rust 编写。**
+**用 Rust 编写的《异星工厂 2.1》与《太空时代》AI 工程师队友：自己规划工厂、自己动手建造。**
 
 [English](README.md) · **简体中文**
 
@@ -14,103 +14,77 @@
 [![MCP](https://img.shields.io/badge/MCP-server-6E56CF?style=flat-square)](https://modelcontextprotocol.io)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-2EA043?style=flat-square)](CONTRIBUTING.md)
 
+[架构说明](docs/ARCHITECTURE.md) · [性能基准](docs/BENCHMARKS.md) · [工具手册](docs/TOOLS.md) · [源码构建](docs/BUILDING.md) · [参与贡献](CONTRIBUTING.md)
+
 </div>
 
----
-
-Factorio AI Commander 让一位 AI 工程师加入你的游戏。在聊天框说出需求，比如 `@ai 造 0.5/s 绿瓶`，它会读取地图、
-算好配比、选好场地、排好产线，然后操控自己的角色走过去亲手建造。全程不需要作弊，成就也不会被禁用。
-
-项目由两部分组成，通过 RCON 通信：
-
-- **`fai`**：Rust 原生程序（命令行、MCP 服务、游戏内 Agent 和 Windows 启动器），负责感知、规划和指挥施工。
-- **`factorio_ai_bridge`**：游戏里的一个小型 Lua 模组，负责安全、确定性地执行施工。
-
-> **状态：** 持续开发中。Rust 版正在 Windows 上用从零开始的长局太空时代游戏做验证。可能还有不完善的地方，请先备份存档。
-
-## 亮点
-
-- **两种下指令方式。** 在游戏聊天里用 `@ai` 跟它说话，或者从任意 MCP 客户端（Claude Desktop、Cursor、Claude Code 等）调用。
-  两者用的是同一套 15 个工具。
-- **像玩家一样施工。** 可以用自己的角色亲手建（`character` 模式），放虚影给机器人建（`ghost`），或者测试时直接生成（`instant`）。
-  指令走模组自带的 `/fai` 通道，不会禁用成就。
-- **尊重你的基地。** 只在空地上建，和玩家建筑保持可调的安全距离，绝不拆你的东西。用 `[AI_ZONE]` 地图标记划出建厂区，
-  用 `[NO_AI]` 划出禁建区。
-- **整厂规划。** 配比计算、主总线布局、采矿与流体送料、火车、机器人网络、供电、核电、防御、地形改造、升级与插件。
-- **飞向太空。** 火箭、太空平台、星际航线，以及祝融星（Vulcanus）、雷神星（Fulgora）、格莱巴（Gleba）、
-  句芒星（Aquilo）各自的规则。
-- **联机安全。** 模组保持确定性，AI 施工时朋友可以随时加入或退出。
-- **模型自选。** DeepSeek、OpenAI、Anthropic、Gemini、OpenRouter、OpenCode Go，或任何兼容 OpenAI 接口的服务（包括本地 Ollama）。
-- **原生、开箱即用。** 单个可执行文件，不用装任何运行时。配方优化用内置的 HiGHS 求解器；装了并授权 COPT 8 时优先用 COPT。
-
-## 工作原理
-
-```
- 异星工厂 2.1（客户端或专用服务器）
-   └─ factorio_ai_bridge（Lua 模组）── 施工队列、角色控制、事件、扫描
-          ▲
-          │ RCON（/fai JSON-RPC）
-          ▼
- fai（Rust）── 感知 → 世界账本 → 规划 → 物流 → 执行
-   ├─ fai-agent  ◄── 大模型（DeepSeek / OpenAI / Anthropic / Gemini / ...）  ← 聊天里的 "@ai ..."
-   ├─ fai-mcp    ◄── MCP 客户端（Claude Desktop、Cursor、Claude Code 等）
-   └─ fai-launcher（Windows 图形界面）：启动本机服务器和 Agent
-```
-
-指挥程序为每个星球维护一份账本作为唯一事实来源，在固定边界的领地里规划，并通过屏障和完成钩子一步步执行计划。
-模块结构见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+在游戏聊天框输入一句 `@ai 建一条 30/min 红瓶产线`——或从 Claude Code、Cursor 等任意 MCP 客户端接入——AI 工程师便会在不作弊的前提下自动计算配比、规划走线并操控角色亲手落地建造。项目由单一原生可执行文件 `fai` 与轻量级 `factorio_ai_bridge` Lua 模组组成，开箱即用。
 
 ## 为什么用 Rust 重写
 
-本项目最早是 Python 版：[factorio-ai-commander](https://github.com/saudademjj/factorio-ai-commander)。
-Rust 版包含 Python 版全部 14 个工具，另外新增 1 个；在对比用例上算出的结果完全相同；并以单个原生程序发布。
-同一台机器上的实测：
+在完整对齐 [Python 原版仓库](https://github.com/saudademjj/factorio-ai-commander) 全部工具与规划精度的基础上，彻底告别运行时依赖（[基准测试方法与完整数据](docs/BENCHMARKS.md)）：
 
-| | Python 版 | Rust 版 |
-|---|---|---|
-| MCP 服务从启动到工具列表就绪 | 854 毫秒 | **157 毫秒**（快约 5.4 倍） |
-| 一次规划调用后的峰值内存 | 144 MB | **20 MB**（少约 86%） |
-| 需要安装的东西 | Python 3.11+ 和 31 个 Python 包（219 MB） | **一个可执行文件**，Linux 上 strip 后 18 MB |
+| 核心指标 | Python 原版 | Rust 新版（`space-age`） | 提升幅度 |
+| :--- | :--- | :--- | :--- |
+| **MCP 服务冷启动** | `854 ms` | **`157 ms`** | **快 5.4 倍** |
+| **峰值内存占用** | `144 MB` | **`20 MB`** | **减少 86%** |
+| **部署体积与依赖** | Python 3.11+ 与 31 个依赖包（`219 MB`） | **单个原生可执行文件**（Linux strip 后 `18 MB`） | **零环境配置** |
 
-以上是两个版本各自运行 10 次全新进程、未连接游戏时的中位数。测的是指挥程序本身，不代表游戏里 AI 回复变快了多少，
-后者主要取决于大模型。测量方法和复现步骤见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+## 核心亮点
+
+- **零作弊实体施工**：自动推演生产配比、电力、传送带、管道、铁路与防线，驱动授权工程师角色消耗真实背包物料亲手建造或铺设蓝图虚影。
+- **完整覆盖 2.1 与《太空时代》**：原生支持多星球表面切换、太空平台建造、星际航线时刻表、品质洗炼、填海地基与各星球灾害防护。
+- **双通道无缝操控**：既可在游戏内直接 `@ai` 聊天指挥，也可通过标准 MCP 协议由外部 AI Agent 编排全部 15 个正交原语工具。
+- **联机友好与安全隔离**：严格遵循 `[AI_ZONE]`、`[NO_AI]` 与 `[TAP:item]` 地图标记，支持配置 `fai-human-margin` 自动避让人类玩家建筑。
+- **单文件全家桶工具链**：内置游戏静态资产，提供统一入口 `fai`（以及独立的 `fai-launcher`、`fai-setup`、`fai-agent`、`fai-mcp`、`fai-rcon` 可执行程序）。
+
+## 工作原理
+
+```mermaid
+flowchart LR
+  Player["游戏内聊天 (@ai) /fai-status"] --> LuaMod["factorio_ai_bridge (Lua 模组)"]
+  MCP["MCP 客户端 (Claude / Cursor)"] -->|"stdio"| Core["fai (Rust 规划器 · 世界账本 · Agent)"]
+  Launcher["fai-launcher / fai agent"] --> Core
+  Core <-->|"RCON"| LuaMod
+```
+
+详细分层设计与状态同步机制请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ## 快速上手
 
 分步指南、配置参考和故障排查见 [Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)（含[简体中文速查](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87)）。
 
-### Windows 启动器（最简单）
+### 方式一：Windows 图形启动器（最简单）
 
-1. 从 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) 页面下载
-   `factorio-ai-commander-space-age-<版本>-windows-x64.zip`，或者自己构建（见 [docs/BUILDING.md](docs/BUILDING.md)）。
-2. 解压 ZIP，双击 **`fai-launcher.exe`**。
-3. 选择在本机开服或连接已有服务器，填入模型 API Key，点启动。
-4. 进入游戏，输入 `@ai` 加上你的需求。
+从 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) 下载 `factorio-ai-commander-space-age-<版本>-windows-x64.zip`（或按 [docs/BUILDING.md](docs/BUILDING.md) 自行编译），解压后双击 `fai-launcher.exe`。它会在本机带着模组开服，或连接已有服务器，并用你的 DeepSeek API Key 启动 Agent。要用其他模型，请走命令行。图文说明见 [docs/WINDOWS_LAUNCHER.zh-TW.md](docs/WINDOWS_LAUNCHER.zh-TW.md)（英文版见 [docs/WINDOWS_LAUNCHER.md](docs/WINDOWS_LAUNCHER.md)）。
 
-详见 [docs/WINDOWS_LAUNCHER.zh-TW.md](docs/WINDOWS_LAUNCHER.zh-TW.md)（启动器界面是繁体中文）。
-
-### 命令行（Windows 或 Linux）
+### 方式二：命令行启动（Windows / Linux）
 
 ```bash
-# 1. 安装并启用模组，生成 RCON 和配置文件，输出 MCP 配置
+# 1. 安装并启用模组，生成 RCON 密码与配置文件，输出 MCP 配置
 fai setup
-#    无交互，同时开启客户端 RCON 并写入 Claude Desktop 配置：
-#    fai setup -y --enable-client-rcon --write-mcp claude-desktop
+# 全自动非交互模式（同时开启客户端本地 RCON 并写入 Claude Desktop 配置）：
+# fai setup -y --enable-client-rcon --write-mcp claude-desktop
 
-# 2. 打开游戏：多人游戏 → 主持已保存的游戏（或运行带 RCON 的专用服务器）
+# 2. 启动异星工厂：多人游戏 -> 主持已保存游戏（或运行开启 RCON 的专用服务器）
 
-# 3. 自检
+# 3. 自检模组版本与 RCON 连通性
 fai doctor
 
-# 4. 在游戏聊天里跟它对话
+# 4. 启动游戏内聊天 Agent
 fai agent
 ```
 
-`fai-setup`、`fai-agent`、`fai-mcp`、`fai-rcon` 是同样功能的独立可执行文件。加 `--help` 可以看到全部选项。
+### 方式三：接入 MCP 客户端
 
-### 从 MCP 客户端使用
+可执行 `fai setup --write-mcp claude-desktop`（或 `cursor`）自动写入，或使用 Claude Code 一行注册：
 
-`fai setup --write-mcp claude-desktop`（或 `cursor`）会自动写好配置。手动配置时，把 stdio MCP 服务指向 `fai-mcp`：
+```bash
+claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- /path/to/fai-mcp
+```
+
+<details>
+<summary>手动配置 <code>mcpServers</code> JSON（Claude Desktop / Cursor）</summary>
 
 ```json
 {
@@ -123,39 +97,60 @@ fai agent
 }
 ```
 
-Claude Code：`claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- /path/to/fai-mcp`。
+</details>
 
-## 游戏内
+## 游戏内交互与标记
 
-- 在聊天里输入 `@ai <任何需求>` 和 Agent 对话，比如 `@ai 造每分钟 30 个红瓶`、`@ai 加一片太阳能`。
-- `/fai-status` 查看模组版本、AI 角色和施工进度；`/fai-help` 查看地图标记用法。
-- 地图标记：`[AI_ZONE]` 指定 AI 建厂区，`[NO_AI]` 划出禁建区，`[TAP:iron-plate]` 把你的某条产线分享给 AI 复用。
-- **设置 → 模组设置 → 地图** 里可以调整建造模式、与玩家建筑的安全距离（`fai-human-margin`）、自动补给、手搓、自卫和复活延迟，
-  改完立即生效。
-- 虚拟工程师只在玩家要求时才会添加，AI 不会自己多开。
+| 指令 / 标记 / 设置 | 作用说明 |
+| :--- | :--- |
+| `@ai <需求>` | 在游戏聊天框直接下达任务（如 `@ai build 30/min red science`、`@ai add solar power`） |
+| `/fai-status` · `/fai-help` | 查看当前施工队列、Agent 连接状态与内置帮助 |
+| `[AI_ZONE]` · `[NO_AI]` | 地图标记：划定允许 AI 施工的专属领地或禁止 AI 触碰的保护区 |
+| `[TAP:iron-plate]` | 地图标记：将现有传送带或箱子声明为可供下游产线取用的命名补给点 |
+| `fai-human-margin` | 地图模组设置（*设置 → 模组设置 → 地图*）：控制 AI 与玩家自建建筑保持的安全间距 |
 
-## 配置
+## 工具一览
 
-`fai setup` 会生成 `server/config.toml` 和 RCON 密码文件 `server/rcon.pw`。全部选项见模板
-[`server/config.example.toml`](server/config.example.toml)，`FAI_*` 环境变量可以覆盖其中的值。
+`fai-mcp` 提供 15 个正交领域工具（完整参数见 [docs/TOOLS.md](docs/TOOLS.md)）：
 
-| 设置 | 取值 |
-|---|---|
-| `build_mode` | `ghost`（放虚影，由机器人或玩家建造）、`character`（AI 亲手建）、`character_free`（亲手建、免材料）、`instant`（测试用） |
-| `[rcon]` | `host`、`port`、`password` 或 `password_file`、`transport`（`fai-command` 不禁成就；`silent-command` 会让该存档禁用成就） |
-| `[agent]` | `provider`、`model`、`base_url`、`api_key`、`chat_only`、`allowed_players`、token 上限 |
+| 领域分组 | 工具名称 | 核心职责 |
+| :--- | :--- | :--- |
+| **世界感知与配比** | `world_observe` | 仪表盘与查询：资源、基地体检、补给点、科研瓶颈、星球、灾害 |
+| **世界感知与配比** | `world_events` | 防抖合并后的游戏事件：聊天、施工进度、缺料、受袭、研究完成 |
+| **世界感知与配比** | `world_context` | 切换星球表面或领地、划分新领地、初始化主总线 |
+| **世界感知与配比** | `calc_ratio` | 计算精确生产配比、传送带吞吐占用、插件与插件塔加成及耗电 |
+| **规划建造与星际** | `plan_factory` | 规划或建造生产、科研、发电、核电、商业街、机器人单元与品质洗炼 |
+| **规划建造与星际** | `plan_logistics` | 领地之间的采矿、电网连接、铁路网、机器人网络与补给口 |
+| **规划建造与星际** | `plan_terrain` | 填海造陆、地基铺设与各星球专用地面处理 |
+| **规划建造与星际** | `plan_defense` | 各星球基地与太空平台的火力防线及灾害防护 |
+| **规划建造与星际** | `evolve_factory` | 对既有产线执行原地升级、插满插件、增设插件塔等改造 |
+| **规划建造与星际** | `space_ops` | 太空平台建造、火箭发射、时刻表、星际航线与物资定额 |
+| **计划执行与协作** | `execute_plan` | 逐步执行工程计划；查询施工进度、推进研究与恢复中断任务 |
+| **计划执行与协作** | `bootstrap_starter` | 从零搓出自给自足的初始基地，并逐步开拓各外星基地 |
+| **计划执行与协作** | `satisfy_research_trigger` | 在不作弊前提下自动完成触发式科技条件 |
+| **计划执行与协作** | `manage_engineers` | 管理经玩家授权的虚拟工程师与角色行为控制 |
+| **计划执行与协作** | `chat_player` | 在游戏聊天频道向玩家汇报进度或确认关键决策 |
 
-模型供应商与对应的密钥变量：
+## 配置说明
 
-| 供应商 | `--provider` | 密钥变量 |
-|---|---|---|
+`fai setup` 会基于 `server/config.example.toml` 自动生成 `server/config.toml` 与 `server/rcon.pw`（所有字段均支持用 `FAI_*` 环境变量覆盖）：
+
+- **`build_mode`**：施工模式，支持 `ghost`（蓝图虚影）、`character`（角色消耗库存实建）、`character_free` 或 `instant`
+- **`[rcon]`**：连接参数 `host`、`port`、`password`、`password_file`、`transport`（`fai-command` 或 `silent-command`）
+- **`[agent]`**：模型与安全策略 `provider`（如 `"auto"`）、`model`、`base_url`、`api_key`、`chat_only`、`allowed_players`、`max_session_tokens`、`max_daily_tokens`
+
+<details>
+<summary>支持的 7 类大模型供应商与 API Key 环境变量</summary>
+
+| 模型供应商 | `--provider` / `provider` 取值 | 环境变量名 |
+| :--- | :--- | :--- |
 | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` |
 | OpenAI | `openai` | `OPENAI_API_KEY` |
 | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` |
 | Google Gemini | `gemini` | `GEMINI_API_KEY` 或 `GOOGLE_API_KEY` |
-| OpenRouter | `auto`，或 `--base-url https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| OpenRouter | `auto`（或指定 `--base-url https://openrouter.ai/api/v1`） | `OPENROUTER_API_KEY` |
 | OpenCode Go | `opencode-go` | `OPENCODE_API_KEY` |
-| 任意兼容 OpenAI 的服务 | `openai` 加接口地址 | `FAI_LLM_API_KEY`，或 `--api-key` |
+| 任意兼容 OpenAI 接口服务 | `openai` 搭配接口地址 | `FAI_LLM_API_KEY`，或 `--api-key` |
 
 使用自定义接口时，地址和 key 要用同一种方式设置：
 - 都用环境变量：`FAI_LLM_BASE_URL` 和 `FAI_LLM_API_KEY`；
@@ -164,35 +159,12 @@ Claude Code：`claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/ser
 
 接口地址一变，之前配置的 key 就会被丢弃，所以只设 `FAI_LLM_API_KEY`、地址却用 `--base-url` 传的话，请求里不会带 key。
 
-`provider = "auto"` 会根据接口地址、模型名或找到的密钥自动选择。可以用 `max_session_tokens` 和 `max_daily_tokens` 控制花费。
+</details>
 
-## 工具
+<details>
+<summary>从源码构建与仓库目录结构</summary>
 
-MCP 和游戏内 Agent 共用同一套 15 个工具：
-
-| 工具 | 用途 |
-|---|---|
-| `world_observe` | 仪表盘与查询：资源、体检、补给点、科研瓶颈、星球、灾害 |
-| `world_events` | 防抖合并后的游戏事件：聊天、施工进度、缺料、受袭、研究 |
-| `world_context` | 切换星球或领地、创建领地、初始化主总线 |
-| `calc_ratio` | 生产配比、传送带占用、插件与插件塔、耗电 |
-| `plan_factory` | 规划或建造生产、科研、发电、核电、商业街、机器人单元、品质洗炼等 |
-| `plan_logistics` | 领地之间的采矿、电网连接、铁路、机器人网络和补给口 |
-| `plan_terrain` | 填海、地基和各星球专用地面 |
-| `plan_defense` | 各星球和太空平台的防御与灾害防护 |
-| `evolve_factory` | 对已建工厂做升级、插件、插件塔等改造 |
-| `space_ops` | 太空平台、发射、时刻表、航线和定额 |
-| `execute_plan` | 逐步执行计划；施工状态、研究、恢复任务 |
-| `bootstrap_starter` | 从零建出自给自足的开局，再到各星球基地 |
-| `satisfy_research_trigger` | 不作弊完成触发式科技 |
-| `manage_engineers` | 玩家授权的虚拟工程师与角色控制 |
-| `chat_player` | 在游戏聊天里汇报进度或询问玩家 |
-
-参数说明：[docs/TOOLS.md](docs/TOOLS.md)。
-
-## 从源码构建
-
-需要 Rust 稳定版工具链、CMake 和 C++ 编译器（用于内置的 HiGHS 求解器）。
+编译需安装 Rust 稳定版工具链、CMake 与 C++ 编译器（详见 [docs/BUILDING.md](docs/BUILDING.md)）：
 
 ```bash
 cd rust
@@ -200,33 +172,32 @@ cargo build --release --locked --bins
 cargo test --locked --all-targets
 ```
 
-Windows 上用 `pwsh -NoProfile -File rust/scripts/cargo.ps1 build --release --locked --bins`，它会自动选择 MSVC 或 GNU 工具链，
-并静态链接 C 运行库。打包、COPT 和完整的 Windows 配置见 [docs/BUILDING.md](docs/BUILDING.md)。
+Windows PowerShell 环境：
 
-## 目录结构
-
-```
-rust/      Rust 项目：库、可执行文件、测试、示例、内置游戏数据（rust/assets）
-mod/       factorio_ai_bridge，在游戏里运行的 Lua 模组
-native/    COPT 求解器绑定（运行时可选）
-server/    运行时目录：配置模板；你的 config.toml、rcon.pw 和账本会生成在这里
-scripts/   Windows 安装和专用服务器辅助脚本
-docs/      用户与开发文档
+```powershell
+pwsh -NoProfile -File rust/scripts/cargo.ps1 build --release --locked --bins
 ```
 
-## 参与贡献
+| 顶层目录 | 内容说明 |
+| :--- | :--- |
+| `rust/` | Rust 核心库、全部 CLI 可执行目标（`fai*`）、集成测试、示例与内置游戏数据（`rust/assets`） |
+| `mod/` | 运行在《异星工厂》内部的配套 Lua 模组 `factorio_ai_bridge` |
+| `native/` | COPT 求解器原生绑定（运行时可选） |
+| `server/` | 运行时工作目录：存放配置模板，自动生成的 `config.toml`、`rcon.pw` 与世界账本位于此处 |
+| `scripts/` | Windows 环境配置与专用服务器启动辅助脚本 |
+| `docs/` | 架构设计、基准测试、启动器教程、构建指南与工具参数文档 |
 
-欢迎提交问题、想法和 PR。动手前请先读 [CONTRIBUTING.md](CONTRIBUTING.md)，并遵守[行为准则](CODE_OF_CONDUCT.md)。
-报告安全问题请看 [SECURITY.md](SECURITY.md)。
+</details>
 
-### 贡献者
+## 参与贡献与致谢
+
+欢迎提交 Issue 与 Pull Request！提交前请参阅 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 <a href="https://github.com/saudademjj/factorio-ai-commander-space-age/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=saudademjj/factorio-ai-commander-space-age" alt="贡献者" />
+  <img src="https://contrib.rocks/image?repo=saudademjj/factorio-ai-commander-space-age" alt="Contributors" />
 </a>
 
-Rust 版建立在 Python 版的基础之上，感谢每一位为它出过力的人：
-[factorio-ai-commander 的贡献者](https://github.com/saudademjj/factorio-ai-commander/graphs/contributors)。
+Rust 版本脱胎于早期 Python 版本的探索与积累，衷心感谢所有曾为 [`factorio-ai-commander` 做出贡献的开发者](https://github.com/saudademjj/factorio-ai-commander/graphs/contributors)。
 
 ## 许可证
 
