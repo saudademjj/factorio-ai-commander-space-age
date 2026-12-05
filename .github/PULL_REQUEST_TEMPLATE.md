@@ -1,22 +1,27 @@
-## What does this change?
+<!-- English or Chinese is fine. Please read CONTRIBUTING.md before opening a PR. -->
 
-<!-- A short description of the change. -->
+## What changed
 
-## Why?
+<!-- One or two sentences describing what this PR does. -->
 
-<!-- The problem it solves. Link the issue, e.g. "Fixes #123". -->
+## Why
 
-## How was it tested?
+<!-- Link the issue if there is one, for example: Closes #12 -->
 
-- [ ] `cargo test --locked --all-targets` passes
-- [ ] `fai check-mod` passes (if the Lua mod changed)
-- [ ] Tested in a real game (describe below: Factorio version, base game or Space Age, build mode)
+## How it was tested
 
-<!-- What you ran or played, and what you saw. -->
+- [ ] `cargo test --locked --all-targets` passes (Windows: `pwsh -NoProfile -File rust/scripts/cargo.ps1 test --locked --all-targets`)
+- [ ] Added or updated tests covering this change
+- [ ] `fai check-mod` passes (if files under `mod/` changed)
+- [ ] Tested in Factorio (if in-game behavior changed; note Factorio version, base game or Space Age, and build mode below)
+
+<!-- Summarize what you ran and what you observed, or note "offline tests only". -->
 
 ## Checklist
 
-- [ ] One topic per pull request, with no unrelated reformatting
-- [ ] Player builds are never damaged, the mod stays deterministic, and normal play adds no cheats
-- [ ] Docs, the tool catalog (`rust/assets/mcp_tools.json`) and `docs/TOOLS.md` are updated if behaviour or tool parameters changed
-- [ ] The mod version in `mod/factorio_ai_bridge/info.json` is bumped (if the Lua mod changed)
+- [ ] Focused on one topic, with no unrelated reformatting
+- [ ] Follows the layer rules in `docs/ARCHITECTURE.md` (lower layers only, no I/O in `geometry`)
+- [ ] Keeps safety rules intact: never modifies or damages player builds, keeps the Lua mod deterministic, and adds no cheats to normal play
+- [ ] Updated `rust/assets/mcp_tools.json`, agent prompt, and `docs/TOOLS.md` (if tool parameters changed)
+- [ ] Bumped the version in `mod/factorio_ai_bridge/info.json` (if files under `mod/` changed)
+- [ ] Contains no API keys, RCON passwords, local paths, or private server addresses
