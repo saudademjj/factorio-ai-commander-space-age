@@ -5,6 +5,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- `docs/BENCHMARKS.md` and `bench/mcp-bench.sh`: startup time, memory and install size compared with the
+  Python version, with steps to reproduce.
+
 ## [0.2.0] - 2026-12-05
 
 First public version of the Rust implementation.
