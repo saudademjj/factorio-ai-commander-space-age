@@ -79,7 +79,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $fai pack-windows --out dist-ci
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $windows = Get-ChildItem dist-ci/fai-rust-windows-*.zip | Select-Object -First 1
+          $windows = Get-ChildItem dist-ci/*windows-x64*.zip | Select-Object -First 1
+          if (-not $windows) { throw 'pack-windows did not produce a *windows-x64*.zip package' }
           & $fai pack-release --out dist-ci --windows-package $windows.FullName
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
