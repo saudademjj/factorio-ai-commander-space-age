@@ -151,11 +151,15 @@ claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- 
 | Google Gemini | `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
 | OpenRouter | `auto` (or `--base-url https://openrouter.ai/api/v1`) | `OPENROUTER_API_KEY` |
 | OpenCode Go | `opencode-go` | `OPENCODE_API_KEY` |
-| OpenAI-compatible | `openai` with a base URL | `FAI_LLM_API_KEY`, or `--api-key` |
+| OpenAI-compatible | `openai` with a base URL | `FAI_LLM_API_KEY` |
 
-For a custom endpoint, set the URL and the key the same way: `FAI_LLM_BASE_URL` with `FAI_LLM_API_KEY`, both in
-`config.toml`, or `--base-url` with `--api-key`. When the URL changes, a key configured for the old one is dropped, so
-`FAI_LLM_API_KEY` together with `--base-url` sends no key.
+For a custom endpoint, set the URL with `base_url` in `config.toml` or `FAI_LLM_BASE_URL`, and the key with
+`FAI_LLM_API_KEY` or `api_key`. A URL that overrides a different configured one drops the keys set before it:
+
+- `FAI_LLM_BASE_URL` drops the `api_key` from `config.toml`; `FAI_LLM_API_KEY` still applies.
+- `--base-url` drops every configured key, including `FAI_LLM_API_KEY`. Pass `--api-key` with it, keeping in mind
+  that command-line arguments are visible to other processes on the machine.
+- Changing `base_url` in `config.toml` keeps the `api_key` next to it, so change both together.
 
 </details>
 

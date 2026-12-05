@@ -150,14 +150,14 @@ claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- 
 | Google Gemini | `gemini` | `GEMINI_API_KEY` 或 `GOOGLE_API_KEY` |
 | OpenRouter | `auto`（或指定 `--base-url https://openrouter.ai/api/v1`） | `OPENROUTER_API_KEY` |
 | OpenCode Go | `opencode-go` | `OPENCODE_API_KEY` |
-| 任意兼容 OpenAI 接口服务 | `openai` 搭配接口地址 | `FAI_LLM_API_KEY`，或 `--api-key` |
+| 任意兼容 OpenAI 接口服务 | `openai` 搭配接口地址 | `FAI_LLM_API_KEY` |
 
-使用自定义接口时，地址和 key 要用同一种方式设置：
-- 都用环境变量：`FAI_LLM_BASE_URL` 和 `FAI_LLM_API_KEY`；
-- 都写在 `config.toml` 里；
-- 都在命令行传：`--base-url` 和 `--api-key`。
+使用自定义接口时，地址写在 `config.toml` 的 `base_url` 或环境变量 `FAI_LLM_BASE_URL` 里，key 写在 `FAI_LLM_API_KEY` 或 `api_key` 里。
+如果后设置的地址覆盖了一个不同的已配置地址，之前设置的 key 会被丢弃：
 
-接口地址一变，之前配置的 key 就会被丢弃，所以只设 `FAI_LLM_API_KEY`、地址却用 `--base-url` 传的话，请求里不会带 key。
+- `FAI_LLM_BASE_URL` 会丢弃 `config.toml` 里的 `api_key`，但 `FAI_LLM_API_KEY` 仍然生效。
+- 命令行 `--base-url` 会丢弃所有已配置的 key，包括 `FAI_LLM_API_KEY`。用它时要同时传 `--api-key`。注意命令行参数能被本机其他进程看到。
+- 直接修改 `config.toml` 里的 `base_url` 时，旁边的 `api_key` 会保留，所以两者要一起改。
 
 </details>
 
