@@ -7,6 +7,7 @@
 **English** · [简体中文](README.zh-CN.md)
 
 [![CI](https://img.shields.io/github/actions/workflow/status/saudademjj/factorio-ai-commander-space-age/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/saudademjj/factorio-ai-commander-space-age/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/saudademjj/factorio-ai-commander-space-age?style=flat-square&label=Release&color=0D6B4E)](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1E52B8?style=flat-square)](LICENSE)
 [![Factorio 2.1](https://img.shields.io/badge/Factorio-2.1%20%2B%20Space%20Age-E39827?style=flat-square)](https://factorio.com)
 [![Rust](https://img.shields.io/badge/Rust-stable-B7410E?style=flat-square&logo=rust&logoColor=fff)](https://www.rust-lang.org)
@@ -89,8 +90,9 @@ how fast the AI answers in game, which mostly depends on the language model. Met
 
 ### Windows launcher (easiest)
 
-1. Build the Windows package ([docs/BUILDING.md](docs/BUILDING.md)) or use a package from the
-   [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) page when one is published.
+1. Download `factorio-ai-commander-space-age-<version>-windows-x64.zip` from the
+   [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) page, or build it yourself
+   ([docs/BUILDING.md](docs/BUILDING.md)).
 2. Extract the ZIP and double-click **`fai-launcher.exe`**.
 3. Choose to host a server on this PC or attach to an existing one, enter your model API key, and press start.
 4. Join the game and type `@ai` followed by what you want.

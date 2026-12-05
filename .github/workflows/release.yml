@@ -1,0 +1,123 @@
+name: Release
+
+# Pushing a tag v<version> that matches rust/Cargo.toml builds the packages on Windows and publishes a release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag matches the crate version
+        id: version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' rust/Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in rust/Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Same toolchain as rust/scripts/cargo.ps1 uses on a runner with MSVC.
+      - name: Read the compiler version
+        id: rustc
+        shell: bash
+        run: echo "version=$(rustc +stable-x86_64-pc-windows-msvc -V | tr -c 'A-Za-z0-9.\n' '-')" >> "$GITHUB_OUTPUT"
+
+      # Reuses the cache built on main; a tag run never saves its own.
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-
+
+      - name: Build native Windows binaries
+        run: pwsh -NoProfile -File rust/scripts/cargo.ps1 build --release --locked --bins
+
+      - name: Check the Lua mod and build packages
+        run: |
+          $fai = Resolve-Path 'rust/target/release/fai.exe'
+          & $fai check-mod
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $fai pack-mod --out dist
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $fai pack-windows --out dist
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($zip in Get-ChildItem dist/factorio_ai_bridge_*.zip) {
+            $hash = (Get-FileHash -Algorithm SHA256 $zip.FullName).Hash.ToLower()
+            [IO.File]::WriteAllText("$($zip.FullName).sha256", "$hash  $($zip.Name)`n")
+          }
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-packages
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-packages
+          path: dist
+
+      - name: Write the release notes from the changelog
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          awk -v head="## [$VERSION]" '
+            index($0, head) == 1 { found = 1; next }
+            found && (/^## \[/ || /^\[[^]]*\]: /) { exit }
+            found
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md has no section for $VERSION"
+            exit 1
+          fi
+          mod=$(cd dist && ls factorio_ai_bridge_*.zip)
+          {
+            echo "### Downloads"
+            echo
+            echo "- \`factorio-ai-commander-space-age-$VERSION-windows-x64.zip\`: the Windows x64 package. Extract it and run \`fai-launcher.exe\`."
+            echo "- \`$mod\`: the mod on its own, for a dedicated server or a manual install."
+            echo "- Linux: build from source, see [docs/BUILDING.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/BUILDING.md)."
+            echo
+            echo "Each \`.sha256\` file holds the SHA-256 checksum of the package with the same name."
+          } >> notes.md
+          cat notes.md
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
