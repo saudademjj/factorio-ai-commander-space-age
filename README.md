@@ -23,13 +23,17 @@ Type `@ai build 30/min red science` in game chat—or connect from Claude Code, 
 
 ## Why Rust
 
-Rewritten from the [original Python implementation](https://github.com/saudademjj/factorio-ai-commander) with full feature parity and zero runtime dependencies ([methodology & full numbers](docs/BENCHMARKS.md)):
+Rewritten from the [original Python implementation](https://github.com/saudademjj/factorio-ai-commander). Planning is real computation: a linear program for the recipe ratios, then A* searches that lay belts tile by tile around everything already built. The Rust version runs the same algorithms on the same game data and gets identical results, tile for tile, many times faster ([method and all numbers](docs/BENCHMARKS.md)):
 
-| Metric | Python edition | Rust edition | Improvement |
+| Measured on the same machine | Python edition | Rust edition | Change |
 | :--- | :--- | :--- | :--- |
-| MCP server cold start | 854 ms | **157 ms** | 5.4× faster |
+| Belt routing: 5 routes through a 160 × 96 area with about 840 obstacles | 982 ms | **34 ms** | **29× faster** (22–59× per route) |
+| Ratio solving: 5 production chains | 23.9 ms | **5.2 ms** | 4.6× faster |
+| MCP server start until the tools are ready | 854 ms | **157 ms** | 5.4× faster |
 | Peak memory | 144 MB | **20 MB** | 86% less |
 | Install | Python 3.11+ and 31 packages, 219 MB | **One binary**, 18 MB stripped on Linux | No runtime to install |
+
+Both editions hand the linear program to the same HiGHS solver, so the ratio gap comes only from the code around it. Belt routing is all project code, and that is where Rust gains the most.
 
 ## Highlights
 
