@@ -1,6 +1,6 @@
 <div align="center">
 
-# Factorio AI Commander
+<img src="docs/assets/banner.svg" alt="Factorio AI Commander" width="100%" />
 
 **用 Rust 编写的《异星工厂 2.1》与《太空时代》AI 工程师队友：自己规划工厂、自己动手建造。**
 
@@ -14,7 +14,7 @@
 [![MCP](https://img.shields.io/badge/MCP-server-6E56CF?style=flat-square)](https://modelcontextprotocol.io)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-2EA043?style=flat-square)](CONTRIBUTING.md)
 
-[架构说明](docs/ARCHITECTURE.md) · [性能基准](docs/BENCHMARKS.md) · [工具手册](docs/TOOLS.md) · [源码构建](docs/BUILDING.md) · [参与贡献](CONTRIBUTING.md)
+**[下载](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)** · **[Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)** · [架构说明](docs/ARCHITECTURE.md) · [性能基准](docs/BENCHMARKS.md) · [工具手册](docs/TOOLS.md) · [源码构建](docs/BUILDING.md) · [参与贡献](CONTRIBUTING.md)
 
 </div>
 
@@ -24,11 +24,11 @@
 
 在完整对齐 [Python 原版仓库](https://github.com/saudademjj/factorio-ai-commander) 全部工具与规划精度的基础上，彻底告别运行时依赖（[基准测试方法与完整数据](docs/BENCHMARKS.md)）：
 
-| 核心指标 | Python 原版 | Rust 新版（`space-age`） | 提升幅度 |
+| 指标 | Python 原版 | Rust 新版 | 提升 |
 | :--- | :--- | :--- | :--- |
-| **MCP 服务冷启动** | `854 ms` | **`157 ms`** | **快 5.4 倍** |
-| **峰值内存占用** | `144 MB` | **`20 MB`** | **减少 86%** |
-| **部署体积与依赖** | Python 3.11+ 与 31 个依赖包（`219 MB`） | **单个原生可执行文件**（Linux strip 后 `18 MB`） | **零环境配置** |
+| MCP 服务冷启动 | 854 ms | **157 ms** | 快 5.4 倍 |
+| 峰值内存 | 144 MB | **20 MB** | 减少 86% |
+| 安装 | Python 3.11+ 与 31 个依赖包，共 219 MB | **单个可执行文件**，Linux strip 后 18 MB | 无需安装运行环境 |
 
 ## 核心亮点
 
@@ -42,10 +42,12 @@
 
 ```mermaid
 flowchart LR
-  Player["游戏内聊天 (@ai) /fai-status"] --> LuaMod["factorio_ai_bridge (Lua 模组)"]
-  MCP["MCP 客户端 (Claude / Cursor)"] -->|"stdio"| Core["fai (Rust 规划器 · 世界账本 · Agent)"]
-  Launcher["fai-launcher / fai agent"] --> Core
-  Core <-->|"RCON"| LuaMod
+  player["玩家<br/>聊天输入 @ai"] --> mod["factorio_ai_bridge<br/>游戏内 Lua 模组"]
+  mod <-->|RCON| core["Rust 核心<br/>15 个工具 · 规划器 · 世界账本"]
+  core <--> agent["fai-agent"]
+  agent <--> llm["大模型接口"]
+  client["MCP 客户端<br/>Claude Code、Cursor 等"] -->|stdio| mcp["fai-mcp"] --> core
+  style core fill:#E39827,stroke:#B45309,color:#0B1220
 ```
 
 详细分层设计与状态同步机制请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
@@ -59,6 +61,8 @@ flowchart LR
 从 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) 下载 `factorio-ai-commander-space-age-<版本>-windows-x64.zip`（或按 [docs/BUILDING.md](docs/BUILDING.md) 自行编译），解压后双击 `fai-launcher.exe`。它会在本机带着模组开服，或连接已有服务器，并用你的 DeepSeek API Key 启动 Agent。要用其他模型，请走命令行。图文说明见 [docs/WINDOWS_LAUNCHER.zh-TW.md](docs/WINDOWS_LAUNCHER.zh-TW.md)（英文版见 [docs/WINDOWS_LAUNCHER.md](docs/WINDOWS_LAUNCHER.md)）。
 
 ### 方式二：命令行启动（Windows / Linux）
+
+Windows 压缩包里已经带有 `fai.exe`；Linux 需要先从源码编译 `fai`（见 [docs/BUILDING.md](docs/BUILDING.md)）。
 
 ```bash
 # 1. 安装并启用模组，生成 RCON 密码与配置文件，输出 MCP 配置
@@ -116,20 +120,20 @@ claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- 
 | 领域分组 | 工具名称 | 核心职责 |
 | :--- | :--- | :--- |
 | **世界感知与配比** | `world_observe` | 仪表盘与查询：资源、基地体检、补给点、科研瓶颈、星球、灾害 |
-| **世界感知与配比** | `world_events` | 防抖合并后的游戏事件：聊天、施工进度、缺料、受袭、研究完成 |
-| **世界感知与配比** | `world_context` | 切换星球表面或领地、划分新领地、初始化主总线 |
-| **世界感知与配比** | `calc_ratio` | 计算精确生产配比、传送带吞吐占用、插件与插件塔加成及耗电 |
+| | `world_events` | 防抖合并后的游戏事件：聊天、施工进度、缺料、受袭、研究完成 |
+| | `world_context` | 切换星球表面或领地、划分新领地、初始化主总线 |
+| | `calc_ratio` | 计算精确生产配比、传送带吞吐占用、插件与插件塔加成及耗电 |
 | **规划建造与星际** | `plan_factory` | 规划或建造生产、科研、发电、核电、商业街、机器人单元与品质洗炼 |
-| **规划建造与星际** | `plan_logistics` | 领地之间的采矿、电网连接、铁路网、机器人网络与补给口 |
-| **规划建造与星际** | `plan_terrain` | 填海造陆、地基铺设与各星球专用地面处理 |
-| **规划建造与星际** | `plan_defense` | 各星球基地与太空平台的火力防线及灾害防护 |
-| **规划建造与星际** | `evolve_factory` | 对既有产线执行原地升级、插满插件、增设插件塔等改造 |
-| **规划建造与星际** | `space_ops` | 太空平台建造、火箭发射、时刻表、星际航线与物资定额 |
+| | `plan_logistics` | 领地之间的采矿、电网连接、铁路网、机器人网络与补给口 |
+| | `plan_terrain` | 填海造陆、地基铺设与各星球专用地面处理 |
+| | `plan_defense` | 各星球基地与太空平台的火力防线及灾害防护 |
+| | `evolve_factory` | 对既有产线执行原地升级、插满插件、增设插件塔等改造 |
+| | `space_ops` | 太空平台建造、火箭发射、时刻表、星际航线与物资定额 |
 | **计划执行与协作** | `execute_plan` | 逐步执行工程计划；查询施工进度、推进研究与恢复中断任务 |
-| **计划执行与协作** | `bootstrap_starter` | 从零搓出自给自足的初始基地，并逐步开拓各外星基地 |
-| **计划执行与协作** | `satisfy_research_trigger` | 在不作弊前提下自动完成触发式科技条件 |
-| **计划执行与协作** | `manage_engineers` | 管理经玩家授权的虚拟工程师与角色行为控制 |
-| **计划执行与协作** | `chat_player` | 在游戏聊天频道向玩家汇报进度或确认关键决策 |
+| | `bootstrap_starter` | 从零搓出自给自足的初始基地，并逐步开拓各外星基地 |
+| | `satisfy_research_trigger` | 在不作弊前提下自动完成触发式科技条件 |
+| | `manage_engineers` | 管理经玩家授权的虚拟工程师与角色行为控制 |
+| | `chat_player` | 在游戏聊天频道向玩家汇报进度或确认关键决策 |
 
 ## 配置说明
 

@@ -1,6 +1,6 @@
 <div align="center">
 
-# Factorio AI Commander
+<img src="docs/assets/banner.svg" alt="Factorio AI Commander" width="100%" />
 
 **An AI engineer teammate for *Factorio 2.1* and *Space Age* that plans your factory and builds it with its own hands. Written in Rust.**
 
@@ -14,7 +14,7 @@
 [![MCP](https://img.shields.io/badge/MCP-server-6E56CF?style=flat-square)](https://modelcontextprotocol.io)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-2EA043?style=flat-square)](CONTRIBUTING.md)
 
-[Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Tools Reference](docs/TOOLS.md) · [Building](docs/BUILDING.md) · [Contributing](CONTRIBUTING.md)
+**[Download](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)** · **[Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)** · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Tools Reference](docs/TOOLS.md) · [Building](docs/BUILDING.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -24,11 +24,11 @@ Type `@ai build 30/min red science` in game chat—or connect from Claude Code, 
 
 Rewritten from the [original Python implementation](https://github.com/saudademjj/factorio-ai-commander) with full feature parity and zero runtime dependencies ([methodology & full numbers](docs/BENCHMARKS.md)):
 
-| Metric | Python Edition | Rust Edition (`space-age`) | Improvement |
+| Metric | Python edition | Rust edition | Improvement |
 | :--- | :--- | :--- | :--- |
-| **MCP server cold start** | `854 ms` | **`157 ms`** | **5.4× faster** |
-| **Peak memory footprint** | `144 MB` | **`20 MB`** | **86% less RAM** |
-| **Install footprint** | Python 3.11+ & 31 packages (`219 MB`) | **Single binary** (`18 MB` stripped on Linux) | **Zero runtime setup** |
+| MCP server cold start | 854 ms | **157 ms** | 5.4× faster |
+| Peak memory | 144 MB | **20 MB** | 86% less |
+| Install | Python 3.11+ and 31 packages, 219 MB | **One binary**, 18 MB stripped on Linux | No runtime to install |
 
 ## Highlights
 
@@ -42,10 +42,12 @@ Rewritten from the [original Python implementation](https://github.com/saudademj
 
 ```mermaid
 flowchart LR
-  Player["In-game Chat (@ai) /fai-status"] --> LuaMod["factorio_ai_bridge (Lua Mod)"]
-  MCP["MCP Client (Claude / Cursor)"] -->|"stdio"| Core["fai (Rust Planner, World Ledger & Agent)"]
-  Launcher["fai-launcher / fai agent"] --> Core
-  Core <-->|"RCON"| LuaMod
+  player["Players<br/>@ai in game chat"] --> mod["factorio_ai_bridge<br/>Lua mod in the game"]
+  mod <-->|RCON| core["Rust core<br/>15 tools · planner · world ledger"]
+  core <--> agent["fai-agent"]
+  agent <--> llm["LLM provider"]
+  client["MCP client<br/>Claude Code, Cursor, …"] -->|stdio| mcp["fai-mcp"] --> core
+  style core fill:#E39827,stroke:#B45309,color:#0B1220
 ```
 
 Read the full layering and state model in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -60,6 +62,8 @@ Step-by-step guides, the configuration reference and troubleshooting are in the
 Download `factorio-ai-commander-space-age-<version>-windows-x64.zip` from [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) (or build from source via [docs/BUILDING.md](docs/BUILDING.md)), extract it and launch `fai-launcher.exe`. It hosts a server with the mod on this PC, or connects to an existing one, and starts the agent with your DeepSeek API key. For other providers, use the command line. Full walkthrough: [docs/WINDOWS_LAUNCHER.md](docs/WINDOWS_LAUNCHER.md).
 
 ### Option 2: Command Line (Windows or Linux)
+
+The Windows zip includes `fai.exe`. On Linux, build `fai` from source first ([docs/BUILDING.md](docs/BUILDING.md)).
 
 ```bash
 # 1. Install & enable the mod, generate RCON/config files, and print MCP config
@@ -117,20 +121,20 @@ claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- 
 | Category | Tool | Responsibility |
 | :--- | :--- | :--- |
 | **World & Ratios** | `world_observe` | Dashboard & queries: resources, audit, supply points, bottlenecks, planets, hazards |
-| **World & Ratios** | `world_events` | Debounced game events: chat, build progress, shortages, attacks, research |
-| **World & Ratios** | `world_context` | Switch surface or district, create districts, initialise a main bus |
-| **World & Ratios** | `calc_ratio` | Production ratios, belt usage, modules and beacons, power demand |
+| | `world_events` | Debounced game events: chat, build progress, shortages, attacks, research |
+| | `world_context` | Switch surface or district, create districts, initialise a main bus |
+| | `calc_ratio` | Production ratios, belt usage, modules and beacons, power demand |
 | **Planning & Space** | `plan_factory` | Plan or build production, research, power, nuclear, malls, robot cells, quality |
-| **Planning & Space** | `plan_logistics` | Mining, power links, rail, robot networks, and supply ports between districts |
-| **Planning & Space** | `plan_terrain` | Landfill, foundations, and planet-specific flooring |
-| **Planning & Space** | `plan_defense` | Defenses and hazard protection for every planet and space platform |
-| **Planning & Space** | `evolve_factory` | Upgrades, modules, beacons, and retrofits on existing builds |
-| **Planning & Space** | `space_ops` | Space platforms, rocket launches, schedules, routes, and quotas |
+| | `plan_logistics` | Mining, power links, rail, robot networks, and supply ports between districts |
+| | `plan_terrain` | Landfill, foundations, and planet-specific flooring |
+| | `plan_defense` | Defenses and hazard protection for every planet and space platform |
+| | `evolve_factory` | Upgrades, modules, beacons, and retrofits on existing builds |
+| | `space_ops` | Space platforms, rocket launches, schedules, routes, and quotas |
 | **Execution & Co-op** | `execute_plan` | Run plans step by step; inspect job status, research, and resume jobs |
-| **Execution & Co-op** | `bootstrap_starter` | Build a self-sufficient starter base from nothing, then expand to planet bases |
-| **Execution & Co-op** | `satisfy_research_trigger` | Complete trigger technologies legitimately without cheats |
-| **Execution & Co-op** | `manage_engineers` | Manage player-authorised virtual engineers and character control |
-| **Execution & Co-op** | `chat_player` | Report progress or ask clarifying questions in game chat |
+| | `bootstrap_starter` | Build a self-sufficient starter base from nothing, then expand to planet bases |
+| | `satisfy_research_trigger` | Complete trigger technologies legitimately without cheats |
+| | `manage_engineers` | Manage player-authorised virtual engineers and character control |
+| | `chat_player` | Report progress or ask clarifying questions in game chat |
 
 ## Configuration
 

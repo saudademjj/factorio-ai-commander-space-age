@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-labelledby="title desc">
+  <title id="title">Factorio AI Commander</title>
+  <desc id="desc">An AI engineer teammate for Factorio 2.1 and Space Age, written in Rust and served over MCP.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0B1220"/>
+      <stop offset="1" stop-color="#1A2436"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#FFFFFF" stroke-opacity="0.045" stroke-width="1"/>
+    </pattern>
+    <radialGradient id="glow" cx="170" cy="134" r="190" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#E39827" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#E39827" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="card"><rect width="1280" height="320" rx="24"/></clipPath>
+    <clipPath id="beltClip"><rect x="48" y="252" width="1184" height="32" rx="6"/></clipPath>
+    <style>
+      .t { font-family: 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif; }
+      .gear { transform-box: fill-box; transform-origin: center; animation: spin 24s linear infinite; }
+      .chev { animation: belt 1s linear infinite; }
+      .items { animation: carry 5s linear infinite; }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      @keyframes belt { to { transform: translateX(32px); } }
+      @keyframes carry { to { transform: translateX(160px); } }
+      @media (prefers-reduced-motion: reduce) { .gear, .chev, .items { animation: none; } }
+    </style>
+  </defs>
+
+  <g clip-path="url(#card)">
+    <rect width="1280" height="320" fill="url(#bg)"/>
+    <rect width="1280" height="320" fill="url(#grid)"/>
+    <rect width="1280" height="320" fill="url(#glow)"/>
+  </g>
+
+  <rect x="1" y="1" width="1278" height="318" rx="23" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2"/>
+
+  <!-- gear with "AI" in the hub -->
+  <g>
+    <circle class="gear" cx="170" cy="134" r="66" fill="none" stroke="#E39827" stroke-width="22" stroke-dasharray="17.28 17.28"/>
+    <circle cx="170" cy="134" r="58" fill="#E39827"/>
+    <circle cx="170" cy="134" r="36" fill="#0F172A"/>
+    <text class="t" x="170" y="145" text-anchor="middle" font-size="30" font-weight="700" fill="#F8FAFC">AI</text>
+  </g>
+
+  <text class="t" x="292" y="132" font-size="60" font-weight="700" fill="#F8FAFC">Factorio AI Commander</text>
+  <text class="t" x="294" y="180" font-size="24" fill="#94A3B8" letter-spacing="0.5">Factorio 2.1 <tspan fill="#E39827">·</tspan> Space Age <tspan fill="#E39827">·</tspan> Rust <tspan fill="#E39827">·</tspan> MCP</text>
+
+  <!-- transport belt -->
+  <rect x="48" y="252" width="1184" height="32" rx="6" fill="#111827" stroke="#334155" stroke-width="2"/>
+  <g clip-path="url(#beltClip)">
+    <g class="chev" stroke="#E39827" stroke-opacity="0.55" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path id="c" d="M14 260l8 8-8 8"/>
+      <use href="#c" x="32"/><use href="#c" x="64"/><use href="#c" x="96"/><use href="#c" x="128"/><use href="#c" x="160"/>
+      <use href="#c" x="192"/><use href="#c" x="224"/><use href="#c" x="256"/><use href="#c" x="288"/><use href="#c" x="320"/>
+      <use href="#c" x="352"/><use href="#c" x="384"/><use href="#c" x="416"/><use href="#c" x="448"/><use href="#c" x="480"/>
+      <use href="#c" x="512"/><use href="#c" x="544"/><use href="#c" x="576"/><use href="#c" x="608"/><use href="#c" x="640"/>
+      <use href="#c" x="672"/><use href="#c" x="704"/><use href="#c" x="736"/><use href="#c" x="768"/><use href="#c" x="800"/>
+      <use href="#c" x="832"/><use href="#c" x="864"/><use href="#c" x="896"/><use href="#c" x="928"/><use href="#c" x="960"/>
+      <use href="#c" x="992"/><use href="#c" x="1024"/><use href="#c" x="1056"/><use href="#c" x="1088"/><use href="#c" x="1120"/>
+      <use href="#c" x="1152"/><use href="#c" x="1184"/><use href="#c" x="1216"/>
+    </g>
+    <g class="items">
+      <rect id="plate" x="-112" y="259" width="18" height="18" rx="3" fill="#CBD5E1"/>
+      <rect id="gearItem" x="-32" y="259" width="18" height="18" rx="9" fill="#E39827"/>
+      <use href="#plate" x="160"/><use href="#gearItem" x="160"/><use href="#plate" x="320"/><use href="#gearItem" x="320"/>
+      <use href="#plate" x="480"/><use href="#gearItem" x="480"/><use href="#plate" x="640"/><use href="#gearItem" x="640"/>
+      <use href="#plate" x="800"/><use href="#gearItem" x="800"/><use href="#plate" x="960"/><use href="#gearItem" x="960"/>
+      <use href="#plate" x="1120"/><use href="#gearItem" x="1120"/><use href="#plate" x="1280"/><use href="#gearItem" x="1280"/>
+    </g>
+  </g>
+</svg>
