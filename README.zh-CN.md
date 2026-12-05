@@ -77,6 +77,8 @@ Rust 版包含 Python 版全部 14 个工具，另外新增 1 个；在对比用
 
 ## 快速上手
 
+分步指南、配置参考和故障排查见 [Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)（含[简体中文速查](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87)）。
+
 ### Windows 启动器（最简单）
 
 1. 从 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) 页面下载
@@ -153,7 +155,14 @@ Claude Code：`claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/ser
 | Google Gemini | `gemini` | `GEMINI_API_KEY` 或 `GOOGLE_API_KEY` |
 | OpenRouter | `auto`，或 `--base-url https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
 | OpenCode Go | `opencode-go` | `OPENCODE_API_KEY` |
-| 任意兼容 OpenAI 的服务 | `openai` 加 `--base-url` | `FAI_LLM_API_KEY` |
+| 任意兼容 OpenAI 的服务 | `openai` 加接口地址 | `FAI_LLM_API_KEY`，或 `--api-key` |
+
+使用自定义接口时，地址和 key 要用同一种方式设置：
+- 都用环境变量：`FAI_LLM_BASE_URL` 和 `FAI_LLM_API_KEY`；
+- 都写在 `config.toml` 里；
+- 都在命令行传：`--base-url` 和 `--api-key`。
+
+接口地址一变，之前配置的 key 就会被丢弃，所以只设 `FAI_LLM_API_KEY`、地址却用 `--base-url` 传的话，请求里不会带 key。
 
 `provider = "auto"` 会根据接口地址、模型名或找到的密钥自动选择。可以用 `max_session_tokens` 和 `max_daily_tokens` 控制花费。
 

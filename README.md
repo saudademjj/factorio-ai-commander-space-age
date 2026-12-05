@@ -88,6 +88,9 @@ how fast the AI answers in game, which mostly depends on the language model. Met
 
 ## Quick start
 
+Step-by-step guides, the configuration reference and troubleshooting are in the
+[Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki).
+
 ### Windows launcher (easiest)
 
 1. Download `factorio-ai-commander-space-age-<version>-windows-x64.zip` from the
@@ -169,7 +172,11 @@ Model providers and their key variables:
 | Google Gemini | `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
 | OpenRouter | `auto`, or `--base-url https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
 | OpenCode Go | `opencode-go` | `OPENCODE_API_KEY` |
-| Any OpenAI-compatible endpoint | `openai` with `--base-url` | `FAI_LLM_API_KEY` |
+| Any OpenAI-compatible endpoint | `openai` with a base URL | `FAI_LLM_API_KEY`, or `--api-key` |
+
+For a custom endpoint, set the URL and the key the same way: `FAI_LLM_BASE_URL` with `FAI_LLM_API_KEY`, both in
+`config.toml`, or `--base-url` with `--api-key`. When the URL changes, a key configured for the old one is dropped, so
+`FAI_LLM_API_KEY` together with `--base-url` sends no key.
 
 `provider = "auto"` picks a provider from the base URL, the model name or the keys it finds. Set `max_session_tokens` and `max_daily_tokens` to cap
 spending.
