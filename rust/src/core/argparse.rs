@@ -238,6 +238,13 @@ impl Parser {
                 }
                 match &o.kind {
                     Kind::Flag => {
+                        if let Some(v) = inline {
+                            return self.fail(&format!(
+                                "argument {}: ignored explicit argument '{}'",
+                                Self::names(o),
+                                v
+                            ));
+                        }
                         out.flags.insert(o.dest.clone(), true);
                     }
                     Kind::Value { int, choices, metavar, .. } => {
@@ -301,5 +308,107 @@ impl Parser {
             Some(s) => format!("{}/{}", s, o.long),
             None => o.long.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn expect_ok(outcome: Outcome) -> Args {
+        match outcome {
+            Outcome::Ok(args) => args,
+            Outcome::Exit(code) => panic!("expected Ok, got Exit({code})"),
+        }
+    }
+
+    fn expect_exit(outcome: Outcome, expected: i32) {
+        match outcome {
+            Outcome::Exit(code) => assert_eq!(code, expected),
+            Outcome::Ok(args) => panic!("expected Exit({expected}), got Ok({args:?})"),
+        }
+    }
+
+    #[test]
+    fn boolean_flags_reject_explicit_inline_values() {
+        let mut p = Parser::new("fai", "test");
+        p.flag("--chat-only", None, "chat only")
+            .flag("--yes", Some("-y"), "non-interactive");
+
+        let default_args = expect_ok(p.parse(&argv(&[])));
+        assert!(!default_args.flag("chat_only"));
+        assert!(!default_args.flag("yes"));
+
+        let on = expect_ok(p.parse(&argv(&["--chat-only", "-y"])));
+        assert!(on.flag("chat_only"));
+        assert!(on.flag("yes"));
+
+        expect_exit(p.parse(&argv(&["--chat-only=false"])), 2);
+        expect_exit(p.parse(&argv(&["--yes=0"])), 2);
+        expect_exit(p.parse(&argv(&["--yes="])), 2);
+        expect_exit(p.parse(&argv(&["--chat=false"])), 2);
+    }
+
+    #[test]
+    fn value_options_defaults_ints_and_choices() {
+        let mut p = Parser::new("fai", "test");
+        p.value_full("--host", None, "host", Some("127.0.0.1"), false, &[], None)
+            .value_full("--port", Some("-p"), "port", Some("27015"), true, &[], None)
+            .value_full("--mode", None, "mode", Some("ghost"), false, &["ghost", "character", "instant"], None);
+
+        let def = expect_ok(p.parse(&argv(&[])));
+        assert_eq!(def.get("host"), Some("127.0.0.1"));
+        assert_eq!(def.int("port"), Some(27015));
+        assert_eq!(def.get("mode"), Some("ghost"));
+
+        let separate = expect_ok(p.parse(&argv(&["--host", "10.0.0.2", "-p", "27020", "--mode", "character"])));
+        assert_eq!(separate.get("host"), Some("10.0.0.2"));
+        assert_eq!(separate.int("port"), Some(27020));
+        assert_eq!(separate.get("mode"), Some("character"));
+
+        let inline = expect_ok(p.parse(&argv(&["--host=localhost", "--port=28000", "--mode=instant"])));
+        assert_eq!(inline.get("host"), Some("localhost"));
+        assert_eq!(inline.int("port"), Some(28000));
+        assert_eq!(inline.get("mode"), Some("instant"));
+
+        expect_exit(p.parse(&argv(&["--host"])), 2);
+        expect_exit(p.parse(&argv(&["--host", "--port", "27015"])), 2);
+        expect_exit(p.parse(&argv(&["--port", "not-an-int"])), 2);
+        expect_exit(p.parse(&argv(&["--port=abc"])), 2);
+        expect_exit(p.parse(&argv(&["--mode", "creative"])), 2);
+        expect_exit(p.parse(&argv(&["--mode=creative"])), 2);
+    }
+
+    #[test]
+    fn mutually_exclusive_flags_and_subcommands() {
+        let mut sub = Parser::new("fai setup", "setup");
+        sub.flag("--enable-client-rcon", None, "enable")
+            .flag("--disable-client-rcon", None, "disable")
+            .mutex_last(2)
+            .value("--out", "output");
+
+        let mut root = Parser::new("fai", "root");
+        root.value("--config", "config path")
+            .sub("setup", "run setup", sub);
+
+        expect_exit(root.parse(&argv(&[])), 2);
+        expect_exit(root.parse(&argv(&["unknown"])), 2);
+
+        let ok = expect_ok(root.parse(&argv(&["--config", "custom.toml", "setup", "--enable-client-rcon", "--out=dist"])));
+        assert_eq!(ok.cmd.as_deref(), Some("setup"));
+        assert_eq!(ok.get("config"), Some("custom.toml"));
+        assert!(ok.flag("enable_client_rcon"));
+        assert!(!ok.flag("disable_client_rcon"));
+        assert_eq!(ok.get("out"), Some("dist"));
+
+        expect_exit(
+            root.parse(&argv(&["setup", "--enable-client-rcon", "--disable-client-rcon"])),
+            2,
+        );
+        expect_exit(root.parse(&argv(&["setup", "--enable-client-rcon=false"])), 2);
     }
 }
