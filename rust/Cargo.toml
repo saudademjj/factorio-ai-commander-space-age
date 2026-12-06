@@ -1,6 +1,6 @@
 [package]
 name = "fai"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Factorio AI Commander: native commander, MCP server and in-game agent for Factorio 2.1 and Space Age"
 license = "MIT"
