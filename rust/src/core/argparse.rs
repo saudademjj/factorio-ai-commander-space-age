@@ -358,11 +358,13 @@ mod tests {
         let mut p = Parser::new("fai", "test");
         p.value_full("--host", None, "host", Some("127.0.0.1"), false, &[], None)
             .value_full("--port", Some("-p"), "port", Some("27015"), true, &[], None)
+            .value_full("--count", Some("-c"), "count", None, true, &[], None)
             .value_full("--mode", None, "mode", Some("ghost"), false, &["ghost", "character", "instant"], None);
 
         let def = expect_ok(p.parse(&argv(&[])));
         assert_eq!(def.get("host"), Some("127.0.0.1"));
         assert_eq!(def.int("port"), Some(27015));
+        assert_eq!(def.int("count"), None);
         assert_eq!(def.get("mode"), Some("ghost"));
 
         let separate = expect_ok(p.parse(&argv(&["--host", "10.0.0.2", "-p", "27020", "--mode", "character"])));
@@ -370,9 +372,10 @@ mod tests {
         assert_eq!(separate.int("port"), Some(27020));
         assert_eq!(separate.get("mode"), Some("character"));
 
-        let inline = expect_ok(p.parse(&argv(&["--host=localhost", "--port=28000", "--mode=instant"])));
+        let inline = expect_ok(p.parse(&argv(&["--host=localhost", "--port=28000", "-c", "-5", "--mode=instant"])));
         assert_eq!(inline.get("host"), Some("localhost"));
         assert_eq!(inline.int("port"), Some(28000));
+        assert_eq!(inline.int("count"), Some(-5));
         assert_eq!(inline.get("mode"), Some("instant"));
 
         expect_exit(p.parse(&argv(&["--host"])), 2);
@@ -404,6 +407,10 @@ mod tests {
         assert!(ok.flag("enable_client_rcon"));
         assert!(!ok.flag("disable_client_rcon"));
         assert_eq!(ok.get("out"), Some("dist"));
+
+        let disable = expect_ok(root.parse(&argv(&["setup", "--disable-client-rcon"])));
+        assert!(disable.flag("disable_client_rcon"));
+        assert!(!disable.flag("enable_client_rcon"));
 
         expect_exit(
             root.parse(&argv(&["setup", "--enable-client-rcon", "--disable-client-rcon"])),
