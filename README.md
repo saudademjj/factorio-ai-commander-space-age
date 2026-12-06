@@ -15,7 +15,7 @@
 [![MIT](https://img.shields.io/badge/MIT-0F172A?style=flat-square)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-0D6B4E?style=flat-square&labelColor=0F172A)](CONTRIBUTING.md)
 
-**[Download](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)** · **[Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)** · **[Discussions](https://github.com/saudademjj/factorio-ai-commander-space-age/discussions)** · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Tools Reference](docs/TOOLS.md) · [Building](docs/BUILDING.md) · [Contributing](CONTRIBUTING.md)
+**[Download](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)** · **[Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)** · **[Discussions](https://github.com/saudademjj/factorio-ai-commander-space-age/discussions)** · [MCP Clients](docs/MCP_CLIENTS.md) · [Examples](docs/EXAMPLES.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Tools Reference](docs/TOOLS.md) · [Building](docs/BUILDING.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -54,15 +54,17 @@ The layering and state model are documented in [docs/ARCHITECTURE.md](docs/ARCHI
 
 ## Quick start
 
-Step-by-step guides, configuration details, and troubleshooting live in the [Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki).
+Step-by-step guides and configuration details live in the [Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki). If you hit an RCON, mod sync, or launcher error, see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
+**Safety by default**: RCON binds to `127.0.0.1` only with a random password in `server/rcon.pw`, and `build_mode = "ghost"` lets you preview every blueprint before anything is built.
 
 ### Option 1: Windows launcher (easiest)
 
 Download `factorio-ai-commander-space-age-<version>-windows-x64.zip` from [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) (or build from source via [docs/BUILDING.md](docs/BUILDING.md)), unzip it, and run `fai-launcher.exe`. It can host a local server with the mod or attach to an existing one, then start the agent with your DeepSeek API key. To use another provider, use the CLI below. Full walkthrough: [docs/WINDOWS_LAUNCHER.md](docs/WINDOWS_LAUNCHER.md).
 
-### Option 2: Command line (Windows or Linux)
+### Option 2: Command line (Windows, Linux, or macOS)
 
-The Windows zip includes `fai.exe`. On Linux, build `fai` from source first ([docs/BUILDING.md](docs/BUILDING.md)).
+Download the prebuilt package for your platform from [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases), or build `fai` from source ([docs/BUILDING.md](docs/BUILDING.md)).
 
 ```bash
 # 1. Install and enable the mod, create RCON and config files, and print MCP config
@@ -81,7 +83,7 @@ fai agent
 
 ### Option 3: Connect an MCP client
 
-Run `fai setup --write-mcp claude-desktop` (or `cursor`), or add it directly in Claude Code:
+Run `fai setup --write-mcp claude-desktop` (or `cursor`), or add it directly in Claude Code. For copy-paste configs covering Claude Desktop, Claude Code, Cursor, VS Code, and Windsurf, see [docs/MCP_CLIENTS.md](docs/MCP_CLIENTS.md).
 
 ```bash
 claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- /path/to/fai-mcp
@@ -104,6 +106,8 @@ claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- 
 </details>
 
 ## In the game
+
+More prompt examples from starter base to Space Age planets live in [docs/EXAMPLES.md](docs/EXAMPLES.md).
 
 | Input / Setting | What it does |
 | :--- | :--- |

@@ -1,6 +1,6 @@
 # Factorio AI Commander Windows 啟動器
 
-[English](WINDOWS_LAUNCHER.md) · **繁體中文**
+[English](WINDOWS_LAUNCHER.md) · [简体中文](WINDOWS_LAUNCHER.zh-CN.md) · **繁體中文**
 
 完整解壓縮 Windows x64 ZIP，在安裝了 Factorio 2.1 的 Windows 上雙擊 `fai-launcher.exe`。啟動器與 Agent 直接執行原生程式。配方求解優先使用本機已安裝並授權的 COPT 8；沒有 COPT 或授權不可用時，自動改用內建的 HiGHS，不需另外安裝。
 

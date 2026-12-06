@@ -15,7 +15,7 @@
 [![MIT](https://img.shields.io/badge/MIT-0F172A?style=flat-square)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-0D6B4E?style=flat-square&labelColor=0F172A)](CONTRIBUTING.md)
 
-**[下载](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)** · **[Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)** · **[讨论区](https://github.com/saudademjj/factorio-ai-commander-space-age/discussions)** · [架构说明](docs/ARCHITECTURE.md) · [性能基准](docs/BENCHMARKS.md) · [工具手册](docs/TOOLS.md) · [源码构建](docs/BUILDING.md) · [参与贡献](CONTRIBUTING.zh-CN.md)
+**[下载](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)** · **[Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)** · **[讨论区](https://github.com/saudademjj/factorio-ai-commander-space-age/discussions)** · [MCP 客户端配置](docs/MCP_CLIENTS.md) · [指令示例](docs/EXAMPLES.md) · [常见问题排查](docs/TROUBLESHOOTING.md) · [架构说明](docs/ARCHITECTURE.md) · [性能基准](docs/BENCHMARKS.md) · [工具手册](docs/TOOLS.md) · [源码构建](docs/BUILDING.md) · [参与贡献](CONTRIBUTING.zh-CN.md)
 
 </div>
 
@@ -54,15 +54,17 @@
 
 ## 快速上手
 
-分步教程、配置说明和常见问题都在 [Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)（含[简体中文速查](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87)）。
+分步教程和配置说明在 [Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)（含[简体中文速查](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87)）；遇到 RCON、模组同步或启动器报错，直接看 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
+
+**默认安全边界**：RCON 默认仅监听 `127.0.0.1` 并生成随机密码存于 `server/rcon.pw`；开启 `build_mode = "ghost"` 时，AI 只摆蓝图虚影，不消耗背包材料、不改写存档资产。
 
 ### 方式一：Windows 图形启动器（最省事）
 
-到 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) 下载 `factorio-ai-commander-space-age-<版本>-windows-x64.zip`（或者按 [docs/BUILDING.md](docs/BUILDING.md) 自己编），解压后双击 `fai-launcher.exe`。它可以在本机带着模组开服，也可以连上已有服务器，填上 DeepSeek API Key 就能跑。要用其他模型请看下面的命令行方式。图文教程见 [docs/WINDOWS_LAUNCHER.zh-TW.md](docs/WINDOWS_LAUNCHER.zh-TW.md)（英文版见 [docs/WINDOWS_LAUNCHER.md](docs/WINDOWS_LAUNCHER.md)）。
+到 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) 下载 `factorio-ai-commander-space-age-<版本>-windows-x64.zip`（或者按 [docs/BUILDING.md](docs/BUILDING.md) 自己编），解压后双击 `fai-launcher.exe`。它可以在本机带着模组开服，也可以连上已有服务器，填上 DeepSeek API Key 就能跑。要用其他模型请看下面的命令行方式。使用说明见 [docs/WINDOWS_LAUNCHER.zh-CN.md](docs/WINDOWS_LAUNCHER.zh-CN.md)（[English](docs/WINDOWS_LAUNCHER.md) · [繁體中文](docs/WINDOWS_LAUNCHER.zh-TW.md)）。
 
-### 方式二：命令行（Windows / Linux）
+### 方式二：命令行（Windows / Linux / macOS）
 
-Windows 压缩包里已经带了 `fai.exe`；Linux 需要先从源码编译 `fai`（见 [docs/BUILDING.md](docs/BUILDING.md)）。
+到 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) 下载对应平台的预编译包，或按 [docs/BUILDING.md](docs/BUILDING.md) 从源码编译 `fai`。
 
 ```bash
 # 1. 装好并启用模组，生成 RCON 密码和配置文件，顺带打印 MCP 配置
@@ -81,7 +83,7 @@ fai agent
 
 ### 方式三：接入 MCP 客户端
 
-跑一句 `fai setup --write-mcp claude-desktop`（或 `cursor`）会自动写好配置；用 Claude Code 可以直接注册：
+跑一句 `fai setup --write-mcp claude-desktop`（或 `cursor`）会自动写好配置；用 Claude Code 可以直接注册。Claude Desktop、Claude Code、Cursor、VS Code 和 Windsurf 的完整配置模板见 [docs/MCP_CLIENTS.md](docs/MCP_CLIENTS.md)：
 
 ```bash
 claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- /path/to/fai-mcp
@@ -104,6 +106,8 @@ claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- 
 </details>
 
 ## 游戏里的用法
+
+从开局初期到《太空时代》各星球的完整 `@ai` 指令示例见 [docs/EXAMPLES.md](docs/EXAMPLES.md)。
 
 | 输入 / 标记 / 设置 | 用途 |
 | :--- | :--- |

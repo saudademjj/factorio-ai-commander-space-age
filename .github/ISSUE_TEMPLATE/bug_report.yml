@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to report a bug! Please do not post RCON passwords, API keys or other secrets.
-        Security problems go through private reporting; see SECURITY.md.
+        Thanks for taking the time to report a bug! For common RCON, mod sync, and launcher issues, check [docs/TROUBLESHOOTING.md](../../blob/main/docs/TROUBLESHOOTING.md) first.
+        Please do not post RCON passwords, API keys or other secrets. Security problems go through private reporting; see SECURITY.md.
   - type: textarea
     id: what
     attributes:

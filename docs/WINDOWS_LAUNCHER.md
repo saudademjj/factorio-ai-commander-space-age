@@ -1,6 +1,6 @@
 # Factorio AI Commander Windows launcher
 
-**English** · [繁體中文](WINDOWS_LAUNCHER.zh-TW.md)
+**English** · [简体中文](WINDOWS_LAUNCHER.zh-CN.md) · [繁體中文](WINDOWS_LAUNCHER.zh-TW.md)
 
 Extract the whole Windows x64 ZIP and double-click `fai-launcher.exe` on a Windows PC with Factorio 2.1 installed.
 The launcher and the agent are native programs; nothing else needs to be installed. Recipe solving uses an
