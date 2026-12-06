@@ -15,7 +15,7 @@
 [![MIT](https://img.shields.io/badge/MIT-0F172A?style=flat-square)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-0D6B4E?style=flat-square&labelColor=0F172A)](CONTRIBUTING.md)
 
-**[下载](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)** · **[Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)** · [架构说明](docs/ARCHITECTURE.md) · [性能基准](docs/BENCHMARKS.md) · [工具手册](docs/TOOLS.md) · [源码构建](docs/BUILDING.md) · [参与贡献](CONTRIBUTING.md)
+**[下载](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)** · **[Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)** · **[讨论区](https://github.com/saudademjj/factorio-ai-commander-space-age/discussions)** · [架构说明](docs/ARCHITECTURE.md) · [性能基准](docs/BENCHMARKS.md) · [工具手册](docs/TOOLS.md) · [源码构建](docs/BUILDING.md) · [参与贡献](CONTRIBUTING.zh-CN.md)
 
 </div>
 
@@ -200,7 +200,7 @@ pwsh -NoProfile -File rust/scripts/cargo.ps1 build --release --locked --bins
 
 ## 参与贡献
 
-欢迎提 Issue 和 Pull Request，提交前先看一下 [CONTRIBUTING.md](CONTRIBUTING.md)。
+有问题、想法或想晒工厂，欢迎发到 [讨论区](https://github.com/saudademjj/factorio-ai-commander-space-age/discussions)。报 Bug 或提 Pull Request 前先看一下 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)，想从简单任务上手可以直接看 [`good first issue`](https://github.com/saudademjj/factorio-ai-commander-space-age/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)。
 
 <a href="https://github.com/saudademjj/factorio-ai-commander-space-age/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=saudademjj/factorio-ai-commander-space-age" alt="Contributors" />

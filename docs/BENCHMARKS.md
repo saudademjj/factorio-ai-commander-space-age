@@ -95,7 +95,7 @@ Each line of output is `label kind case median_us runs`.
 | `calc_ratio` results on the 5 test cases | | identical | |
 
 Times and memory are medians of 10 fresh processes per version, run alternately. The spread was small: start-up took
-849–887 ms for Python and 155–158 ms for Rust, and peak memory was 143.3–143.9 MB and 19.8–20.8 MB.
+849-887 ms for Python and 155-158 ms for Rust, and peak memory was 143.3-143.9 MB and 19.8-20.8 MB.
 
 The Rust release profile keeps line-level debug information so that crash reports have useful backtraces. On Linux
 that information is stored inside the executable, which is why the file is 99 MB before `strip`.

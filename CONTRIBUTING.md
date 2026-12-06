@@ -1,12 +1,14 @@
 # Contributing
 
-Thanks for your interest in Factorio AI Commander! Bug reports, ideas, documentation fixes and code are all
-welcome. Issues and pull requests may be written in English or Chinese.
+**English** · [简体中文](CONTRIBUTING.zh-CN.md)
+
+Thanks for your interest in Factorio AI Commander! Bug reports, ideas, documentation fixes, and code are all welcome. Issues, discussions, and pull requests may be written in English or Chinese.
 
 By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Ways to help
 
+- **Ask a question or share a factory.** Use [GitHub Discussions](https://github.com/saudademjj/factorio-ai-commander-space-age/discussions) for setup help, ideas, and screenshots.
 - **Report a bug.** Use the bug report form and include the game version, the mod version, the build mode and
   the logs. A save or a minimal reproduction helps a lot.
 - **Suggest a feature.** Describe the situation in the game and what you expected the AI to do.

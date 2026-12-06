@@ -29,7 +29,7 @@ The crate follows a strict layering: a module may only depend on layers below it
 | L2 | `perception` | Map scanning, an immutable capability profile, a low-overhead event watcher, compact dashboards and lane measurements |
 | L3 | `world` | `WorldStore`, the single source of truth: one ledger per surface, spatial leases for districts and corridors, flow, power and asset ledgers, plans and execution units, migration of older ledgers |
 | L4 | `geometry` | Pure functions with no I/O: layout templates, belt, pipe, rail and robot-network routers, the main-bus layout, the recipe solver, terrain and upgrade maths |
-| L5–L8 | `logistics`, `execution` | Mining and fluid supply, rail and robot networks, interplanetary logistics; district planning, placement, power, defense, upgrades and the execution engine with barriers and deferred hooks |
+| L5-L8 | `logistics`, `execution` | Mining and fluid supply, rail and robot networks, interplanetary logistics; district planning, placement, power, defense, upgrades and the execution engine with barriers and deferred hooks |
 | L9 | `interface` | The tool registry, the MCP server, the in-game agent and its model providers, observation and task tools |
 
 Binaries in `rust/src/bin/`:

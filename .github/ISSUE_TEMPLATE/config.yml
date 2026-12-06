@@ -1,5 +1,11 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Questions, ideas, and factory showcases
+    url: https://github.com/saudademjj/factorio-ai-commander-space-age/discussions
+    about: Ask setup questions, share factories, or discuss ideas in GitHub Discussions.
+  - name: Setup guides and troubleshooting (Wiki)
+    url: https://github.com/saudademjj/factorio-ai-commander-space-age/wiki
+    about: Step-by-step setup, configuration reference, and common fixes.
   - name: Report a security vulnerability
     url: https://github.com/saudademjj/factorio-ai-commander-space-age/security/advisories/new
     about: Please report security problems privately, not in a public issue.
