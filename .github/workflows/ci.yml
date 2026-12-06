@@ -19,6 +19,9 @@ concurrency:
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
+  # Skip debuginfo/PDB generation in CI dev builds to cut link time and cache size.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
 
 jobs:
   linux:
@@ -26,65 +29,172 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect code changes
+        id: changes
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED=$(git diff --name-only HEAD^1 HEAD)
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              echo "code=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            CHANGED=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
+          fi
+          echo "Changed files:"
+          printf '%s\n' "$CHANGED"
+          if printf '%s\n' "$CHANGED" | grep -qE '^(rust/|native/|mod/.*\.lua$|mod/factorio_ai_bridge/info\.json$|scripts/|server/|\.github/workflows/ci\.yml$)'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+            echo "Docs/locale-only change detected; skipping Rust build and tests."
+          fi
+
+      - name: Validate Lua mod locale files
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          locale_root = pathlib.Path("mod/factorio_ai_bridge/locale")
+          en_file = locale_root / "en" / "bridge.cfg"
+          def parse_keys(path):
+              raw = path.read_bytes()
+              if raw.startswith(b"\xef\xbb\xbf"):
+                  sys.exit(f"{path}: UTF-8 BOM is not allowed")
+              text = raw.decode("utf-8")
+              return [l.split("=", 1)[0].strip() for l in text.splitlines() if "=" in l and not l.lstrip().startswith("#")]
+          en_keys = set(parse_keys(en_file))
+          for cfg in sorted(locale_root.glob("*/bridge.cfg")):
+              keys = set(parse_keys(cfg))
+              missing = sorted(en_keys - keys)
+              if missing:
+                  sys.exit(f"{cfg}: missing locale keys: {missing}")
+              print(f"OK: {cfg} ({len(keys)} keys)")
+          PY
 
       - name: Read the compiler version
+        if: steps.changes.outputs.code == 'true'
         id: rustc
         shell: bash
         run: echo "version=$(rustc -V | tr -c 'A-Za-z0-9.\n' '-')" >> "$GITHUB_OUTPUT"
 
       # Dependencies, including the bundled HiGHS solver, are rebuilt only when the compiler or Cargo.lock changes.
       - uses: actions/cache@v6
+        if: steps.changes.outputs.code == 'true'
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             rust/target
-          key: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-
+          key: ${{ runner.os }}-ci-dev-d0-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ci-dev-d0-${{ steps.rustc.outputs.version }}-
 
       - name: Build
+        if: steps.changes.outputs.code == 'true'
         working-directory: rust
         run: cargo build --locked --bins
 
       - name: Test
+        if: steps.changes.outputs.code == 'true'
         working-directory: rust
         run: cargo test --locked --all-targets
 
       - name: Check the Lua mod
+        if: steps.changes.outputs.code == 'true'
         run: rust/target/debug/fai check-mod
 
   windows:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect code changes
+        id: changes
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED=$(git diff --name-only HEAD^1 HEAD)
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              echo "code=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            CHANGED=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
+          fi
+          echo "Changed files:"
+          printf '%s\n' "$CHANGED"
+          if printf '%s\n' "$CHANGED" | grep -qE '^(rust/|native/|mod/.*\.lua$|mod/factorio_ai_bridge/info\.json$|scripts/|server/|\.github/workflows/ci\.yml$)'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+            echo "Docs/locale-only change detected; skipping Rust build and tests."
+          fi
 
       # Same toolchain as rust/scripts/cargo.ps1 uses on a runner with MSVC.
-      - name: Read the compiler version
+      - name: Read the compiler version and linker
+        if: steps.changes.outputs.code == 'true'
         id: rustc
-        shell: bash
-        run: echo "version=$(rustc +stable-x86_64-pc-windows-msvc -V | tr -c 'A-Za-z0-9.\n' '-')" >> "$GITHUB_OUTPUT"
+        shell: pwsh
+        run: |
+          $ver = (& rustc +stable-x86_64-pc-windows-msvc -V) -replace '[^A-Za-z0-9.\n]', '-'
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $lld = Get-Command lld-link -ErrorAction SilentlyContinue
+          if (-not $lld -and (Test-Path 'C:\Program Files\LLVM\bin\lld-link.exe')) {
+            'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $lld = Get-Item 'C:\Program Files\LLVM\bin\lld-link.exe'
+          }
+          if ($lld) {
+            "linker=lld" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Ctarget-feature=+crt-static -Clinker=lld-link' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Using faster linker: $($lld.FullName)"
+          } else {
+            "linker=msvc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "Using default MSVC linker"
+          }
 
       - uses: actions/cache@v6
+        if: steps.changes.outputs.code == 'true'
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             rust/target
-          key: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-
+          key: ${{ runner.os }}-ci-dev-d0-${{ steps.rustc.outputs.linker }}-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ci-dev-d0-${{ steps.rustc.outputs.linker }}-${{ steps.rustc.outputs.version }}-
 
+      # Everyday CI builds and tests in dev profile (no ThinLTO / PDB) to keep turnaround fast.
+      # Full optimized release binaries with ThinLTO are built in release.yml on v* tags.
       - name: Build native Windows binaries
-        run: pwsh -NoProfile -File rust/scripts/cargo.ps1 build --release --locked --bins
+        if: steps.changes.outputs.code == 'true'
+        run: pwsh -NoProfile -File rust/scripts/cargo.ps1 build --locked --bins
 
       - name: Test
-        run: pwsh -NoProfile -File rust/scripts/cargo.ps1 test --release --locked --all-targets
+        if: steps.changes.outputs.code == 'true'
+        run: pwsh -NoProfile -File rust/scripts/cargo.ps1 test --locked --all-targets
 
       - name: Check the Lua mod and build packages
+        if: steps.changes.outputs.code == 'true'
         run: |
-          $fai = Resolve-Path 'rust/target/release/fai.exe'
+          $fai = Resolve-Path 'rust/target/debug/fai.exe'
           & $fai check-mod
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $fai pack-mod --out dist-ci
@@ -97,6 +207,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@v7
+        if: steps.changes.outputs.code == 'true'
         with:
           name: windows-packages
           path: dist-ci/

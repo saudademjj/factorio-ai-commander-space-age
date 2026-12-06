@@ -15,6 +15,7 @@ concurrency:
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
 
 jobs:
   build:
@@ -42,16 +43,19 @@ jobs:
         shell: bash
         run: echo "version=$(rustc +stable-x86_64-pc-windows-msvc -V | tr -c 'A-Za-z0-9.\n' '-')" >> "$GITHUB_OUTPUT"
 
-      # Reuses the cache built on main; a tag run never saves its own.
-      - uses: actions/cache/restore@v6
+      # Dedicated release cache so release builds reuse compiled dependencies across tags
+      # without forcing everyday CI runs to build ThinLTO release binaries.
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             rust/target
-          key: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-
+          key: ${{ runner.os }}-release-cargo-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-cargo-${{ steps.rustc.outputs.version }}-
+            ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-
 
       - name: Build native Windows binaries
         run: pwsh -NoProfile -File rust/scripts/cargo.ps1 build --release --locked --bins
