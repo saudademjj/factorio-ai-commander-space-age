@@ -200,7 +200,7 @@ pwsh -NoProfile -File rust/scripts/cargo.ps1 build --release --locked --bins
 
 ## 参与贡献
 
-有问题、想法或想晒工厂，欢迎发到 [讨论区](https://github.com/saudademjj/factorio-ai-commander-space-age/discussions)。报 Bug 或提 Pull Request 前先看一下 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)，想从简单任务上手可以直接看 [`good first issue`](https://github.com/saudademjj/factorio-ai-commander-space-age/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)。
+有问题、想法或想晒工厂，欢迎发到 [讨论区](https://github.com/saudademjj/factorio-ai-commander-space-age/discussions)。不需要装 Rust 也能参与：可以先看带 [`no-rust`](https://github.com/saudademjj/factorio-ai-commander-space-age/issues?q=is%3Aissue+is%3Aopen+label%3A%22no-rust%22) 标签的文档、翻译和示例任务，或者挑一个 [`good first issue`](https://github.com/saudademjj/factorio-ai-commander-space-age/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)（Rust 任务也支持通过 `.devcontainer/devcontainer.json` 直接在 GitHub Codespaces 里运行）。详见 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)。
 
 <a href="https://github.com/saudademjj/factorio-ai-commander-space-age/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=saudademjj/factorio-ai-commander-space-age" alt="Contributors" />

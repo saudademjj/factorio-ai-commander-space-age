@@ -2,6 +2,10 @@
 
 ## Prerequisites
 
+To skip local toolchain setup, open the repository in **GitHub Codespaces** (uses [`.devcontainer/devcontainer.json`](../.devcontainer/devcontainer.json) with Rust, CMake, and C++ pre-installed).
+
+For local builds:
+
 - The stable Rust toolchain (`rustup`).
 - CMake and a C++ compiler. They build the bundled HiGHS solver.
 - On Windows: Visual Studio C++ Build Tools (MSVC). The CMake bundled with the Build Tools works when `CMAKE`

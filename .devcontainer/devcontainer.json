@@ -1,0 +1,13 @@
+{
+  "name": "Factorio AI Commander",
+  "image": "mcr.microsoft.com/devcontainers/rust:1",
+  "onCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake pkg-config libclang-dev && sudo rm -rf /var/lib/apt/lists/* && cargo fetch --manifest-path rust/Cargo.toml --locked",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml"
+      ]
+    }
+  }
+}

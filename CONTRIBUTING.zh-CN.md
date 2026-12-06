@@ -11,18 +11,33 @@
 - **提问、交流想法或晒工厂**：欢迎发到 [GitHub Discussions](https://github.com/saudademjj/factorio-ai-commander-space-age/discussions)。
 - **报 Bug**：用 Bug 表单填写游戏版本、模组版本、建造模式和日志，如果能附带存档或最小复现步骤就更好了。
 - **提功能建议**：说明你在游戏里碰到的场景，以及希望 AI 怎么做。
-- **改文档**：小改动直接提 PR 就行。
+- **补文档、写示例或翻译（无需安装 Rust）**：文档教程、`@ai` 指令示例和 Lua 模组语言包（`mod/factorio_ai_bridge/locale/`）都不需要安装 Rust、CMake 或 Factorio，可以直接在 GitHub 网页端编辑并提交 PR，CI 会自动校验。可以直接从带 [`no-rust`](https://github.com/saudademjj/factorio-ai-commander-space-age/issues?q=is%3Aissue+is%3Aopen+label%3A%22no-rust%22) 标签的任务开始。
 - **写代码**：新手可以先看看带 [`good first issue`](https://github.com/saudademjj/factorio-ai-commander-space-age/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) 标签的任务；较大的改动建议先开 Issue 对齐思路。
 
 安全问题请不要发在公开 Issue 里，按 [SECURITY.md](SECURITY.md) 私下报告。
 
 ## 本地开发环境
 
-需要安装稳定版 Rust 工具链、CMake 和 C++ 编译器。只有在做游戏内实测时才需要 Factorio 2.1。
+仅改文档或语言包不需要本地装任何 Rust 工具。
+
+如果改动 Rust 代码，只有做游戏内实测时才需要 Factorio 2.1，开发环境有两套方式：
+
+### 方式一：GitHub Codespaces（免本地配置）
+
+在仓库页面点击 **Code -> Codespaces -> Create codespace on main**。仓库内置的 [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) 会自动配好稳定版 Rust、CMake 和 C++ 编译器（内置 HiGHS 求解器需要）并预拉取依赖，打开浏览器就能直接跑测试。
+
+### 方式二：本机编译
+
+需要安装稳定版 Rust 工具链、CMake 和 C++ 编译器。
 
 ```bash
 git clone https://github.com/saudademjj/factorio-ai-commander-space-age.git
 cd factorio-ai-commander-space-age/rust
+
+# 调试单个模块时只跑对应库测试（无需先编译全部 6 个二进制）：
+cargo test --locked --lib argparse
+
+# 提 PR 前跑完整构建与测试：
 cargo build --locked --bins
 cargo test --locked --all-targets
 ```
@@ -43,7 +58,7 @@ Windows 下请用 `pwsh -NoProfile -File rust/scripts/cargo.ps1 <cargo 参数>`�
 
 - 提交说明第一行保持简短，直接说清改了什么，例如 `Fix lane feed when the bus crosses water`。
 - 按 PR 模板填写改动内容、原因和测试方式；如果有游戏内实测，写清楚游戏版本和建造模式。
-- 提 PR 前先确认 `cargo test --locked --all-targets` 全部通过。
+- 改动 Rust 代码时，提 PR 前先确认 `cargo test --locked --all-targets` 通过（本机或 Codespaces 均可）；纯文档与语言包 PR 由 GitHub Actions 自动完成校验。
 
 ## 许可证
 
