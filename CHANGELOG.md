@@ -5,6 +5,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Reject explicit `--flag=value` syntax on boolean CLI flags in `core::argparse` instead of silently ignoring the value, and add unit tests for `argparse`.
+- Update `mod/factorio_ai_bridge/info.json` with an English description and `homepage` link for Factorio Mod Portal readiness.
+- Strip symbols in Rust release builds (`strip = "symbols"`), fill out `rust/Cargo.toml` package metadata, and add Linux x64 and macOS arm64 prebuilt packages to the release workflow.
+- Add macOS verification and Clippy checks to CI.
+- Add `docs/MCP_CLIENTS.md`, `docs/EXAMPLES.md`, `docs/TROUBLESHOOTING.md`, and `docs/WINDOWS_LAUNCHER.zh-CN.md`.
+
 ## [0.2.0] - 2026-12-05
 
 First public version of the Rust implementation.

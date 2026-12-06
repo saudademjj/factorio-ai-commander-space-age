@@ -4,6 +4,11 @@ version = "0.2.0"
 edition = "2021"
 description = "Factorio AI Commander: native commander, MCP server and in-game agent for Factorio 2.1 and Space Age"
 license = "MIT"
+readme = "../README.md"
+homepage = "https://github.com/saudademjj/factorio-ai-commander-space-age"
+repository = "https://github.com/saudademjj/factorio-ai-commander-space-age"
+keywords = ["factorio", "mcp", "ai-agent", "rcon", "game-ai"]
+categories = ["command-line-utilities", "games"]
 default-run = "fai"
 
 [lib]
@@ -46,7 +51,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 ureq = { version = "2", features = ["json"] }
 url = "2"
 copt = { package = "factorio-copt", path = "../native/copt" }
-# 未安装 COPT 或无授权时的内置兜底求解器（highs-sys 从源码静态构建，需要 CMake 与 C++ 编译器）。
+# Bundled fallback solver when COPT is not installed or licensed (highs-sys builds from source and needs CMake and a C++ compiler).
 highs = "1"
 
 [target.'cfg(windows)'.dependencies]
@@ -69,5 +74,5 @@ windows-sys = { version = "0.52", features = [
 opt-level = 3
 lto = "thin"
 codegen-units = 4
-debug = 1
+strip = "symbols"
 panic = "unwind"

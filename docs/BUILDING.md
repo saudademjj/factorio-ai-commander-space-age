@@ -49,8 +49,9 @@ rust/target/release/fai check-mod
 The program packages use the version in `rust/Cargo.toml`; the mod zip uses the version in the mod's `info.json`.
 After a release build, `rust/scripts/package-windows.ps1 -OutDirectory dist` runs `fai pack-windows` on the built executables.
 
-Pushing a tag `v<version>` that matches `rust/Cargo.toml` runs the release workflow, which builds these packages on
-Windows and publishes them on the [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) page.
+Pushing a tag `v<version>` that matches `rust/Cargo.toml` runs the release workflow, which builds prebuilt packages for
+Windows x64, Linux x64, and macOS arm64 along with the standalone mod zip, and publishes them on the
+[Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) page.
 
 ## Recipe solver: HiGHS or COPT
 

@@ -3,7 +3,8 @@
   "version": "0.2.7",
   "title": "Factorio AI Bridge",
   "author": "saudademjj",
+  "homepage": "https://github.com/saudademjj/factorio-ai-commander-space-age",
   "factorio_version": "2.1",
   "dependencies": ["base >= 2.0.0", "? space-age"],
-  "description": "AI 工程师队友：RCON + MCP 外部大模型指挥，独立角色在游戏内实时寻路、采矿、建造与防卫；支持多人联机与存量工厂增量扩建。"
+  "description": "AI engineer teammate bridge for Factorio 2.1 (Vanilla + Space Age): RCON RPC, non-destructive construction queue (ghost, zero-cheat character, or sandbox), multi-planet and space platform sensing, defense, and terrain automation."
 }

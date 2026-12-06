@@ -59,11 +59,18 @@ jobs:
             echo "Docs/locale-only change detected; skipping Rust build and tests."
           fi
 
-      - name: Validate Lua mod locale files
+      - name: Validate Lua mod manifest and locale files
         shell: bash
         run: |
           python3 - <<'PY'
-          import pathlib, sys
+          import json, pathlib, sys
+          info_path = pathlib.Path("mod/factorio_ai_bridge/info.json")
+          info = json.loads(info_path.read_text(encoding="utf-8"))
+          for key in ("name", "version", "title", "author", "factorio_version", "description"):
+              if not info.get(key):
+                  sys.exit(f"{info_path}: missing required key '{key}'")
+          print(f"OK: {info_path} ({info['name']} {info['version']})")
+
           locale_root = pathlib.Path("mod/factorio_ai_bridge/locale")
           en_file = locale_root / "en" / "bridge.cfg"
           def parse_keys(path):
@@ -103,6 +110,77 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         working-directory: rust
         run: cargo build --locked --bins
+
+      - name: Clippy
+        if: steps.changes.outputs.code == 'true'
+        working-directory: rust
+        run: cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+
+      - name: Test
+        if: steps.changes.outputs.code == 'true'
+        working-directory: rust
+        run: cargo test --locked --all-targets
+
+      - name: Check the Lua mod
+        if: steps.changes.outputs.code == 'true'
+        run: rust/target/debug/fai check-mod
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect code changes
+        id: changes
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED=$(git diff --name-only HEAD^1 HEAD)
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              echo "code=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            CHANGED=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
+          fi
+          echo "Changed files:"
+          printf '%s\n' "$CHANGED"
+          if printf '%s\n' "$CHANGED" | grep -qE '^(rust/|native/|mod/.*\.lua$|mod/factorio_ai_bridge/info\.json$|scripts/|server/|\.github/workflows/ci\.yml$)'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+            echo "Docs/locale-only change detected; skipping Rust build and tests."
+          fi
+
+      - name: Read the compiler version
+        if: steps.changes.outputs.code == 'true'
+        id: rustc
+        shell: bash
+        run: echo "version=$(rustc -V | tr -c 'A-Za-z0-9.\n' '-')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        if: steps.changes.outputs.code == 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: ${{ runner.os }}-ci-dev-d0-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ci-dev-d0-${{ steps.rustc.outputs.version }}-
+
+      - name: Build
+        if: steps.changes.outputs.code == 'true'
+        working-directory: rust
+        run: cargo build --locked --bin fai --bin fai-setup --bin fai-rcon --bin fai-mcp --bin fai-agent
 
       - name: Test
         if: steps.changes.outputs.code == 'true'

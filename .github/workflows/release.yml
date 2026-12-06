@@ -1,6 +1,6 @@
 name: Release
 
-# Pushing a tag v<version> that matches rust/Cargo.toml builds the packages on Windows and publishes a release.
+# Pushing a tag v<version> that matches rust/Cargo.toml builds Windows, Linux, and macOS packages and publishes a release.
 on:
   push:
     tags: ["v*"]
@@ -18,7 +18,7 @@ env:
   CMAKE_BUILD_PARALLEL_LEVEL: 4
 
 jobs:
-  build:
+  build-windows:
     runs-on: windows-latest
     timeout-minutes: 60
     outputs:
@@ -77,12 +77,98 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: release-packages
+          name: release-windows
+          path: dist/
+          if-no-files-found: error
+
+  build-unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_label: linux-x64
+          - os: macos-latest
+            target_label: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag matches the crate version
+        id: version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' rust/Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in rust/Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Read the compiler version
+        id: rustc
+        shell: bash
+        run: echo "version=$(rustc -V | tr -c 'A-Za-z0-9.\n' '-')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: ${{ runner.os }}-${{ matrix.target_label }}-release-cargo-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target_label }}-release-cargo-${{ steps.rustc.outputs.version }}-
+
+      - name: Build native binaries
+        working-directory: rust
+        run: cargo build --release --locked --bin fai --bin fai-setup --bin fai-rcon --bin fai-mcp --bin fai-agent
+
+      - name: Check the Lua mod and package tarball
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARGET_LABEL: ${{ matrix.target_label }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust/target/release/fai check-mod
+          pkg="factorio-ai-commander-space-age-${VERSION}-${TARGET_LABEL}"
+          stage="dist-stage/${pkg}"
+          mkdir -p "${stage}/server" "${stage}/scripts" "${stage}/mod" dist
+          for bin in fai fai-setup fai-rcon fai-mcp fai-agent; do
+            cp "rust/target/release/${bin}" "${stage}/${bin}"
+            chmod +x "${stage}/${bin}"
+          done
+          cp server/config.example.toml "${stage}/server/config.example.toml"
+          cp scripts/start_factorio_rcon.sh "${stage}/scripts/start_factorio_rcon.sh"
+          chmod +x "${stage}/scripts/start_factorio_rcon.sh"
+          cp LICENSE "${stage}/LICENSE"
+          cp docs/BUILDING.md "${stage}/BUILDING.md"
+          cp docs/MCP_CLIENTS.md "${stage}/MCP_CLIENTS.md"
+          cp docs/TROUBLESHOOTING.md "${stage}/TROUBLESHOOTING.md"
+          cp -R mod/factorio_ai_bridge "${stage}/mod/factorio_ai_bridge"
+          find "${stage}/mod/factorio_ai_bridge" \( -name '.DS_Store' -o -name 'Thumbs.db' -o -name '*.pyc' -o -name '*.tmp' -o -name '*.bak' \) -delete
+          tar -C dist-stage -czf "dist/${pkg}.tar.gz" "${pkg}"
+          python3 - "dist/${pkg}.tar.gz" "${pkg}.tar.gz" <<'PY'
+          import hashlib, pathlib, sys
+          archive = pathlib.Path(sys.argv[1])
+          name = sys.argv[2]
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          archive.with_name(f"{name}.sha256").write_text(f"{digest}  {name}\n", encoding="utf-8")
+          print(f"{digest}  {name}")
+          PY
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target_label }}
           path: dist/
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [build-windows, build-unix]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -92,12 +178,13 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: release-packages
+          pattern: release-*
           path: dist
+          merge-multiple: true
 
       - name: Write the release notes from the changelog
         env:
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.build-windows.outputs.version }}
         run: |
           awk -v head="## [$VERSION]" '
             index($0, head) == 1 { found = 1; next }
@@ -112,9 +199,10 @@ jobs:
           {
             echo "### Downloads"
             echo
-            echo "- \`factorio-ai-commander-space-age-$VERSION-windows-x64.zip\`: the Windows x64 package. Extract it and run \`fai-launcher.exe\`."
-            echo "- \`$mod\`: the mod on its own, for a dedicated server or a manual install."
-            echo "- Linux: build from source, see [docs/BUILDING.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/BUILDING.md)."
+            echo "- \`factorio-ai-commander-space-age-$VERSION-windows-x64.zip\`: Windows x64 package. Extract it and run \`fai-launcher.exe\` or \`fai.exe\`."
+            echo "- \`factorio-ai-commander-space-age-$VERSION-linux-x64.tar.gz\`: Linux x64 CLI and MCP server package."
+            echo "- \`factorio-ai-commander-space-age-$VERSION-macos-arm64.tar.gz\`: macOS Apple Silicon CLI and MCP server package."
+            echo "- \`$mod\`: the Lua mod on its own, for a dedicated server or manual install."
             echo
             echo "Each \`.sha256\` file holds the SHA-256 checksum of the package with the same name."
           } >> notes.md
