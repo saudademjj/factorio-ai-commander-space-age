@@ -58,7 +58,7 @@
 
 ### 方式一：Windows 图形启动器（最省事）
 
-到 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) 下载 `factorio-ai-commander-space-age-<版本>-windows-x64.zip`（或者按 [docs/BUILDING.md](docs/BUILDING.md) 自己编），解压后双击 `fai-launcher.exe`。它可以在本机带着模组开服，也可以连上已有服务器，填上 DeepSeek API Key 就能跑。要用其他模型请看下面的命令行方式。图文教程见 [docs/WINDOWS_LAUNCHER.zh-TW.md](docs/WINDOWS_LAUNCHER.zh-TW.md)（英文版见 [docs/WINDOWS_LAUNCHER.md](docs/WINDOWS_LAUNCHER.md)）。
+到 [Releases](https://github.com/saudademjj/factorio-ai-commander-space-age/releases) 下载 `factorio-ai-commander-space-age-<版本>-windows-x64.zip`（或者按 [docs/BUILDING.md](docs/BUILDING.md) 自己编），解压后双击 `fai-launcher.exe`。它可以在本机带着模组开服，也可以连上已有服务器，填上 DeepSeek API Key 就能跑。要用其他模型请看下面的命令行方式。启动器用法见 [Windows 启动器指南](docs/WINDOWS_LAUNCHER.zh-CN.md)。
 
 ### 方式二：命令行（Windows / Linux）
 
