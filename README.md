@@ -197,10 +197,6 @@ pwsh -NoProfile -File rust/scripts/cargo.ps1 build --release --locked --bins
 
 Questions, ideas, and factory screenshots are welcome in [Discussions](https://github.com/saudademjj/factorio-ai-commander-space-age/discussions). You do not need to install Rust to help: browse [`no-rust`](https://github.com/saudademjj/factorio-ai-commander-space-age/issues?q=is%3Aissue+is%3Aopen+label%3A%22no-rust%22) issues for docs, translations, and prompt examples, or pick any [`good first issue`](https://github.com/saudademjj/factorio-ai-commander-space-age/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) (Rust work can run directly in GitHub Codespaces via `.devcontainer/devcontainer.json`). See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
-<a href="https://github.com/saudademjj/factorio-ai-commander-space-age/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=saudademjj/factorio-ai-commander-space-age" alt="Contributors" />
-</a>
-
 This project started as the [Python edition](https://github.com/saudademjj/factorio-ai-commander). Thanks to everyone who [contributed there](https://github.com/saudademjj/factorio-ai-commander/graphs/contributors).
 
 ## License
