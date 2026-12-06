@@ -209,6 +209,7 @@ mod tests {
         let data = crate::rules::gamedata::bundled_space_age();
         for (recipe, machine) in [
             ("advanced-oil-processing", "oil-refinery"),
+            ("simple-coal-liquefaction", "oil-refinery"),
             ("plastic-bar", "chemical-plant"),
             ("sulfuric-acid", "chemical-plant"),
             ("processing-unit", "assembling-machine-2"),

@@ -750,7 +750,9 @@ function S.area_grid(args)
             end
           end
         end
-      elseif ty ~= "character" and ty ~= "item-entity" and ty ~= "character-corpse" then
+      elseif ty ~= "character" and ty ~= "item-entity" and ty ~= "character-corpse"
+        and ty ~= "cargo-pod" and ty ~= "rocket-silo-rocket" and ty ~= "rocket-silo-rocket-shadow"
+        and ty ~= "construction-robot" and ty ~= "logistic-robot" then
         local un = e.unit_number
         local owned = false
         local pos = nil

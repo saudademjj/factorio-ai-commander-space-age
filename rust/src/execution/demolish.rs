@@ -8,9 +8,12 @@
 
 use super::{district, placement};
 use crate::core::{Error, Json, Result};
-use crate::geometry::{bus_layout::BusManager, templates::base::Entity};
+use crate::geometry::{
+    bus_layout::{BusManager, Diff},
+    templates::base::Entity,
+};
 use crate::logistics::{base::entlikes, LogisticsContext};
-use crate::world::{ledgers::entities_to_asset_records, WorldTransaction};
+use crate::world::{ledgers::entities_to_asset_records, PlanStep, WorldTransaction};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -37,6 +40,62 @@ pub(crate) fn list(ctx: &LogisticsContext, district_id: Option<&str>) -> Result<
         })
         .collect();
     Ok(json!({"district_id":did,"modules":modules}))
+}
+
+/// Stage a `demolish_module` plan step as a standard placement proposal so plan
+/// execution journals, submits, and settles the build/removal job before committing
+/// the updated bus state.
+pub(crate) fn placement(
+    ctx: &LogisticsContext,
+    step: &PlanStep,
+    label: &str,
+    mode: &str,
+) -> Result<placement::Proposal> {
+    let store = district::store(ctx)?;
+    let surface = ctx.surface();
+    let did = step
+        .params
+        .get("district_id")
+        .and_then(Json::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| ctx.active_district_id());
+    let mid = step
+        .params
+        .get("module_id")
+        .and_then(Json::as_str)
+        .ok_or_else(|| Error::Command(format!("步骤 {} 缺少 module_id", step.id)))?;
+    let state = ctx
+        .bus_state(Some(did.as_str()))
+        .ok_or_else(|| Error::Command(format!("工业区 {did} 没有总线产线")))?;
+    if !state.modules.iter().any(|m| m.id == mid) {
+        let empty = Diff::default();
+        return Ok(placement::Proposal {
+            step: step.clone(),
+            delta: WorldTransaction::new(label),
+            request: placement::request(ctx, &empty, &surface, label, mode),
+        });
+    }
+    let mut bus = BusManager::new(state, ctx.data());
+    let removed = bus
+        .remove_module(mid)
+        .map_err(|e| Error::Command(e.to_string()))?;
+    let diff = &removed.diff;
+    let mut delta = WorldTransaction::new(label);
+    district::bus_delta(ctx, &bus, district::lease_in(ctx, &did, &bus, None)?, &mut delta)?;
+    let tiles: Vec<_> = diff.remove.iter().flat_map(Entity::tiles).collect();
+    let mut gone =
+        store.with_snapshot(Some(&surface), |snap| snap.asset_ledger().ai_asset_ids_at_tiles(&tiles))?;
+    gone.sort();
+    gone.dedup();
+    delta.remove_assets = gone;
+    delta.upsert_assets =
+        entities_to_asset_records(&entlikes(&diff.add), "ai", &did, label, label, false);
+    let request = placement::request(ctx, diff, &surface, label, mode);
+    Ok(placement::Proposal {
+        step: step.clone(),
+        delta,
+        request,
+    })
 }
 
 pub(crate) fn module(

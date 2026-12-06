@@ -3,13 +3,16 @@
 use super::base::{spatial_keepout_boxes, LogisticsContext};
 use crate::core::utils::{lua_list, py_round, Error, Json, Result, Tile};
 use crate::geometry::routers::robonet_geom::{
-    build_landing_robot_feeder, build_robonet_grid, build_swarm_feeder, LANDING_PAD,
+    build_landing_robot_feeder, build_robonet_grid, build_swarm_feeder, RobonetSubZone, LANDING_PAD,
 };
-use crate::geometry::templates::base::{Layout, E, N, S, W};
+use crate::geometry::templates::base::{make, Layout, E, N, S, W};
+use crate::geometry::templates::platform::ROBOPORT;
+use crate::geometry::templates::sa_machines::add_heat_pipes;
 use crate::geometry::terrain_math::is_liquid_char;
+use crate::rules::gamedata::GameData;
 use crate::rules::surface_ctx::{canonical_planet, planet_profile};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 pub use crate::geometry::routers::robonet_geom::{covers, linked, roboport_chain};
 
@@ -113,21 +116,17 @@ impl RoboLogistics {
         if !data.poles.contains_key(&pole) {
             pole = "medium-electric-pole".into();
         }
-        let res = build_robonet_grid((x0 as f64, y0 as f64, x1 as f64, y1 as f64), &blocked, &[], &data, &surf, &liquids, &pole, o.spacing, o.charging_cluster, o.storage_chests, 0.15, 16, Some(prof.requires_heat))?;
-        let rp: Vec<(i64, i64)> = res.layout.entities.iter().filter(|e| e.name == "roboport").map(|e| (e.x, e.y)).collect();
+        let mut res = build_robonet_grid((x0 as f64, y0 as f64, x1 as f64, y1 as f64), &blocked, &[], &data, &surf, &liquids, &pole, o.spacing, o.charging_cluster, o.storage_chests, 0.15, 16, Some(prof.requires_heat))?;
         let mut warnings = res.warnings.clone();
+        let mut effective_ok = res.ok;
+        let mut layout = res.layout.clone();
+        let mut bom: BTreeMap<String, i64> = res.bom.clone();
         let mut feeder: Option<Layout> = None;
         let mut feeder_kind: Option<&'static str> = None;
         let mut landing_pad_pos: Option<[i64; 2]> = None;
-        if res.ok && o.include_feeder && !rp.is_empty() {
-            let occ: HashSet<Tile> = res.layout.occupancy().keys().copied().collect();
-            let existing_heat: HashSet<Tile> = res
-                .layout
-                .entities
-                .iter()
-                .filter(|e| e.name == "heat-pipe")
-                .flat_map(|e| e.tiles())
-                .collect();
+        let mut selected_sub_zone: Option<i64> = None;
+
+        if o.include_feeder {
             let inserter = self.c.tech().best("inserter", &data, None);
             let has_requester = self.c.tech().recipe_enabled("requester-chest");
             let has_pad_tech = self.c.tech().recipe_enabled(LANDING_PAD);
@@ -141,71 +140,566 @@ impl RoboLogistics {
             } else {
                 true
             };
-            if has_pad_tech && !has_pad && (outer_planet || !has_requester) {
-                'search: for &(rx, ry) in &rp {
-                    for side in [N, E, W, S] {
-                        let Ok(mut cand) = build_landing_robot_feeder(
-                            (rx, ry),
-                            &data,
-                            o.logistic_target,
-                            o.construction_target,
-                            "long-handed-inserter",
-                            &pole,
-                            side,
-                            prof.requires_heat,
-                        ) else {
-                            continue;
-                        };
-                        cand.entities.retain(|e| {
-                            !(e.name == "heat-pipe" && existing_heat.contains(&(e.x, e.y)))
-                        });
-                        let ft: HashSet<Tile> = cand.occupancy().keys().copied().collect();
-                        if ft.is_disjoint(&blocked) && ft.is_disjoint(&occ) {
-                            landing_pad_pos = cand
-                                .entities
-                                .iter()
-                                .find(|e| e.name == LANDING_PAD)
-                                .map(|e| [e.x, e.y]);
-                            feeder = Some(cand);
-                            feeder_kind = Some("landing_pad");
-                            break 'search;
+            let needs_landing_pad = has_pad_tech && !has_pad && (outer_planet || !has_requester);
+            let (full_bus_keep, lane_bus_keep) = self.c.active_bus_keepout_boxes();
+            let mut tiers: Vec<HashSet<Tile>> = Vec::new();
+            if !full_bus_keep.is_empty() {
+                let mut b_full = blocked.clone();
+                let fboxes: Vec<(f64, f64, f64, f64)> = full_bus_keep
+                    .iter()
+                    .map(|b| (b.0 as f64, b.1 as f64, b.2 as f64, b.3 as f64))
+                    .collect();
+                add_clipped_boxes(&mut b_full, &fboxes, sx0, sy0, sx1, sy1);
+                tiers.push(b_full);
+            }
+            if !lane_bus_keep.is_empty() {
+                let mut b_lanes = blocked.clone();
+                let lboxes: Vec<(f64, f64, f64, f64)> = lane_bus_keep
+                    .iter()
+                    .map(|b| (b.0 as f64, b.1 as f64, b.2 as f64, b.3 as f64))
+                    .collect();
+                add_clipped_boxes(&mut b_lanes, &lboxes, sx0, sy0, sx1, sy1);
+                tiers.push(b_lanes);
+            }
+            tiers.push(blocked.clone());
+
+            let anchor = ((x0 + x1) / 2, (y0 + y1) / 2);
+            let mut matched = false;
+            for (tier_idx, tier_blocked) in tiers.iter().enumerate() {
+                let is_last = tier_idx + 1 == tiers.len();
+                let tier_res = if is_last {
+                    res.clone()
+                } else {
+                    build_robonet_grid(
+                        (x0 as f64, y0 as f64, x1 as f64, y1 as f64),
+                        tier_blocked,
+                        &[],
+                        &data,
+                        &surf,
+                        &liquids,
+                        &pole,
+                        o.spacing,
+                        o.charging_cluster,
+                        o.storage_chests,
+                        0.15,
+                        16,
+                        Some(prof.requires_heat),
+                    )?
+                };
+                if let Some((used_subzone, zid, t_lay, t_feeder, t_kind, t_pad)) =
+                    plan_feeder_for_tier(
+                        &tier_res,
+                        tier_blocked,
+                        &data,
+                        o,
+                        &pole,
+                        &inserter,
+                        prof.requires_heat,
+                        needs_landing_pad,
+                        has_requester,
+                        anchor,
+                    )?
+                {
+                    let non_convex_fallback = !tier_res.ok;
+                    res = tier_res;
+                    warnings = res.warnings.clone();
+                    effective_ok = true;
+                    bom = t_lay.count();
+                    layout = t_lay;
+                    feeder = t_feeder;
+                    feeder_kind = t_kind;
+                    landing_pad_pos = t_pad;
+                    selected_sub_zone = if used_subzone { zid } else { None };
+                    if non_convex_fallback {
+                        if let Some(id) = zid {
+                            warnings.push(format!(
+                                "目标区域含局部液体非凸，已自动在干地凸子区 #{id} 落地指令平台与补机模块"
+                            ));
                         }
                     }
+                    matched = true;
+                    break;
                 }
-                if feeder.is_none() {
+            }
+            if !matched && effective_ok && feeder.is_none() {
+                if needs_landing_pad {
                     warnings.push("指令平台周边空间被障碍物/液体或已有设施占用，无法附建货运着陆台与机器人补机".into());
-                }
-            } else if has_requester {
-                for &(rx, ry) in &rp {
-                    let cand = build_swarm_feeder((rx, ry), &data, o.logistic_target, o.construction_target, None, None, &inserter, &pole, false, prof.requires_heat)?;
-                    let ft: HashSet<Tile> = cand.occupancy().keys().copied().collect();
-                    if ft.is_disjoint(&blocked) && ft.is_disjoint(&occ) {
-                        feeder = Some(cand);
-                        feeder_kind = Some("swarm_feeder");
-                        break;
-                    }
-                }
-                if feeder.is_none() {
+                } else if has_requester {
                     warnings.push("指令平台下方空间被玩家安全边距/[NO_AI]/障碍物或已有蜂窝设施占用，跳过自动机器人补机".into());
+                } else {
+                    warnings.push("物流系统（logistic-system）尚未解锁且本星已有货运着陆台，跳过请求箱自动补机".into());
                 }
-            } else {
-                warnings.push("物流系统（logistic-system）尚未解锁且本星已有货运着陆台，跳过请求箱自动补机".into());
             }
         }
+
+        let rp: Vec<(i64, i64)> = layout.entities.iter().filter(|e| e.name == ROBOPORT).map(|e| (e.x, e.y)).collect();
         let mut summary = json!({
-            "ok": res.ok, "convex": res.convex, "surface": surf,
+            "ok": effective_ok, "convex": res.convex, "surface": surf,
             "roboports": rp.iter().map(|p| json!([p.0, p.1])).collect::<Vec<_>>(),
             "liquid_fraction": py_round(res.liquid_fraction, 4), "max_internal_gap": res.max_internal_gap,
             "disconnected_islands": res.disconnected_islands,
             "sub_zones": res.sub_zones.iter().map(|z| json!({"zone_id": z.zone_id, "bbox": [z.bbox.0, z.bbox.1, z.bbox.2, z.bbox.3], "roboports": z.roboports, "entities": z.layout.entities.len()})).collect::<Vec<_>>(),
-            "warnings": warnings, "recommendation": res.recommendation, "bom": res.bom,
+            "warnings": warnings, "recommendation": res.recommendation, "bom": bom,
         });
+        if let Some(zid) = selected_sub_zone {
+            summary["selected_sub_zone"] = json!(zid);
+        }
         if let Some(kind) = feeder_kind {
             summary["feeder_kind"] = json!(kind);
         }
         if let Some(pos) = landing_pad_pos {
             summary["landing_pad"] = json!(pos);
         }
-        Ok(RobonetPlan { summary, layout: res.layout, feeder_layout: feeder })
+        Ok(RobonetPlan { summary, layout, feeder_layout: feeder })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_attach_feeder(
+    layout: &Layout,
+    blocked: &HashSet<Tile>,
+    data: &GameData,
+    o: &GridOpts,
+    pole: &str,
+    inserter: &str,
+    requires_heat: bool,
+    needs_landing_pad: bool,
+    has_requester: bool,
+) -> Result<(Option<Layout>, Option<&'static str>, Option<[i64; 2]>)> {
+    let rp: Vec<(i64, i64)> = layout
+        .entities
+        .iter()
+        .filter(|e| e.name == ROBOPORT)
+        .map(|e| (e.x, e.y))
+        .collect();
+    if rp.is_empty() {
+        return Ok((None, None, None));
+    }
+    let occ: HashSet<Tile> = layout.occupancy().keys().copied().collect();
+    let existing_heat: HashSet<Tile> = layout
+        .entities
+        .iter()
+        .filter(|e| e.name == "heat-pipe")
+        .flat_map(|e| e.tiles())
+        .collect();
+    if needs_landing_pad {
+        for &(rx, ry) in &rp {
+            for side in [N, E, W, S] {
+                let Ok(mut cand) = build_landing_robot_feeder(
+                    (rx, ry),
+                    data,
+                    o.logistic_target,
+                    o.construction_target,
+                    "long-handed-inserter",
+                    pole,
+                    side,
+                    requires_heat,
+                ) else {
+                    continue;
+                };
+                cand.entities.retain(|e| {
+                    !(e.name == "heat-pipe" && existing_heat.contains(&(e.x, e.y)))
+                });
+                let ft: HashSet<Tile> = cand.occupancy().keys().copied().collect();
+                if ft.is_disjoint(blocked) && ft.is_disjoint(&occ) {
+                    let pos = cand
+                        .entities
+                        .iter()
+                        .find(|e| e.name == LANDING_PAD)
+                        .map(|e| [e.x, e.y]);
+                    return Ok((Some(cand), Some("landing_pad"), pos));
+                }
+            }
+        }
+        return Ok((None, None, None));
+    }
+    if has_requester {
+        for &(rx, ry) in &rp {
+            let Ok(cand) = build_swarm_feeder(
+                (rx, ry),
+                data,
+                o.logistic_target,
+                o.construction_target,
+                None,
+                None,
+                inserter,
+                pole,
+                false,
+                requires_heat,
+            ) else {
+                continue;
+            };
+            let ft: HashSet<Tile> = cand.occupancy().keys().copied().collect();
+            if ft.is_disjoint(blocked) && ft.is_disjoint(&occ) {
+                return Ok((Some(cand), Some("swarm_feeder"), None));
+            }
+        }
+    }
+    Ok((None, None, None))
+}
+
+fn build_compact_roboport_anchor(
+    rx: i64,
+    ry: i64,
+    blocked: &HashSet<Tile>,
+    data: &GameData,
+    pole: &str,
+    storage_chests: i64,
+    requires_heat: bool,
+) -> Option<Layout> {
+    let rp = make(data, ROBOPORT, rx, ry, N).ok()?.role("robonet");
+    if rp.tiles().any(|t| blocked.contains(&t)) {
+        return None;
+    }
+    let mut lay = Layout {
+        name: "robonet_subzone_anchor".into(),
+        ..Default::default()
+    };
+    let mut occ: HashSet<Tile> = rp.tiles().collect();
+    lay.entities.push(rp);
+
+    let mut pole_placed = false;
+    for (px, py) in [
+        (rx + 4, ry + 1),
+        (rx - 1, ry + 1),
+        (rx + 1, ry - 1),
+        (rx + 1, ry + 4),
+    ] {
+        let Ok(p) = make(data, pole, px, py, N) else {
+            continue;
+        };
+        if p.tiles().all(|t| !blocked.contains(&t) && !occ.contains(&t)) {
+            occ.extend(p.tiles());
+            lay.entities.push(p.role("power"));
+            pole_placed = true;
+            break;
+        }
+    }
+    if !pole_placed {
+        return None;
+    }
+    let mut placed_chests = 0;
+    for (cx, cy) in [
+        (rx - 1, ry),
+        (rx - 1, ry + 2),
+        (rx + 4, ry),
+        (rx + 4, ry + 2),
+        (rx, ry + 4),
+        (rx + 2, ry + 4),
+    ] {
+        if placed_chests >= storage_chests {
+            break;
+        }
+        let Ok(ch) = make(data, "storage-chest", cx, cy, N) else {
+            continue;
+        };
+        if ch.tiles().all(|t| !blocked.contains(&t) && !occ.contains(&t)) {
+            occ.extend(ch.tiles());
+            lay.entities.push(ch.role("storage"));
+            placed_chests += 1;
+        }
+    }
+    if requires_heat {
+        lay = add_heat_pipes(&lay, data).ok()?;
+        if lay.entities.iter().any(|e| e.tiles().any(|t| blocked.contains(&t))) {
+            return None;
+        }
+    }
+    Some(lay)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn plan_feeder_for_tier(
+    res: &crate::geometry::routers::robonet_geom::RobonetGridResult,
+    blocked: &HashSet<Tile>,
+    data: &GameData,
+    o: &GridOpts,
+    pole: &str,
+    inserter: &str,
+    requires_heat: bool,
+    needs_landing_pad: bool,
+    has_requester: bool,
+    anchor: Tile,
+) -> Result<Option<(bool, Option<i64>, Layout, Option<Layout>, Option<&'static str>, Option<[i64; 2]>)>> {
+    if res.ok {
+        let (f, kind, pad_pos) = try_attach_feeder(
+            &res.layout,
+            blocked,
+            data,
+            o,
+            pole,
+            inserter,
+            requires_heat,
+            needs_landing_pad,
+            has_requester,
+        )?;
+        if f.is_some() || (!needs_landing_pad && !has_requester) {
+            return Ok(Some((false, None, res.layout.clone(), f, kind, pad_pos)));
+        }
+    }
+    if !res.sub_zones.is_empty() {
+        if let Some((zid, z_lay, z_feeder, z_kind, z_pad)) = select_dry_subzone_for_feeder(
+            &res.sub_zones,
+            blocked,
+            data,
+            o,
+            pole,
+            inserter,
+            requires_heat,
+            needs_landing_pad,
+            has_requester,
+            anchor,
+        )? {
+            return Ok(Some((true, Some(zid), z_lay, z_feeder, z_kind, z_pad)));
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn select_dry_subzone_for_feeder(
+    sub_zones: &[RobonetSubZone],
+    blocked: &HashSet<Tile>,
+    data: &GameData,
+    o: &GridOpts,
+    pole: &str,
+    inserter: &str,
+    requires_heat: bool,
+    needs_landing_pad: bool,
+    has_requester: bool,
+    anchor: Tile,
+) -> Result<Option<(i64, Layout, Option<Layout>, Option<&'static str>, Option<[i64; 2]>)>> {
+    let mut ranked: Vec<&RobonetSubZone> = sub_zones.iter().filter(|z| z.land_tiles >= 16).collect();
+    ranked.sort_by(|a, b| {
+        (b.roboports > 0)
+            .cmp(&(a.roboports > 0))
+            .then_with(|| b.land_tiles.cmp(&a.land_tiles))
+            .then_with(|| a.liquid_fraction.total_cmp(&b.liquid_fraction))
+            .then_with(|| a.zone_id.cmp(&b.zone_id))
+    });
+
+    // Pass 1: prefer a convex dry sub-zone whose existing roboport directly fits the feeder.
+    for z in &ranked {
+        if z.roboports <= 0 {
+            continue;
+        }
+        let (feeder, kind, pad_pos) = try_attach_feeder(
+            &z.layout,
+            blocked,
+            data,
+            o,
+            pole,
+            inserter,
+            requires_heat,
+            needs_landing_pad,
+            has_requester,
+        )?;
+        if feeder.is_some() {
+            return Ok(Some((z.zone_id, z.layout.clone(), feeder, kind, pad_pos)));
+        }
+    }
+
+    // Pass 2: if a sub-zone's default roboport sat too close to a liquid or bus keepout edge for
+    // the 8x8 landing pad (or swarm feeder), search a 2-tile grid inside each dry sub-zone.
+    if needs_landing_pad || has_requester {
+        let mut best: Option<(i64, i64, Layout, Layout, &'static str, Option<[i64; 2]>)> = None;
+        for z in &ranked {
+            let (bx0, by0, bx1, by1) = z.bbox;
+            let mut ry = by0;
+            while ry + 4 <= by1 {
+                let mut rx = bx0;
+                while rx + 4 <= bx1 {
+                    let dist2 = (rx + 2 - anchor.0).pow(2) + (ry + 2 - anchor.1).pow(2);
+                    if best.as_ref().is_some_and(|b| dist2 >= b.0) {
+                        rx += 2;
+                        continue;
+                    }
+                    if let Some(cand_lay) = build_compact_roboport_anchor(
+                        rx,
+                        ry,
+                        blocked,
+                        data,
+                        pole,
+                        o.storage_chests,
+                        requires_heat,
+                    ) {
+                        let (feeder, kind, pad_pos) = try_attach_feeder(
+                            &cand_lay,
+                            blocked,
+                            data,
+                            o,
+                            pole,
+                            inserter,
+                            requires_heat,
+                            needs_landing_pad,
+                            has_requester,
+                        )?;
+                        if let (Some(f), Some(k)) = (feeder, kind) {
+                            best = Some((dist2, z.zone_id, cand_lay, f, k, pad_pos));
+                        }
+                    }
+                    rx += 2;
+                }
+                ry += 2;
+            }
+        }
+        if let Some((_, zid, lay, f, k, pad_pos)) = best {
+            return Ok(Some((zid, lay, Some(f), Some(k), pad_pos)));
+        }
+    }
+
+    // Pass 3: when no feeder is required (e.g., landing pad already exists and requester-chest
+    // is not yet unlocked), still land cleanly on the largest convex dry sub-zone.
+    if !needs_landing_pad && !has_requester {
+        if let Some(z) = ranked.into_iter().find(|z| z.roboports > 0) {
+            return Ok(Some((z.zone_id, z.layout.clone(), None, None, None)));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_convex_lava_bay_lands_landing_pad_in_dry_subzone() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut blocked = HashSet::new();
+        let mut liquids = HashSet::new();
+        // Carve a 28-tile-wide lava bay across the middle of [-24, 24] x [-24, 24],
+        // mirroring a Vulcanus district origin with ~11% liquid fraction.
+        for x in -14..14 {
+            for y in -4..4 {
+                blocked.insert((x, y));
+                liquids.insert((x, y));
+            }
+        }
+        let res = build_robonet_grid(
+            (-24.0, -24.0, 24.0, 24.0),
+            &blocked,
+            &[],
+            &data,
+            "vulcanus",
+            &liquids,
+            "small-electric-pole",
+            48,
+            0,
+            2,
+            0.15,
+            16,
+            Some(false),
+        )
+        .unwrap();
+        assert!(!res.ok && !res.convex, "base concave grid must still refuse cross-lava single net");
+        assert!(!res.sub_zones.is_empty());
+
+        let opts = GridOpts {
+            spacing: 48,
+            charging_cluster: 0,
+            storage_chests: 2,
+            include_feeder: true,
+            logistic_target: 20,
+            construction_target: 10,
+            exclude_districts: vec![],
+        };
+        let picked = select_dry_subzone_for_feeder(
+            &res.sub_zones,
+            &blocked,
+            &data,
+            &opts,
+            "small-electric-pole",
+            "fast-inserter",
+            false,
+            true,
+            false,
+            (0, 0),
+        )
+        .unwrap()
+        .expect("should land roboport + landing-pad in a dry convex sub-zone");
+        let (_zid, lay, feeder, kind, pad_pos) = picked;
+        assert_eq!(kind, Some("landing_pad"));
+        assert!(pad_pos.is_some());
+        let feeder = feeder.expect("landing pad feeder layout");
+        let all_tiles: Vec<Tile> = lay
+            .entities
+            .iter()
+            .chain(&feeder.entities)
+            .flat_map(|e| e.tiles())
+            .collect();
+        assert!(all_tiles.iter().all(|t| !blocked.contains(t)), "no entity may touch lava/blocked tiles");
+    }
+
+    #[test]
+    fn landing_pad_avoids_active_bus_keepout_and_lands_in_southwest_dry_pocket() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut blocked = HashSet::new();
+        let mut liquids = HashSet::new();
+        // Mirror a Vulcanus bus at (-160, -120) with a western lava band (x in -184..-176)
+        // and the active bus keepout occupying northern lanes and eastern module slots.
+        for x in -184..-176 {
+            for y in -136..-106 {
+                blocked.insert((x, y));
+                liquids.insert((x, y));
+            }
+        }
+        let full_bus_keep = [
+            (-159.0, -156.0, 68.0, -60.0),
+            (-172.0, -156.0, -159.0, -119.0),
+        ];
+        let mut blocked_full = blocked.clone();
+        add_clipped_boxes(&mut blocked_full, &full_bus_keep, -202, -162, -118, -78);
+
+        let res = build_robonet_grid(
+            (-184.0, -144.0, -136.0, -96.0),
+            &blocked_full,
+            &[],
+            &data,
+            "vulcanus",
+            &liquids,
+            "small-electric-pole",
+            48,
+            0,
+            2,
+            0.15,
+            16,
+            Some(false),
+        )
+        .unwrap();
+        let opts = GridOpts {
+            spacing: 48,
+            charging_cluster: 0,
+            storage_chests: 2,
+            include_feeder: true,
+            logistic_target: 20,
+            construction_target: 10,
+            exclude_districts: vec![],
+        };
+        let (_, _, lay, feeder, kind, pad_pos) = plan_feeder_for_tier(
+            &res,
+            &blocked_full,
+            &data,
+            &opts,
+            "small-electric-pole",
+            "fast-inserter",
+            false,
+            true,
+            false,
+            (-160, -120),
+        )
+        .unwrap()
+        .expect("should place roboport + landing pad in dry southwest pocket outside bus keepout");
+        assert_eq!(kind, Some("landing_pad"));
+        assert!(pad_pos.is_some());
+        let feeder = feeder.expect("landing pad feeder");
+        for e in lay.entities.iter().chain(&feeder.entities) {
+            for t in e.tiles() {
+                assert!(
+                    !blocked_full.contains(&t),
+                    "entity {} tile {t:?} must stay clear of lava and bus keepout",
+                    e.name
+                );
+            }
+        }
     }
 }

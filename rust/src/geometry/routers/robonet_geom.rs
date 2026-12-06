@@ -50,9 +50,6 @@ fn pole_footprint_clear(pole: &Entity, roboport: FBox, blocked: &HashSet<Tile>) 
 
 fn power_for(data: &GameData, b: FBox, blocked: &HashSet<Tile>, poles: &[Entity], pole: &str) -> Result<Option<Vec<Entity>>> {
     let near: Vec<&Entity> = poles.iter().filter(|p| (p.center().0 - (b.0 + b.2) / 2.0).abs() < 20.0 && (p.center().1 - (b.1 + b.3) / 2.0).abs() < 20.0).collect();
-    if near.is_empty() {
-        return Ok(None);
-    }
     if near.iter().any(|p| supplies(p, b, data)) {
         return Ok(Some(vec![]));
     }
@@ -87,23 +84,76 @@ fn power_for(data: &GameData, b: FBox, blocked: &HashSet<Tile>, poles: &[Entity]
     // A strand along the main bus may pass just beyond the reach of a single
     // new pole beside the roboport. Keep the port connected via one relay.
     let radius = sw.floor() as i64;
-    for consumer in candidates {
-        let occupied: HashSet<_> = consumer.tiles().collect();
-        for x in (consumer.x - radius)..=(consumer.x + radius) {
-            for y in (consumer.y - radius)..=(consumer.y + radius) {
-                if blocked.contains(&(x, y)) || occupied.contains(&(x, y)) {
-                    continue;
+    if !near.is_empty() {
+        for consumer in &candidates {
+            let occupied: HashSet<_> = consumer.tiles().collect();
+            for x in (consumer.x - radius)..=(consumer.x + radius) {
+                for y in (consumer.y - radius)..=(consumer.y + radius) {
+                    if blocked.contains(&(x, y)) || occupied.contains(&(x, y)) {
+                        continue;
+                    }
+                    let relay = make(data, pole, x, y, N)?.role("robonet");
+                    if dist(consumer.center(), relay.center()) > sw + 1e-9
+                        || !pole_footprint_clear(&relay, b, blocked)
+                        || relay.tiles().any(|tile| occupied.contains(&tile))
+                    {
+                        continue;
+                    }
+                    if near.iter().any(|q| dist(relay.center(), q.center()) <= sw.min(wire(data, &q.name)) + 1e-9) {
+                        return Ok(Some(vec![consumer.clone(), relay]));
+                    }
                 }
-                let relay = make(data, pole, x, y, N)?.role("robonet");
-                if dist(consumer.center(), relay.center()) > sw + 1e-9
-                    || !pole_footprint_clear(&relay, b, blocked)
-                    || relay.tiles().any(|tile| occupied.contains(&tile))
+            }
+        }
+    }
+    // Cross-district roboport chains may step up to ROBOPORT_LINK (50 tiles) across
+    // unpowered open ground. Bridge power greedily from the nearest live pole.
+    if let Some(anchor) = poles
+        .iter()
+        .filter(|p| dist(p.center(), (mx, my)) <= (ROBOPORT_LINK + 24) as f64)
+        .min_by(|a, c| dist(a.center(), (mx, my)).total_cmp(&dist(c.center(), (mx, my))))
+    {
+        let goal_pt = anchor.center();
+        for consumer in candidates.into_iter().take(4) {
+            let mut chain = vec![consumer];
+            let mut used: HashSet<Tile> = chain[0].tiles().collect();
+            let mut ok = false;
+            for _ in 0..16 {
+                let cur = chain.last().unwrap().center();
+                if poles
+                    .iter()
+                    .any(|q| dist(cur, q.center()) <= sw.min(wire(data, &q.name)) + 1e-9)
                 {
-                    continue;
+                    ok = true;
+                    break;
                 }
-                if near.iter().any(|q| dist(relay.center(), q.center()) <= sw.min(wire(data, &q.name)) + 1e-9) {
-                    return Ok(Some(vec![consumer, relay]));
+                let mut best_next: Option<(f64, Entity)> = None;
+                let cx = cur.0.floor() as i64;
+                let cy = cur.1.floor() as i64;
+                for x in (cx - radius)..=(cx + radius) {
+                    for y in (cy - radius)..=(cy + radius) {
+                        if blocked.contains(&(x, y)) || used.contains(&(x, y)) {
+                            continue;
+                        }
+                        let nxt = make(data, pole, x, y, N)?.role("robonet");
+                        if dist(cur, nxt.center()) > sw - 1e-6
+                            || !pole_footprint_clear(&nxt, b, blocked)
+                            || nxt.tiles().any(|tile| used.contains(&tile))
+                        {
+                            continue;
+                        }
+                        let sc = dist(nxt.center(), goal_pt);
+                        if sc < dist(cur, goal_pt) - 0.5 && best_next.as_ref().is_none_or(|b| sc < b.0) {
+                            best_next = Some((sc, nxt));
+                        }
+                    }
                 }
+                let Some((_, nxt)) = best_next else { break };
+                used.extend(nxt.tiles());
+                chain.push(nxt);
+            }
+            if ok {
+                return Ok(Some(chain));
             }
         }
     }
@@ -144,9 +194,14 @@ pub fn roboport_chain(
         let k = if d > 0.0 { 1f64.min((link - 4.0) / d) } else { 0.0 };
         let (tx, ty) = (cur.0 + (gc.0 - cur.0) * k, cur.1 + (gc.1 - cur.1) * k);
         let mut best: Option<(f64, Vec<Entity>)> = None;
-        let local: Vec<Entity> = poles.iter().filter(|p| (p.center().0 - tx).abs().max((p.center().1 - ty).abs()) < (search + 30) as f64).cloned().collect();
+        let local: Vec<Entity> = poles
+            .iter()
+            .filter(|p| (p.center().0 - tx).abs().max((p.center().1 - ty).abs()) < (search + ROBOPORT_LINK + 24) as f64)
+            .cloned()
+            .collect();
         let bx = (tx - w as f64 / 2.0) as i64;
         let by = (ty - h as f64 / 2.0) as i64;
+        let mut spots: Vec<(f64, i64, i64)> = Vec::new();
         for x in (bx - search)..=(bx + search) {
             for y in (by - search)..=(by + search) {
                 let c = (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0);
@@ -157,16 +212,16 @@ pub fn roboport_chain(
                     continue;
                 }
                 let score = (gc.0 - c.0).abs().max((gc.1 - c.1).abs()) + 0.01 * dist(c, (tx, ty));
-                if let Some(b) = &best {
-                    if score >= b.0 {
-                        continue;
-                    }
-                }
-                let Some(pw) = power_for(data, (x as f64, y as f64, (x + w) as f64, (y + h) as f64), &blocked, &local, pole)? else { continue };
-                let mut v = vec![make(data, ROBOPORT, x, y, N)?.role("robonet")];
-                v.extend(pw);
-                best = Some((score, v));
+                spots.push((score, x, y));
             }
+        }
+        spots.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (score, x, y) in spots {
+            let Some(pw) = power_for(data, (x as f64, y as f64, (x + w) as f64, (y + h) as f64), &blocked, &local, pole)? else { continue };
+            let mut v = vec![make(data, ROBOPORT, x, y, N)?.role("robonet")];
+            v.extend(pw);
+            best = Some((score, v));
+            break;
         }
         let Some((_, ents)) = best else { return Ok(None) };
         for e in &ents {

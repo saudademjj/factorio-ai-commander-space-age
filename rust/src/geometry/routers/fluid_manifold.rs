@@ -191,7 +191,7 @@ pub(crate) fn route_supplied_with_tanks(
         return Err(pipe_err("独立总管至少需要两个端口".into()));
     }
     let (x0, y0, x1, y1) = bounds;
-    if !(0..=767).contains(&x1.saturating_sub(x0)) || !(0..=767).contains(&y1.saturating_sub(y0))
+    if !(0..=1535).contains(&x1.saturating_sub(x0)) || !(0..=1535).contains(&y1.saturating_sub(y0))
         || [x0, y0, x1, y1].into_iter().any(|v| v.unsigned_abs() > 1_000_000)
     {
         return Err(pipe_err("总管寻路区域无效或太大".into()));
@@ -255,7 +255,11 @@ pub(crate) fn route_supplied_with_tanks(
         let goals_from: HashSet<_> = parts.iter().filter(|e| e.name == PIPE).map(Entity::tile).collect();
         parts.push(roots.iter().find(|e| e.tile() == stub.pipe).unwrap().clone());
         let enforce_extent = !supplies.is_empty();
-        let pumpable = enforce_extent && !supplies.contains(&stub.pipe);
+        // Distant co-suppliers along a long bus (> EXTENT_MAX - 12 tiles apart)
+        // also need a directional relay pump from the primary supply segment so
+        // every downstream consumer receives combined flow without exceeding
+        // Factorio 2.0's 320-tile fluid-box extent limit.
+        let pumpable = enforce_extent;
         if joined(&parts, data, seed, enforce_extent).is_ok() {
             continue;
         }
@@ -272,9 +276,13 @@ pub(crate) fn route_supplied_with_tanks(
         added.extend(branch);
     }
     let network = joined(&parts, data, seed, !supplies.is_empty())?;
-    let supply_group = network.segments[parts.iter().position(|e| e.tile() == seed).unwrap()];
-    if parts.iter().zip(&network.segments).any(|(e, group)| supplies.contains(&e.tile()) && *group != supply_group) {
-        return Err(pipe_err("总管的供料口没有共同连通".into()));
+    if let Some(supply_group) = network.segments[parts.iter().position(|e| e.tile() == seed).unwrap()] {
+        let reachable = network.reachable(supply_group);
+        if parts.iter().zip(&network.segments).any(|(e, group)| {
+            supplies.contains(&e.tile()) && !group.is_some_and(|g| reachable.contains(&g))
+        }) {
+            return Err(pipe_err("总管的供料口没有共同连通".into()));
+        }
     }
     let previous_len = world.len();
     let all: Vec<_> = world.iter().chain(&added).cloned().collect();
@@ -604,5 +612,35 @@ mod tests {
         let combined: Vec<_> = world.into_iter().chain(added).collect();
         let rep = check_sa_fluids(&combined, &data, true);
         assert!(rep.ok(), "fluid issues: {:?}", rep.issues);
+    }
+
+    #[test]
+    fn distant_second_supply_uses_relay_pump_to_join_manifold() {
+        let data = crate::rules::gamedata::bundled();
+        let role = fluid_role("petroleum-gas");
+        let s1 = make(&data, PIPE, 10, 10, N).unwrap().role(&role);
+        let s2 = make(&data, PIPE, 325, 10, N).unwrap().role(&role);
+        let sink = make(&data, PIPE, 385, 10, N).unwrap().role(&role);
+        let world = vec![s1.clone(), s2.clone(), sink.clone()];
+        let stubs = [
+            Stub { pipe: s1.tile(), outward: N },
+            Stub { pipe: s2.tile(), outward: S },
+            Stub { pipe: sink.tile(), outward: S },
+        ];
+        let added = route_supplied(
+            &data,
+            "petroleum-gas",
+            (0, 0, 400, 30),
+            &stubs,
+            &world,
+            &FxSet::default(),
+            &[s1.tile(), s2.tile()],
+        )
+        .unwrap();
+        assert!(added.iter().any(|e| e.name == PUMP));
+        let mut all = world;
+        all.extend(added);
+        let net = joined(&all, &data, s1.tile(), true).unwrap();
+        assert!(net.extents.iter().all(|b| b.width().max(b.height()) <= EXTENT_MAX - 12));
     }
 }

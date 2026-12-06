@@ -221,6 +221,7 @@ local handlers = {
   research_status = function() return S.research() end,
   research_supply = S.research_supply,
   satisfy_research_trigger = RT.mine_with_robots,
+  harvest_rocks = RT.harvest_rocks,
   set_research = set_research,
   research_now = research_now,
   export_prototypes = S.export_prototypes,

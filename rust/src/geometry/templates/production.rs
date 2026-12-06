@@ -862,7 +862,7 @@ pub fn layout(kind: &str, spec: &Json, data: &GameData) -> Result<Layout> {
         "uranium" => super::nuclear::uranium(&serde_json::from_value(spec.clone())?, data),
         "kovarex" => super::nuclear::kovarex(&serde_json::from_value(spec.clone())?, data),
         "solar" => super::solar::build_solar(&serde_json::from_value(spec.clone())?, data),
-        "rail_inlet" | "raw_lane" | "rail_tank" | "bus_export" => {
+        "rail_inlet" | "raw_lane" | "rail_tank" | "bus_export" | "byproduct_buffer" => {
             let lay = rail_receiver(kind, &serde_json::from_value(spec.clone())?, data)?;
             if spec.get("aquilo_heat") == Some(&json!(true)) {
                 super::sa_machines::add_heat_pipes(&lay, data)
@@ -895,6 +895,12 @@ struct RailReceiver {
     rate: f64,
     belt: String,
     pole: String,
+    #[serde(default)]
+    inserter: Option<String>,
+    #[serde(default)]
+    chest: Option<String>,
+    #[serde(default)]
+    chests: Option<i64>,
 }
 
 fn rail_receiver(kind: &str, spec: &RailReceiver, data: &GameData) -> Result<Layout> {
@@ -914,6 +920,22 @@ fn rail_receiver(kind: &str, spec: &RailReceiver, data: &GameData) -> Result<Lay
         layout.place(data, &spec.pole, 1, 1, N, "power")?;
         layout.ports.push(Port::new("in", "in", item(), 0, 0, S, spec.rate));
         layout.ports.push(Port::new("out", "out", item(), 0, 3, S, spec.rate).external());
+    } else if kind == "byproduct_buffer" {
+        let inserter = spec.inserter.as_deref().unwrap_or("fast-inserter");
+        let chest = spec.chest.as_deref().unwrap_or("steel-chest");
+        let chests = spec.chests.unwrap_or(8).clamp(2, 12);
+        layout.name = format!("buffer:{}", spec.item);
+        let belt_tiles: Vec<_> = (0..chests).map(|y| (0, y)).collect();
+        layout.belt_line(data, &spec.belt, &belt_tiles, S, "buffer")?;
+        for y in 0..chests {
+            layout.place(data, inserter, 1, y, W, "buffer")?;
+            layout.place(data, chest, 2, y, N, "buffer")?;
+        }
+        layout.place(data, &spec.pole, 3, 1, N, "power")?;
+        if chests > 4 {
+            layout.place(data, &spec.pole, 3, chests - 2, N, "power")?;
+        }
+        layout.ports.push(Port::new("in", "in", item(), 0, 0, S, spec.rate));
     } else {
         layout.name = format!("raw:{}", spec.item);
         layout.belt_line(data, &spec.belt, &[(0, 3), (0, 2), (0, 1), (0, 0)], N, "feed")?;

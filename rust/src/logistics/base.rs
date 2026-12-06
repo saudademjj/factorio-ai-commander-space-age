@@ -341,7 +341,15 @@ impl LogisticsContext {
             return Ok(());
         }
         let surf = self.surface();
-        let known: HashSet<Tile> = store.with_snapshot(Some(&surf), |s| s.spatial.human_tiles.iter().chain(s.assets.player_tiles.iter()).copied().collect())?;
+        let known: HashSet<Tile> = store.with_snapshot(Some(&surf), |s| {
+            let mut k: HashSet<Tile> = s.spatial.human_tiles.iter().chain(s.assets.player_tiles.iter()).copied().collect();
+            for a in s.assets.assets.values() {
+                if a.owner == "ai" {
+                    k.extend(a.tiles());
+                }
+            }
+            k
+        })?;
         let mut fresh: Vec<Tile> = tiles.difference(&known).copied().collect();
         if fresh.is_empty() {
             return Ok(());
@@ -743,6 +751,35 @@ impl LogisticsContext {
         }
         out.reverse();
         Ok(out)
+    }
+
+    /// Return `(full_keepout, lane_keepout)` boxes for the active bus district, matching the
+    /// corridor guarded by `pole_route_centers` so permanent logistics hubs stay clear of future
+    /// bus lanes, module slots, and power-link keepouts.
+    pub(super) fn active_bus_keepout_boxes(
+        &self,
+    ) -> (Vec<(i64, i64, i64, i64)>, Vec<(i64, i64, i64, i64)>) {
+        let Some(st) = self.bus_state(None) else {
+            return (vec![], vec![]);
+        };
+        let data = self.data();
+        let g0 = st.geom();
+        let snap = self.snapshot();
+        let lease = snap
+            .as_ref()
+            .and_then(|s| s.spatial.districts.get(&self.active_district_id()).cloned());
+        let b_x0 = lease.as_ref().map(|l| l.bounds.x0).unwrap_or(st.x0 - 12);
+        let b_y0 = pole_bus_keepout_y0(&st, lease.as_ref().map(|l| l.bounds.y0));
+        let b_x1 = lease.as_ref().map(|l| l.bounds.x1).unwrap_or(st.x0 + 228);
+        let b_y1 = lease.as_ref().map(|l| l.bounds.y1).unwrap_or(g0.slot_y() + 54);
+        let end = BusManager::new(st.clone(), data).next_slot_x(&st, 0);
+        let full = vec![
+            (end, b_y0, (end + 1).max(b_x1), b_y1),
+            (b_x0, b_y0, st.x0 + 1, g0.b + 1),
+            (st.x0, b_y0, end, g0.b + 1),
+        ];
+        let lanes = vec![(b_x0, b_y0, (end + 1).max(b_x1), g0.b + 1)];
+        (full, lanes)
     }
 
     /// 绑定到指定领地 ID 的轻量视图（不改调用方的 active_district_id）。

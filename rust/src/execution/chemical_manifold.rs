@@ -166,8 +166,8 @@ fn build_window(stubs: &[Stub], lease: BoxI) -> Result<BoxI> {
     // The router splits a long line into legal fluid segments. Bound the
     // whole search independently to keep map scans and routing work finite.
     let halo = bounded.expanded(PTG_REACH + 2);
-    if bounded.width() > 768 || bounded.height() > 768
-        || halo.width() * halo.height() > 65_536
+    if bounded.width() > 1536 || bounded.height() > 1536
+        || halo.width() * halo.height() > 131_072
     {
         return Err(err("总管超过当前安全施工窗口"));
     }
@@ -198,28 +198,31 @@ fn occupancy(ctx: &LogisticsContext, surface: &str, area: BoxI) -> Result<Vec<Js
 fn planned_crude_sources(
     ctx: &LogisticsContext, roots: &[OwnedRoot], lease: BoxI, pole: &str,
 ) -> Result<Vec<PlannedSource>> {
-    use crate::logistics::{fluid::FluidSupplier, mining::Supplier};
-
-    let [root] = roots else { return Err(err("原油供料当前需要一个可核对的入口")); };
-    if root.stub.kind != "in" || !root.stub.rate.is_finite() || root.stub.rate <= 0.0 {
+    use crate::logistics::{fluid::FluidSupplier, mining::{supply_err, Supplier}};
+    if roots.is_empty()
+        || roots
+            .iter()
+            .any(|r| r.stub.kind != "in" || !r.stub.rate.is_finite() || r.stub.rate <= 0.0)
+    {
         return Err(err("原油用料量无效"));
     }
+    let total_rate: f64 = roots.iter().map(|r| r.stub.rate).sum();
     let mut sup = Supplier::new(ctx.clone())?;
     let fluid = FluidSupplier::new(ctx.clone(), &mut sup);
     // This first journaled raw source stays on the same reserved site. The
     // existing general route may reach beyond it, but must not claim this job.
-    let p = root.stub.pipe;
+    let p = roots[0].stub.pipe;
     let data = ctx.data();
-    let (found, capacity) = fluid.pick_leased_crude_wells(p, root.stub.rate, lease)?;
-    if capacity + 1e-9 < root.stub.rate {
-        return Err(err("实际油井设计产能不足"));
+    let (found, capacity) = fluid.pick_leased_crude_wells(p, total_rate, lease)?;
+    if capacity + 1e-9 < total_rate {
+        return Err(supply_err("实际油井设计产能不足"));
     }
     let mut avoid: FxSet<_> = found.iter().flat_map(|(pump, pipe, _)| pump.tiles().chain([*pipe])).collect();
     let mut out = Vec::new();
     for (pump, pipe, _nominal) in found {
         let origin = pump.tile();
         if !pump.tiles().all(|t| lease.contains_tile(t)) || !lease.contains_tile(pipe) {
-            return Err(err("没有位于同一工业区内的合适油井"));
+            return Err(supply_err("没有位于同一工业区内的合适油井"));
         }
         let box_ = fluid_boxes(&pump,&data).and_then(|mut b| b.pop()).ok_or_else(|| err("没有抽油机出料几何"))?;
         let outward = box_.points.iter().find_map(|&(own, target)| {
@@ -411,6 +414,33 @@ pub(super) fn prepare(ctx: &LogisticsContext, plan: &Plan, step: &mut PlanStep, 
             }
         }
     }
+    if let Some(bus) = ctx.bus_state(None) {
+        for m in bus.modules.iter().chain(bus.detached.iter()) {
+            for port in &m.ports {
+                if !m.external.contains(&port.name) {
+                    continue;
+                }
+                let Some(fl) = port.items.first().map(String::as_str) else { continue };
+                if !data.is_fluid(fl) || fl == name {
+                    continue;
+                }
+                let outward = opposite(port.d);
+                let base = (port.x, port.y);
+                for n in [1, 2] {
+                    let tile = add(base, outward, n);
+                    if !original.contains_key(&tile) {
+                        reserved.insert(tile);
+                    }
+                    for d in [N, E, S, W] {
+                        let nb = add(tile, d, 1);
+                        if !original.contains_key(&nb) {
+                            reserved.insert(nb);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let known_tiles: FxSet<_> = known.iter().flat_map(Entity::tiles).collect();
     let known_non_fluid = district::store(ctx)?
         .with_snapshot(Some(&surface), |snap| known_non_fluid_tiles(snap, halo))?;
@@ -422,12 +452,12 @@ pub(super) fn prepare(ctx: &LogisticsContext, plan: &Plan, step: &mut PlanStep, 
                 if original.contains_key(&tile) { return Err(err("已有管口进入 [NO_AI] 禁建区")); }
                 reserved.insert(tile);
             }
-            // If a live building has no known model, don't put a new pipe
+            // If a live player/AI building has no known model, don't put a new pipe
             // against it: the unknown entity could expose a fluid connection.
-            // Recorded AI non-fluid entities (e.g. mining-corridor poles/belts)
-            // stay tile-blocked via `scan.blocked_tiles` but cannot mix fluids.
+            // Cliffs / out-of-map / neutral obstacles ('X') and recorded AI non-fluid
+            // entities stay tile-blocked via `scan.blocked_tiles` but cannot mix fluids.
             let ch = scan.at(tile);
-            if matches!(ch, b'A' | b'H' | b'X') && !known_tiles.contains(&tile)
+            if matches!(ch, b'A' | b'H') && !known_tiles.contains(&tile)
                 && !(ch == b'A' && (visible_belts.contains(&tile) || known_non_fluid.contains(&tile)))
             {
                 for d in [N,E,S,W] { reserved.insert(add(tile,d,1)); }
@@ -722,7 +752,7 @@ mod tests {
         assert_eq!((narrow.width(), narrow.height()), (313, 33));
         let long = build_window(&[stub(0, 0), stub(514, 6)], lease).unwrap();
         assert_eq!((long.width(), long.height()), (543, 35));
-        assert!(build_window(&[stub(0, 0), stub(235, 235)], lease).is_err());
+        assert!(build_window(&[stub(0, 0), stub(350, 350)], lease).is_err());
         assert!(build_window(&[stub(-21, 0), stub(30, 0)], lease).is_err());
     }
 

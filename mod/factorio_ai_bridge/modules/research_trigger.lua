@@ -1154,6 +1154,116 @@ function T.mine_with_robots(args)
   return report("no_mineable_target", false)
 end
 
+local DEFAULT_VOLCANIC_ROCKS = {
+  "big-volcanic-rock",
+  "big-volcanic-rock-hot",
+  "huge-volcanic-rock",
+  "huge-volcanic-rock-hot",
+}
+
+function T.harvest_rocks(args)
+  local surface, force = util.surface(args.surface), util.force()
+  local names = args.names or DEFAULT_VOLCANIC_ROCKS
+  local max_rocks = math.max(1, math.min(tonumber(args.max_rocks) or 45, 200))
+  local radius = math.max(32, math.min(tonumber(args.radius) or 192, 512))
+  local protected = args.protected or {}
+
+  local ports = surface.find_entities_filtered { type = "roboport", force = force }
+  local anchors = {}
+  local seen_chests = {}
+  local chests = {}
+  local total_robots = 0
+  local seen_nets = {}
+
+  for _, rp in ipairs(ports) do
+    if rp.valid then
+      local net = rp.logistic_network
+      if net and net.valid and net.all_construction_robots > 0 then
+        anchors[#anchors + 1] = rp.position
+        local nid = tostring(net)
+        if not seen_nets[nid] then
+          seen_nets[nid] = true
+          total_robots = total_robots + net.all_construction_robots
+          for _, st in ipairs(net.storages or {}) do
+            if st.valid and st.name == "storage-chest" then
+              local tx = math.floor(st.position.x)
+              local ty = math.floor(st.position.y)
+              local ckey = tx .. ":" .. ty
+              if not seen_chests[ckey] then
+                seen_chests[ckey] = true
+                local inv = st.get_inventory(defines.inventory.chest)
+                local has_item = 0
+                if inv and args.item then
+                  local contents = util.contents_to_map(inv.get_contents())
+                  has_item = contents[args.item] or 0
+                end
+                chests[#chests + 1] = { x = tx, y = ty, item_count = has_item }
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  table.sort(chests, function(a, b)
+    if a.x ~= b.x then return a.x < b.x end
+    return a.y < b.y
+  end)
+
+  if #anchors == 0 then
+    return { ok = false, surface = surface.name, reason = "needs_construction_network", chests = chests, robots = 0 }
+  end
+
+  local seen_rocks = {}
+  local cands = {}
+  for _, anchor in ipairs(anchors) do
+    local found = surface.find_entities_filtered {
+      name = names,
+      force = "neutral",
+      area = { { anchor.x - radius, anchor.y - radius }, { anchor.x + radius, anchor.y + radius } },
+    }
+    for _, ent in ipairs(found) do
+      if ent.valid and ent.minable and not is_protected(ent, protected) then
+        local rkey = math.floor(ent.position.x * 4) .. ":" .. math.floor(ent.position.y * 4)
+        if not seen_rocks[rkey] and has_construction_robot(surface, force, ent.position) then
+          seen_rocks[rkey] = true
+          local dx = ent.position.x - anchor.x
+          local dy = ent.position.y - anchor.y
+          cands[#cands + 1] = { ent = ent, d2 = dx * dx + dy * dy }
+        end
+      end
+    end
+  end
+
+  table.sort(cands, function(a, b)
+    if a.d2 ~= b.d2 then return a.d2 < b.d2 end
+    if a.ent.position.x ~= b.ent.position.x then return a.ent.position.x < b.ent.position.x end
+    return a.ent.position.y < b.ent.position.y
+  end)
+
+  local ordered, already = 0, 0
+  for _, item in ipairs(cands) do
+    if ordered + already >= max_rocks then break end
+    local ent = item.ent
+    if ent.to_be_deconstructed() then
+      already = already + 1
+    elseif ent.order_deconstruction(force) then
+      ordered = ordered + 1
+    end
+  end
+
+  return {
+    ok = true,
+    surface = surface.name,
+    ordered = ordered,
+    already_ordered = already,
+    available_rocks = #cands,
+    chests = chests,
+    robots = total_robots,
+  }
+end
+
 T.satisfy = T.mine_with_robots
 
 return T

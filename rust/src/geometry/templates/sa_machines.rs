@@ -36,7 +36,9 @@ pub fn heating_kw_table(name: &str) -> f64 {
         "foundry" => 300.0,
         "electromagnetic-plant" | "biochamber" | "cryogenic-plant" | "recycler" | "agricultural-tower" | "electric-mining-drill" => 100.0,
         "big-mining-drill" => 200.0,
-        "pumpjack" | "steam-engine" | "steam-turbine" => 50.0,
+        // `offshore-pump` itself does not freeze on Aquilo, but keeping it in the table
+        // anchors heat-pipes to the shoreline pump head so its outlet pipe / pipe-to-ground stays thawed.
+        "offshore-pump" | "pumpjack" | "steam-engine" | "steam-turbine" => 50.0,
         "radar" | "roboport" | "rocket-silo" => 300.0,
         "beacon" => 400.0,
         "gun-turret" | "laser-turret" | "rocket-turret" | "railgun-turret" => 50.0,
@@ -744,7 +746,7 @@ pub fn build_foundry_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
     let main_amt = if has_out { so_out[0].1 } else { fl_out[0].1 };
     let craft_s = (spec.rate / (main_amt * ef.out_mult()).max(1e-9)).min(n as f64 * cpm);
     if has_out {
-        let oxe = last + if aq { 3 } else { 2 };
+        let oxe = last + if aq { 3 } else if fl_out.len() >= 2 { 2 } else { 4 };
         place_north_out_belt(&mut lay, data, belt, &ug, oxe, y_out_belt, aq && !s1.is_empty() && x_entry >= 3)?;
         lay.ports.push(port("out", "out", &so_out[0].0, 0, 0, N, craft_s * so_out[0].1 * ef.out_mult(), false));
     }
@@ -782,6 +784,23 @@ pub fn build_foundry_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
         if has_out {
             let io = if out_long { &spec.long_inserter } else { &spec.inserter };
             lay.place(data, io, mx + 2, y_out_ins, S, "out")?;
+            if !aq && fl_out.len() < 2 {
+                if !lay.occupied((mx + 3, y_out_ins)) {
+                    lay.place(data, io, mx + 3, y_out_ins, S, "out")?;
+                }
+                let third = if has_fo {
+                    Some(mx + 4)
+                } else if my == 3 && s1.is_empty() {
+                    Some(mx + 1)
+                } else {
+                    None
+                };
+                if let Some(ox) = third {
+                    if !lay.occupied((ox, y_out_ins)) {
+                        lay.place(data, io, ox, y_out_ins, S, "out")?;
+                    }
+                }
+            }
         }
         if !s2.is_empty() {
             let i2 = if aq { &spec.long_inserter } else { &spec.inserter };
@@ -1759,5 +1778,14 @@ mod tests {
                 assert!(!has_pipe(plant.x + 2), "{recipe}: center port mx+2 must stay unused for 2-fluid cryo recipe");
             }
         }
+    }
+
+    #[test]
+    fn offshore_pump_anchors_shoreline_aquilo_heat_routing() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        assert!(
+            entity_heating_kw("offshore-pump", &data) >= 50.0,
+            "offshore-pump must stay in heating_kw_table so Aquilo heat-pipes anchor to shoreline outlet pipes"
+        );
     }
 }

@@ -92,7 +92,7 @@ pub(super) fn construction_steps(
         } else if has_source && net.external_rate == 0.0 {
             Some(("chemical_manifold", "专用管网"))
         } else if !has_source && net.external_rate > 0.0
-            && (fluid == "water" || (fluid == "crude-oil" && net.sinks.len() == 1))
+            && matches!(fluid.as_str(), "water" | "crude-oil")
         {
             Some(("chemical_raw", "独立流体取料"))
         } else {

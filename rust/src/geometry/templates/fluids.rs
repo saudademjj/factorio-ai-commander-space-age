@@ -19,7 +19,12 @@ pub const FLUID_ENTITIES: [&str; 16] = [
     "heat-exchanger", "steam-turbine", "electric-mining-drill", "assembling-machine-2", "assembling-machine-3", "__none__",
 ];
 pub const SA_EXTRA_FLUID: [&str; 7] = ["foundry", "electromagnetic-plant", "biochamber", "cryogenic-plant", "big-mining-drill", "fusion-reactor", "fusion-generator"];
-pub const OIL_RECIPES: [&str; 3] = ["basic-oil-processing", "advanced-oil-processing", "coal-liquefaction"];
+pub const OIL_RECIPES: [&str; 4] = [
+    "basic-oil-processing",
+    "advanced-oil-processing",
+    "coal-liquefaction",
+    "simple-coal-liquefaction",
+];
 
 pub fn is_fluid_entity(n: &str) -> bool {
     FLUID_ENTITIES[..15].contains(&n)
@@ -34,6 +39,7 @@ fn refinery_in(f: &str) -> Option<(i64, i64)> {
         "crude-oil" => Some((1, 3)),
         "heavy-oil" => Some((-1, 3)),
         "steam" => Some((1, 3)),
+        "sulfuric-acid" => Some((-1, 3)),
         _ => None,
     }
 }

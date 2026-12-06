@@ -507,6 +507,13 @@ impl<'a> AssetLedger<'a> {
         }
         let mut ptiles = self.player_tile_set();
         ptiles.extend(extra_human_tiles.iter().copied());
+        for r in self.state.assets.values() {
+            if r.owner == "ai" {
+                for t in r.tiles() {
+                    ptiles.remove(&t);
+                }
+            }
+        }
         if ptiles.is_empty() {
             return Ok(());
         }

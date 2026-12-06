@@ -67,6 +67,7 @@ pub(super) fn bus_step(kind: &str) -> bool {
             | "uranium"
             | "kovarex"
             | "bus_export"
+            | "byproduct_buffer"
     )
 }
 
@@ -266,51 +267,129 @@ fn collect_placement_terrain(
     Some(())
 }
 
+fn cell_scan_groups(cells: &HashSet<Tile>, margin: i64) -> Option<Vec<(BoxI, Vec<Tile>)>> {
+    if cells.is_empty() {
+        return Some(Vec::new());
+    }
+    let area = BoxI::new(
+        cells.iter().map(|t| t.0).min()?,
+        cells.iter().map(|t| t.1).min()?,
+        cells.iter().map(|t| t.0).max()? + 1,
+        cells.iter().map(|t| t.1).max()? + 1,
+    );
+    if area.width() <= 128 && area.height() <= 128 {
+        return Some(vec![(area.expanded(margin), cells.iter().copied().collect())]);
+    }
+    // Long-span routes (e.g. a 350-tile mining belt crossing lakes near both
+    // ends) have a huge sparse bounding box; scan compact 64x64 tile buckets
+    // instead of rejecting on the global span.
+    let mut buckets: BTreeMap<(i64, i64), Vec<Tile>> = BTreeMap::new();
+    for &tile in cells {
+        buckets
+            .entry((tile.0.div_euclid(64), tile.1.div_euclid(64)))
+            .or_default()
+            .push(tile);
+    }
+    if buckets.len() > 64 {
+        return None;
+    }
+    let mut groups = Vec::with_capacity(buckets.len());
+    for tiles in buckets.into_values() {
+        let b = BoxI::new(
+            tiles.iter().map(|t| t.0).min()?,
+            tiles.iter().map(|t| t.1).min()?,
+            tiles.iter().map(|t| t.0).max()? + 1,
+            tiles.iter().map(|t| t.1).max()? + 1,
+        );
+        groups.push((b.expanded(margin), tiles));
+    }
+    Some(groups)
+}
+
+fn split_water_batches(water: &BTreeMap<Tile, char>, batch_max: usize, total_max: usize) -> Option<Vec<BTreeMap<Tile, char>>> {
+    if water.is_empty() || water.len() > total_max || batch_max == 0 {
+        return None;
+    }
+    let mut batches = Vec::with_capacity(water.len().div_ceil(batch_max));
+    let mut current = BTreeMap::new();
+    for (&tile, &ch) in water {
+        current.insert(tile, ch);
+        if current.len() >= batch_max {
+            batches.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    Some(batches)
+}
+
+fn reject_water_fill(preflight: &mut Json, reason: &str) -> Result<bool> {
+    preflight["water_fill_reject"] = json!(reason);
+    Ok(false)
+}
+
 pub(crate) fn fill_blocking_water(
     ctx: &LogisticsContext, label: &str, preflight: &mut Json, diff: &mut Diff, allow_relocations: bool,
 ) -> Result<bool> {
     let conflicts = preflight.list_of("conflicts");
-    if !no_protected_conflicts(preflight)
-        || !conflicts.iter().any(|row| matches!(row["reason"].as_str(), Some("water" | "meltable")))
-    {
-        return Ok(false);
+    if !no_protected_conflicts(preflight) {
+        return reject_water_fill(preflight, "protected_conflict");
+    }
+    if !conflicts.iter().any(|row| matches!(row["reason"].as_str(), Some("water" | "meltable"))) {
+        return reject_water_fill(preflight, "no_water_conflict");
     }
     let surface = ctx.surface();
     let mut terrain = PlacementTerrain::default();
     if preflight["preflight"]["conflict"].as_u64() == Some(conflicts.len() as u64) {
         if collect_placement_terrain(preflight, &diff.add, &mut terrain).is_none() {
-            return Ok(false);
+            return reject_water_fill(preflight, "collect_failed");
         }
     } else {
-        // Sparse conflicts need few reads. Bisect only batches for which the
-        // bridge's 40-row limit hides part of the result.
-        let mut pending: Vec<_> = diff.add.chunks(256).rev().collect();
+        // Sparse conflicts need few reads; dense lake overlaps (> 500) jump
+        // straight to 40-entity slices to avoid redundant binary split passes.
+        let chunk_size = if preflight["preflight"]["conflict"].as_u64().unwrap_or(0) > 500 {
+            40
+        } else {
+            256
+        };
+        let mut pending: Vec<_> = diff.add.chunks(chunk_size).rev().collect();
         while let Some(batch) = pending.pop() {
             let probe = Diff { add: batch.to_vec(), remove: diff.remove.clone() };
             let request = super::placement::request(ctx, &probe, &surface, label, "instant");
             let checked = ctx.bridge().call("check_placement", request)?;
             if !no_protected_conflicts(&checked) {
-                return Ok(false);
+                return reject_water_fill(preflight, "bisect_protected");
             }
             if checked["preflight"]["conflict"].as_u64() == Some(checked.list_of("conflicts").len() as u64) {
                 if collect_placement_terrain(&checked, batch, &mut terrain).is_none() {
-                    return Ok(false);
+                    return reject_water_fill(preflight, "bisect_collect_failed");
                 }
-            } else if batch.len() > 40 {
+            } else if batch.len() > 1 {
                 let (a, b) = batch.split_at(batch.len() / 2);
                 pending.extend([b, a]);
             } else {
-                return Ok(false);
+                return reject_water_fill(preflight, "bisect_truncated");
             }
         }
     }
     let PlacementTerrain { water: cells, cliffs, obstructions } = terrain;
-    if cells.is_empty() || (!allow_relocations && (!cliffs.is_empty() || !obstructions.is_empty())) {
-        return Ok(false);
+    if !obstructions.is_empty() {
+        preflight["other_obstructions"] = json!(obstructions.iter().take(24).collect::<Vec<_>>());
+    }
+    if cells.is_empty() {
+        return reject_water_fill(preflight, "empty_cells");
+    }
+    if !allow_relocations {
+        if !cliffs.is_empty() {
+            return reject_water_fill(preflight, "disallowed_cliffs");
+        }
+        if !obstructions.is_empty() {
+            return reject_water_fill(preflight, "disallowed_obstructions");
+        }
     }
     let mut adjusted = None;
     if !obstructions.is_empty() {
-        preflight["other_obstructions"] = json!(obstructions.iter().take(24).collect::<Vec<_>>());
         let mut moved = diff.clone();
         if !super::placement::move_blocking_poles(ctx, &mut moved, &obstructions)?
             || !obstructions.iter().all(|row| {
@@ -320,25 +399,19 @@ pub(crate) fn fill_blocking_water(
                 })
             })
         {
-            return Ok(false);
+            return reject_water_fill(preflight, "pole_relocation_failed");
         }
         let poles = Diff { add: moved.add[diff.add.len()..].to_vec(), remove: moved.remove.clone() };
         let probe = super::placement::request(ctx, &poles, &surface, label, "instant");
         if ctx.bridge().call("check_placement", probe)?["preflight"]["conflict"] != 0 {
-            return Ok(false);
+            return reject_water_fill(preflight, "pole_probe_conflict");
         }
         adjusted = Some(moved);
     }
-    let area = BoxI::new(
-        cells.iter().map(|t| t.0).min().unwrap(), cells.iter().map(|t| t.1).min().unwrap(),
-        cells.iter().map(|t| t.0).max().unwrap() + 1, cells.iter().map(|t| t.1).max().unwrap() + 1,
-    );
-    if area.width() > LOOK_MAX || area.height() > SPAN_MAX || area.width() * area.height() > 160_000 {
-        return Ok(false);
-    }
     let margin = ctx.s_margin().max(2);
-    let scan = area.expanded(margin);
-    let grid = ctx.scan_grid(scan.x0, scan.y0, scan.x1, scan.y1)?;
+    let Some(scan_groups) = cell_scan_groups(&cells, margin) else {
+        return reject_water_fill(preflight, "too_many_scan_buckets");
+    };
     let no_ai = ctx.zones()?.1;
     let district = ctx.active_district_id();
     let obstacles = super::district::store(ctx)?.with_snapshot(Some(&surface), |snapshot| {
@@ -346,40 +419,69 @@ pub(crate) fn fill_blocking_water(
     })?;
     let is_aquilo = crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo";
     let mut water = BTreeMap::new();
-    for tile in cells {
-        let ch = grid.at_char(tile);
-        let mapped = if is_liquid_char(ch) || is_meltable_char(ch) {
-            Some(ch)
-        } else if is_aquilo && matches!(ch, 'T' | 'R') {
-            Some('M')
-        } else {
-            None
-        };
-        if let Some(ground_ch) = mapped {
-            if obstacles.iter().any(|area| area.contains_tile(tile)) || protected_tile(&grid, &no_ai, tile, margin) {
-                return Ok(false);
+    for (scan, group_cells) in scan_groups {
+        let grid = ctx.scan_grid(scan.x0, scan.y0, scan.x1, scan.y1)?;
+        for tile in group_cells {
+            let ch = grid.at_char(tile);
+            let mapped = if is_liquid_char(ch) || is_meltable_char(ch) {
+                Some(ch)
+            } else if is_aquilo && matches!(ch, 'T' | 'R') {
+                Some('M')
+            } else {
+                None
+            };
+            if let Some(ground_ch) = mapped {
+                if obstacles.iter().any(|area| area.contains_tile(tile)) {
+                    return reject_water_fill(preflight, "obstacle_tile");
+                }
+                if protected_tile(&grid, &no_ai, tile, margin) {
+                    return reject_water_fill(preflight, "protected_tile");
+                }
+                water.insert(tile, ground_ch);
             }
-            water.insert(tile, ground_ch);
         }
     }
-    if water.is_empty() || water.len() as i64 > FILL_MAX {
-        return Ok(false);
+    if water.is_empty() {
+        return reject_water_fill(preflight, "no_water_on_grid");
     }
-    let plan = planet_terrain_plan(&surface, &water, &[], CONCRETE_ITEM, false)?;
+    let batch_max = FILL_MAX as usize;
+    let total_max = batch_max.saturating_mul(6);
+    let Some(water_batches) = split_water_batches(&water, batch_max, total_max) else {
+        return reject_water_fill(preflight, "too_many_water_tiles");
+    };
+    let mut plans = Vec::with_capacity(water_batches.len());
     let tech = ctx.tech();
-    if plan["bom"].as_object().is_none_or(|bom| bom.keys().any(|item| !tech.recipe_enabled(item))) {
-        return Ok(false);
+    for batch in &water_batches {
+        let plan = planet_terrain_plan(&surface, batch, &[], CONCRETE_ITEM, false)?;
+        if plan["bom"].as_object().is_none_or(|bom| bom.keys().any(|item| !tech.recipe_enabled(item))) {
+            return reject_water_fill(preflight, "no_landfill");
+        }
+        plans.push(plan);
     }
     if !cliffs.is_empty() && !clear_cliff_positions(ctx, label, &cliffs)? {
-        return Ok(false);
+        return reject_water_fill(preflight, "cliff_clear_failed");
     }
-    let results = submit(ctx, "instant", &format!("{label}:placement-water"), plan.list_of("stages"))?;
-    let filled = results.iter().any(|row| ["tiles", "overlay_done"].iter()
-        .any(|key| row[*key].as_u64().is_some_and(|count| count > 0)));
-    if let Some(adjusted) = adjusted.filter(|_| filled) {
+    let mut filled = false;
+    for (idx, plan) in plans.iter().enumerate() {
+        let tag = if plans.len() == 1 {
+            format!("{label}:placement-water")
+        } else {
+            format!("{label}:placement-water:{}", idx + 1)
+        };
+        let results = submit(ctx, "instant", &tag, plan.list_of("stages"))?;
+        if results.iter().any(|row| ["tiles", "overlay_done"].iter()
+            .any(|key| row[*key].as_u64().is_some_and(|count| count > 0)))
+        {
+            filled = true;
+        }
+    }
+    if !filled {
+        return reject_water_fill(preflight, "zero_tiles_filled");
+    }
+    if let Some(adjusted) = adjusted {
         *diff = adjusted;
     }
-    Ok(filled)
+    Ok(true)
 }
 
 pub(super) struct WetSlotSpan {
@@ -498,6 +600,142 @@ fn nests_in(points: &[(f64, f64)], area: &BoxI) -> Option<(usize, (f64, f64))> {
     hits.first().map(|&first| (hits.len(), first))
 }
 
+fn terrain_item_native_to_surface(item: &str, surface: &str) -> bool {
+    let planet = crate::rules::surface_ctx::canonical_planet(surface);
+    match item {
+        "cliff-explosives" => planet == "vulcanus",
+        "foundation" | "ice-platform" => planet == "aquilo",
+        _ => true,
+    }
+}
+
+/// Terrain materials that cannot be researched/produced as a side prerequisite of a normal
+/// bus expansion (e.g. locked `cliff-explosives` on Nauvis where calcite is absent, or
+/// `cliff-explosives`/`foundation` before their triggers and required science packs are
+/// unlocked): surface-incompatible, missing local planet raw inputs, unknown, trigger-gated,
+/// or requiring science packs whose recipe is not yet enabled. Once a terrain material is
+/// unlocked (`recipe_enabled`), or on its native planet after its triggers and science packs
+/// are unlocked, `add_by_bus` runs normally.
+#[cfg(test)]
+fn unviable_bus_terrain_reason(
+    tech: &crate::rules::tech::TechState,
+    data: &crate::rules::GameData,
+    surface: &str,
+    items: &[String],
+) -> Option<String> {
+    unviable_bus_terrain_for_surface(tech, data, surface, items, true)
+}
+
+fn unviable_bus_terrain_for_surface(
+    tech: &crate::rules::tech::TechState,
+    data: &crate::rules::GameData,
+    surface: &str,
+    items: &[String],
+    has_silo: bool,
+) -> Option<String> {
+    let locked: Vec<String> = items
+        .iter()
+        .filter(|item| !tech.recipe_enabled(item))
+        .cloned()
+        .collect();
+    if locked.is_empty() {
+        return None;
+    }
+    for item in &locked {
+        if !terrain_item_native_to_surface(item, surface) {
+            return Some(format!("{item} 依赖外星原料，无法在 {surface} 本地作为改地形前置"));
+        }
+        if let Some(rec) = data.recipes.get(item) {
+            if !data.conditions_met(&rec.surface_conditions, surface) {
+                return Some(format!("{item} 不能在 {surface} 制造"));
+            }
+        }
+    }
+    let path = tech.path_for_recipes(&locked);
+    if !path.unknown.is_empty() {
+        return Some(format!("未知配方 {:?}", path.unknown));
+    }
+    if !path.triggers.is_empty() {
+        return Some(format!("受未完成触发科技 {:?} 限制", path.triggers));
+    }
+    let locked_packs: Vec<&str> = path
+        .packs
+        .keys()
+        .map(String::as_str)
+        .filter(|pack| !tech.recipe_enabled(pack))
+        .collect();
+    if !locked_packs.is_empty() {
+        return Some(format!("需要尚未解锁的科技包 {:?}", locked_packs));
+    }
+    if !has_silo {
+        let own_pack = match crate::rules::surface_ctx::canonical_planet(surface).as_str() {
+            "vulcanus" => Some("metallurgic-science-pack"),
+            "fulgora" => Some("electromagnetic-science-pack"),
+            "gleba" => Some("agricultural-science-pack"),
+            "aquilo" => Some("cryogenic-science-pack"),
+            _ => None,
+        };
+        if let Some(pack) = own_pack {
+            if path.packs.contains_key(pack) {
+                return Some(format!(
+                    "{surface} 尚无火箭发射井，无法运回 {pack} 研究改地形前置"
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn water_prefill_spans(
+    grid: &Grid,
+    band: &BoxI,
+    allow_cliffs: bool,
+    obstacles: &[BoxI],
+    max_tiles: i64,
+) -> Vec<(i64, i64)> {
+    let mut raw: Vec<(i64, i64, i64)> = Vec::new();
+    for x in band.x0..band.x1 {
+        let mut wet = 0i64;
+        let mut has_cliff = false;
+        for y in band.y0..band.y1 {
+            let ch = grid.at_char((x, y));
+            if is_liquid_char(ch) || is_meltable_char(ch) {
+                wet += 1;
+            } else if ch == 'X' {
+                has_cliff = true;
+            }
+        }
+        if wet == 0 || (has_cliff && !allow_cliffs) {
+            continue;
+        }
+        match raw.last_mut() {
+            Some((start, end, count))
+                if x <= *end + MERGE
+                    && x - *start + 1 <= 64
+                    && *count + wet <= max_tiles =>
+            {
+                *end = x;
+                *count += wet;
+            }
+            _ => raw.push((x, x, wet)),
+        }
+    }
+    let mut out = Vec::new();
+    let mut total = 0i64;
+    for (a, b, count) in raw {
+        let span_box = BoxI::new(a, band.y0, b + 1, band.y1);
+        if obstacles.iter().any(|o| o.overlaps(&span_box)) {
+            continue;
+        }
+        if total + count > max_tiles {
+            break;
+        }
+        total += count;
+        out.push((a, b));
+    }
+    out
+}
+
 pub(super) fn add_by_bus(ctx: &LogisticsContext, plan: &mut Plan, bus: &BusState, instant_research: bool) -> Result<()> {
     let Some(before) = plan.steps.iter().position(|step| bus_step(&step.kind)) else {
         return Ok(());
@@ -533,12 +771,73 @@ pub(super) fn add_by_bus(ctx: &LogisticsContext, plan: &mut Plan, bus: &BusState
         .count() as i64;
     let geom = bus.geom();
     let reach = bridge_width(ctx, bus)?;
+    let x1 = (bus.end_x + width + 32)
+        .min(bus.end_x + LOOK_MAX)
+        .min(bounds.x1);
+    let surface = ctx.surface();
+    let planet = crate::rules::surface_ctx::canonical_planet(&surface);
+    // When landfill is already unlocked on Nauvis/Gleba, pre-fill water across
+    // the upcoming corridor and upper/lower module bands in one upfront terrain
+    // step (strictly bounded by FILL_MAX, excluding locked cliffs and foreign
+    // obstacles) so individual modules do not stall on per-slot water fills.
+    if matches!(planet.as_str(), "nauvis" | "gleba") && ctx.tech().recipe_enabled("landfill") {
+        let band_x0 = bus.end_x.max(bounds.x0);
+        let band = BoxI::new(band_x0, bounds.y0, x1, bounds.y1);
+        if band.width() > 0
+            && band.height() > 0
+            && band.width() <= LOOK_MAX
+            && band.width() * band.height() <= 160_000
+        {
+            let grid = ctx.scan_grid(band.x0, band.y0, band.x1, band.y1)?;
+            let allow_cliffs = ctx.tech().recipe_enabled("cliff-explosives");
+            let district = ctx.active_district_id();
+            let obstacles = super::district::store(ctx)?.with_snapshot(Some(&surface), |s| {
+                s.spatial_registry()
+                    .query_obstacles(None, &[district], &[], true, true)
+            })?;
+            let spans_ok =
+                water_prefill_spans(&grid, &band, allow_cliffs, &obstacles, FILL_MAX - 256);
+            if !spans_ok.is_empty() {
+                let mut step = PlanStep::new("terrain", "terrain", "清理总线与模块带水域");
+                step.params = super::district::map(
+                    json!({"rows":[band.y0,band.y1],"spans":spans_ok,"surface":surface}),
+                );
+                if let Ok(raw) = terrain_materials(ctx, &step, true) {
+                    if let Ok(bom) =
+                        serde_json::from_value::<BTreeMap<String, i64>>(raw["bom"].clone())
+                    {
+                        let tech = ctx.tech();
+                        if !bom.is_empty()
+                            && bom.keys().all(|item| tech.recipe_enabled(item))
+                        {
+                            step.bom = bom.into_iter().collect();
+                            for (item, count) in &step.bom {
+                                *plan.bom.entry(item.clone()).or_default() += count;
+                            }
+                            plan.warnings.push(format!(
+                                "总线及模块带施工前一次性填水，材料：{}",
+                                raw["bom"]
+                            ));
+                            for next in plan
+                                .steps
+                                .iter_mut()
+                                .skip(before)
+                                .filter(|other| bus_step(&other.kind))
+                            {
+                                next.needs.push(step.id.clone());
+                            }
+                            plan.steps.insert(before, step);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let area = BoxI::new(
         (bus.end_x - reach - 4).max(bus.x0 + 2).max(bounds.x0),
         (geom.north_edge(bus.rows() + new_lanes + 1) - 1).max(bounds.y0),
-        (bus.end_x + width + 32)
-            .min(bus.end_x + LOOK_MAX)
-            .min(bounds.x1),
+        x1,
         geom.slot_y().min(bounds.y1),
     );
     if area.height() == 0 || area.width() == 0 {
@@ -558,13 +857,60 @@ pub(super) fn add_by_bus(ctx: &LogisticsContext, plan: &mut Plan, bus: &BusState
     step.params = super::district::map(
         json!({"rows":[area.y0,area.y1],"spans":wide,"surface":ctx.surface()}),
     );
-    let raw = terrain_materials(ctx, &step, false)?;
-    let bom: BTreeMap<String, i64> = serde_json::from_value(raw["bom"].clone())?;
+    let mut raw = terrain_materials(ctx, &step, false)?;
+    let mut bom: BTreeMap<String, i64> = serde_json::from_value(raw["bom"].clone())?;
     if bom.is_empty() {
         return Ok(());
     }
+    let mut items: Vec<_> = bom.keys().cloned().collect();
+    if !instant_research {
+        let tech = ctx.tech();
+        let surface = ctx.surface();
+        let has_silo = ctx
+            .with_snap(|snap| snap.assets.assets.values().any(|a| a.name == "rocket-silo"))
+            .unwrap_or(false);
+        if let Some(reason) = unviable_bus_terrain_for_surface(&tech, &data, &surface, &items, has_silo) {
+            let mut kept_spans = Vec::new();
+            if wide.len() > 1 {
+                for &span in &wide {
+                    let mut probe = PlanStep::new("terrain", "terrain", "清理总线走廊");
+                    probe.params = super::district::map(
+                        json!({"rows":[area.y0,area.y1],"spans":[span],"surface":surface}),
+                    );
+                    let probe_raw = terrain_materials(ctx, &probe, false)?;
+                    let probe_bom: BTreeMap<String, i64> =
+                        serde_json::from_value(probe_raw["bom"].clone())?;
+                    let probe_items: Vec<_> = probe_bom.keys().cloned().collect();
+                    if !probe_items.is_empty()
+                        && unviable_bus_terrain_for_surface(&tech, &data, &surface, &probe_items, has_silo).is_none()
+                    {
+                        kept_spans.push(span);
+                    }
+                }
+            }
+            if kept_spans.is_empty() {
+                plan.warnings.push(format!(
+                    "跳过暂无法解锁的总线改地形前置（材料：{}，{}），改由施工阶段按需架桥/绕行",
+                    raw["bom"], reason
+                ));
+                return Ok(());
+            }
+            plan.warnings.push(format!(
+                "跳过部分暂无法解锁的总线改地形走廊（{}），保留可施工段落 {:?}",
+                reason, kept_spans
+            ));
+            step.params = super::district::map(
+                json!({"rows":[area.y0,area.y1],"spans":kept_spans,"surface":ctx.surface()}),
+            );
+            raw = terrain_materials(ctx, &step, false)?;
+            bom = serde_json::from_value(raw["bom"].clone())?;
+            if bom.is_empty() {
+                return Ok(());
+            }
+            items = bom.keys().cloned().collect();
+        }
+    }
     step.bom = bom.into_iter().collect();
-    let items: Vec<_> = step.bom.keys().cloned().collect();
     if !instant_research && data.lab_inputs.contains(&plan.product) {
         check_science_materials(ctx, &plan.product, &items)?;
     }
@@ -929,6 +1275,191 @@ fn pipe_lane_gaps_from(
     gaps
 }
 
+fn row_ground_spans(grid: &Grid, y: i64, x0: i64, x1: i64) -> Vec<(i64, i64)> {
+    let mut blocked: Vec<(i64, i64)> = Vec::new();
+    for x in x0..x1 {
+        if !ground(grid.at_char((x, y))) {
+            continue;
+        }
+        // Adjacent underground windows need >= 2 clear tiles (exit at end+1, next entrance at start-1),
+        // so merge spans separated by <= 1 clear tile (x <= end + 2), matching merge_windows.
+        match blocked.last_mut() {
+            Some((_, end)) if x <= *end + 2 => *end = x,
+            _ => blocked.push((x, x)),
+        }
+    }
+    blocked
+}
+
+/// Bridge narrow per-row cliff/water obstacles on individual bus lanes via `lane_gaps`
+/// when a 1D global `narrow_gaps` span is too wide (e.g. a diagonal cliff chain across rows)
+/// or blocked by taps/feeds on unrelated lanes.
+pub(super) fn terrain_lane_gaps(
+    ctx: &LogisticsContext,
+    before: &BusState,
+    trial: &BusManager,
+    pending: &Diff,
+    conflicts: &Json,
+) -> Result<BTreeMap<i64, Vec<(i64, i64)>>> {
+    let reach = bridge_width(ctx, before)?;
+    terrain_lane_gaps_from(before, trial, pending, conflicts, reach, |x0, y, x1| {
+        let grid = ctx.scan_grid(x0, y, x1, y + 1)?;
+        Ok(row_ground_spans(&grid, y, x0, x1))
+    })
+}
+
+fn terrain_lane_gaps_from(
+    before: &BusState,
+    trial: &BusManager,
+    pending: &Diff,
+    conflicts: &Json,
+    reach: i64,
+    mut scan_row: impl FnMut(i64, i64, i64) -> Result<Vec<(i64, i64)>>,
+) -> Result<BTreeMap<i64, Vec<(i64, i64)>>> {
+    if reach <= 0 {
+        return Ok(BTreeMap::new());
+    }
+    let geom = trial.state.geom();
+    let mut hits_by_lane: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for row in conflicts.list_of("conflicts") {
+        if !matches!(row["reason"].as_str(), Some("cliff" | "water" | "meltable")) {
+            continue;
+        }
+        let (Some(x), Some(y)) = (
+            row["x"].as_f64().map(|v| v.floor() as i64),
+            row["y"].as_f64().map(|v| v.floor() as i64),
+        ) else {
+            continue;
+        };
+        let tile = (x, y);
+        if !pending
+            .add
+            .iter()
+            .any(|e| e.role == "bus-lane" && e.tile() == tile && row["name"] == e.name)
+        {
+            continue;
+        }
+        let Some(lane) = trial
+            .state
+            .lanes
+            .iter()
+            .find(|ln| geom.lane_row(ln.index) == y)
+        else {
+            continue;
+        };
+        hits_by_lane.entry(lane.index).or_default().push(x);
+    }
+    if hits_by_lane.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let near = |(a, b): (i64, i64), (c, d): (i64, i64)| a - 2 <= d && c <= b + 2;
+    let mut trial_state = trial.state.clone();
+    let mut before_state = before.clone();
+    let mut out = BTreeMap::<i64, Vec<(i64, i64)>>::new();
+    for (lane_index, xs) in hits_by_lane {
+        let Some(ln) = trial_state
+            .lanes
+            .iter()
+            .find(|l| l.index == lane_index)
+            .cloned()
+        else {
+            continue;
+        };
+        let y = geom.lane_row(lane_index);
+        let lo = if ln.from_west { ln.fc } else { ln.fc + 1 };
+        let min_hit = *xs.iter().min().unwrap();
+        let max_hit = *xs.iter().max().unwrap();
+        let x0 = (min_hit - reach - 4).max(lo);
+        let x1 = (max_hit + reach + 5).min(trial_state.end_x + 1);
+        if x1 <= x0 || x1 - x0 > LOOK_MAX {
+            continue;
+        }
+        let raw_spans = scan_row(x0, y, x1)?;
+        let existing: Vec<(i64, i64)> = trial_state
+            .gaps
+            .iter()
+            .chain(trial_state.lane_gaps.get(&lane_index).into_iter().flatten())
+            .copied()
+            .collect();
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for span in raw_spans {
+            if !xs.iter().any(|&hx| span.0 - 1 <= hx && hx <= span.1 + 1) {
+                continue;
+            }
+            let span = existing
+                .iter()
+                .copied()
+                .filter(|&gap| near(span, gap))
+                .fold(span, |(a, b), (c, d)| (a.min(c), b.max(d)));
+            match merged.last_mut() {
+                Some(last) if near(*last, span) => *last = (last.0.min(span.0), last.1.max(span.1)),
+                _ => merged.push(span),
+            }
+        }
+        for (a, b) in merged {
+            if b - a + 1 > reach
+                || a - 1 < lo
+                || b + 1 > trial_state.end_x
+                || existing.iter().any(|&(c, d)| c <= a && b <= d)
+                || trial_state
+                    .taps
+                    .iter()
+                    .any(|t| t.lane == lane_index && (a - 1..=b + 1).contains(&t.x))
+                || trial_state
+                    .feeds
+                    .iter()
+                    .any(|f| f.lane == lane_index && (a - 1..=b + 1).contains(&f.c))
+            {
+                continue;
+            }
+            let mut next_trial = trial_state.clone();
+            {
+                let windows = next_trial.lane_gaps.entry(lane_index).or_default();
+                windows.retain(|&(c, d)| !(a <= c && d <= b));
+                windows.push((a, b));
+                windows.sort_unstable();
+                windows.dedup();
+            }
+            let trial_ok = trial.full_layout_of(&next_trial, true).ok().is_some_and(|lay| {
+                (!next_trial.trim_shared || trial.full_layout_of(&next_trial, false).is_ok())
+                    && lay.collisions().is_empty()
+                    && crate::geometry::templates::base::underground_pairs(&lay, &trial.data)
+                        .1
+                        .is_empty()
+            });
+            if !trial_ok {
+                continue;
+            }
+            let mut next_before = before_state.clone();
+            {
+                let windows = next_before.lane_gaps.entry(lane_index).or_default();
+                windows.retain(|&(c, d)| !(a <= c && d <= b));
+                windows.push((a, b));
+                windows.sort_unstable();
+                windows.dedup();
+            }
+            let before_mgr = BusManager::new(next_before.clone(), trial.data.clone());
+            let before_ok = before_mgr
+                .full_layout_of(&next_before, true)
+                .ok()
+                .is_some_and(|lay| {
+                    (!next_before.trim_shared
+                        || before_mgr.full_layout_of(&next_before, false).is_ok())
+                        && lay.collisions().is_empty()
+                        && crate::geometry::templates::base::underground_pairs(&lay, &trial.data)
+                            .1
+                            .is_empty()
+                });
+            if before_ok {
+                trial_state = next_trial;
+                before_state = next_before;
+                out.entry(lane_index).or_default().push((a, b));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Trunk gaps that bridge `spans`. Two gaps need a tile between one's underground
 /// exit and the next one's entrance, so spans less than that apart, or that close
 /// to a gap the bus already has, become one wider gap; the caller replaces the
@@ -1214,5 +1745,230 @@ mod tests {
             valid_gaps_to_open(vec![(25, 25)], &bus.state, 4, data),
             vec![(25, 25)]
         );
+    }
+
+    #[test]
+    fn unviable_bus_terrain_skips_planetary_and_trigger_locked_items_but_keeps_landfill() {
+        use super::unviable_bus_terrain_reason;
+        use crate::rules::gamedata::bundled_space_age;
+        use crate::rules::tech::{Tech, TechState};
+
+        // Use real Space Age prototypes (cliff-explosives has surface_conditions=[] and requires calcite).
+        let data = bundled_space_age();
+        let mut tech = TechState::default();
+        tech.enabled.insert("automation-science-pack".into());
+        tech.enabled.insert("logistic-science-pack".into());
+        tech.techs.insert(
+            "landfill".into(),
+            Tech {
+                name: "landfill".into(),
+                unlocks: vec!["landfill".into()],
+                count: 50.0,
+                seconds: 30.0,
+                ingredients: [
+                    ("automation-science-pack".into(), 1.0),
+                    ("logistic-science-pack".into(), 1.0),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+        );
+        tech.techs.insert(
+            "tungsten-carbide".into(),
+            Tech {
+                name: "tungsten-carbide".into(),
+                trigger: Some("mine-entity".into()),
+                ..Default::default()
+            },
+        );
+        tech.techs.insert(
+            "metallurgic-science-pack".into(),
+            Tech {
+                name: "metallurgic-science-pack".into(),
+                prereqs: vec!["tungsten-carbide".into()],
+                trigger: Some("craft-item".into()),
+                ..Default::default()
+            },
+        );
+        tech.techs.insert(
+            "cliff-explosives".into(),
+            Tech {
+                name: "cliff-explosives".into(),
+                prereqs: vec!["metallurgic-science-pack".into()],
+                unlocks: vec!["cliff-explosives".into()],
+                count: 1000.0,
+                seconds: 30.0,
+                ingredients: [
+                    ("automation-science-pack".into(), 1.0),
+                    ("metallurgic-science-pack".into(), 1.0),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+        );
+        // Nauvis-researchable landfill stays allowed.
+        assert_eq!(unviable_bus_terrain_reason(&tech, &data, "nauvis", &["landfill".into()]), None);
+        // Locked cliff-explosives on Nauvis is rejected (calcite is not native to Nauvis).
+        let why_nauvis =
+            unviable_bus_terrain_reason(&tech, &data, "nauvis", &["cliff-explosives".into()]).unwrap();
+        assert!(why_nauvis.contains("外星原料"), "{why_nauvis}");
+        // On Vulcanus before triggers complete, rejected for trigger tech.
+        let why_vulc_pre =
+            unviable_bus_terrain_reason(&tech, &data, "vulcanus", &["cliff-explosives".into()]).unwrap();
+        assert!(why_vulc_pre.contains("触发科技"), "{why_vulc_pre}");
+        // On Vulcanus after triggers complete but before metallurgic-science-pack recipe is enabled, rejected.
+        tech.techs.get_mut("tungsten-carbide").unwrap().researched = true;
+        tech.techs.get_mut("metallurgic-science-pack").unwrap().researched = true;
+        let why_vulc_pack =
+            unviable_bus_terrain_reason(&tech, &data, "vulcanus", &["cliff-explosives".into()]).unwrap();
+        assert!(why_vulc_pack.contains("尚未解锁的科技包"), "{why_vulc_pack}");
+        // Before a rocket silo exists on Vulcanus, cliff-explosives cannot be researched yet.
+        tech.enabled.insert("metallurgic-science-pack".into());
+        assert!(
+            super::unviable_bus_terrain_for_surface(&tech, &data, "vulcanus", &["cliff-explosives".into()], false).is_some()
+        );
+        // Late-game Vulcanus (metallurgic-science-pack enabled + rocket silo online) IS allowed to research cliff-explosives,
+        // while Nauvis still skips locked cliff-explosives (no local calcite).
+        assert_eq!(
+            unviable_bus_terrain_reason(&tech, &data, "vulcanus", &["cliff-explosives".into()]),
+            None
+        );
+        assert!(
+            unviable_bus_terrain_reason(&tech, &data, "nauvis", &["cliff-explosives".into()]).is_some()
+        );
+        // Once cliff-explosives itself is unlocked, terrain clearing runs normally on any planet.
+        tech.enabled.insert("cliff-explosives".into());
+        assert_eq!(
+            unviable_bus_terrain_reason(&tech, &data, "nauvis", &["cliff-explosives".into()]),
+            None
+        );
+    }
+
+    #[test]
+    fn terrain_lane_gaps_bridges_diagonal_cliffs_per_row_and_refuses_wide_single_row() {
+        use super::terrain_lane_gaps_from;
+
+        let data = crate::rules::gamedata::bundled();
+        let items = ["iron-plate".into(), "copper-plate".into()];
+        let mut bus = BusManager::create(
+            0,
+            -244,
+            &items,
+            "transport-belt",
+            6,
+            4,
+            "small-electric-pole",
+            &Default::default(),
+            data,
+            true,
+        )
+        .unwrap();
+        bus.state.end_x = 40;
+        let y0 = bus.state.geom().lane_row(0);
+        let y1 = bus.state.geom().lane_row(1);
+        let pending = Diff {
+            add: bus.bus_entities(&bus.state, true).unwrap(),
+            remove: vec![],
+        };
+        // Diagonal cliff: lane 0 blocked at 18..=20 (width 3), lane 1 blocked at 20..=22 (width 3).
+        // Combined 1D span is 18..=22 (width 5 > reach 4), so global narrow_gaps skips it,
+        // while terrain_lane_gaps bridges each row independently!
+        let conflicts = json!({
+            "conflicts": [
+                {"name": "transport-belt", "x": 19.5, "y": y0 as f64 + 0.5, "reason": "cliff"},
+                {"name": "transport-belt", "x": 21.5, "y": y1 as f64 + 0.5, "reason": "cliff"}
+            ]
+        });
+        let gaps = terrain_lane_gaps_from(&bus.state, &bus, &pending, &conflicts, 4, |_x0, y, _x1| {
+            Ok(if y == y0 {
+                vec![(18, 20)]
+            } else if y == y1 {
+                vec![(20, 22)]
+            } else {
+                vec![]
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            gaps,
+            std::collections::BTreeMap::from([(0, vec![(18, 20)]), (1, vec![(20, 22)])])
+        );
+
+        // Single-row 5-tile cliff exceeds reach 4 and must be refused.
+        let wide_conflicts = json!({
+            "conflicts": [
+                {"name": "transport-belt", "x": 20.5, "y": y0 as f64 + 0.5, "reason": "cliff"}
+            ]
+        });
+        let refused =
+            terrain_lane_gaps_from(&bus.state, &bus, &pending, &wide_conflicts, 4, |_x0, _y, _x1| {
+                Ok(vec![(18, 22)])
+            })
+            .unwrap();
+        assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn cell_scan_groups_splits_long_span_routes_into_compact_buckets() {
+        use super::{cell_scan_groups, HashSet, Tile};
+
+        let compact: HashSet<Tile> = [(10, 20), (40, 50)].into_iter().collect();
+        let groups = cell_scan_groups(&compact, 2).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, BoxI::new(8, 18, 43, 53));
+
+        // Mirrors p18:s6-iron-plate:in_a spanning y=-217..86 (height 304 > SPAN_MAX).
+        let long_span: HashSet<Tile> = [(1903, 86), (1903, 85), (2265, -217)].into_iter().collect();
+        let groups = cell_scan_groups(&long_span, 2).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|(b, _)| b.width() <= 68 && b.height() <= 68));
+        assert_eq!(groups.iter().map(|(_, ts)| ts.len()).sum::<usize>(), 3);
+
+        // Over 64 distinct 64x64 buckets must still be refused.
+        let huge: HashSet<Tile> = (0..65).map(|i| (i * 64, 0)).collect();
+        assert!(cell_scan_groups(&huge, 2).is_none());
+
+        // Large depot water fills (e.g. 13,109 tiles) split cleanly into <= FILL_MAX batches.
+        let water: std::collections::BTreeMap<Tile, char> =
+            (0..13_109).map(|i| ((i, 0), '~')).collect();
+        let batches = super::split_water_batches(&water, 4000, 24_000).unwrap();
+        assert_eq!(batches.len(), 4);
+        assert!(batches.iter().all(|b| b.len() <= 4000));
+        assert_eq!(batches.iter().map(|b| b.len()).sum::<usize>(), 13_109);
+        assert!(super::split_water_batches(&water, 4000, 10_000).is_none());
+    }
+
+    #[test]
+    fn water_prefill_spans_collects_module_band_water_and_skips_locked_cliffs_and_obstacles() {
+        use super::water_prefill_spans;
+        use crate::perception::scanner::Grid;
+
+        let band = BoxI::new(100, -40, 120, -30);
+        let w = band.width() as usize;
+        let h = band.height() as usize;
+        let mut cells = vec![b'.'; w * h];
+        let mut set = |x: i64, y: i64, ch: u8| {
+            cells[((y - band.y0) as usize) * w + (x - band.x0) as usize] = ch;
+        };
+        // Water at x=102..=104 (clean), x=108..=109 (x=108 has cliff 'X'), x=115..=116 (overlaps obstacle).
+        for x in 102..=104 {
+            set(x, -35, b'~');
+        }
+        set(108, -35, b'~');
+        set(108, -32, b'X');
+        set(109, -35, b'~');
+        set(115, -35, b'~');
+        set(116, -35, b'~');
+
+        let mut grid = Grid::new(band.x0, band.y0, band.x1, band.y1);
+        grid.cells = cells;
+        let obstacles = [BoxI::new(114, -40, 118, -30)];
+        let got = water_prefill_spans(&grid, &band, false, &obstacles, 100);
+        assert_eq!(got, vec![(102, 104), (109, 109)]);
+        // With cliffs allowed, x=108 joins 109.
+        let got_cliffs = water_prefill_spans(&grid, &band, true, &obstacles, 100);
+        assert_eq!(got_cliffs, vec![(102, 104), (108, 109)]);
     }
 }

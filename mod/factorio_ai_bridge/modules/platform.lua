@@ -229,6 +229,69 @@ local function platform_ghosts(a, p)
            request_missing = p.hub.request_missing_construction_materials }
 end
 
+local STORES_ROCKET_CAPACITY_GRAMS = 1000000
+local STORES_WAIT_MAX_TICKS = 600000
+
+--- Configure a persistent Hub logistic section (`fai:stores:<index>`) for ship ammo, fuel, and
+--- repair packs so armed hulls automatically stock and refill from their launch planet.
+local function configure_hub_stores(p, planet, stores)
+  if not (p and p.valid and p.hub and p.hub.valid) then return false end
+  if type(stores) ~= "table" or next(stores) == nil then return false end
+  local secs = p.hub.get_logistic_sections()
+  if not secs then
+    local ok_pt, pt = pcall(function() return p.hub.get_requester_point() end)
+    if ok_pt and pt then secs = pt end
+  end
+  if not secs then return false end
+  local group = string.format("fai:stores:%d", p.index)
+  local sec = nil
+  for _, s in pairs(secs.sections or {}) do
+    if s.group == group then
+      sec = s
+      break
+    end
+  end
+  if not sec then
+    sec = secs.add_section(group)
+  end
+  if not sec then return false end
+  local import_planet = planet or "nauvis"
+  for _, item in ipairs(util.sorted_keys(stores)) do
+    local cnt = math.floor(tonumber(stores[item]) or 0)
+    local iproto = prototypes.item[item]
+    if cnt > 0 and iproto then
+      local slot, existing = nil, nil
+      local used = {}
+      for i, f in pairs(sec.filters or {}) do
+        used[i] = true
+        if f.value and f.value.name == item then
+          slot, existing = i, f
+        end
+      end
+      if not slot then
+        slot = 1
+        while used[slot] do slot = slot + 1 end
+      end
+      local mdc = nil
+      local w = iproto.weight or 0
+      if w > 0 then
+        local cap = math.max(1, math.floor(STORES_ROCKET_CAPACITY_GRAMS / w))
+        if cnt < cap then mdc = cnt end
+      end
+      local unchanged = existing ~= nil
+        and (existing.min or 0) == cnt
+        and (existing.import_from and existing.import_from.name or nil) == import_planet
+        and existing.minimum_delivery_count == mdc
+      if not unchanged then
+        local filter = { value = { name = item, quality = "normal" }, min = cnt, import_from = import_planet }
+        if mdc then filter.minimum_delivery_count = mdc end
+        pcall(function() sec.set_slot(slot, filter) end)
+      end
+    end
+  end
+  return true
+end
+
 function P.ghosts(a)
   return platform_ghosts(a, find(a.name))
 end
@@ -243,6 +306,11 @@ function P.ghosts_owned(a)
   if result.ready and a.propellant_gates then owner.propellant_gates = a.propellant_gates end
   if result.ready and a.fusion_startup and not owner.fusion_startup then
     owner.fusion_startup = a.fusion_startup
+  end
+  if result.ready and type(a.hub_stores) == "table" and next(a.hub_stores) ~= nil then
+    owner.hub_stores = a.hub_stores
+    owner.stores_planet = owner.planet or "nauvis"
+    configure_hub_stores(p, owner.stores_planet, owner.hub_stores)
   end
   return result
 end
@@ -823,12 +891,322 @@ local function propellant_departure_state(p, owner)
   return state
 end
 
+local function home_surface_has_supply(force, planet, item, min_pack)
+  local surf = game.get_surface(planet)
+  if not (surf and surf.valid) then return false end
+  local nets = force.logistic_networks and force.logistic_networks[surf.name]
+  if nets then
+    for _, net in pairs(nets) do
+      if net.valid and net.get_item_count(item) >= min_pack then
+        return true
+      end
+    end
+  end
+  for _, silo in ipairs(surf.find_entities_filtered { type = "rocket-silo", force = force }) do
+    local ok_i, inv = pcall(function() return silo.get_inventory(defines.inventory.rocket_silo_rocket) end)
+    if ok_i and inv and inv.get_item_count(item) > 0 then
+      return true
+    end
+  end
+  return false
+end
+
+local function hub_store_min_need(force, item, target)
+  local need = math.max(1, math.floor(target * 0.8))
+  if item == "firearm-magazine" and force and force.technologies then
+    local pd4 = force.technologies["physical-projectile-damage-4"]
+    if pd4 and pd4.researched then
+      need = math.min(need, 100)
+    end
+  end
+  return need
+end
+
+--- Read-only departure gate for hub stores: while parked above the launch planet, wait until
+--- available ground ammo/fuel/repair reserves reach the hub so armed hulls never depart empty.
+local function hub_stores_departure_state(p, owner)
+  if type(owner.hub_stores) ~= "table" or next(owner.hub_stores) == nil then
+    return { ready = true }
+  end
+  if not p.space_location then
+    return { ready = true, reason = "in_transit" }
+  end
+  local home = owner.stores_planet or "nauvis"
+  if p.space_location.name ~= home then
+    return { ready = true, reason = "away_from_home" }
+  end
+  if not (p.hub and p.hub.valid) then
+    return { ready = false, reason = "hub_missing" }
+  end
+  configure_hub_stores(p, home, owner.hub_stores)
+  local hub_inv = p.hub.get_inventory(defines.inventory.hub_main)
+  local missing = {}
+  for _, item in ipairs(util.sorted_keys(owner.hub_stores)) do
+    local target = math.floor(tonumber(owner.hub_stores[item]) or 0)
+    local iproto = prototypes.item[item]
+    if target > 0 and iproto then
+      local need = hub_store_min_need(p.force, item, target)
+      local have = hub_inv and hub_inv.get_item_count(item) or 0
+      if have < need then
+        local w = iproto.weight or 0
+        local cap = w > 0 and math.max(1, math.floor(STORES_ROCKET_CAPACITY_GRAMS / w)) or target
+        local min_pack = math.min(target, cap)
+        if home_surface_has_supply(p.force, home, item, min_pack) then
+          missing[item] = { have = have, need = need, target = target }
+        end
+      end
+    end
+  end
+  if next(missing) == nil then
+    owner.stores_wait_tick = nil
+    return { ready = true }
+  end
+  owner.stores_wait_tick = owner.stores_wait_tick or game.tick
+  local waited = game.tick - owner.stores_wait_tick
+  if waited >= STORES_WAIT_MAX_TICKS then
+    owner.stores_wait_tick = nil
+    return { ready = true, reason = "stores_wait_timeout", missing = missing }
+  end
+  return { ready = false, reason = "awaiting_hub_stores", missing = missing, waited_ticks = waited }
+end
+
+--- Append pure-vanilla hub-store refill wait conditions onto the home-planet stop of a
+--- multi-stop route schedule so returning freighters restock ammo/fuel before their next leg.
+local function inject_home_stores_wait_conditions(p, owner, recs)
+  if type(recs) ~= "table" or #recs < 2 then return recs end
+  if type(owner) ~= "table" or type(owner.hub_stores) ~= "table" or next(owner.hub_stores) == nil then
+    return recs
+  end
+  if owner.fusion_startup then return recs end
+  local home = owner.stores_planet or "nauvis"
+  local store_conds = {}
+  for _, item in ipairs(util.sorted_keys(owner.hub_stores)) do
+    local target = math.floor(tonumber(owner.hub_stores[item]) or 0)
+    local iproto = prototypes.item[item]
+    if target > 0 and iproto then
+      local need = hub_store_min_need(p.force, item, target)
+      local w = iproto.weight or 0
+      local cap = w > 0 and math.max(1, math.floor(STORES_ROCKET_CAPACITY_GRAMS / w)) or target
+      local min_pack = math.min(target, cap)
+      if home_surface_has_supply(p.force, home, item, min_pack) then
+        store_conds[#store_conds + 1] = {
+          type = "item_count",
+          compare_type = "and",
+          condition = {
+            first_signal = { type = "item", name = item },
+            comparator = ">=",
+            constant = need,
+          },
+        }
+      end
+    end
+  end
+  if #store_conds == 0 then return recs end
+  local out = {}
+  for idx, rec in ipairs(recs) do
+    if type(rec) == "table" and rec.station == home and type(rec.wait_conditions) == "table" and #rec.wait_conditions > 0 then
+      local cloned = {}
+      for k, v in pairs(rec) do cloned[k] = v end
+      local merged = {}
+      local function append_stores()
+        for _, sc in ipairs(store_conds) do
+          merged[#merged + 1] = {
+            type = sc.type,
+            compare_type = "and",
+            condition = sc.condition,
+          }
+        end
+      end
+      for cidx, cond in ipairs(rec.wait_conditions) do
+        if cidx > 1 and cond.compare_type == "or" then
+          append_stores()
+        end
+        merged[#merged + 1] = cond
+      end
+      append_stores()
+      merged[#merged + 1] = {
+        type = "time",
+        compare_type = "or",
+        ticks = STORES_WAIT_MAX_TICKS,
+      }
+      cloned.wait_conditions = merged
+      out[idx] = cloned
+    else
+      out[idx] = rec
+    end
+  end
+  return out
+end
+
+local SOURCE_ROCKET_WAIT_MAX_TICKS = 180000
+
+local function apply_schedule_records(p, recs)
+  local ok_g, sch = pcall(function() return p.get_schedule() end)
+  if ok_g and sch and sch.valid then
+    if pcall(function() sch.set_records(recs) end) then
+      return true
+    elseif pcall(function()
+      sch.clear_records()
+      for _, r in ipairs(recs) do sch.add_record(r) end
+    end) then
+      return true
+    end
+  end
+  if pcall(function() p.schedule = { current = 1, records = recs } end) then
+    return true
+  end
+  return false
+end
+
+local function is_single_station_schedule(p, station)
+  local ok_g, sch = pcall(function() return p.get_schedule() end)
+  if ok_g and sch and sch.valid then
+    local ok_r, recs = pcall(function() return sch.get_records() end)
+    if ok_r and type(recs) == "table" and #recs == 1 and recs[1] and recs[1].station == station then
+      return true
+    end
+  end
+  return false
+end
+
+local function source_rocket_departure_state(p, owner, recs)
+  if type(recs) ~= "table" or #recs < 2 then return { ready = true } end
+  local first = recs[1]
+  local second = recs[2]
+  local src = type(first) == "table" and first.station or nil
+  local dst = type(second) == "table" and second.station or nil
+  if not src or src == "nauvis" then
+    return { ready = true }
+  end
+  local safe_home = (owner and owner.stores_planet) or dst or "nauvis"
+  if safe_home == src then
+    return { ready = true }
+  end
+  local need_items = {}
+  if type(first.wait_conditions) == "table" then
+    for _, cond in ipairs(first.wait_conditions) do
+      if type(cond) == "table" and cond.type == "item_count" and cond.compare_type ~= "or"
+          and type(cond.condition) == "table" and cond.condition.comparator == ">="
+          and type(cond.condition.first_signal) == "table" and cond.condition.first_signal.name then
+        local item = cond.condition.first_signal.name
+        local need = math.floor(tonumber(cond.condition.constant) or 0)
+        if need > 0 then
+          need_items[item] = math.max(need_items[item] or 0, need)
+        end
+      end
+    end
+  end
+  if p.hub and p.hub.valid and next(need_items) ~= nil then
+    local hub_inv = p.hub.get_inventory(defines.inventory.hub_main)
+    local hub_loaded = true
+    for item, need in pairs(need_items) do
+      if not hub_inv or (hub_inv.get_item_count(item) or 0) < need then
+        hub_loaded = false
+        break
+      end
+    end
+    if hub_loaded then
+      owner.source_ready_wait_tick = nil
+      return { ready = true, reason = "hub_already_loaded" }
+    end
+  end
+  local ssurf = game.surfaces[src]
+  if not ssurf then return { ready = true } end
+  local silos = ssurf.find_entities_filtered { name = "rocket-silo", force = p.force }
+  if #silos == 0 then return { ready = true } end
+  local rocket_ready = false
+  local max_parts = 0
+  local silo_views = {}
+  for _, si in ipairs(silos) do
+    if si.valid then
+      local parts = si.rocket_parts or 0
+      if parts > max_parts then max_parts = parts end
+      local st = si.status
+      local rs_ok, rs = pcall(function() return si.rocket_silo_status end)
+      local ready_status = (defines.entity_status and st == defines.entity_status.waiting_for_space_in_destination)
+        or (rs_ok and defines.rocket_silo_status and (rs == defines.rocket_silo_status.rocket_ready or rs == defines.rocket_silo_status.launch_starting))
+      if parts >= 45 or ready_status then
+        rocket_ready = true
+      end
+      local net = ssurf.find_logistic_network_by_position(si.position, p.force)
+      local inv_ok, rinv = pcall(function() return si.get_inventory(defines.inventory.rocket_silo_rocket) end)
+      silo_views[#silo_views + 1] = {
+        net = (net and net.valid) and net or nil,
+        inv = (inv_ok and rinv and rinv.valid) and rinv or nil,
+      }
+    end
+  end
+  local cargo_ready = true
+  local missing_cargo = {}
+  for item, need in pairs(need_items) do
+    local have = 0
+    for _, sv in ipairs(silo_views) do
+      local c = 0
+      if sv.net then c = c + (sv.net.get_item_count(item) or 0) end
+      if sv.inv then c = c + (sv.inv.get_item_count(item) or 0) end
+      if c > have then have = c end
+    end
+    if have < need then
+      cargo_ready = false
+      missing_cargo[item] = { have = have, need = need }
+    end
+  end
+  if rocket_ready and cargo_ready then
+    owner.source_ready_wait_tick = nil
+    return { ready = true }
+  end
+  owner.source_ready_wait_tick = owner.source_ready_wait_tick or game.tick
+  local waited = game.tick - owner.source_ready_wait_tick
+  if waited >= SOURCE_ROCKET_WAIT_MAX_TICKS then
+    owner.source_ready_wait_tick = nil
+    return { ready = true, reason = "source_rocket_wait_timeout" }
+  end
+  local cur = p.space_location and p.space_location.name or nil
+  if cur == safe_home then
+    pcall(function() p.paused = true end)
+    if owner.hub_stores then
+      configure_hub_stores(p, safe_home, owner.hub_stores)
+    end
+    return {
+      ready = false,
+      reason = "awaiting_source_rocket",
+      surface = src,
+      location = cur,
+      rocket_ready = rocket_ready,
+      rocket_parts = max_parts,
+      cargo_ready = cargo_ready,
+      missing_cargo = missing_cargo,
+      waited_ticks = waited,
+    }
+  end
+  if owner.throttle then
+    configure_thruster_throttle(p, owner.throttle)
+  end
+  if not is_single_station_schedule(p, safe_home) then
+    apply_schedule_records(p, { { station = safe_home } })
+  end
+  pcall(function() p.paused = false end)
+  return {
+    ready = false,
+    reason = "recalling_to_safe_orbit",
+    surface = src,
+    location = cur or "in_transit",
+    recall = safe_home,
+    rocket_ready = rocket_ready,
+    rocket_parts = max_parts,
+    cargo_ready = cargo_ready,
+    missing_cargo = missing_cargo,
+    waited_ticks = waited,
+  }
+end
+
 --- 设置太空平台星际航线时刻表（2.1 LuaSchedule set_records / add_record / schedule 全兼容）与暂停/启航状态。
 --- args: { name, records = { { station = "vulcanus", wait_conditions = {...} }, ... }, paused = false }
 function P.set_schedule(a)
   local p = find(a.name)
   if not p then error("没有平台 " .. tostring(a.name)) end
   local owner = owner_table(p.force)[a.name]
+  local recs = (type(a.records) == "table" and a.records) or (type(a.schedule) == "table" and a.schedule) or nil
   local speed_limit
   local departure
   if a.paused == false and owner and owner.index == p.index then
@@ -839,14 +1217,35 @@ function P.set_schedule(a)
       configure_propellant_gates(p, owner.propellant_gates)
     end
     if owner.fusion_startup and not owner.fusion_startup.departed then
+      if owner.hub_stores then
+        configure_hub_stores(p, owner.stores_planet or "nauvis", owner.hub_stores)
+      end
       departure = prepare_fusion_departure(p, owner.fusion_startup, owner.throttle)
       if not departure.ready then
         return { ok = true, stage = "prepare_departure", platform_index = p.index, departure = departure }
       end
     elseif owner.throttle and not owner.fusion_startup then
-      local prop = propellant_departure_state(p, owner)
-      if not prop.ready then
-        return { ok = true, stage = "prepare_departure", platform_index = p.index, departure = prop }
+      local home_only = type(recs) == "table" and #recs == 1 and type(recs[1]) == "table"
+        and recs[1].station == (owner.stores_planet or "nauvis")
+      if not home_only then
+        local src_dep = source_rocket_departure_state(p, owner, recs)
+        if not src_dep.ready then
+          return { ok = true, stage = "prepare_departure", platform_index = p.index, departure = src_dep }
+        end
+        if owner.hub_stores then
+          local stores = hub_stores_departure_state(p, owner)
+          if not stores.ready then
+            pcall(function() p.paused = true end)
+            return { ok = true, stage = "prepare_departure", platform_index = p.index, departure = stores }
+          end
+        end
+        local prop = propellant_departure_state(p, owner)
+        if not prop.ready then
+          if p.space_location and p.space_location.name == (owner.stores_planet or "nauvis") then
+            pcall(function() p.paused = true end)
+          end
+          return { ok = true, stage = "prepare_departure", platform_index = p.index, departure = prop }
+        end
       end
     end
     if owner.throttle then
@@ -855,26 +1254,14 @@ function P.set_schedule(a)
       if throttle_err then return throttle_err end
     end
   end
-  local recs = (type(a.records) == "table" and a.records) or (type(a.schedule) == "table" and a.schedule) or nil
+  if recs and #recs >= 2 and owner and owner.index == p.index and owner.hub_stores then
+    recs = inject_home_stores_wait_conditions(p, owner, recs)
+  end
   local set_ok = false
   if recs and #recs > 0 then
-    local ok_g, sch = pcall(function() return p.get_schedule() end)
-    if ok_g and sch and sch.valid then
-      if pcall(function() sch.set_records(recs) end) then
-        set_ok = true
-      elseif pcall(function()
-        sch.clear_records()
-        for _, r in ipairs(recs) do sch.add_record(r) end
-      end) then
-        set_ok = true
-      end
-    end
+    set_ok = apply_schedule_records(p, recs)
     if not set_ok then
-      if pcall(function() p.schedule = { current = 1, records = recs } end) then
-        set_ok = true
-      else
-        error("设置平台航线失败（2.1 LuaSpacePlatform 时刻表接口拒绝该记录）")
-      end
+      error("设置平台航线失败（2.1 LuaSpacePlatform 时刻表接口拒绝该记录）")
     end
   end
   if a.paused ~= nil then
