@@ -1862,7 +1862,8 @@ function B.submit(args, opts)
   local list = args.entities or {}
   local remove_ai = type(args.remove_ai) == "table" and #args.remove_ai > 0 and args.remove_ai or nil
   if #list == 0 and not remove_ai then error("实体列表为空") end
-  if #list > storage.config.max_job_entities then error("单个任务实体过多: " .. #list) end
+  local max_entities = math.max(tonumber(storage.config.max_job_entities) or 0, util.DEFAULT_CONFIG.max_job_entities or 32000)
+  if #list > max_entities then error("单个任务实体过多: " .. #list) end
   local surf = util.surface(args.surface)
   local force = util.force()
   local margin = tonumber(args.margin) or storage.config.human_margin

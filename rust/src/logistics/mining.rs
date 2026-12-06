@@ -9,9 +9,10 @@
 use super::base::{dist_f, dist_i, host_capability, is_tile_in_boxes, read_store_blob, write_store_blob, Box4, CommitArgs, LogisticsContext};
 use crate::core::timing;
 use crate::core::utils::{as_f64, as_i64, as_str_lossy, lua_list, py_repr, py_round, py_round0, py_str_repr, py_tuple_repr, truthy, Error, Json, Map, Result, Tile};
-use crate::geometry::bus_layout::BusManager;
+use crate::geometry::bus_layout::{BusManager, BusState};
 use crate::geometry::routers::belt_router::{FxSet, RouteError, Router};
 use crate::geometry::templates::base::{add, inserter_tiles, is_belt, is_splitter, is_ug, make, opposite, Entity, Layout, E, N, S, W};
+use crate::geometry::templates::bus_tap::{cross_entities, BusGeom, GROUP, GROUP_PITCH};
 use crate::geometry::templates::mining::{build_two_row_mine, drill_kw, drill_rate, drills_for, left_of, mining_area, orient, right_of, MineSpec, ORIENTATIONS};
 use crate::geometry::templates::sa_mining::{big_drill_rate, big_drills_for, big_mining_area, build_big_mine, BigMineSpec, BIG_DRILL, BIG_DRILL_KW};
 use crate::perception::scanner::{is_free_ch, Grid};
@@ -37,7 +38,8 @@ pub const TRIED_PAD: i64 = 64;
 pub const SPLIT_MIN: i64 = 2;
 pub const SPLIT_EXTRA: usize = 3;
 pub const GEO_CELL: i64 = 4;
-pub const GEO_REACH: i64 = 640;
+pub const GEO_REACH: i64 = 832;
+pub const UNREACHABLE_BELT_EST: f64 = 100_000.0;
 pub const TAP_FACTOR: f64 = 0.5;
 pub const TAP_SOURCES: usize = 60;
 pub const GATE_MIN: i64 = 3;
@@ -775,9 +777,10 @@ impl Supplier {
     }
 
     pub fn clusters(&self, resource: &str, near: Tile, radius: i64) -> Result<Vec<Json>> {
+        let limit = if radius > MINE_RADIUS { 16 } else { 8 };
         let res = self.c.bridge().call(
             "scan_resources",
-            json!({"center": {"x": near.0, "y": near.1}, "radius": radius, "names": [resource], "limit": 8, "surface": self.c.surface()}),
+            json!({"center": {"x": near.0, "y": near.1}, "radius": radius, "names": [resource], "limit": limit, "surface": self.c.surface()}),
         )?;
         Ok(lua_list(res.get("clusters").unwrap_or(&Value::Null)).iter().filter(|c| c.get("resource").and_then(|v| v.as_str()) == Some(resource)).cloned().collect())
     }
@@ -1022,6 +1025,14 @@ impl Supplier {
     pub fn find_mine(&self, spec: &MineSpec, near: Tile, avoid: &TS) -> Result<Layout> {
         let _tg = timing::stage("site_select");
         match self.find_mine_in_radius(spec, near, avoid, MINE_RADIUS) {
+            Ok(m) if info_f(&m.info, "site_score") >= UNREACHABLE_BELT_EST => {
+                // Only an unreachable cross-keepout patch fit inside MINE_RADIUS;
+                // widen to WIDE_MINE_RADIUS to prefer a reachable same-side patch.
+                match self.find_mine_in_radius(spec, near, avoid, WIDE_MINE_RADIUS) {
+                    Ok(wide) if info_f(&wide.info, "site_score") < UNREACHABLE_BELT_EST => Ok(wide),
+                    _ => Ok(m),
+                }
+            }
             Err(error) if mine_does_not_fit(&error)
                 || (is_supply_err(&error) && error.to_string().contains("格内找不到")) =>
             {
@@ -1093,11 +1104,18 @@ impl Supplier {
                 continue;
             }
             m.info.insert("reserve".into(), json!(reserve));
-            let key = |l: &Layout| (info_b(&l.info, "demolisher_warn"), info_b(&l.info, "nest_warn"), -info_i(&l.info, "reserve"));
+            let key = |l: &Layout| (
+                info_f(&l.info, "site_score") >= UNREACHABLE_BELT_EST,
+                info_b(&l.info, "demolisher_warn"),
+                info_b(&l.info, "nest_warn"),
+                -info_i(&l.info, "reserve"),
+            );
             if best.as_ref().map(|b| key(b) > key(&m)).unwrap_or(true) {
                 best = Some(m.clone());
             }
-            let safe = !info_b(&m.info, "nest_warn") && !info_b(&m.info, "demolisher_warn");
+            let safe = score(&m) < UNREACHABLE_BELT_EST
+                && !info_b(&m.info, "nest_warn")
+                && !info_b(&m.info, "demolisher_warn");
             if safe && reserve as f64 >= need {
                 return Ok(near_ok.filter(|near| score(&m) > 1.5 * score(near) + 24.0).unwrap_or(m));
             }
@@ -1144,9 +1162,10 @@ impl Supplier {
         let nests = if clear > 0.0 { self.nests(near, radius as f64 + clear + SITE_WINDOW as f64) } else { vec![] };
         let demo_boxes = self.c.demolisher_boxes(Some((near.0 as f64, near.1 as f64)), (radius + SITE_WINDOW) as f64);
         let cl = self.clusters(&spec.resource, near, radius)?;
-        let can_generate = radius == MINE_RADIUS && !gen_tried;
+        let can_generate = !gen_tried;
+        let gen_r = (radius - 64).max(448).min(WIDE_MINE_RADIUS);
         if cl.is_empty() {
-            if can_generate && self.c.ensure_chunks(near.0 - 448, near.1 - 448, near.0 + 448, near.1 + 448) > 0 {
+            if can_generate && self.c.ensure_chunks(near.0 - gen_r, near.1 - gen_r, near.0 + gen_r, near.1 + gen_r) > 0 {
                 return self.find_mine_once(spec, near, avoid, radius, true, require_full_footprint);
             }
             return Err(supply_err(format!("{} 格内找不到 {} 矿", radius, spec.resource)));
@@ -1354,6 +1373,15 @@ impl Supplier {
             }
         }
         if let Some((score, mut lay, bx)) = best {
+            // If every currently generated candidate is behind a blocking bus/keepout
+            // wall (est >= UNREACHABLE_BELT_EST), generate unexplored chunks in this
+            // radius before accepting an unreachable cross-bus patch.
+            if (score as f64) >= UNREACHABLE_BELT_EST
+                && can_generate
+                && self.c.ensure_chunks(near.0 - gen_r, near.1 - gen_r, near.0 + gen_r, near.1 + gen_r) > 0
+            {
+                return self.find_mine_once(spec, near, avoid, radius, true, require_full_footprint);
+            }
             lay.info.insert("site_score".into(), json!(score));
             lay.info.insert("cluster_box".into(), json!(bx));
             if !nests.is_empty() {
@@ -1381,7 +1409,7 @@ impl Supplier {
             }
             return Ok(m);
         }
-        if can_generate && self.c.ensure_chunks(near.0 - 448, near.1 - 448, near.0 + 448, near.1 + 448) > 0 {
+        if can_generate && self.c.ensure_chunks(near.0 - gen_r, near.1 - gen_r, near.0 + gen_r, near.1 + gen_r) > 0 {
             return self.find_mine_once(spec, near, avoid, radius, true, require_full_footprint);
         }
         let tr = if tried.is_empty() { "(无)".to_string() } else { format!("[{}]", tried.iter().map(|s| py_str_repr(s)).collect::<Vec<_>>().join(", ")) };
@@ -1443,6 +1471,15 @@ impl Supplier {
     }
 
     /// wide=false：只试 ROUTE_PADS 两档；narrow=false：只试绕总线那一档。
+    fn can_water_route(&self) -> bool {
+        let planet = crate::rules::surface_ctx::canonical_planet(&self.c.surface());
+        (planet == "aquilo"
+            && self.c.tech().recipe_enabled("concrete")
+            && self.c.tech().recipe_enabled("ice-platform"))
+            || (matches!(planet.as_str(), "nauvis" | "gleba")
+                && self.c.tech().recipe_enabled("landfill"))
+    }
+
     pub fn route(
         &self,
         belt: &str,
@@ -1459,6 +1496,37 @@ impl Supplier {
         allow_tiles: Option<&HashSet<Tile>>,
         port_access: Option<&TS>,
     ) -> Result<Vec<Entity>> {
+        match self.route_with_ocean(
+            belt, start, d_in, goal, goal_dir, planned, avoid, wide, narrow, relax_tiles,
+            ignore_west_keepout, allow_tiles, port_access, false,
+        ) {
+            Ok(p) => Ok(p),
+            Err(e) if is_supply_err(&e) && self.can_water_route() => self.route_with_ocean(
+                belt, start, d_in, goal, goal_dir, planned, avoid, wide, narrow, relax_tiles,
+                ignore_west_keepout, allow_tiles, port_access, true,
+            ),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_with_ocean(
+        &self,
+        belt: &str,
+        start: Tile,
+        d_in: i64,
+        goal: Tile,
+        goal_dir: i64,
+        planned: &[Entity],
+        avoid: &TS,
+        wide: bool,
+        narrow: bool,
+        relax_tiles: Option<&HashSet<Tile>>,
+        ignore_west_keepout: bool,
+        allow_tiles: Option<&HashSet<Tile>>,
+        port_access: Option<&TS>,
+        allow_ocean: bool,
+    ) -> Result<Vec<Entity>> {
         let data = self.data();
         let mut reason = "没有可试的寻路范围".to_string();
         let boxes = self.route_boxes(start, goal);
@@ -1472,16 +1540,21 @@ impl Supplier {
         if wide {
             use_.extend(boxes.iter().skip(n).copied());
         }
-        let is_aquilo = crate::rules::surface_ctx::canonical_planet(&self.c.surface()) == "aquilo";
+        let planet = crate::rules::surface_ctx::canonical_planet(&self.c.surface());
+        let is_aquilo = planet == "aquilo";
         let allow_aquilo_m = is_aquilo && self.c.tech().recipe_enabled("concrete");
         let allow_aquilo_i = allow_aquilo_m && self.c.tech().recipe_enabled("ice-platform");
-        let ocean_modes: &[bool] = if allow_aquilo_i { &[false, true] } else { &[false] };
-        for &allow_i in ocean_modes {
+        let allow_landfill = matches!(planet.as_str(), "nauvis" | "gleba")
+            && self.c.tech().recipe_enabled("landfill");
+        let allow_i = allow_ocean && (allow_aquilo_i || allow_landfill);
         for &bx in &use_ {
             let mut g = self.c.scan_grid(bx.0, bx.1, bx.2, bx.3)?;
-            if allow_aquilo_m {
+            if allow_aquilo_m || (allow_i && allow_landfill) {
                 for cell in &mut g.cells {
-                    if *cell == b'M' || (allow_i && *cell == b'I') {
+                    if (allow_aquilo_m && *cell == b'M')
+                        || (allow_aquilo_i && allow_i && *cell == b'I')
+                        || (allow_landfill && allow_i && matches!(*cell, b'~' | b'W'))
+                    {
                         *cell = b'.';
                     }
                 }
@@ -1569,11 +1642,10 @@ impl Supplier {
                 }
             }
         }
-        }
         Err(supply_err(format!("送料带 {} → {} 找不到路线：{}", tile_repr(start), tile_repr(goal), trunc_chars(&reason, 160))))
     }
 
-    /// 智能送料寻路：先近距直连，再绕领地外缘走廊。
+    /// 智能送料寻路：先近距直连，再绕领地外缘走廊；全部干地候选框无解后再启用填水兜底。
     pub fn route_smart(&self, belt: &str, start: Tile, d_in: i64, goal: Tile, goal_dir: i64, planned: &[Entity], avoid: &TS, relax_tiles: Option<&HashSet<Tile>>, ignore_west_keepout: bool) -> Result<Vec<Entity>> {
         self.route_smart_with_access(belt, start, d_in, goal, goal_dir, planned,
             avoid, relax_tiles, ignore_west_keepout, None)
@@ -1584,41 +1656,223 @@ impl Supplier {
         ignore_west_keepout: bool, port_access: Option<&TS>,
     ) -> Result<Vec<Entity>> {
         let mut errs: Vec<String> = Vec::new();
-        match self.route(belt, start, d_in, goal, goal_dir, planned, avoid, false, true, relax_tiles, ignore_west_keepout, None, port_access) {
-            Ok(p) => return Ok(p),
-            Err(e) if is_supply_err(&e) => errs.push(e.to_string()),
-            Err(e) => return Err(e),
-        }
-        match self.route(belt, start, d_in, goal, goal_dir, planned, avoid, true, false, relax_tiles, ignore_west_keepout, None, port_access) {
-            Ok(p) => return Ok(p),
-            Err(e) if is_supply_err(&e) => {
-                if !e.to_string().contains("没有可试的寻路范围") {
-                    errs.push(format!("绕领地外缘：{}", e));
-                }
+        let ocean_modes: &[bool] = if self.can_water_route() { &[false, true] } else { &[false] };
+        for &allow_ocean in ocean_modes {
+            match self.route_with_ocean(belt, start, d_in, goal, goal_dir, planned, avoid, false, true, relax_tiles, ignore_west_keepout, None, port_access, allow_ocean) {
+                Ok(p) => return Ok(p),
+                Err(e) if is_supply_err(&e) => errs.push(e.to_string()),
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
+            match self.route_with_ocean(belt, start, d_in, goal, goal_dir, planned, avoid, true, false, relax_tiles, ignore_west_keepout, None, port_access, allow_ocean) {
+                Ok(p) => return Ok(p),
+                Err(e) if is_supply_err(&e) => {
+                    if !e.to_string().contains("没有可试的寻路范围") {
+                        errs.push(format!("绕领地外缘：{}", e));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         Err(supply_err(if errs.is_empty() { format!("送料带 {} → {} 找不到路线", tile_repr(start), tile_repr(goal)) } else { errs.join("；") }))
     }
 
-    /// 矿场出口到口外：先近距直连，受阻时沿固定边界外缘绕行。
+    /// 矿场出口到口外：先近距直连，受阻时沿固定边界外缘绕行；全部干地候选框无解后再启用填水兜底；
+    /// 若矿在总线北侧且口在南侧导致绕行完全不连通，改走总线预留缝隙地下带直穿。
     fn mine_leg(&self, belt: &str, start: Tile, d_in: i64, goal: Tile, goal_dir: i64, planned: &[Entity], avoid: &TS, port_access: Option<&TS>) -> Result<Vec<Entity>> {
         let mut errs: Vec<String> = Vec::new();
-        match self.route(belt, start, d_in, goal, goal_dir, planned, avoid, false, true, None, false, None, port_access) {
-            Ok(p) => return Ok(p),
-            Err(e) if is_supply_err(&e) => errs.push(e.to_string()),
-            Err(e) => return Err(e),
-        }
-        match self.route(belt, start, d_in, goal, goal_dir, planned, avoid, true, false, None, false, None, port_access) {
-            Ok(p) => return Ok(p),
-            Err(e) if is_supply_err(&e) => {
-                if !e.to_string().contains("没有可试的寻路范围") {
-                    errs.push(format!("绕领地外缘：{}", e));
-                }
+        let ocean_modes: &[bool] = if self.can_water_route() { &[false, true] } else { &[false] };
+        for &allow_ocean in ocean_modes {
+            match self.route_with_ocean(belt, start, d_in, goal, goal_dir, planned, avoid, false, true, None, false, None, port_access, allow_ocean) {
+                Ok(p) => return Ok(p),
+                Err(e) if is_supply_err(&e) => errs.push(e.to_string()),
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
+            match self.route_with_ocean(belt, start, d_in, goal, goal_dir, planned, avoid, true, false, None, false, None, port_access, allow_ocean) {
+                Ok(p) => return Ok(p),
+                Err(e) if is_supply_err(&e) => {
+                    if !e.to_string().contains("没有可试的寻路范围") {
+                        errs.push(format!("绕领地外缘：{}", e));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if errs.iter().any(|e| e.contains("不连通")) {
+            if let Some(p) = self.mine_leg_across_bus(belt, start, d_in, goal, goal_dir, planned, avoid, port_access)? {
+                return Ok(p);
+            }
         }
         Err(supply_err(errs.join("；")))
+    }
+
+    /// 矿在总线北侧、目标口在总线南侧且外绕不可达时，通过已有模块间空隙的地下带直穿总线（不占任何现有/未来车道）。
+    #[allow(clippy::too_many_arguments)]
+    fn mine_leg_across_bus(
+        &self,
+        belt: &str,
+        start: Tile,
+        d_in: i64,
+        goal: Tile,
+        goal_dir: i64,
+        planned: &[Entity],
+        avoid: &TS,
+        port_access: Option<&TS>,
+    ) -> Result<Option<Vec<Entity>>> {
+        let Some(st) = self.c.bus_state(None) else {
+            return Ok(None);
+        };
+        if st.lanes.is_empty() {
+            return Ok(None);
+        }
+        let g = st.geom();
+        if start.1 >= g.b || goal.1 <= g.slot_y() {
+            return Ok(None);
+        }
+        let data = self.data();
+        let bm = BusManager::new(st.clone(), data.clone());
+        let mut bus_y0 = g.north_edge(st.rows() + 4) - 2;
+        if let Some(pend) = self.pending_bus_area {
+            bus_y0 = bus_y0.min(pend.y0);
+        }
+        for k in self.keepout_boxes(false).iter().take(3) {
+            bus_y0 = bus_y0.min(k.1);
+        }
+        let cur_groups = (st.rows() - 1).div_euclid(GROUP) + 1;
+        let need_groups = (g.b - (bus_y0 - 2) + GROUP_PITCH - 1).div_euclid(GROUP_PITCH);
+        let groups = cur_groups.max(need_groups).max(1);
+
+        let mut cols = bm.cross_candidates(&st);
+        if cols.is_empty() {
+            return Ok(None);
+        }
+        cols.sort_by_key(|&c| (c - goal.0).abs() * 4 + (c - start.0).abs());
+        cols.truncate(16);
+
+        let mut occ: HashSet<Tile> = self
+            .c
+            .bus_entities(None)
+            .iter()
+            .flat_map(|e| e.tiles().collect::<Vec<_>>())
+            .collect();
+        for e in self.built_entities() {
+            occ.extend(e.tiles());
+        }
+        for e in planned {
+            occ.extend(e.tiles());
+        }
+        occ.extend(avoid.iter().copied());
+        occ.extend(self.port_reserve());
+
+        let cross_geom = BusGeom {
+            x0: g.x0,
+            b: g.b,
+            corridor: g.corridor,
+            belt: belt.to_string(),
+        };
+        let (_, no_ai) = self.c.zones()?;
+        let margin = self.c.s_margin().max(2);
+        let can_water = self.can_water_route();
+        let ocean_modes: &[bool] = if can_water { &[false, true] } else { &[false] };
+
+        let mut usable: Vec<(bool, Vec<Entity>, Tile, Tile)> = Vec::new();
+        for &c in &cols {
+            let Ok((cross_ents, top, exit)) = cross_entities(&cross_geom, &data, c, groups, 1) else {
+                continue;
+            };
+            if top.1 >= bus_y0 {
+                continue;
+            }
+            if occ.contains(&top)
+                || occ.contains(&exit)
+                || cross_ents.iter().any(|e| e.tiles().any(|t| occ.contains(&t)))
+            {
+                continue;
+            }
+            let scan = self.c.scan_grid(c - margin, top.1 - margin, c + margin + 1, exit.1 + margin + 1)?;
+            let tile_ok = |t: Tile, allow_wet: bool| -> bool {
+                if is_tile_in_boxes(t, &no_ai) {
+                    return false;
+                }
+                for dy in -margin..=margin {
+                    for dx in -margin..=margin {
+                        if scan.at((t.0 + dx, t.1 + dy)) == b'H' {
+                            return false;
+                        }
+                    }
+                }
+                let ch = scan.at(t);
+                if matches!(ch, b'A' | b'H' | b'X' | b'?' | b'L' | b'O' | b'D') {
+                    return false;
+                }
+                if matches!(ch, b'~' | b'W' | b'I' | b'M') && !allow_wet {
+                    return false;
+                }
+                true
+            };
+            let all_tiles_ok = |allow_wet: bool| {
+                tile_ok(top, allow_wet)
+                    && tile_ok(exit, allow_wet)
+                    && cross_ents.iter().all(|e| e.tiles().all(|t| tile_ok(t, allow_wet)))
+            };
+            let dry_ok = all_tiles_ok(false);
+            if !dry_ok && !(can_water && all_tiles_ok(true)) {
+                continue;
+            }
+            usable.push((!dry_ok, cross_ents, top, exit));
+            if usable.len() >= 6 {
+                break;
+            }
+        }
+
+        for &allow_ocean in ocean_modes {
+            for (needs_water, cross_ents, top, exit) in &usable {
+                if *needs_water && !allow_ocean {
+                    continue;
+                }
+                let mut avoid_cross = avoid.clone();
+                for e in cross_ents {
+                    avoid_cross.extend(e.tiles());
+                }
+                let north = match self.route_with_ocean(
+                    belt, start, d_in, *top, S, planned, &avoid_cross, false, true, None, false, None, None, allow_ocean,
+                ) {
+                    Ok(p) => p,
+                    Err(e) if is_supply_err(&e) => match self.route_with_ocean(
+                        belt, start, d_in, *top, S, planned, &avoid_cross, true, false, None, false, None, None, allow_ocean,
+                    ) {
+                        Ok(p) => p,
+                        Err(e2) if is_supply_err(&e2) => continue,
+                        Err(e2) => return Err(e2),
+                    },
+                    Err(e) => return Err(e),
+                };
+                let mut planned_south = planned.to_vec();
+                planned_south.extend(north.iter().cloned());
+                planned_south.extend(cross_ents.iter().cloned());
+                let mut avoid_south = avoid_cross;
+                for e in &north {
+                    avoid_south.extend(e.tiles());
+                }
+                let south = match self.route_with_ocean(
+                    belt, *exit, S, goal, goal_dir, &planned_south, &avoid_south, false, true, None, false, None, port_access, allow_ocean,
+                ) {
+                    Ok(p) => p,
+                    Err(e) if is_supply_err(&e) => match self.route_with_ocean(
+                        belt, *exit, S, goal, goal_dir, &planned_south, &avoid_south, true, false, None, false, None, port_access, allow_ocean,
+                    ) {
+                        Ok(p) => p,
+                        Err(e2) if is_supply_err(&e2) => continue,
+                        Err(e2) => return Err(e2),
+                    },
+                    Err(e) => return Err(e),
+                };
+                let mut combined = north;
+                combined.extend(cross_ents.iter().cloned());
+                combined.extend(south);
+                return Ok(Some(combined));
+            }
+        }
+        Ok(None)
     }
 
     // ---- 电线杆 ----
@@ -1639,6 +1893,76 @@ impl Supplier {
         &self, path: &[Entity], start_poles: &[Tile], anchors: &[Tile], pole: &str, taken: &TS,
         box_pad: i64, port_access: Option<&TS>, fillable: Option<&TS>,
     ) -> Result<Vec<Entity>> {
+        match self.poles_along_with_access_inner(path, start_poles, anchors, pole, taken, box_pad, port_access, fillable) {
+            Ok(out) => Ok(out),
+            Err(err)
+                if fillable.is_none()
+                    && is_supply_err(&err)
+                    && matches!(
+                        crate::rules::surface_ctx::canonical_planet(&self.c.surface()).as_str(),
+                        "nauvis" | "gleba"
+                    )
+                    && self.c.tech().recipe_enabled("landfill") =>
+            {
+                let pts: Vec<Tile> = path
+                    .iter()
+                    .map(|e| e.tile())
+                    .chain(start_poles.iter().copied())
+                    .chain(anchors.iter().copied())
+                    .collect();
+                let Some((xmin, xmax, ymin, ymax)) = (|| {
+                    Some((
+                        pts.iter().map(|t| t.0).min()?,
+                        pts.iter().map(|t| t.0).max()?,
+                        pts.iter().map(|t| t.1).min()?,
+                        pts.iter().map(|t| t.1).max()?,
+                    ))
+                })() else {
+                    return Err(err);
+                };
+                let pad = (box_pad + 12).max(16);
+                let b = (xmin - pad, ymin - pad, xmax + pad + 1, ymax + pad + 1);
+                let g = self.c.scan_grid(b.0, b.1, b.2, b.3)?;
+                let (_, no_ai) = self.c.zones()?;
+                let margin = self.c.s_margin().max(2);
+                let mut fill = TS::default();
+                for y in b.1..b.3 {
+                    for x in b.0..b.2 {
+                        let t = (x, y);
+                        if !matches!(g.at(t), b'~' | b'W')
+                            || is_tile_in_boxes(t, &no_ai)
+                            || (-margin..=margin).any(|dx| {
+                                (-margin..=margin).any(|dy| g.at((x + dx, y + dy)) == b'H')
+                            })
+                        {
+                            continue;
+                        }
+                        fill.insert(t);
+                    }
+                }
+                if fill.is_empty() {
+                    return Err(err);
+                }
+                self.poles_along_with_access_inner(
+                    path,
+                    start_poles,
+                    anchors,
+                    pole,
+                    taken,
+                    box_pad,
+                    port_access,
+                    Some(&fill),
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poles_along_with_access_inner(
+        &self, path: &[Entity], start_poles: &[Tile], anchors: &[Tile], pole: &str, taken: &TS,
+        box_pad: i64, port_access: Option<&TS>, fillable: Option<&TS>,
+    ) -> Result<Vec<Entity>> {
         let data = self.data();
         let wire = data.poles.get(pole).ok_or_else(|| Error::Key(pole.into()))?.wire_distance;
         if start_poles.is_empty() {
@@ -1649,11 +1973,13 @@ impl Supplier {
         let (xmin, xmax) = (pts.iter().map(|t| t.0).min().unwrap(), pts.iter().map(|t| t.0).max().unwrap());
         let (ymin, ymax) = (pts.iter().map(|t| t.1).min().unwrap(), pts.iter().map(|t| t.1).max().unwrap());
         let bm_tiles: TS = self.c.bus_entities(None).iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+        let cross_access = self.c.bus_state(None).and_then(|st| bus_cross_pole_access(&st, path, port_access));
+        let eff_access = cross_access.as_ref().or(port_access);
         let load_box = |pad: i64| -> Result<((i64, i64, i64, i64), TS)> {
             let b = (xmin - pad, ymin - pad, xmax + pad + 1, ymax + pad + 1);
             let g = self.c.scan_grid(b.0, b.1, b.2, b.3)?;
             let mut blk = g.blocked_tiles(self.c.s_margin(), fillable);
-            blk.extend(self.forbidden_with_access(b, true, false, true, port_access)?);
+            blk.extend(self.forbidden_with_access(b, true, false, true, eff_access)?);
             blk.extend(taken.iter().copied());
             blk.extend(bm_tiles.iter().copied());
             Ok((b, blk))
@@ -1670,7 +1996,7 @@ impl Supplier {
             if let Some(h) = Self::pole_hops(last, targets, bad, wire, bx, 40000) {
                 return Ok(Some(h));
             }
-            let (box2, mut bad2) = load_box((box_pad + 12).max(16))?;
+            let (box2, mut bad2) = load_box((box_pad + 24).max(32))?;
             bad2.extend(out.iter().map(|e| e.tile()));
             Ok(Self::pole_hops(last, targets, &bad2, wire, box2, 40000))
         };
@@ -2451,9 +2777,38 @@ impl Supplier {
             if !remove_boxes.is_empty() {
                 args["remove_ai"] = json!(remove_boxes);
             }
-            let pre = self.c.bridge().call("check_placement", args.clone())?;
-            let conflicts: Vec<Json> = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
-            let pf = pre.get("preflight").and_then(|p| p.get("conflict")).and_then(as_i64).unwrap_or(0);
+            let mut pre = self.c.bridge().call("check_placement", args.clone())?;
+            let mut conflicts: Vec<Json> = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
+            let mut pf = pre.get("preflight").and_then(|p| p.get("conflict")).and_then(as_i64).unwrap_or(0);
+            if mode == "instant"
+                && (!conflicts.is_empty() || pf != 0)
+                && conflicts
+                    .iter()
+                    .any(|row| matches!(row["reason"].as_str(), Some("water" | "meltable")))
+            {
+                let mut diff = crate::geometry::bus_layout::Diff {
+                    add: planned.clone(),
+                    remove: relocated
+                        .iter()
+                        .filter_map(|(old, e)| make(&data, &e.name, old.0, old.1, N).ok())
+                        .collect(),
+                };
+                if crate::execution::terrain::fill_blocking_water(
+                    &self.c,
+                    &format!("supply:{sid}"),
+                    &mut pre,
+                    &mut diff,
+                    false,
+                )? {
+                    pre = self.c.bridge().call("check_placement", args.clone())?;
+                    conflicts = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
+                    pf = pre
+                        .get("preflight")
+                        .and_then(|p| p.get("conflict"))
+                        .and_then(as_i64)
+                        .unwrap_or(0);
+                }
+            }
             if conflicts.is_empty() && pf == 0 {
                 let mut bargs = json!({"entities": specs, "mode": mode, "label": format!("supply:{}", sid), "atomic": true, "surface": self.c.surface()});
                 if !remove_boxes.is_empty() {
@@ -2519,6 +2874,9 @@ impl Supplier {
             }
             progress = self.absorb_conflicts(&conflicts, &mut avoid, &mut relocated, &mut remove_boxes, &mut pole_bad, &planned)?;
             last_err = Self::conflict_summary(&conflicts);
+            if let Some(reject) = pre.get("water_fill_reject").and_then(Json::as_str) {
+                last_err.push_str(&format!("（填水拒因：{reject}）"));
+            }
             last_conflicts = conflicts;
             last_specs = specs;
         }
@@ -2838,9 +3196,35 @@ impl Supplier {
             };
             let n_poles = planned.iter().filter(|e| data.poles.contains_key(&e.name)).count() - mine.entities.iter().filter(|e| data.poles.contains_key(&e.name)).count();
             let specs = self.c.to_specs(&planned);
-            let pre = self.c.bridge().call("check_placement", json!({"entities": specs, "mode": mode, "surface": self.c.surface()}))?;
-            let conflicts: Vec<Json> = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
-            let pf = pre.get("preflight").and_then(|p| p.get("conflict")).and_then(as_i64).unwrap_or(0);
+            let mut pre = self.c.bridge().call("check_placement", json!({"entities": specs, "mode": mode, "surface": self.c.surface()}))?;
+            let mut conflicts: Vec<Json> = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
+            let mut pf = pre.get("preflight").and_then(|p| p.get("conflict")).and_then(as_i64).unwrap_or(0);
+            if mode == "instant"
+                && (!conflicts.is_empty() || pf != 0)
+                && conflicts
+                    .iter()
+                    .any(|row| matches!(row["reason"].as_str(), Some("water" | "meltable")))
+            {
+                let mut diff = crate::geometry::bus_layout::Diff {
+                    add: planned.clone(),
+                    remove: vec![],
+                };
+                if crate::execution::terrain::fill_blocking_water(
+                    &self.c,
+                    &format!("resupply:{sid}:{item}"),
+                    &mut pre,
+                    &mut diff,
+                    false,
+                )? {
+                    pre = self.c.bridge().call("check_placement", json!({"entities": specs, "mode": mode, "surface": self.c.surface()}))?;
+                    conflicts = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
+                    pf = pre
+                        .get("preflight")
+                        .and_then(|p| p.get("conflict"))
+                        .and_then(as_i64)
+                        .unwrap_or(0);
+                }
+            }
             if conflicts.is_empty() && pf == 0 {
                 let sub = self.c.bridge().call("build", json!({"entities": specs, "mode": mode, "label": format!("resupply:{}:{}", sid, item), "atomic": true, "surface": self.c.surface()}))?;
                 if !sub.get("accepted").map(truthy).unwrap_or(false) {
@@ -2982,6 +3366,44 @@ impl Default for SupplyOpts {
 }
 
 pub type MiningLogistics = Supplier;
+
+fn bus_cross_pole_access(st: &BusState, path: &[Entity], base: Option<&TS>) -> Option<TS> {
+    let g = st.geom();
+    let mut cols: HashMap<i64, i64> = HashMap::new();
+    for e in path.iter().filter(|e| {
+        e.role == "bus-cross"
+            || (matches!(e.name.as_str(), "pipe" | "pipe-to-ground")
+                && e.x >= st.x0 - 12
+                && e.y < g.slot_y()
+                && e.y >= g.b - 64)
+    }) {
+        cols.entry(e.x)
+            .and_modify(|y| *y = (*y).min(e.y))
+            .or_insert(e.y);
+    }
+    if cols.is_empty() {
+        return None;
+    }
+    let (r0, r1) = g.corridor_rows();
+    let mut access = base.cloned().unwrap_or_default();
+    for (c, min_y) in cols {
+        for pc in [c - 2, c - 1, c + 1, c + 2] {
+            let mut gg = 0i64;
+            loop {
+                let y = g.b - GROUP_PITCH * gg - 5;
+                access.insert((pc, y));
+                if y <= min_y - GROUP_PITCH {
+                    break;
+                }
+                gg += 1;
+            }
+            for r in r0..=r1 {
+                access.insert((pc, r));
+            }
+        }
+    }
+    Some(access)
+}
 
 fn bus_keepout_boxes(
     st: &crate::geometry::bus_layout::BusState,
@@ -3252,5 +3674,37 @@ mod tests {
                 "east/west bus keepout boxes must also extend north to cover lane {lane} (y={y})"
             );
         }
+    }
+
+    #[test]
+    fn bus_cross_pole_access_stays_strictly_off_all_bus_lane_rows() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let st = crate::geometry::bus_layout::BusState::new(-61, -244);
+        let g = st.geom();
+        let (cross_ents, top, exit) = cross_entities(&g, &data, 2280, 25, 1).unwrap();
+        assert!(top.1 < g.lane_row(99));
+        assert!(exit.1 > g.slot_y());
+        let lane_ys: HashSet<i64> = (0..120).map(|k| g.lane_row(k)).collect();
+        for e in &cross_ents {
+            assert!(
+                !lane_ys.contains(&e.y) || e.y < g.lane_row(99),
+                "crossing entity {e:?} must not occupy a covered bus lane row"
+            );
+        }
+        let access = bus_cross_pole_access(&st, &cross_ents, None).unwrap();
+        assert!(!access.is_empty());
+        for &(_x, y) in &access {
+            assert!(
+                !lane_ys.contains(&y),
+                "pole access tile at y={y} must never overlap any bus lane row"
+            );
+        }
+        // Fluid pipes crossing north bus keepout also get gap-row pole access strictly off lane rows.
+        let pipe_path: Vec<Entity> = (-280..=-238)
+            .map(|y| make(&data, "pipe", 25, y, N).unwrap().role("fluid:sulfuric-acid"))
+            .collect();
+        let pipe_access = bus_cross_pole_access(&st, &pipe_path, None).unwrap();
+        assert!(pipe_access.contains(&(24, g.b - 5)));
+        assert!(pipe_access.iter().all(|&(_x, y)| !lane_ys.contains(&y)));
     }
 }

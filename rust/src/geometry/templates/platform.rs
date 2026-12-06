@@ -105,8 +105,8 @@ impl PlatformLayout {
         }
         if self.route_tier == "inner" {
             let mags = out.entry("firearm-magazine".into()).or_insert(0);
-            if *mags < 2400 {
-                *mags = 2400;
+            if *mags < 2600 {
+                *mags = 2600;
             }
             let repairs = out.entry("repair-pack".into()).or_insert(0);
             if *repairs < 100 {
@@ -119,8 +119,8 @@ impl PlatformLayout {
                 *rockets = 3000;
             }
             let piercing = out.entry("piercing-rounds-magazine".into()).or_insert(0);
-            if *piercing < 1000 {
-                *piercing = 1000;
+            if *piercing < 2400 {
+                *piercing = 2400;
             }
             let repairs = out.entry("repair-pack".into()).or_insert(0);
             if *repairs < 100 {
@@ -129,6 +129,64 @@ impl PlatformLayout {
         }
         out
     }
+
+    /// Reserve ammo, fuel, and repair packs stocked into the platform hub from its launch planet
+    /// via a persistent logistic section. Every target leaves headroom inside `bill()` so the
+    /// ground depot covers both turret `insert_plan` and hub reserves cleanly.
+    pub fn hub_stores(&self) -> BTreeMap<String, i64> {
+        let mut out = BTreeMap::new();
+        let bill = self.bill();
+        let mut turret_ammo: BTreeMap<&str, i64> = BTreeMap::new();
+        for e in &self.entities {
+            if let Some((ammo, count)) = &e.ammo {
+                *turret_ammo.entry(ammo.as_str()).or_insert(0) += count;
+            }
+        }
+        match self.route_tier.as_str() {
+            "inner" => {
+                out.insert("firearm-magazine".into(), 2000);
+                out.insert("repair-pack".into(), 100);
+            }
+            "aquilo" => {
+                out.insert("uranium-fuel-cell".into(), 20);
+                out.insert("repair-pack".into(), 100);
+                let rockets = bill
+                    .get("rocket")
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(turret_ammo.get("rocket").copied().unwrap_or(0) + 200)
+                    .min(2000);
+                if rockets >= 500 {
+                    out.insert("rocket".into(), (rockets / 50) * 50);
+                }
+                let piercing = bill
+                    .get("piercing-rounds-magazine")
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(
+                        turret_ammo
+                            .get("piercing-rounds-magazine")
+                            .copied()
+                            .unwrap_or(0)
+                            + 100,
+                    )
+                    .min(2000);
+                if piercing >= 500 {
+                    out.insert("piercing-rounds-magazine".into(), (piercing / 100) * 100);
+                }
+            }
+            "deep_space" => {
+                if self.entities.iter().any(|e| e.role == "fusion-startup") {
+                    out.insert(COLD_COOLANT_BARREL.into(), 20);
+                    out.insert(FUSION_CELL.into(), 24);
+                    out.insert("repair-pack".into(), 200);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
     pub fn ghost_spec(&self) -> Json {
         let ents: Vec<Json> = self
             .entities
@@ -309,6 +367,10 @@ impl PlatformLayout {
                 }
                 spec["propellant_gates"] = pg;
             }
+        }
+        let stores = self.hub_stores();
+        if !stores.is_empty() {
+            spec["hub_stores"] = json!(stores);
         }
         spec
     }
@@ -759,20 +821,26 @@ pub fn inner_freighter_platform(data: &GameData) -> Result<PlatformLayout> {
 
 pub fn aquilo_cruiser_platform(data: &GameData) -> Result<PlatformLayout> {
     let mut b = B { d: data, v: vec![], prios: IndexMap::new() };
-    // Bow armor + layered defense: 4 front gun turrets (small first, medium fallback, ignore big)
-    // shield the nose inside the rocket turrets' 15-tile min_range; 3 rear rocket turrets cover
-    // big+medium from y=-49.5..-28.5 with fast-inserter ammo feeds.
-    for x in -9..=8 {
+    // Full-beam bow armor + layered cross-firing defense: 6 front gun turrets (small first,
+    // medium fallback, ignore big) shield the full -15..+16 beam inside rocket min_range;
+    // 5 rear rocket turrets cover big+medium with cross-beam coverage over both side wings.
+    for x in -15..=16 {
         b.p("stone-wall", x, -21, N)?;
     }
-    for (tx, ix) in [(-8, -7), (-4, -3), (2, 3), (6, 7)] {
+    for y in -7..=12 {
+        b.p("stone-wall", -15, y, N)?;
+    }
+    for y in -1..=12 {
+        b.p("stone-wall", 16, y, N)?;
+    }
+    for (tx, ix) in [(-14, -13), (-9, -8), (-4, -3), (2, 3), (7, 8), (12, 13)] {
         b.turret("gun-turret", tx, -20, "piercing-rounds-magazine", 50, &AQUILO_GUN_TARGETS, true)?;
         b.pr("fast-inserter", ix, -18, S, "ammo_feed")?;
     }
-    for x in -7..-2 {
+    for x in -13..-2 {
         b.pr("transport-belt", x, -17, W, "ammo_belt")?;
     }
-    for x in 2..8 {
+    for x in 2..14 {
         b.pr("transport-belt", x, -17, E, "ammo_belt")?;
     }
     for col in [-3, 2] {
@@ -786,14 +854,14 @@ pub fn aquilo_cruiser_platform(data: &GameData) -> Result<PlatformLayout> {
             b.pr("transport-belt", col, y, N, "ammo_belt")?;
         }
     }
-    for (rx, ix) in [(-7, -6), (-2, -1), (4, 5)] {
+    for (rx, ix) in [(-11, -10), (-7, -6), (-2, -1), (4, 5), (8, 9)] {
         b.turret("rocket-turret", rx, -15, "rocket", 50, &DEEP_SPACE_ROCKET_TARGETS, true)?;
         b.pr("fast-inserter", ix, -12, S, "ammo_feed")?;
     }
-    for x in -6..0 {
+    for x in -10..0 {
         b.pr("transport-belt", x, -11, W, "rocket_belt")?;
     }
-    for x in 0..6 {
+    for x in 0..10 {
         b.pr("transport-belt", x, -11, E, "rocket_belt")?;
     }
     for col in [0, -1] {
@@ -871,7 +939,7 @@ pub fn aquilo_cruiser_platform(data: &GameData) -> Result<PlatformLayout> {
     b.pipes([(0, 16), (0, 15)], to)?;
     b.p("thruster", -5, 13, N)?;
     b.p("thruster", 1, 13, N)?;
-    let mut hull = box_tiles(-9, -21, 15, -10);
+    let mut hull = box_tiles(-15, -21, 17, -10);
     hull.extend(box_tiles(-15, -10, 17, 13));
     hull.extend(box_tiles(-12, 13, 15, 18));
     finish(b, data, hull, "aquilo_cruiser", "aquilo")
@@ -1731,6 +1799,22 @@ pub fn build_depot(spec: &DepotSpec, data: &GameData) -> Result<Layout> {
         if !lay.occupied((rx + 1, 2)) {
             lay.place(data, &spec.pole, rx + 1, 2, N, "power")?;
         }
+        // Wide depots (> 12 items) extend west past the single intake roboport's
+        // 25-tile logistic radius; add powered relay roboports along y=4 so every
+        // provider chest stays inside the depot's own logistic network.
+        let mut prev_cx = rx + 2;
+        while prev_cx - ROBOPORT_RANGE > 0 {
+            let px = (prev_cx - 44).max(0);
+            lay.place(data, ROBOPORT, px, 4, N, "robonet")?;
+            if !lay.occupied((px + 4, 4)) {
+                lay.place(data, &spec.pole, px + 4, 4, N, "power")?;
+            }
+            let next_cx = px + 2;
+            if next_cx >= prev_cx {
+                break;
+            }
+            prev_cx = next_cx;
+        }
     }
     let width = lay.entities.iter().map(|e| e.x + e.w).max().unwrap_or(0);
     lay.info = crate::world::store::map_from(json!({"kind": "depot", "width": width, "items": spec.items, "robots": spec.robots}));
@@ -1938,6 +2022,8 @@ pub fn rockets_for(bill: &IndexMap<String, i64>) -> i64 {
 pub struct PlatformSupply {
     /// Items sent to orbit, excluding the ground depot's logistics robots.
     pub bill: IndexMap<String, i64>,
+    /// Recurring consumable reserves stocked into the platform hub (ammo, fuel, repair packs).
+    pub hub_stores: BTreeMap<String, i64>,
     pub depot: DepotSpec,
     pub exports: IndexMap<String, f64>,
     pub rockets: i64,
@@ -1978,11 +2064,12 @@ fn validate_ground_supply(horizon_s: f64, robots: i64) -> Result<()> {
 
 fn ground_supply(lay: PlatformLayout, horizon_s: f64, robots: i64, orbit: &str) -> Result<PlatformSupply> {
     let (draw_kw, generation_kw) = platform_power(&lay, orbit);
+    let hub_stores = lay.hub_stores();
     let depot = ground_depot_spec(&lay, horizon_s, robots)?;
     let bill = depot.limits.clone();
     let rockets = rockets_for(&bill);
     Ok(PlatformSupply {
-        bill, depot, exports: lay.exports, rockets, draw_kw, generation_kw,
+        bill, hub_stores, depot, exports: lay.exports, rockets, draw_kw, generation_kw,
     })
 }
 
@@ -2019,6 +2106,33 @@ mod ground_supply_tests {
         assert_eq!(supply.depot.robots, 4);
         assert!(supply.exports.is_empty());
         assert_eq!(supply.rockets, 1);
+    }
+
+    #[test]
+    fn wide_depot_covers_every_provider_chest_with_connected_roboports() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let supply = prepare_ground_supply("inner_freighter", 1800.0, 20, "nauvis", &data).unwrap();
+        let lay = build_depot(&supply.depot, &data).unwrap();
+        let ports: Vec<(f64, f64)> = lay
+            .entities
+            .iter()
+            .filter(|e| e.name == ROBOPORT)
+            .map(|e| e.center())
+            .collect();
+        assert!(ports.len() >= 2, "26-item depot must add relay roboport(s): {ports:?}");
+        for w in ports.windows(2) {
+            assert!(
+                (w[0].0 - w[1].0).abs().max((w[0].1 - w[1].1).abs()) <= ROBOPORT_LINK as f64,
+                "depot roboports must link: {w:?}"
+            );
+        }
+        for chest in lay.entities.iter().filter(|e| e.name == PROVIDER) {
+            let (cx, cy) = chest.center();
+            assert!(
+                ports.iter().any(|&(px, py)| (cx - px).abs() <= ROBOPORT_RANGE as f64 && (cy - py).abs() <= ROBOPORT_RANGE as f64),
+                "provider chest at ({cx}, {cy}) outside depot roboport coverage {ports:?}"
+            );
+        }
     }
 
     #[test]
@@ -2117,7 +2231,11 @@ mod ground_supply_tests {
         let ghosts = layout.ghost_spec();
         let rockets: Vec<_> = ghosts["entities"].as_array().unwrap().iter()
             .filter(|e| e["n"] == "rocket-turret").collect();
-        assert_eq!(rockets.len(), 3);
+        let guns: Vec<_> = ghosts["entities"].as_array().unwrap().iter()
+            .filter(|e| e["n"] == "gun-turret").collect();
+        assert_eq!(rockets.len(), 5);
+        assert_eq!(guns.len(), 6);
+        assert!(layout.bill()["piercing-rounds-magazine"] >= 2400);
         for rt in rockets {
             assert_eq!(rt["iu"], true);
             assert_eq!(rt["pt"], json!(DEEP_SPACE_ROCKET_TARGETS));
@@ -2171,15 +2289,46 @@ mod ground_supply_tests {
         assert!(!fbill.contains_key("assembling-machine-3"));
         assert_eq!(fbill.get("assembling-machine-2"), Some(&1));
         assert!(fbill.get("stone-wall").copied().unwrap_or(0) >= 24);
-        assert!(fbill.get("firearm-magazine").copied().unwrap_or(0) >= 2400);
+        assert!(fbill.get("firearm-magazine").copied().unwrap_or(0) >= 2600);
         assert!(fbill.get("repair-pack").copied().unwrap_or(0) >= 100);
         assert_eq!(fbill.get("fast-inserter"), Some(&8));
+        let fstores = freighter.hub_stores();
+        assert_eq!(fstores.get("firearm-magazine").copied(), Some(2000));
+        assert_eq!(fstores.get("repair-pack").copied(), Some(100));
+        let fspec = freighter.ghost_spec();
+        assert_eq!(fspec["hub_stores"]["firearm-magazine"], 2000);
+        assert_eq!(fspec["hub_stores"]["repair-pack"], 100);
+        let turret_mags: i64 = freighter
+            .entities
+            .iter()
+            .filter_map(|e| e.ammo.as_ref().filter(|(a, _)| a == "firearm-magazine").map(|(_, n)| *n))
+            .sum();
+        assert!(turret_mags + fstores["firearm-magazine"] <= fbill["firearm-magazine"]);
         // The cruiser's pump must sit inside the thruster-fuel riser, fed from above and feeding below.
         let cruiser = aquilo_cruiser_platform(&data).unwrap();
         let fuel_at = |x: i64, y: i64| cruiser.entities.iter().any(|e| e.x == x && e.y == y && e.role == "fluid:thruster-fuel");
         let pump = cruiser.entities.iter().find(|e| e.role == "thruster-throttle").unwrap();
         assert_eq!((pump.x, pump.y, pump.w, pump.h), (14, 2, 1, 2));
         assert!(fuel_at(14, 1) && fuel_at(14, 4), "cruiser throttle pump is not spliced into the fuel riser");
+    }
+
+    #[test]
+    fn armed_hulls_emit_consistent_hub_stores_within_depot_bills() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        for name in ["inner_freighter", "aquilo_cruiser", "shattered_dreadnought"] {
+            let lay = platform_layout(name, &data).unwrap();
+            let bill = lay.bill();
+            let stores = lay.hub_stores();
+            assert!(!stores.is_empty(), "{name} should declare hub_stores");
+            assert!(stores.get("repair-pack").copied().unwrap_or(0) >= 100);
+            for (item, cnt) in &stores {
+                let billed = bill.get(item).copied().unwrap_or(0);
+                assert!(
+                    *cnt <= billed,
+                    "{name}: hub_stores[{item}]={cnt} exceeds bill={billed}"
+                );
+            }
+        }
     }
 
     #[test]

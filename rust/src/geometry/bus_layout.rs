@@ -801,10 +801,22 @@ impl BusManager {
         x: Option<i64>,
         avoid_lanes: &HashSet<i64>,
     ) -> Result<AddResult> {
+        self.add_module_avoiding_terrain(module, module_id, kind, x, avoid_lanes, &HashSet::new())
+    }
+
+    pub fn add_module_avoiding_terrain(
+        &mut self,
+        module: &Layout,
+        module_id: Option<&str>,
+        kind: &str,
+        x: Option<i64>,
+        avoid_lanes: &HashSet<i64>,
+        blocked_tiles: &HashSet<Tile>,
+    ) -> Result<AddResult> {
         let n_in = module.ports.iter().filter(|p| p.kind == "in").count();
         let mut first: Option<Error> = None;
         for order in 0..(if n_in >= 3 { 4 } else { 1 }) {
-            match self.add_module_once(module, module_id, kind, x, order, avoid_lanes) {
+            match self.add_module_once(module, module_id, kind, x, order, avoid_lanes, blocked_tiles) {
                 Ok(r) => return Ok(r),
                 Err(e) => {
                     let stop = !e.to_string().contains("找不到可行的取料口");
@@ -839,6 +851,7 @@ impl BusManager {
         ins
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_module_once(
         &mut self,
         module: &Layout,
@@ -847,6 +860,7 @@ impl BusManager {
         x: Option<i64>,
         order: usize,
         avoid_lanes: &HashSet<i64>,
+        blocked_tiles: &HashSet<Tile>,
     ) -> Result<AddResult> {
         let mut st = self.state.clone();
         let mut m0 = normalize(module);
@@ -943,7 +957,7 @@ impl BusManager {
             }
             let reserved: Vec<Tile> = pending.iter().copied().filter(|t| *t != p.outside()).collect();
             let share_inputs = has_quota || minfo.get("share_inputs").map(crate::core::utils::truthy).unwrap_or(false);
-            let li = self.connect_tap_any(&mut st, ri, &p, &lanes, &reserved, pref, share_inputs, avoid_lanes)?;
+            let li = self.connect_tap_any(&mut st, ri, &p, &lanes, &reserved, pref, share_inputs, avoid_lanes, blocked_tiles)?;
             let ln = &st.lanes[li];
             if ln.supply != 0.0 && ln.supply - ln.demand < p.rate - 1e-9 {
                 warnings.push(format!(
@@ -1552,9 +1566,9 @@ impl BusManager {
         Ok(AddResult { warnings: rec.warnings.clone(), module: rec, diff, report: rep, taps: vec![], feeds: vec![], new_lanes: vec![] })
     }
 
-    fn route_bounds(&self, st: &BusState, a: i64, b: i64) -> (i64, i64, i64, i64) {
+    fn route_bounds(&self, st: &BusState, a: i64, b: i64, span: i64) -> (i64, i64, i64, i64) {
         let (r0, r1) = st.geom().corridor_rows();
-        (a.min(b) - SEARCH_SPAN, r0, a.max(b) + SEARCH_SPAN, r1)
+        (a.min(b) - span, r0, a.max(b) + span, r1)
     }
 
     fn conflicts(&self, base: &Layout, res: &RouteResult) -> Vec<Tile> {
@@ -1597,10 +1611,32 @@ impl BusManager {
         }
     }
 
-    fn route(&self, st: &BusState, base: &Layout, start: Tile, d_in: i64, goal: Tile, goal_dir: i64, reserved: &[Tile]) -> Option<RouteResult> {
-        let blocked: FxSet<Tile> = reserved.iter().copied().collect();
+    #[allow(clippy::too_many_arguments)]
+    fn route_with_blocked(
+        &self,
+        st: &BusState,
+        base: &Layout,
+        start: Tile,
+        d_in: i64,
+        goal: Tile,
+        goal_dir: i64,
+        reserved: &[Tile],
+        blocked_tiles: &HashSet<Tile>,
+    ) -> Option<RouteResult> {
+        let span = if blocked_tiles.is_empty() { SEARCH_SPAN } else { SEARCH_SPAN + 8 };
+        let bounds = self.route_bounds(st, start.0, goal.0, span);
+        let mut blocked: FxSet<Tile> = reserved.iter().copied().collect();
+        for &(tx, ty) in blocked_tiles {
+            if tx >= bounds.0 && tx <= bounds.2 && ty >= bounds.1 && ty <= bounds.3 {
+                blocked.insert((tx, ty));
+            }
+        }
         let v = |r: &RouteResult| self.conflicts(base, r);
-        route_with_retry(&self.data, &st.belt, &base.entities, self.route_bounds(st, start.0, goal.0), start, d_in, goal, goal_dir, &blocked, Some(&v), 8, true).ok()
+        route_with_retry(&self.data, &st.belt, &base.entities, bounds, start, d_in, goal, goal_dir, &blocked, Some(&v), 8, true).ok()
+    }
+
+    fn route(&self, st: &BusState, base: &Layout, start: Tile, d_in: i64, goal: Tile, goal_dir: i64, reserved: &[Tile]) -> Option<RouteResult> {
+        self.route_with_blocked(st, base, start, d_in, goal, goal_dir, reserved, &HashSet::new())
     }
 
     pub fn lane_cap(&self, st: &BusState) -> f64 {
@@ -1626,6 +1662,7 @@ impl BusManager {
         pref: Option<usize>,
         share_output: bool,
         avoid_lanes: &HashSet<i64>,
+        blocked_tiles: &HashSet<Tile>,
     ) -> Result<usize> {
         let mut order: Vec<usize> = lanes.to_vec();
         if !avoid_lanes.is_empty() {
@@ -1640,9 +1677,17 @@ impl BusManager {
         }
         order.sort_by(|a, b| {
             let (la, lb) = (&st.lanes[*a], &st.lanes[*b]);
-            let ka = (Self::spare(la) < p.rate - 1e-9, -Self::spare(la), la.index);
-            let kb = (Self::spare(lb) < p.rate - 1e-9, -Self::spare(lb), lb.index);
-            ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
+            let key = |l: &Lane| {
+                let sp = Self::spare(l);
+                if sp >= p.rate - 1e-9 {
+                    (0u8, -sp, -l.supply, l.index)
+                } else if sp > 1e-6 {
+                    (1u8, -sp, -l.supply, l.index)
+                } else {
+                    (2u8, -l.supply, -sp, l.index)
+                }
+            };
+            key(la).partial_cmp(&key(lb)).unwrap_or(std::cmp::Ordering::Equal)
         });
         if let Some(pf) = pref {
             if order.contains(&pf) && Self::spare(&st.lanes[pf]) >= p.rate - 1e-9 {
@@ -1652,7 +1697,7 @@ impl BusManager {
         }
         let mut last = None;
         for li in order {
-            match self.connect_tap(st, ri, p, li, reserved, share_output) {
+            match self.connect_tap(st, ri, p, li, reserved, share_output, blocked_tiles) {
                 Ok(()) => return Ok(li),
                 Err(e) => last = Some(e),
             }
@@ -1660,21 +1705,39 @@ impl BusManager {
         Err(last.unwrap())
     }
 
-    fn connect_tap(&self, st: &mut BusState, ri: usize, p: &Port, li: usize, reserved: &[Tile], share_output: bool) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn connect_tap(
+        &self,
+        st: &mut BusState,
+        ri: usize,
+        p: &Port,
+        li: usize,
+        reserved: &[Tile],
+        share_output: bool,
+        blocked_tiles: &HashSet<Tile>,
+    ) -> Result<()> {
         let px = p.x;
         let lane = st.lanes[li].clone();
         let lo = if lane.from_west { lane.fc + 1 } else { lane.fc + 2 };
-        let mut cands: Vec<i64> = ((px - 1 - SEARCH_SPAN)..=(px - 1 + SEARCH_SPAN)).filter(|x| *x >= lo).collect();
+        let span = if blocked_tiles.is_empty() { SEARCH_SPAN } else { SEARCH_SPAN + 8 };
+        let mut cands: Vec<i64> = ((px - 1 - span)..=(px - 1 + span)).filter(|x| *x >= lo).collect();
         cands.sort_by_key(|x| ((x + 1 - px).abs(), x + 1 > px));
         let rid = st.modules[ri].id.clone();
         for x in cands {
+            let s = tap_structure(&st.geom(), &self.data, lane.index, x)?;
+            if !blocked_tiles.is_empty()
+                && s.entities
+                    .iter()
+                    .any(|e| e.tiles().into_iter().any(|t| blocked_tiles.contains(&t)))
+            {
+                continue;
+            }
             st.taps.push(TapRec {
                 lane: lane.index, x, module: rid.clone(), port: p.name.clone(),
-                rate: p.rate, share_output: (share_output || (lane.supply > 0.0 && lane.supply < p.rate - 1e-9)) && !lane.has_key(),
+                rate: p.rate, share_output: share_output || (!lane.has_key() && lane.supply > 0.0 && lane.supply < p.rate - 1e-9),
             });
             if let Some(base) = self.try_structure(st) {
-                let s = tap_structure(&st.geom(), &self.data, lane.index, x)?;
-                if let Some(res) = self.route(st, &base, s.corridor_tile, S, p.outside(), S, reserved) {
+                if let Some(res) = self.route_with_blocked(st, &base, s.corridor_tile, S, p.outside(), S, reserved, blocked_tiles) {
                     st.routes.push(RouteRec { module: rid.clone(), port: p.name.clone(), entities: res.entities });
                     return Ok(());
                 }
@@ -2154,6 +2217,63 @@ mod demolish_tests {
         assert!(res.taps.iter().all(|t| t.share_output));
         let lay = bus.full_layout().unwrap();
         assert!(lay.entities.iter().filter(|e| e.role == "bus-tap" && e.name == "splitter").all(|e| e.out_prio.is_none()));
+    }
+
+    #[test]
+    fn keyed_depot_lane_honors_explicit_share_inputs_for_intermediate_consumers() {
+        let data = crate::rules::gamedata::bundled();
+        let items = ["iron-plate".into()];
+        let supply = indexmap::IndexMap::from([("iron-plate".into(), 15.0)]);
+        let mut bus = BusManager::create(
+            0, 0, &items, "transport-belt", 6, 4, "small-electric-pole", &supply, data.clone(), true,
+        ).unwrap();
+        bus.state.lanes.push(Lane {
+            index: 1,
+            item: "transport-belt".into(),
+            fc: 0,
+            from_west: true,
+            supply: 1.0,
+            demand: 0.0,
+            key: Some("p18:platform:transport-belt".into()),
+            to_end: false,
+            quota: false,
+        });
+        let mut mid = Layout::default();
+        mid.place(&data, "transport-belt", 0, 0, S, "").unwrap();
+        mid.ports.push(Port {
+            kind: "in".into(),
+            items: vec!["transport-belt".into()],
+            x: 0,
+            y: 0,
+            d: S,
+            rate: 0.05,
+            name: "in_tb".into(),
+            split: Default::default(),
+            external: false,
+        });
+        mid.info.insert("share_inputs".into(), json!(true));
+        mid.info.insert("tap_keys".into(), json!({"transport-belt": "p18:platform:transport-belt"}));
+        let mid_res = bus.add_module(&mid, Some("p18:s66-splitter"), "module", None).unwrap();
+        assert_eq!(mid_res.taps.len(), 1);
+        assert!(mid_res.taps[0].share_output, "intermediate consumer with share_inputs must share keyed lane");
+
+        let mut dep = Layout::default();
+        dep.place(&data, "transport-belt", 0, 0, S, "").unwrap();
+        dep.ports.push(Port {
+            kind: "in".into(),
+            items: vec!["transport-belt".into()],
+            x: 0,
+            y: 0,
+            d: S,
+            rate: 0.05,
+            name: "transport-belt".into(),
+            split: Default::default(),
+            external: false,
+        });
+        dep.info.insert("tap_keys".into(), json!({"transport-belt": "p18:platform:transport-belt"}));
+        let dep_res = bus.add_module(&dep, Some("p18:s75-depot"), "depot", None).unwrap();
+        assert_eq!(dep_res.taps.len(), 1);
+        assert!(!dep_res.taps[0].share_output, "terminal depot tap keeps priority on keyed lane");
     }
 
     #[test]
@@ -2902,5 +3022,47 @@ mod demolish_tests {
                 assert!(placed.module.external.is_empty(), "live post-p12 {mid} external: {:?}", placed.module.external);
             }
         }
+    }
+
+    #[test]
+    fn fully_subscribed_bus_prefers_highest_supply_lane_over_tiny_side_lane() {
+        let data = crate::rules::gamedata::bundled();
+        let items = ["processing-unit".into()];
+        let supply = indexmap::IndexMap::from([("processing-unit".into(), 0.2167)]);
+        let mut mgr = BusManager::create(
+            0, 0, &items, "transport-belt", 6, 4, "small-electric-pole", &supply, data.clone(), true,
+        )
+        .unwrap();
+        mgr.state.lanes[0].demand = 0.2167;
+        mgr.state.lanes.push(Lane {
+            index: 1,
+            item: "processing-unit".into(),
+            fc: 0,
+            from_west: true,
+            supply: 0.03333334,
+            demand: 0.03333333,
+            key: None,
+            to_end: false,
+            quota: false,
+        });
+        let mut lay = Layout::default();
+        lay.place(&data, "transport-belt", 0, 0, S, "").unwrap();
+        lay.ports.push(Port {
+            name: "processing-unit".into(),
+            kind: "in".into(),
+            items: vec!["processing-unit".into()],
+            x: 0,
+            y: 0,
+            d: S,
+            rate: 0.15,
+            external: false,
+            split: Default::default(),
+        });
+        let res = mgr.add_module(&lay, Some("consumer"), "module", None).unwrap();
+        assert_eq!(res.taps.len(), 1);
+        assert_eq!(
+            res.taps[0].lane, 0,
+            "fully subscribed consumer must share the 0.2167/s main lane instead of the 0.033/s side lane"
+        );
     }
 }

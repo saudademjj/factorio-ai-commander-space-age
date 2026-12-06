@@ -253,8 +253,20 @@ impl InterplanetaryLogistics {
             .map(|(it, _)| json!({"type": "item_count", "compare_type": "and", "condition": {"first_signal": {"type": "item", "name": it}, "comparator": "=", "constant": 0}}))
             .collect();
         if wait_ticks > 0 {
-            load.push(json!({"type": "inactivity", "compare_type": "or", "ticks": wait_ticks}));
-            unload.push(json!({"type": "inactivity", "compare_type": "or", "ticks": wait_ticks}));
+            let min_dwell = wait_ticks.max(6000);
+            let load_inact = wait_ticks.max(3600);
+            for (it, _) in &sorted {
+                load.push(json!({"type": "item_count", "compare_type": "or", "condition": {"first_signal": {"type": "item", "name": it}, "comparator": ">=", "constant": 1}}));
+                load.push(json!({"type": "inactivity", "compare_type": "and", "ticks": load_inact}));
+            }
+            unload.push(json!({"type": "time", "compare_type": "and", "ticks": min_dwell}));
+            if sorted.len() > 1 {
+                for (it, _) in &sorted {
+                    unload.push(json!({"type": "item_count", "compare_type": "or", "condition": {"first_signal": {"type": "item", "name": it}, "comparator": "=", "constant": 0}}));
+                    unload.push(json!({"type": "inactivity", "compare_type": "and", "ticks": load_inact}));
+                    unload.push(json!({"type": "time", "compare_type": "and", "ticks": min_dwell}));
+                }
+            }
         }
         let schedule = json!([{"station": src, "wait_conditions": load}, {"station": dst, "wait_conditions": unload}]);
         let sres = self.set_platform_schedule(name, &schedule, Some(paused))?;
@@ -379,5 +391,92 @@ mod tests {
             .unwrap();
         assert_eq!(ready["ok"], true);
         assert!(ready.get("stage").is_none());
+        let src_waits = ready["schedule"]["records"][0]["wait_conditions"]
+            .as_array()
+            .expect("source stop should include wait_conditions");
+        assert!(
+            !src_waits.iter().any(|w| w["type"] == "inactivity" && w["compare_type"] == "or"),
+            "source load stop must never depart empty on bare OR inactivity: {src_waits:?}"
+        );
+        let dst_waits = ready["schedule"]["records"][1]["wait_conditions"]
+            .as_array()
+            .expect("destination stop should include wait_conditions");
+        assert!(
+            dst_waits.iter().any(|w| {
+                w["type"] == "time"
+                    && w["compare_type"] == "and"
+                    && w["ticks"].as_i64().unwrap_or(0) >= 6000
+            }),
+            "destination unload stop must enforce a minimum dwell so instant drop-pod unloading does not skip arrival detection: {dst_waits:?}"
+        );
+        assert!(
+            !dst_waits.iter().any(|w| w["type"] == "inactivity" && w["compare_type"] == "or"),
+            "destination unload stop must not bypass unload/dwell via OR inactivity: {dst_waits:?}"
+        );
+    }
+
+    #[test]
+    fn setup_route_multi_item_unload_adds_per_item_partial_branches() {
+        let bridge = Arc::new(RouteScheduleBridge {
+            schedule_reply: Mutex::new(json!({
+                "ok": true,
+                "paused": false,
+                "records_set": 2
+            })),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "fulgora".into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge,
+            Some(bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, None, None, None);
+        let logi = InterplanetaryLogistics::new(ctx);
+
+        let res = logi
+            .setup_interplanetary_route(
+                "Fulgora freighter",
+                "fulgora",
+                "nauvis",
+                &json!({"electromagnetic-science-pack": 500, "holmium-plate": 200}),
+                Some("inner_freighter"),
+                1800,
+                false,
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        let dst_waits = res["schedule"]["records"][1]["wait_conditions"]
+            .as_array()
+            .expect("multi-item destination stop should include wait_conditions");
+        assert!(
+            !dst_waits.iter().any(|w| w["type"] == "inactivity" && w["compare_type"] == "or"),
+            "multi-item unload must never allow bare OR inactivity: {dst_waits:?}"
+        );
+        let mut or_items: Vec<&str> = Vec::new();
+        for (i, w) in dst_waits.iter().enumerate() {
+            if w["type"] == "item_count" && w["compare_type"] == "or" {
+                assert_eq!(w["condition"]["comparator"], "=");
+                assert_eq!(w["condition"]["constant"], 0);
+                let name = w["condition"]["first_signal"]["name"].as_str().unwrap();
+                or_items.push(name);
+                assert_eq!(dst_waits[i + 1]["type"], "inactivity");
+                assert_eq!(dst_waits[i + 1]["compare_type"], "and");
+                assert!(dst_waits[i + 1]["ticks"].as_i64().unwrap_or(0) >= 3600);
+                assert_eq!(dst_waits[i + 2]["type"], "time");
+                assert_eq!(dst_waits[i + 2]["compare_type"], "and");
+                assert!(dst_waits[i + 2]["ticks"].as_i64().unwrap_or(0) >= 6000);
+            }
+        }
+        assert_eq!(
+            or_items,
+            vec!["electromagnetic-science-pack", "holmium-plate"],
+            "each cargo item must have a partial-unload DNF escape branch: {dst_waits:?}"
+        );
     }
 }

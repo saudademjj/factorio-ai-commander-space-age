@@ -909,17 +909,14 @@ fn reclaim_incompatible_lab_supply(
     reclaim_incompatible_lab_supply_for_techs(bus, &[target], data, available);
 }
 
-fn reclaim_incompatible_lab_supply_for_techs(
-    bus: &BusState,
+fn incompatible_lab_modules_for_techs<'a>(
+    bus: &'a BusState,
     closure_techs: &[&crate::rules::tech::Tech],
-    data: &GameData,
-    available: &mut IndexMap<String, f64>,
-) {
+) -> Vec<&'a crate::geometry::bus_layout::ModuleRec> {
     if closure_techs.is_empty() {
-        return;
+        return Vec::new();
     }
-    let incompatible_labs: HashSet<&str> = bus
-        .modules
+    bus.modules
         .iter()
         .filter(|m| matches!(m.kind.as_str(), "lab_chain" | "sa_biolab"))
         .filter(|m| {
@@ -948,6 +945,17 @@ fn reclaim_incompatible_lab_supply_for_techs(
                         .all(|pack| m_packs.contains(pack.as_str()))
             })
         })
+        .collect()
+}
+
+fn reclaim_incompatible_lab_supply_for_techs(
+    bus: &BusState,
+    closure_techs: &[&crate::rules::tech::Tech],
+    data: &GameData,
+    available: &mut IndexMap<String, f64>,
+) {
+    let incompatible_labs: HashSet<&str> = incompatible_lab_modules_for_techs(bus, closure_techs)
+        .into_iter()
         .map(|m| m.id.as_str())
         .collect();
     if incompatible_labs.is_empty() {
@@ -1441,12 +1449,65 @@ pub(crate) fn plan(ctx: &LogisticsContext, goal: &str, spec: &Json) -> Result<Js
                         fmt_g(current_supply, 3), fmt_g(*rate, 3)
                     ));
                 }
-            } else if shortage > 1e-6 && !(explicit.is_none() && supplied) {
+            } else if shortage > (rate * 0.005).max(1e-4) && !(explicit.is_none() && supplied) {
                 compiler.production(pack, shortage, false)?;
             }
         }
         push_imports(&mut compiler, &imports);
-        compiler.labs(labs, packs, rates.clone())?;
+        let no_new_bus_prod = !compiler.plan.steps.iter().any(step_takes_bus_slot);
+        let lab_idx = compiler.plan.steps.len();
+        compiler.labs(labs, packs.clone(), rates.clone())?;
+        if reuse && no_new_bus_prod {
+            let new_lab_width = compiler
+                .plan
+                .steps
+                .get(lab_idx)
+                .and_then(|s| production::layout(&s.kind, &json!(s.params), &compiler.data).ok())
+                .map(|lay| bus_module_size(&crate::geometry::bus_layout::normalize(&lay)).0)
+                .unwrap_or(i64::MAX);
+            let retire_id = compiler.bus.as_ref().and_then(|bus| {
+                let closure_techs = research_closure_techs(&compiler.tech, &tech_data);
+                let bus_right = bus
+                    .modules
+                    .iter()
+                    .map(|m| m.x + m.width)
+                    .max()
+                    .unwrap_or(bus.end_x)
+                    .max(bus.end_x);
+                let mut candidates = incompatible_lab_modules_for_techs(bus, &closure_techs);
+                candidates.sort_by_key(|m| m.x);
+                candidates
+                    .into_iter()
+                    .find(|m| {
+                        bus_right > m.x + m.width + 64
+                            && m.width + (bus.slot_gap - bus.slot_gap.min(3)) * 2 >= new_lab_width
+                            && packs.iter().all(|pack| {
+                                bus.lanes
+                                    .iter()
+                                    .filter(|l| l.item == *pack && !l.has_key())
+                                    .map(|l| l.fc)
+                                    .min()
+                                    .is_none_or(|fc| m.x >= fc + 2)
+                            })
+                    })
+                    .map(|m| m.id.clone())
+            });
+            if let Some(old_id) = retire_id {
+                let mut retire = PlanStep::new(
+                    "s0-retire-labs",
+                    "demolish_module",
+                    &format!("拆除旧研究中心 {old_id} 腾出总线原位"),
+                );
+                retire.params = district::map(json!({
+                    "district_id": did,
+                    "module_id": old_id,
+                }));
+                if let Some(lab_step) = compiler.plan.steps.get_mut(lab_idx) {
+                    lab_step.needs.push(retire.id.clone());
+                }
+                compiler.plan.steps.insert(lab_idx, retire);
+            }
+        }
         let mut queue = PlanStep::new("queue-research", "research", &format!("排队研究 {product}"));
         queue.params.insert("techs".into(), json!([product]));
         compiler.plan.steps.insert(0, queue);
@@ -1514,6 +1575,7 @@ pub(crate) fn plan(ctx: &LogisticsContext, goal: &str, spec: &Json) -> Result<Js
     if matches!(goal, "production" | "research") {
         compiler.reconnect_farm_seeds();
         compiler.finish_chemistry(&product)?;
+        compiler.append_vulcanus_stone_buffer(&product)?;
     }
     if matches!(goal,"smelting"|"module") {
         compiler.single_module(&product,head.as_ref())?;
@@ -1631,8 +1693,21 @@ pub(crate) fn plan(ctx: &LogisticsContext, goal: &str, spec: &Json) -> Result<Js
     }
     if !macro_goal {
         super::fluid_step::append_surface_feeds(&mut compiler.plan,&surf,&compiler.data,compiler.mine)?;
-        if let Some(bus) = &compiler.bus {
-            super::terrain::add_by_bus(&owner, &mut compiler.plan, bus, instant_research)?;
+        let reuses_demolished_slot = compiler
+            .plan
+            .steps
+            .iter()
+            .any(|s| s.kind == "demolish_module")
+            && compiler
+                .plan
+                .steps
+                .iter()
+                .filter(|s| step_takes_bus_slot(s))
+                .all(|s| matches!(s.kind.as_str(), "lab_chain" | "sa_biolab"));
+        if !reuses_demolished_slot {
+            if let Some(bus) = &compiler.bus {
+                super::terrain::add_by_bus(&owner, &mut compiler.plan, bus, instant_research)?;
+            }
         }
     }
     let required: Vec<_> = compiler
@@ -2159,6 +2234,28 @@ impl Compiler {
             if fluid == "sulfuric-acid" && !uranium_mines.is_empty() {
                 continue;
             }
+            let sa_demand: f64 = self
+                .plan
+                .steps
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.kind.as_str(),
+                        "sa_foundry" | "sa_emp" | "sa_biochamber" | "sa_cryo" | "sa_chem_fluid"
+                    )
+                })
+                .filter_map(|s| s.inputs.get(fluid).copied())
+                .sum();
+            let margin = 1e-6 * net.unassigned_rate.max(sa_demand).max(1.0);
+            if net.sinks.is_empty()
+                && net.external_rate == 0.0
+                && sa_demand > 0.0
+                && (net.unassigned_rate - sa_demand).abs() <= margin
+            {
+                // Handled downstream by `fluid_step::append_surface_feeds` piping from
+                // the chemical cell's external outlet into the Space Age machine's inlet.
+                continue;
+            }
             if fluid != product || !net.sinks.is_empty() {
                 return Err(Error::Command(format!("化工管网 {fluid} 缺少受支持的额外进料或余料出口（缺口 {:.3}/s，余量 {:.3}/s）",
                     net.external_rate, net.unassigned_rate)));
@@ -2200,8 +2297,7 @@ impl Compiler {
             self.plan.steps.rotate_right(added);
         }
         for (fluid, net) in networks.iter().filter(|(_, net)| net.sources.is_empty() && net.external_rate > 0.0) {
-            let local_feed = matches!(fluid.as_str(), "water" | "crude-oil")
-                || super::fluid_step::local_source(&self.surface, fluid, &self.data);
+            let local_feed = super::fluid_step::local_source(&self.surface, fluid, &self.data);
             if self.mine && local_feed {
                 for sink in &net.sinks {
                     let mut step = fluid_step_for(&sink.step, &[&sink.port]);
@@ -2278,6 +2374,14 @@ impl Compiler {
         &mut self, product: &str, rate: f64, final_output: bool,
         cargo: Option<&IndexMap<String, f64>>,
     ) -> Result<()> {
+        self.production_rates_with_lanes(product, rate, final_output, cargo, &IndexMap::new())
+    }
+
+    fn production_rates_with_lanes(
+        &mut self, product: &str, rate: f64, final_output: bool,
+        cargo: Option<&IndexMap<String, f64>>,
+        dedicated_lanes: &IndexMap<String, (f64, String)>,
+    ) -> Result<()> {
         let planet = crate::rules::surface_ctx::canonical_planet(&self.surface);
         let mut req = SolveRequest::new(product, rate);
         req.assembler = Assembler::Name(self.assembler.clone());
@@ -2292,6 +2396,11 @@ impl Compiler {
                 ("carbon", "carbon"),
                 ("molten-iron", "molten-iron-from-lava"),
                 ("molten-copper", "molten-copper-from-lava"),
+                ("heavy-oil", "simple-coal-liquefaction"),
+                ("light-oil", "heavy-oil-cracking"),
+                ("petroleum-gas", "light-oil-cracking"),
+                ("water", "steam-condensation"),
+                ("steam", "acid-neutralisation"),
             ],
             "fulgora" => &[
                 ("water", "ice-melting"),
@@ -2305,6 +2414,7 @@ impl Compiler {
                 ("solid-fuel", "solid-fuel-from-ammonia"),
                 ("water", "ice-melting"),
             ],
+            "nauvis" => &[("rocket-fuel", "rocket-fuel")],
             _ => &[],
         };
         for &(item, recipe) in local_recipes {
@@ -2313,6 +2423,40 @@ impl Compiler {
             }
         }
         req.exclude_recipes = self.exclude_recipes.clone();
+        if planet != "aquilo" {
+            for r in [
+                "solid-fuel-from-ammonia",
+                "ammoniacal-solution-separation",
+                "ammonia-rocket-fuel",
+            ] {
+                if !req.exclude_recipes.iter().any(|x| x == r) {
+                    req.exclude_recipes.push(r.into());
+                }
+            }
+        }
+        if planet != "gleba" {
+            for r in [
+                "yumako-processing",
+                "jellynut-processing",
+                "bioflux",
+                "bioplastic",
+                "biosulfur",
+                "biolubricant",
+                "rocket-fuel-from-jelly",
+                "nutrients-from-yumako-mash",
+                "nutrients-from-bioflux",
+                "nutrients-from-spoilage",
+                "burnt-spoilage",
+                "iron-bacteria",
+                "copper-bacteria",
+                "iron-bacteria-cultivation",
+                "copper-bacteria-cultivation",
+            ] {
+                if !req.exclude_recipes.iter().any(|x| x == r) {
+                    req.exclude_recipes.push(r.into());
+                }
+            }
+        }
         // The first batch must be possible before research that consumes it.
         if !self.instant_research && self.data.lab_inputs.iter().any(|pack| pack == product) {
             req.exclude_recipes.extend(science_pack_cycles(&self.tech, product));
@@ -2453,15 +2597,231 @@ impl Compiler {
             };
             let index = remaining
                 .iter()
-                .position(|s| s.inputs.keys().all(|item| ready.contains(item) || can_seed(s, item)))
+                .position(|s| {
+                    s.inputs.keys().all(|item| {
+                        (ready.contains(item)
+                            && !remaining.iter().any(|other| {
+                                other.recipe != s.recipe
+                                    && other.outputs.get(item).copied().unwrap_or(0.0)
+                                        > other.inputs.get(item).copied().unwrap_or(0.0)
+                            }))
+                            || can_seed(s, item)
+                    })
+                })
+                .or_else(|| {
+                    remaining
+                        .iter()
+                        .position(|s| s.inputs.keys().all(|item| ready.contains(item) || can_seed(s, item)))
+                })
                 .ok_or_else(|| Error::Command("产线配方存在循环，需要先设置外部供应".into()))?;
             let step = remaining.remove(index);
             for item in step.inputs.keys().filter(|item| !ready.contains(*item) && can_seed(&step, item)) {
                 self.plan.warnings.push(format!("{} 循环需要先供应一批 {}", step.recipe, item));
             }
             ready.extend(step.outputs.keys().cloned());
-            self.recipe_with_gates(step, product, final_output, chemical, &raw, &prioritized_crack_fluids, &req.recipe_overrides)?;
+            let split = (step.outputs.len() == 1)
+                .then(|| step.outputs.iter().next())
+                .flatten()
+                .and_then(|(item, &total_out)| {
+                    dedicated_lanes
+                        .get(item)
+                        .map(|(silo_rate, key)| (item.clone(), total_out, *silo_rate, key.clone()))
+                });
+            if let Some((out_item, total_out, silo_rate, lane_key)) = split {
+                let other_rate = (total_out - silo_rate).max(0.0);
+                if other_rate <= 1e-6 || total_out <= 1e-9 {
+                    let before = self.plan.steps.len();
+                    self.recipe_with_gates(
+                        step, product, final_output, chemical, &raw,
+                        &prioritized_crack_fluids, &req.recipe_overrides,
+                    )?;
+                    for s in &mut self.plan.steps[before..] {
+                        if s.outputs.contains_key(&out_item) {
+                            s.params.insert("_lane_key".into(), json!(lane_key));
+                            s.params.insert("_no_meter".into(), json!(true));
+                        }
+                    }
+                } else {
+                    let scale_step = |base: &Step, frac: f64| {
+                        let mut part = base.clone();
+                        part.machines_exact *= frac;
+                        part.machines = (part.machines_exact - 1e-9).ceil().max(1.0) as i64;
+                        for v in part.inputs.values_mut() {
+                            *v *= frac;
+                        }
+                        for v in part.outputs.values_mut() {
+                            *v *= frac;
+                        }
+                        part
+                    };
+                    // Emit the dedicated local-silo slice first on its own keyed lane so
+                    // upstream platform assemblers cannot drain the silo's drop belts.
+                    let silo_step = scale_step(&step, (silo_rate / total_out).clamp(0.0, 1.0));
+                    let other_step = scale_step(&step, (other_rate / total_out).clamp(0.0, 1.0));
+                    let before = self.plan.steps.len();
+                    self.recipe_with_gates(
+                        silo_step, product, final_output, chemical, &raw,
+                        &prioritized_crack_fluids, &req.recipe_overrides,
+                    )?;
+                    for s in &mut self.plan.steps[before..] {
+                        if s.outputs.contains_key(&out_item) {
+                            s.params.insert("_lane_key".into(), json!(lane_key));
+                            s.params.insert("_no_meter".into(), json!(true));
+                        }
+                    }
+                    self.recipe_with_gates(
+                        other_step, product, final_output, chemical, &raw,
+                        &prioritized_crack_fluids, &req.recipe_overrides,
+                    )?;
+                }
+            } else {
+                self.recipe_with_gates(step, product, final_output, chemical, &raw, &prioritized_crack_fluids, &req.recipe_overrides)?;
+            }
         }
+        Ok(())
+    }
+
+    fn local_platform_silo_inputs(
+        &self,
+        platform: &PlatformSupply,
+    ) -> Option<(IndexMap<String, f64>, IndexMap<String, f64>)> {
+        if platform.bill.is_empty()
+            || platform.rockets < 10
+            || !self.tech.recipe_enabled("rocket-part")
+        {
+            return None;
+        }
+        let bus = self.bus.as_ref()?;
+        let nearest_silo_dist = bus
+            .modules
+            .iter()
+            .chain(&bus.detached)
+            .filter(|m| m.kind == "silo")
+            .flat_map(|m| m.entities.iter())
+            .filter(|e| e.name == "rocket-silo")
+            .map(|e| (bus.end_x - e.x).abs())
+            .min()?;
+        const MAX_EXISTING_SILO_DIST: i64 = 800;
+        if nearest_silo_dist <= MAX_EXISTING_SILO_DIST {
+            return None;
+        }
+        let recipe = self.data.recipes.get("rocket-part")?;
+        if recipe.ingredients.is_empty()
+            || recipe.ingredients.len() > 3
+            || recipe.ingredients.iter().any(|a| a.kind != "item")
+        {
+            return None;
+        }
+        let planet = crate::rules::surface_ctx::canonical_planet(&self.surface);
+        let mut rates = IndexMap::new();
+        let mut extra_bus_rates = IndexMap::new();
+        let mut min_rate = f64::INFINITY;
+        const LOCAL_SILO_MIN_SPARE: f64 = 0.15;
+        for ing in &recipe.ingredients {
+            let mut lane_supply: f64 = bus
+                .lanes
+                .iter()
+                .filter(|l| !l.has_key() && l.item == ing.name && l.supply > 1e-6)
+                .map(|l| l.supply)
+                .sum();
+            if lane_supply <= 1e-6 {
+                return None;
+            }
+            let reachable_spare: f64 = bus
+                .lanes
+                .iter()
+                .filter(|l| {
+                    !l.has_key()
+                        && l.item == ing.name
+                        && (!bus.trimmed(l) || bus.end_x - bus.key_end(l) <= MAX_EXISTING_SILO_DIST)
+                })
+                .map(|l| (l.supply - l.demand).max(0.0))
+                .sum();
+            // When placing a local rocket silo far downstream of older Nauvis silos, legacy lanes
+            // for rocket-part ingredients are often fully subscribed or trimmed behind upstream
+            // plumbing. Top up any undersupplied ingredient locally so the new silo taps fresh,
+            // adjacent lanes instead of starving on a shared side lane.
+            if planet == "nauvis"
+                && reachable_spare < LOCAL_SILO_MIN_SPARE
+                && self.tech.recipe_enabled(&ing.name)
+            {
+                extra_bus_rates.insert(ing.name.clone(), LOCAL_SILO_MIN_SPARE);
+                lane_supply += LOCAL_SILO_MIN_SPARE;
+            }
+            min_rate = min_rate.min(lane_supply / ing.amount.max(1e-6));
+            rates.insert(ing.name.clone(), ing.amount);
+        }
+        if !min_rate.is_finite() || min_rate <= 1e-6 {
+            return None;
+        }
+        let per_silo = min_rate.clamp(0.1, 0.15);
+        for amount in rates.values_mut() {
+            *amount *= per_silo;
+        }
+        Some((rates, extra_bus_rates))
+    }
+
+    fn append_local_platform_silos(
+        &mut self,
+        depot_id: &str,
+        rates: IndexMap<String, f64>,
+        silo_tap_keys: &IndexMap<String, String>,
+    ) -> Result<()> {
+        let mut items: Vec<_> = rates.keys().cloned().collect();
+        items.sort();
+        let recipe = "rocket-part";
+        let per_silo = rates.values().copied().fold(f64::INFINITY, f64::min).max(0.1);
+        let is_aquilo = crate::rules::surface_ctx::canonical_planet(&self.surface) == "aquilo";
+        let spec = production::Silo {
+            items,
+            rates: rates.clone(),
+            recipe: recipe.into(),
+            auto_launch: false,
+            modules: vec![],
+            tiers: self.tier.clone(),
+        };
+        let mut params = json!(spec);
+        if is_aquilo {
+            params["aquilo_heat"] = json!(true);
+        }
+        params["_share_inputs"] = json!(true);
+        let active_tap_keys: IndexMap<String, String> = silo_tap_keys
+            .iter()
+            .filter(|(_, key)| {
+                self.plan
+                    .steps
+                    .iter()
+                    .any(|s| s.params.get("_lane_key").and_then(Json::as_str) == Some(key.as_str()))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !active_tap_keys.is_empty() {
+            params["_tap_keys"] = json!(active_tap_keys);
+            params["_protect_quota_inputs"] = json!(true);
+        }
+        let lay = production::layout("silo", &params, &self.data)?;
+        let mut step = PlanStep::new(
+            &format!("s{}-silo", self.plan.steps.len() + 1),
+            "silo",
+            &format!("本地火箭发射井（rocket-part {per_silo:.3}/s）"),
+        );
+        step.params = super::district::map(params);
+        step.rate = per_silo;
+        step.inputs = rates;
+        step.power_kw = 3990.0;
+        let mut needs = vec![depot_id.to_string()];
+        for s in &self.plan.steps {
+            let keyed = s
+                .params
+                .get("_lane_key")
+                .and_then(Json::as_str)
+                .is_some_and(|k| active_tap_keys.values().any(|v| v == k));
+            if (keyed || s.outputs.contains_key("rocket-fuel")) && !needs.contains(&s.id) {
+                needs.push(s.id.clone());
+            }
+        }
+        step.needs = needs;
+        self.add(step, lay, &[recipe.to_string()]);
         Ok(())
     }
 
@@ -2502,8 +2862,32 @@ impl Compiler {
                 "rocket-turret 需要外星原料 carbon-fiber，但当前总线没有 carbon-fiber 车道；请先在 Gleba 生产 carbon-fiber 并通过 space_ops(action='setup_route') 运回 Nauvis 着陆台".into(),
             ));
         }
+        let local_silo = self.local_platform_silo_inputs(platform);
+        let extra_bus_rates = local_silo
+            .as_ref()
+            .map(|(_, extra)| extra.clone())
+            .unwrap_or_default();
         if !local_depot.items.is_empty() {
-            self.dedicated_depot(local_depot, "platform", "太空平台补给站")?;
+            let recurring_stores: HashSet<String> = platform.hub_stores.keys().cloned().collect();
+            let silo_tap_keys = self.dedicated_depot(
+                local_depot,
+                &extra_bus_rates,
+                &recurring_stores,
+                "platform",
+                "太空平台补给站",
+            )?;
+            if let Some((rates, _)) = local_silo {
+                if let Some(depot_id) = self
+                    .plan
+                    .steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.kind == "depot")
+                    .map(|s| s.id.clone())
+                {
+                    self.append_local_platform_silos(&depot_id, rates, &silo_tap_keys)?;
+                }
+            }
         }
         if reserve_landing {
             let (item, rate) = platform.exports.first().expect("single checked export");
@@ -2531,10 +2915,18 @@ impl Compiler {
 
     fn mall_depot(&mut self, depot: DepotSpec) -> Result<()> {
         self.plan.rate = depot.rates.values().sum();
-        self.dedicated_depot(depot, "mall", "总线建材街成品库")
+        self.dedicated_depot(depot, &IndexMap::new(), &HashSet::new(), "mall", "总线建材街成品库")?;
+        Ok(())
     }
 
-    fn dedicated_depot(&mut self, mut depot: DepotSpec, usage: &str, title: &str) -> Result<()> {
+    fn dedicated_depot(
+        &mut self,
+        mut depot: DepotSpec,
+        extra_bus_rates: &IndexMap<String, f64>,
+        recurring_stores: &HashSet<String>,
+        usage: &str,
+        title: &str,
+    ) -> Result<IndexMap<String, String>> {
         depot.belt = self.tier.belt.clone();
         depot.inserter = self.tier.inserter.clone();
         depot.pole = self.tier.pole.clone();
@@ -2546,7 +2938,24 @@ impl Compiler {
         if depot.rates.values().any(|rate| *rate > intake + 1e-9) {
             return Err(Error::Command(format!("补给站单种货物入站速率不能超过 {intake:.3}/s")));
         }
-        self.production_rates(&format!("{usage}-cargo"), 1.0, false, Some(&depot.rates))?;
+        let mut cargo_rates = depot.rates.clone();
+        let mut dedicated_lanes = IndexMap::new();
+        let mut silo_tap_keys = IndexMap::new();
+        for (item, rate) in extra_bus_rates {
+            if !cargo_rates.contains_key(item) && *rate > 0.0 {
+                let key = format!("{}:silo:{item}", self.plan.id);
+                cargo_rates.insert(item.clone(), *rate);
+                dedicated_lanes.insert(item.clone(), (*rate, key.clone()));
+                silo_tap_keys.insert(item.clone(), key);
+            }
+        }
+        self.production_rates_with_lanes(
+            &format!("{usage}-cargo"),
+            1.0,
+            false,
+            Some(&cargo_rates),
+            &dedicated_lanes,
+        )?;
 
         let mut keys = IndexMap::new();
         for (item, rate) in &depot.rates {
@@ -2580,7 +2989,11 @@ impl Compiler {
             } else {
                 depot.limits.get(item).copied()
             };
-            if let Some(count) = limit.filter(|_| self.meters && !shared_input) {
+            // Recurring ship consumables (ammo, fuel, repair packs) are bounded by the depot
+            // chest bar instead of a one-shot lifetime quota so the depot automatically refills
+            // after every interplanetary voyage.
+            let recurring = recurring_stores.contains(item);
+            if let Some(count) = limit.filter(|_| self.meters && !shared_input && !recurring) {
                 producer.params.insert("_quota".into(), json!(count));
             } else {
                 producer.params.insert("_no_meter".into(), json!(true));
@@ -2613,10 +3026,8 @@ impl Compiler {
         if !unresolved.is_empty() {
             self.plan.warnings.push(format!("下列化工流体未获得完整隔离管网：{}", unresolved.join("、")));
         }
-        let mut step = PlanStep::new(
-            &format!("s{}-depot", self.plan.steps.len() + 1),
-            "depot", title,
-        );
+        let depot_id = format!("s{}-depot", self.plan.steps.len() + 1);
+        let mut step = PlanStep::new(&depot_id, "depot", title);
         step.params = district::map(json!(depot));
         step.params.insert("_tap_keys".into(), json!(keys));
         step.params.insert("_protect_quota_inputs".into(), json!(true));
@@ -2629,7 +3040,7 @@ impl Compiler {
         step.rate = step.inputs.values().sum();
         self.add(step, build_depot(&depot, &self.data)?, &[]);
 
-        Ok(())
+        Ok(silo_tap_keys)
     }
 
     fn rocket_silos(&mut self, s: Step, target: &str, raw: &HashSet<String>) -> Result<()> {
@@ -2713,14 +3124,119 @@ impl Compiler {
         Ok(())
     }
 
+    fn append_vulcanus_stone_buffer(&mut self, product: &str) -> Result<()> {
+        if crate::rules::surface_ctx::canonical_planet(&self.surface) != "vulcanus"
+            || product == "stone"
+        {
+            return Ok(());
+        }
+        let stone_out: f64 = self
+            .plan
+            .steps
+            .iter()
+            .filter_map(|s| s.outputs.get("stone").copied())
+            .sum();
+        let stone_in: f64 = self
+            .plan
+            .steps
+            .iter()
+            .filter_map(|s| s.inputs.get("stone").copied())
+            .sum();
+        let surplus = stone_out - stone_in;
+        if surplus <= 1e-6 {
+            return Ok(());
+        }
+        let belt_cap = self
+            .data
+            .belts
+            .get(&self.tier.belt)
+            .map(|b| b.items_per_s)
+            .unwrap_or(15.0);
+        let rate = surplus.min(belt_cap);
+        let chest = if self.data.sizes.contains_key("steel-chest")
+            && self.tech.entity_enabled("steel-chest", &self.data)
+        {
+            "steel-chest"
+        } else {
+            "iron-chest"
+        };
+        let params = json!({
+            "item": "stone",
+            "rate": rate,
+            "belt": self.tier.belt,
+            "pole": self.tier.pole,
+            "inserter": self.tier.inserter,
+            "chest": chest,
+            "chests": 8,
+        });
+        let id = format!("s{}-stone-buffer", self.plan.steps.len() + 1);
+        let mut step = PlanStep::new(&id, "byproduct_buffer", "缓存熔岩冶炼副产石头防堵");
+        step.params = district::map(params.clone());
+        step.params.insert("_no_meter".into(), json!(true));
+        step.params.insert("_share_inputs".into(), json!(true));
+        step.inputs.insert("stone".into(), rate);
+        step.rate = rate;
+        step.needs = self
+            .plan
+            .steps
+            .iter()
+            .filter(|s| s.outputs.contains_key("stone"))
+            .map(|s| s.id.clone())
+            .collect();
+        let lay = production::layout("byproduct_buffer", &params, &self.data)?;
+        self.add(step, lay, &[]);
+        Ok(())
+    }
+
     fn raw_lane(&mut self, item: &str, rate: f64) -> Result<()> {
-        let is_aquilo = crate::rules::surface_ctx::canonical_planet(&self.surface) == "aquilo";
+        let planet = crate::rules::surface_ctx::canonical_planet(&self.surface);
+        let is_aquilo = planet == "aquilo";
+        let vulcanus_rock_tungsten = planet == "vulcanus"
+            && item == "tungsten-ore"
+            && !self.instant_research
+            && !self.tech.entity_enabled("big-mining-drill", &self.data);
         let params = json!({"item":item,"rate":rate,"belt":self.tier.belt,"pole":self.tier.pole,"aquilo_heat":is_aquilo});
         let raw_id = format!("s{}-raw", self.plan.steps.len() + 1);
         let mut step = PlanStep::new(&raw_id, "raw_lane", "固体原料入口");
         step.params = district::map(params.clone());
+        if vulcanus_rock_tungsten {
+            step.params.insert("_rock_harvest".into(), json!(true));
+        }
         step.outputs.insert(item.into(), rate);
         self.add(step, production::layout("raw_lane", &params, &self.data)?, &[]);
+        if vulcanus_rock_tungsten {
+            let unload_id = format!("{raw_id}-rock-unload");
+            let mut unload = PlanStep::new(
+                &unload_id,
+                "rock_unloader",
+                "调度建筑机器人采集火山岩并卸出钨矿",
+            );
+            unload.item = Some(item.into());
+            unload.rate = rate;
+            unload.params = district::map(json!({
+                "item": item,
+                "rate": rate,
+                "belt": self.tier.belt,
+                "inserter": self.tier.inserter,
+                "pole": self.tier.pole,
+                "max_rocks": 45,
+            }));
+            unload.research = self.tech.path_for_recipes(&[
+                self.tier.inserter.clone(),
+                self.tier.belt.clone(),
+                self.tier.pole.clone(),
+            ]).techs;
+            self.plan.steps.push(unload);
+            let link = belt_link_for(
+                &format!("{raw_id}-rock-link"),
+                &unload_id,
+                "out",
+                &raw_id,
+                "in",
+                &self.tier.belt,
+            );
+            self.plan.steps.push(link);
+        }
         if is_aquilo && self.has_landing_pad && AQUILO_IMPORTED_SOLIDS.contains(&item) {
             let unload_id = format!("{raw_id}-pad-unload");
             let mut unload = PlanStep::new(
@@ -2769,12 +3285,34 @@ impl Compiler {
             .plan
             .steps
             .iter()
-            .filter(|step| !matches!(step.kind.as_str(), "raw_lane" | "pad_unloader" | "belt_link"))
+            .filter(|step| !matches!(step.kind.as_str(), "raw_lane" | "pad_unloader" | "rock_unloader" | "belt_link"))
             .map(|step| step.inputs.get(item).copied().unwrap_or_default())
             .sum::<f64>()
             + rate;
-        if demand > claimed + 1e-6 {
-            self.raw_lane(item, demand - claimed)?;
+        let need = demand - claimed;
+        if need > 1e-6 {
+            let belt_cap = self
+                .data
+                .belts
+                .get(&self.tier.belt)
+                .map(|b| b.items_per_s)
+                .unwrap_or(15.0);
+            if let Some(existing) = self.plan.steps.iter_mut().find(|step| {
+                step.kind == "raw_lane"
+                    && step.params.get("item").and_then(Json::as_str) == Some(item)
+                    && step.params.get("_nutrients_head") != Some(&json!(true))
+                    && step.params.get("_rock_harvest") != Some(&json!(true))
+                    && step.outputs.get(item).copied().unwrap_or_default() + need <= belt_cap - 1e-6
+            }) {
+                let next = existing.outputs.get(item).copied().unwrap_or_default() + need;
+                existing.outputs.insert(item.into(), next);
+                existing.params.insert("rate".into(), json!(next));
+                for ext in &mut existing.external {
+                    ext["rate"] = json!(next);
+                }
+                return Ok(());
+            }
+            self.raw_lane(item, need)?;
         }
         Ok(())
     }
@@ -2799,22 +3337,20 @@ impl Compiler {
             ));
             return None;
         }
+        let threshold = if crate::rules::surface_ctx::canonical_planet(&self.surface) == "vulcanus" {
+            200
+        } else {
+            DEFAULT_CRACK_GATE_THRESHOLD
+        };
         Some(FluidGate {
             fluid: fluid.into(),
-            threshold: DEFAULT_CRACK_GATE_THRESHOLD,
+            threshold,
         })
     }
 
     fn chemical_cells(&mut self, s: Step, raw: &HashSet<String>, prioritized_crack_fluids: &HashSet<String>) -> Result<()> {
         for (item, rate) in s.inputs.iter().filter(|(item, _)| raw.contains(*item)) {
-            let claimed: f64 = self.plan.steps.iter().filter(|step| step.kind == "raw_lane")
-                .map(|step| step.outputs.get(item).copied().unwrap_or_default()).sum();
-            let demand: f64 = self.plan.steps.iter()
-                .filter(|step| matches!(step.kind.as_str(), "chemical_cell" | "smelting"))
-                .map(|step| step.inputs.get(item).copied().unwrap_or_default()).sum::<f64>() + rate;
-            if demand > claimed + 1e-6 {
-                self.raw_lane(item, demand - claimed)?;
-            }
+            self.ensure_raw_lane(item, *rate)?;
         }
         let recipe = &self.data.recipes[&s.recipe];
         let machine_power_w = self.data.machine_of(&s.machine).ok_or_else(|| Error::Key(s.machine.clone()))?.power_w.unwrap_or_default();
@@ -2912,18 +3448,24 @@ impl Compiler {
         let assembler_with_ports = matches!(s.machine.as_str(), "assembling-machine-2" | "assembling-machine-3");
         let chemical_plant_with_solid_output = s.machine == "chemical-plant"
             && recipe.products.iter().any(|amount| amount.kind == "item");
-        let aquilo_oil = crate::rules::surface_ctx::canonical_planet(&self.surface) == "aquilo"
+        let planet = crate::rules::surface_ctx::canonical_planet(&self.surface);
+        let oil_chain = matches!(planet.as_str(), "aquilo" | "vulcanus")
             && recipe.ingredients.iter().chain(&recipe.products)
-                .any(|amount| matches!(amount.name.as_str(), "heavy-oil" | "light-oil" | "petroleum-gas"));
+                .any(|amount| matches!(amount.name.as_str(), "heavy-oil" | "light-oil" | "petroleum-gas" | "lubricant"));
         let compact_chemical = s.machine == "oil-refinery"
-            || (aquilo_oil && matches!(s.machine.as_str(), "cryogenic-plant" | "electromagnetic-plant"))
+            || (planet == "aquilo" && oil_chain && matches!(s.machine.as_str(), "cryogenic-plant" | "electromagnetic-plant"))
             || (s.machine == "chemical-plant"
-                && (chemical || aquilo_oil || matches!(target, "platform-cargo" | "mall-cargo" | "sulfuric-acid")));
+                && (chemical || oil_chain || matches!(target, "platform-cargo" | "mall-cargo" | "sulfuric-acid")));
         if has_fluid && (assembler_with_ports || chemical_plant_with_solid_output || compact_chemical) {
             return self.chemical_cells(s, raw, prioritized_crack_fluids);
         }
         if s.machine == "rocket-silo" {
-            return self.rocket_silos(s, target, raw);
+            let silo_target = if target == "platform-cargo" && s.outputs.contains_key("rocket-part") {
+                "rocket-part"
+            } else {
+                target
+            };
+            return self.rocket_silos(s, silo_target, raw);
         }
         let data = self.data.clone();
         let recipe = &data.recipes[&s.recipe];
@@ -3068,7 +3610,7 @@ impl Compiler {
                     modules: s.modules.clone(),
                     beacons: self.beacons,
                     beacon_modules: s.beacon_modules.clone(),
-                    bus_inputs: recipe.ingredients.first().is_some_and(|a| !data.resources.contains_key(&a.name)),
+                    bus_inputs: recipe.ingredients.first().is_some_and(|a| !raw.contains(&a.name)),
                     tiers: self.tier.clone()
                 });
                 if is_aquilo {
@@ -3146,7 +3688,7 @@ impl Compiler {
                 let reused = (*available).min(fuel_rate);
                 *available -= reused;
                 if fuel_rate - reused > 1e-6 {
-                    self.raw_lane("coal", fuel_rate - reused)?;
+                    self.ensure_raw_lane("coal", fuel_rate - reused)?;
                 }
             }
             let mut step = PlanStep::new(
@@ -3220,6 +3762,7 @@ impl Compiler {
         }
         self.plan.power_kw += step.power_kw;
         let needs_mine = self.mine
+            && step.params.get("_rock_harvest") != Some(&json!(true))
             && !step.external.is_empty()
             && step.external.iter().all(|p| {
                 p["items"].as_array().unwrap().iter().all(|i| {
@@ -4067,6 +4610,185 @@ mod rocket_silo_planning_tests {
     }
 
     #[test]
+    fn distant_platform_depot_adds_local_rocket_silos_east_of_depot() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let supply = prepare_ground_supply("inner_freighter", 1800.0, 20, "nauvis", &data).unwrap();
+        let mut bus = BusState::new(0, 0);
+        bus.end_x = 2200;
+        for (index, item, supply_rate) in [
+            (8, "rocket-fuel", 0.15),
+            (10, "low-density-structure", 0.30),
+            (12, "processing-unit", 0.20),
+        ] {
+            bus.lanes.push(crate::geometry::bus_layout::Lane {
+                index,
+                item: item.into(),
+                fc: 150,
+                from_west: false,
+                supply: supply_rate,
+                demand: supply_rate,
+                key: None,
+                to_end: false,
+                quota: false,
+            });
+        }
+        bus.modules.push(crate::geometry::bus_layout::ModuleRec {
+            id: "p8:s33-silo".into(),
+            name: "silo".into(),
+            kind: "silo".into(),
+            x: 289,
+            y: 0,
+            width: 13,
+            height: 12,
+            entities: vec![crate::geometry::templates::base::Entity::new("rocket-silo", 291, 0, 9, 9, 0)],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        });
+        let mut compiler = Compiler {
+            data: data.clone(),
+            tech: Arc::new(TechState::everything()),
+            bus: Some(bus),
+            plan: Plan::new("p18", "platform:inner_freighter", 0.0),
+            tier: Tiers {
+                inserter: "fast-inserter".into(),
+                ..Tiers::default()
+            },
+            available: IndexMap::new(),
+            mine: false,
+            modules: "none".into(),
+            meters: true,
+            beacons: false,
+            assembler: "assembling-machine-2".into(),
+            furnace: "electric-furnace".into(),
+            surface: "nauvis".into(),
+            recipe_overrides: IndexMap::new(),
+            exclude_recipes: Vec::new(),
+            instant_research: false,
+            has_landing_pad: false,
+        };
+        compiler.platform_depot(&supply, false).unwrap();
+        let depot_pos = compiler.plan.steps.iter().position(|s| s.kind == "depot").unwrap();
+        let depot_id = compiler.plan.steps[depot_pos].id.clone();
+        assert_eq!(compiler.plan.steps[depot_pos].params["robots"], json!(20));
+        let silos: Vec<(usize, &PlanStep)> = compiler
+            .plan
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == "silo")
+            .collect();
+        assert_eq!(silos.len(), 1, "distant freighter depot should add 1 local silo inside intake coverage");
+        for &(pos, silo) in &silos {
+            assert!(pos > depot_pos, "local silo must be placed after depot");
+            assert!(silo.needs.contains(&depot_id), "local silo must depend on depot");
+            assert_eq!(silo.params.get("_share_inputs"), Some(&json!(true)));
+        }
+        assert!(
+            !compiler.plan.steps.iter().any(|s| s.params.get("recipe").and_then(Json::as_str) == Some("ammoniacal-solution-separation")),
+            "Nauvis local rocket-fuel must not pick Aquilo ammoniacal-solution-separation"
+        );
+        let silo_tap_keys = silos[0]
+            .1
+            .params
+            .get("_tap_keys")
+            .and_then(Json::as_object)
+            .expect("local silo should bind dedicated _tap_keys for topped-up rocket ingredients");
+        for item in ["rocket-fuel", "low-density-structure", "processing-unit"] {
+            let expected_key = format!("p18:silo:{item}");
+            assert_eq!(
+                silo_tap_keys.get(item).and_then(Json::as_str),
+                Some(expected_key.as_str()),
+                "local silo must tap dedicated lane for {item}"
+            );
+            let silo_steps: Vec<&PlanStep> = compiler
+                .plan
+                .steps
+                .iter()
+                .filter(|s| {
+                    s.outputs.contains_key(item)
+                        && s.params.get("_lane_key").and_then(Json::as_str) == Some(expected_key.as_str())
+                })
+                .collect();
+            let silo_produced: f64 = silo_steps
+                .iter()
+                .filter_map(|s| s.outputs.get(item).copied())
+                .sum();
+            assert!(
+                silo_produced >= 0.15 - 1e-6,
+                "dedicated {item} silo lane should supply >= 0.15/s (got {silo_produced}, steps={})",
+                silo_steps.len()
+            );
+            let consumed_by_non_silo: f64 = compiler
+                .plan
+                .steps
+                .iter()
+                .filter(|s| s.kind != "silo")
+                .filter_map(|s| s.inputs.get(item).copied())
+                .sum();
+            if consumed_by_non_silo > 1e-6 {
+                let unkeyed_produced: f64 = compiler
+                    .plan
+                    .steps
+                    .iter()
+                    .filter(|s| s.outputs.contains_key(item) && !s.params.contains_key("_lane_key"))
+                    .filter_map(|s| s.outputs.get(item).copied())
+                    .sum();
+                assert!(
+                    unkeyed_produced >= consumed_by_non_silo - 1e-6,
+                    "non-silo {item} consumers need unkeyed supply >= {consumed_by_non_silo} (got {unkeyed_produced})"
+                );
+            }
+        }
+        let last_sf_pos = compiler
+            .plan
+            .steps
+            .iter()
+            .rposition(|s| s.outputs.contains_key("solid-fuel"))
+            .expect("rocket-fuel top-up must schedule solid-fuel producers");
+        let first_rf_pos = compiler
+            .plan
+            .steps
+            .iter()
+            .position(|s| s.outputs.contains_key("rocket-fuel"))
+            .expect("rocket-fuel top-up must schedule rocket-fuel producers");
+        assert!(
+            last_sf_pos < first_rf_pos,
+            "all solid-fuel producers (last={last_sf_pos}) must be scheduled before rocket-fuel consumers (first={first_rf_pos})"
+        );
+        for consumable in ["firearm-magazine", "repair-pack"] {
+            let producer = compiler
+                .plan
+                .steps
+                .iter()
+                .find(|s| s.outputs.contains_key(consumable))
+                .unwrap_or_else(|| panic!("expected producer for {consumable}"));
+            assert!(
+                !producer.params.contains_key("_quota"),
+                "recurring ship consumable {consumable} must not carry a one-shot lifetime _quota"
+            );
+            assert_eq!(
+                producer.params.get("_no_meter"),
+                Some(&json!(true)),
+                "recurring ship consumable {consumable} should rely on chest cap instead of lifetime meter"
+            );
+        }
+        let gun_producer = compiler
+            .plan
+            .steps
+            .iter()
+            .find(|s| s.outputs.contains_key("gun-turret"))
+            .expect("expected gun-turret producer");
+        assert!(
+            gun_producer.params.contains_key("_quota"),
+            "non-consumable hull equipment should keep one-shot _quota metering"
+        );
+        crate::execution::chemical_network::check_platform_networks(&compiler.plan, &data)
+            .expect("distant platform depot with local silos must close all chemical networks");
+    }
+
+    #[test]
     fn oil_cracking_gate_activates_only_when_fluid_has_competing_consumers() {
         let data = crate::rules::gamedata::bundled_space_age();
         // 1) Pure plastic-bar (no lubricant, no solid-fuel-from-light-oil): neither cracker is gated.
@@ -4755,6 +5477,172 @@ mod research_bottleneck_guard_tests {
     }
 
     #[test]
+    fn stage12_research_handles_four_decimal_supply_and_retires_mid_bus_labs() {
+        use crate::core::{Bridge, Settings};
+        use crate::geometry::bus_layout::BusManager;
+        use crate::geometry::templates::landing::{build_landing, LandingSpec};
+        use crate::rules::gamedata::bundled_space_age;
+        use crate::rules::TechState;
+        use crate::world::WorldStore;
+        use std::sync::{Arc, RwLock};
+
+        let data = bundled_space_age();
+        let tech = TechState::from_export(
+            &json!({
+                "asteroid-reprocessing": {
+                    "i": [
+                        ["automation-science-pack", 1], ["logistic-science-pack", 1],
+                        ["chemical-science-pack", 1], ["space-science-pack", 1],
+                        ["metallurgic-science-pack", 1]
+                    ],
+                    "n": 1000, "s": 60.0, "p": [], "u": []
+                }
+            }),
+            &json!({
+                "automation-science-pack": {"e": true},
+                "logistic-science-pack": {"e": true},
+                "chemical-science-pack": {"e": true},
+                "iron-plate": {"e": true},
+                "copper-plate": {"e": true},
+                "transport-belt": {"e": true},
+                "inserter": {"e": true},
+                "fast-inserter": {"e": true},
+                "small-electric-pole": {"e": true},
+                "lab": {"e": true}
+            }),
+        );
+        // Mirror four-decimal rounded metered rates (0.1333 vs 8/60 = 0.133333...) on a long bus.
+        let initial_packs = vec![
+            "automation-science-pack".to_string(),
+            "logistic-science-pack".to_string(),
+            "chemical-science-pack".to_string(),
+        ];
+        let mut supply = IndexMap::new();
+        for p in &initial_packs {
+            supply.insert(p.clone(), 0.1333);
+        }
+        let mut bus = BusManager::create(
+            0,
+            0,
+            &initial_packs,
+            "transport-belt",
+            6,
+            4,
+            "small-electric-pole",
+            &supply,
+            data.clone(),
+            true,
+        )
+        .unwrap();
+        let landing_lay = build_landing(&LandingSpec::new("space-science-pack", 0.25), &data).unwrap();
+        bus.add_module(&landing_lay, Some("p10:s63-landing"), "landing", Some(0)).unwrap();
+        let stage10_labs = production::layout(
+            "lab_chain",
+            &json!({
+                "labs": 8,
+                "packs": [
+                    "automation-science-pack", "logistic-science-pack",
+                    "chemical-science-pack", "space-science-pack"
+                ],
+                "rates": {
+                    "automation-science-pack": 0.13333333333333333,
+                    "logistic-science-pack": 0.13333333333333333,
+                    "chemical-science-pack": 0.13333333333333333,
+                    "space-science-pack": 0.13333333333333333
+                },
+                "belt": "transport-belt", "inserter": "fast-inserter",
+                "chain_inserter": "fast-inserter", "pole": "small-electric-pole",
+            }),
+            &data,
+        )
+        .unwrap();
+        bus.add_module(&stage10_labs, Some("p12:s29-labs"), "lab_chain", None).unwrap();
+        // Add a downstream module > 64 tiles east (consuming no science packs) so p12:s29-labs sits mid-bus.
+        let mut far_lay = Layout { name: "far".into(), ..Default::default() };
+        far_lay.place(&data, "steel-chest", 0, 0, crate::geometry::templates::base::N, "").unwrap();
+        bus.add_module(&far_lay, Some("p18:far-mod"), "module", Some(220)).unwrap();
+        bus.add_landing_export("p10:s63-landing", "metallurgic-science-pack", 0.5, "fast-inserter", "small-electric-pole").unwrap();
+
+        struct MinimalBridge;
+        impl Bridge for MinimalBridge {
+            fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 1})),
+                    "export_prototypes" => Ok(json!({})),
+                    "get_config" => Ok(json!({"human_margin": 2, "build_mode": "instant", "free_materials": false})),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "enemy_bases" => Ok(json!({"bases": [], "demolishers": []})),
+                    "power_budget" => Ok(json!({"ok": true, "generation_kw": 100000.0, "consumption_kw": 1000.0, "margin_kw": 99000.0})),
+                    "science_bottleneck" => Ok(json!({"ok": true, "bottleneck": null, "packs": {}})),
+                    "scan_area" => {
+                        let a = _args["area"].as_array().unwrap();
+                        let x0 = a[0][0].as_i64().unwrap();
+                        let y0 = a[0][1].as_i64().unwrap();
+                        let x1 = a[1][0].as_i64().unwrap();
+                        let y1 = a[1][1].as_i64().unwrap();
+                        let w = (x1 - x0).max(1) as usize;
+                        let h = (y1 - y0).max(1) as usize;
+                        Ok(json!({"x0": x0, "y0": y0, "rows": vec![".".repeat(w); h]}))
+                    }
+                    other => Err(Error::Command(format!("unexpected call: {other}"))),
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "fai-stage12-retire-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "nauvis");
+        let did = "bus-nauvis-orbit".to_string();
+        let mut tx = WorldTransaction::new("seed-bus");
+        tx.district_data_updates.insert(did.clone(), json!({"bus_state": serde_json::to_value(&bus.state).unwrap()}));
+        store.commit(&tx, Some("nauvis")).unwrap();
+
+        let settings = Arc::new(RwLock::new(Settings { surface: "nauvis".into(), ..Default::default() }));
+        let perception = Arc::new(crate::perception::PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(MinimalBridge),
+            Some(data.clone()),
+            Some(tech.clone()),
+        ));
+        perception.ensure_live().unwrap();
+        perception.set_data(data.clone());
+        perception.set_tech(tech.clone());
+        let ctx = LogisticsContext::new(settings, perception, Some(store.clone()), Some(did.clone()), None);
+
+        let ok_plan = plan(
+            &ctx,
+            "research",
+            &json!({"tech": "asteroid-reprocessing", "labs": 8, "mine": false, "reuse": true, "measure": false, "import": false}),
+        )
+        .expect("four-decimal rounded lanes should avoid rebuilding R/G/B and retire mid-bus labs");
+        let saved = store.plans(Some("nauvis")).unwrap();
+        let rec = saved.get(ok_plan["id"].as_str().unwrap()).unwrap();
+        let non_power_steps: Vec<&PlanStep> = rec
+            .plan
+            .steps
+            .iter()
+            .filter(|s| s.kind != "power")
+            .collect();
+        let kinds: Vec<&str> = non_power_steps.iter().map(|s| s.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["research", "demolish_module", "lab_chain"]);
+        assert_eq!(non_power_steps[1].params["module_id"], json!("p12:s29-labs"));
+        assert!(non_power_steps[2].needs.contains(&non_power_steps[1].id));
+
+        // Verify the 5-pack 8-lab layout keeps height <= 6 and fits into the demolished bay.
+        let new_lay = production::layout("lab_chain", &json!(non_power_steps[2].params), &data).unwrap();
+        assert!(new_lay.size().0 <= 35, "expected 5-pack 8-lab width <= 35, got {}", new_lay.size().0);
+        assert!(new_lay.size().1 <= 6, "expected 5-pack 8-lab height <= 6, got {}", new_lay.size().1);
+        let old_x = bus.state.modules.iter().find(|m| m.id == "p12:s29-labs").unwrap().x;
+        bus.remove_module("p12:s29-labs").unwrap();
+        let placed = bus.add_module(&new_lay, Some("p19:s1-labs"), "lab_chain", Some(old_x)).unwrap();
+        assert!(placed.report.ok(), "in-place 5-pack lab placement must validate cleanly");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn aquilo_prebuilt_heating_tower_gets_fuel_link_and_rocket_part_pad_unloaders() {
         let data = crate::rules::gamedata::bundled_space_age();
         // 1) find_unfed_aquilo_heating_tower detects Call 17 pre-built heating_tower_power
@@ -4984,6 +5872,170 @@ mod research_bottleneck_guard_tests {
                 aq.plan.steps.iter().any(|s| s.kind == "pad_unloader"),
                 "aquilo {prod} must auto-emit pad_unloader for imported solids"
             );
+        }
+    }
+
+    #[test]
+    fn vulcanus_native_chemistry_bootstrap_stone_buffer_and_no_gleba_imports() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let tier = Tiers {
+            belt: "fast-transport-belt".into(),
+            inserter: "fast-inserter".into(),
+            pole: "medium-electric-pole".into(),
+        };
+
+        // 1) Pre-big-mining-drill tungsten-carbide uses pure-vanilla rock_unloader + belt_link.
+        let pre_bmd_tech = TechState::from_export(
+            &json!({
+                "tungsten-carbide": {"r": true, "u": ["carbon", "tungsten-carbide"]},
+                "big-mining-drill": {"r": false, "p": ["foundry"], "u": ["big-mining-drill"]},
+            }),
+            &json!({
+                "carbon": {"e": true},
+                "tungsten-carbide": {"e": true},
+                "assembling-machine-2": {"e": true},
+                "chemical-plant": {"e": true},
+                "electric-mining-drill": {"e": true},
+                "pumpjack": {"e": true},
+                "fast-transport-belt": {"e": true},
+                "fast-underground-belt": {"e": true},
+                "fast-splitter": {"e": true},
+                "fast-inserter": {"e": true},
+                "medium-electric-pole": {"e": true},
+                "pipe": {"e": true},
+                "pipe-to-ground": {"e": true},
+                "big-mining-drill": {"e": false},
+            }),
+        );
+        let mut carbide = Compiler {
+            data: data.clone(),
+            tech: Arc::new(pre_bmd_tech.clone()),
+            bus: None,
+            plan: Plan::new("pv1", "tungsten-carbide", 1.0),
+            tier: tier.clone(),
+            available: IndexMap::new(),
+            mine: true,
+            modules: "none".into(),
+            meters: false,
+            beacons: false,
+            assembler: "assembling-machine-2".into(),
+            furnace: "electric-furnace".into(),
+            surface: "vulcanus".into(),
+            recipe_overrides: IndexMap::new(),
+            exclude_recipes: Vec::new(),
+            instant_research: false,
+            has_landing_pad: true,
+        };
+        carbide.production("tungsten-carbide", 1.0, true).unwrap();
+        carbide.finish_chemistry("tungsten-carbide").unwrap();
+        assert!(
+            carbide.plan.steps.iter().any(|s| s.kind == "rock_unloader"),
+            "pre-big-mining-drill tungsten-carbide must emit rock_unloader"
+        );
+        assert!(
+            !carbide.plan.steps.iter().any(|s| s.kind == "mining"
+                && s.params.get("drill").and_then(Json::as_str) == Some("big-mining-drill")),
+            "pre-big-mining-drill tungsten-carbide must not require locked big-mining-drill"
+        );
+
+        // 2) Vulcanus foundry, big-mining-drill, metallurgic-science-pack, and rocket-part
+        //    all compile natively using simple-coal-liquefaction + steam-condensation + stone buffer,
+        //    with zero Gleba bio-recipes or offshore-water assumptions.
+        for (prod, rate, expect_stone_buffer) in [
+            ("foundry", 0.01, true),
+            ("big-mining-drill", 0.01, true),
+            ("metallurgic-science-pack", 0.5, true),
+            ("rocket-part", 0.1, true),
+        ] {
+            let mut vulc = Compiler {
+                data: data.clone(),
+                tech: Arc::new(TechState::everything()),
+                bus: None,
+                plan: Plan::new("pv", prod, rate),
+                tier: tier.clone(),
+                available: IndexMap::new(),
+                mine: true,
+                modules: "none".into(),
+                meters: false,
+                beacons: false,
+                assembler: "assembling-machine-2".into(),
+                furnace: "electric-furnace".into(),
+                surface: "vulcanus".into(),
+                recipe_overrides: IndexMap::new(),
+                exclude_recipes: Vec::new(),
+                instant_research: false,
+                has_landing_pad: true,
+            };
+            vulc.production(prod, rate, true)
+                .unwrap_or_else(|e| panic!("vulcanus {prod}: {e}"));
+            vulc.finish_chemistry(prod)
+                .unwrap_or_else(|e| panic!("vulcanus {prod} chem: {e}"));
+            vulc.append_vulcanus_stone_buffer(prod)
+                .unwrap_or_else(|e| panic!("vulcanus {prod} stone buffer: {e}"));
+            crate::execution::fluid_step::append_surface_feeds(&mut vulc.plan, "vulcanus", &data, true)
+                .unwrap_or_else(|e| panic!("vulcanus {prod} feeds: {e}"));
+            assert!(
+                !vulc.plan.steps.iter().any(|s| s.kind == "sa_biochamber"),
+                "vulcanus {prod} must never pick Gleba biochamber recipes"
+            );
+            assert!(
+                !vulc.plan.steps.iter().any(|s| s.kind == "fluid"
+                    && s.id.ends_with("-fluid-water")
+                    && s.params.get("from").is_none()),
+                "vulcanus {prod} must never attempt raw offshore water"
+            );
+            let vulc_ores = data.raw_resources_for_surface("vulcanus");
+            for s in &vulc.plan.steps {
+                if s.kind == "mining" {
+                    let target_id = s.params.get("for").and_then(Json::as_str).unwrap_or("");
+                    if let Some(target_step) = vulc.plan.steps.iter().find(|t| t.id == target_id) {
+                        for port in &target_step.external {
+                            for item in port["items"].as_array().into_iter().flatten().filter_map(Json::as_str) {
+                                assert!(
+                                    vulc_ores.contains(item),
+                                    "vulcanus {prod} step {} must not mine non-native ore {item}",
+                                    s.id
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for raw_item in ["calcite", "coal"] {
+                let raw_lanes = vulc
+                    .plan
+                    .steps
+                    .iter()
+                    .filter(|s| {
+                        s.kind == "raw_lane"
+                            && s.params.get("item").and_then(Json::as_str) == Some(raw_item)
+                    })
+                    .count();
+                assert!(
+                    raw_lanes <= 1,
+                    "vulcanus {prod} should consolidate {raw_item} into at most 1 raw_lane (got {raw_lanes})"
+                );
+            }
+            for s in &vulc.plan.steps {
+                if let Some(th) = s
+                    .params
+                    .get("fluid_gate")
+                    .and_then(|g| g.get("threshold"))
+                    .and_then(Json::as_i64)
+                {
+                    assert!(
+                        th <= 500,
+                        "vulcanus {prod} step {} cracking gate threshold {th} is too high for simple-coal-liquefaction warmup",
+                        s.id
+                    );
+                }
+            }
+            if expect_stone_buffer {
+                assert!(
+                    vulc.plan.steps.iter().any(|s| s.kind == "byproduct_buffer"),
+                    "vulcanus {prod} must emit stone byproduct_buffer"
+                );
+            }
         }
     }
 

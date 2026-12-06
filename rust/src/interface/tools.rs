@@ -63,6 +63,16 @@ fn is_awaiting_trigger_state(state: Option<&str>) -> bool {
     )
 }
 
+fn is_craft_warming_up(status: &Json) -> bool {
+    if status["state"].as_str() != Some("craft_stalled") {
+        return false;
+    }
+    let machines = &status["machines"];
+    machines["missing_ingredients"].as_u64().unwrap_or(0) > 0
+        && machines["unpowered"].as_u64().unwrap_or(0) == 0
+        && machines["frozen"].as_u64().unwrap_or(0) == 0
+}
+
 fn enrich_trigger_status(status: &mut Json) {
     let Some(obj) = status.as_object_mut() else {
         return;
@@ -257,7 +267,9 @@ fn run_satisfy_research_trigger(
     let mut poll_surface = status["surface"]
         .as_str()
         .map_or_else(|| surface.clone(), str::to_owned);
-    while is_awaiting_trigger_state(status["state"].as_str()) && started.elapsed() < wait {
+    while (is_awaiting_trigger_state(status["state"].as_str()) || is_craft_warming_up(&status))
+        && started.elapsed() < wait
+    {
         crate::core::taskctl::checkpoint()?;
         if !poll_interval.is_zero() {
             std::thread::sleep(poll_interval);

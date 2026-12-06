@@ -334,7 +334,7 @@ pub(crate) fn init(
         None => auto_origin(ctx, store, &surface, &id)?,
     };
     let planet = canonical_planet(&surface);
-    let slot_gap = if planet == "fulgora" { 2 } else { 4 };
+    let slot_gap = if matches!(planet.as_str(), "fulgora" | "vulcanus") { 2 } else { 4 };
     let is_aquilo = planet == "aquilo";
     let mut bm = BusManager::create(
         x,
@@ -393,8 +393,13 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
         "aquilo" => &[(160, 20, 60, false), (120, 20, 36, false), (80, 16, 28, false), (48, 12, 20, false), (24, 8, 16, false)],
         "vulcanus" => &[
             (360, 36, 60, false), (360, 36, 60, true),
-            (240, 36, 60, false), (240, 36, 60, true),
-            (160, 36, 60, false),
+            (280, 30, 34, false), (280, 30, 34, true),
+            (260, 28, 32, false), (260, 28, 32, true),
+            (240, 28, 30, false), (240, 28, 30, true),
+            (200, 26, 28, false), (200, 26, 28, true),
+            (180, 22, 26, false), (180, 22, 26, true),
+            (160, 18, 26, true),
+            (120, 16, 24, true), (96, 14, 22, true),
         ],
         _ => &[
             (640, 36, 60, false), (640, 36, 60, true),
@@ -404,10 +409,10 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
             (160, 36, 60, false),
         ],
     };
-    let prefer_full_rank = matches!(planet.as_str(), "fulgora" | "nauvis" | "vulcanus");
+    let prefer_full_rank = matches!(planet.as_str(), "fulgora" | "nauvis");
     let windows: &[i64] = match planet.as_str() {
         "nauvis" => &[1024, 1536],
-        "vulcanus" => &[512, 1024, 1536],
+        "vulcanus" => &[512, 768, 1024, 1536],
         _ => &[256, 512, 1024],
     };
     let can_overlay_ice = planet == "aquilo" && ctx.tech().recipe_enabled("concrete");
