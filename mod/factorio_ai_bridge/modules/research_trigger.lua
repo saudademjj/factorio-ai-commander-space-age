@@ -1218,8 +1218,19 @@ function T.harvest_rocks(args)
     return { ok = false, surface = surface.name, reason = "needs_construction_network", chests = chests, robots = 0 }
   end
 
+  local roboports = {}
+  for _, pos in ipairs(anchors) do
+    roboports[#roboports + 1] = { x = util.round(pos.x, 1), y = util.round(pos.y, 1) }
+  end
+  table.sort(roboports, function(a, b)
+    if a.x ~= b.x then return a.x < b.x end
+    return a.y < b.y
+  end)
+
   local seen_rocks = {}
+  local seen_outside = {}
   local cands = {}
+  local outside = {}
   for _, anchor in ipairs(anchors) do
     local found = surface.find_entities_filtered {
       name = names,
@@ -1229,11 +1240,23 @@ function T.harvest_rocks(args)
     for _, ent in ipairs(found) do
       if ent.valid and ent.minable and not is_protected(ent, protected) then
         local rkey = math.floor(ent.position.x * 4) .. ":" .. math.floor(ent.position.y * 4)
-        if not seen_rocks[rkey] and has_construction_robot(surface, force, ent.position) then
-          seen_rocks[rkey] = true
-          local dx = ent.position.x - anchor.x
-          local dy = ent.position.y - anchor.y
-          cands[#cands + 1] = { ent = ent, d2 = dx * dx + dy * dy }
+        local dx = ent.position.x - anchor.x
+        local dy = ent.position.y - anchor.y
+        local d2 = dx * dx + dy * dy
+        if not seen_rocks[rkey] then
+          if has_construction_robot(surface, force, ent.position) then
+            seen_rocks[rkey] = true
+            cands[#cands + 1] = { ent = ent, d2 = d2 }
+          else
+            local prev = seen_outside[rkey]
+            if not prev then
+              local rec = { x = util.round(ent.position.x, 1), y = util.round(ent.position.y, 1), d2 = d2 }
+              seen_outside[rkey] = rec
+              outside[#outside + 1] = rec
+            elseif d2 < prev.d2 then
+              prev.d2 = d2
+            end
+          end
         end
       end
     end
@@ -1244,6 +1267,16 @@ function T.harvest_rocks(args)
     if a.ent.position.x ~= b.ent.position.x then return a.ent.position.x < b.ent.position.x end
     return a.ent.position.y < b.ent.position.y
   end)
+
+  table.sort(outside, function(a, b)
+    if a.d2 ~= b.d2 then return a.d2 < b.d2 end
+    if a.x ~= b.x then return a.x < b.x end
+    return a.y < b.y
+  end)
+  local outside_rocks = {}
+  for i = 1, math.min(#outside, 120) do
+    outside_rocks[i] = { x = outside[i].x, y = outside[i].y }
+  end
 
   local ordered, already = 0, 0
   for _, item in ipairs(cands) do
@@ -1264,6 +1297,8 @@ function T.harvest_rocks(args)
     available_rocks = #cands,
     chests = chests,
     robots = total_robots,
+    roboports = roboports,
+    outside_rocks = outside_rocks,
   }
 end
 

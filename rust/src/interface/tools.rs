@@ -110,6 +110,90 @@ fn is_craft_warming_up(status: &Json) -> bool {
         && machines["frozen"].as_u64().unwrap_or(0) == 0
 }
 
+fn needs_vulcanus_rock_harvest_recovery(
+    ctx: &crate::logistics::LogisticsContext,
+    surface: &str,
+    status: &Json,
+) -> bool {
+    if crate::rules::surface_ctx::canonical_planet(surface) != "vulcanus" {
+        return false;
+    }
+    let item = status["item"].as_str().unwrap_or("");
+    if !matches!(item, "foundry" | "tungsten-carbide") {
+        return false;
+    }
+    let bmd_unlocked =
+        status["tech"].as_str() != Some("big-mining-drill") && ctx.tech().researched("big-mining-drill");
+    if bmd_unlocked || is_output_full_stall(status) {
+        return false;
+    }
+    match status["state"].as_str() {
+        Some("craft_stalled") => true,
+        Some("awaiting_craft") => status["machines"]["working"].as_u64().unwrap_or(0) == 0,
+        _ => false,
+    }
+}
+
+fn trigger_vulcanus_rock_harvest_recovery(
+    ctx: &crate::logistics::LogisticsContext,
+    surface: &str,
+    protected: &[crate::logistics::base::Box4],
+    poll_interval: std::time::Duration,
+) -> Result<Option<Json>> {
+    use crate::execution::placement::{
+        expand_rock_harvest_roboport, harvest_marked_count, ROCK_HARVEST_MIN_MARKED,
+    };
+
+    let mode = ctx.perception.build_policy().0;
+    let store = crate::execution::district::store(ctx)?;
+    let _guard = store.lock_game_mutation(Some(surface))?;
+    let initial = ctx.bridge().call(
+        "harvest_rocks",
+        json!({
+            "surface": surface,
+            "item": "tungsten-ore",
+            "max_rocks": 45,
+            "protected": protected,
+        }),
+    )?;
+    if initial["ok"] != true {
+        return Ok(None);
+    }
+    let initial_marked = harvest_marked_count(&initial);
+    if initial_marked >= ROCK_HARVEST_MIN_MARKED {
+        return Ok(Some(json!({
+            "initial_marked": initial_marked,
+            "marked": initial_marked,
+            "relays": [],
+        })));
+    }
+    let settle = if poll_interval.is_zero() {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_millis(250)
+    };
+    let (expanded, relays) = expand_rock_harvest_roboport(
+        ctx,
+        surface,
+        "tungsten-ore",
+        45,
+        mode.as_str(),
+        protected,
+        &initial,
+        settle,
+    )?;
+    let final_marked = if expanded["ok"] == true {
+        harvest_marked_count(&expanded)
+    } else {
+        initial_marked
+    };
+    Ok(Some(json!({
+        "initial_marked": initial_marked,
+        "marked": final_marked,
+        "relays": relays,
+    })))
+}
+
 fn enrich_trigger_status(status: &mut Json) {
     let Some(obj) = status.as_object_mut() else {
         return;
@@ -995,6 +1079,32 @@ fn run_satisfy_research_trigger_inner(
         }
     }
 
+    // 3b) One-shot Vulcanus volcanic-rock harvest + relay roboport expansion when pre-BMD foundry/tungsten-carbide stalls.
+    let mut expanded_rock_harvest = false;
+    let mut rock_harvest_started: Option<Instant> = None;
+    let mut rock_harvest_warmup_polls: usize = 0;
+    let mut auto_rock_harvest: Option<Json> = None;
+    if needs_vulcanus_rock_harvest_recovery(ctx, &poll_surface, &status) {
+        expanded_rock_harvest = true;
+        if let Some(harvest_res) =
+            trigger_vulcanus_rock_harvest_recovery(ctx, &poll_surface, &protected, poll_interval)?
+        {
+            auto_rock_harvest = Some(harvest_res);
+            rock_harvest_started = Some(Instant::now());
+            if !poll_interval.is_zero() {
+                std::thread::sleep(poll_interval);
+            }
+            status = {
+                let store = crate::execution::district::store(ctx)?;
+                let _guard = store.lock_game_mutation(Some(&poll_surface))?;
+                bridge.call("satisfy_research_trigger", make_request())?
+            };
+            if let Some(next_surface) = status["surface"].as_str() {
+                poll_surface = next_surface.to_owned();
+            }
+        }
+    }
+
     let drain_warming_up = |st: &Json, started_at: Option<Instant>, polls: usize| -> bool {
         let Some(t0) = started_at else {
             return false;
@@ -1009,13 +1119,31 @@ fn run_satisfy_research_trigger_inner(
         }
     };
 
+    let rock_harvest_warming_up = |st: &Json, started_at: Option<Instant>, polls: usize| -> bool {
+        let Some(t0) = started_at else {
+            return false;
+        };
+        if st["state"].as_str() != Some("craft_stalled") {
+            return false;
+        }
+        if poll_interval.is_zero() {
+            polls < 3
+        } else {
+            t0.elapsed() < Duration::from_secs(90)
+        }
+    };
+
     while (is_awaiting_trigger_state(status["state"].as_str())
         || is_craft_warming_up(&status)
-        || drain_warming_up(&status, drain_started, drain_warmup_polls))
+        || drain_warming_up(&status, drain_started, drain_warmup_polls)
+        || rock_harvest_warming_up(&status, rock_harvest_started, rock_harvest_warmup_polls))
         && started.elapsed() < wait
     {
         if drain_started.is_some() && is_output_full_stall(&status) {
             drain_warmup_polls += 1;
+        }
+        if rock_harvest_started.is_some() && status["state"].as_str() == Some("craft_stalled") {
+            rock_harvest_warmup_polls += 1;
         }
         crate::core::taskctl::checkpoint()?;
         if !poll_interval.is_zero() {
@@ -1074,6 +1202,30 @@ fn run_satisfy_research_trigger_inner(
                 }
             }
         }
+        if !expanded_rock_harvest && needs_vulcanus_rock_harvest_recovery(ctx, &poll_surface, &status)
+        {
+            expanded_rock_harvest = true;
+            if let Some(harvest_res) = trigger_vulcanus_rock_harvest_recovery(
+                ctx,
+                &poll_surface,
+                &protected,
+                poll_interval,
+            )? {
+                auto_rock_harvest = Some(harvest_res);
+                rock_harvest_started = Some(Instant::now());
+                if !poll_interval.is_zero() {
+                    std::thread::sleep(poll_interval);
+                }
+                status = {
+                    let store = crate::execution::district::store(ctx)?;
+                    let _guard = store.lock_game_mutation(Some(&poll_surface))?;
+                    bridge.call("satisfy_research_trigger", make_request())?
+                };
+                if let Some(next_surface) = status["surface"].as_str() {
+                    poll_surface = next_surface.to_owned();
+                }
+            }
+        }
     }
 
     if !resolved_prereqs.is_empty() {
@@ -1087,6 +1239,9 @@ fn run_satisfy_research_trigger_inner(
     }
     if let Some(drained) = auto_drained {
         status["auto_drained"] = drained;
+    }
+    if let Some(rock_harvest) = auto_rock_harvest {
+        status["auto_rock_harvest"] = rock_harvest;
     }
 
     if is_awaiting_trigger_state(status["state"].as_str()) {
@@ -2363,5 +2518,202 @@ mod research_trigger_tests {
         assert_eq!(build.1["label"], json!("trigger-power:calcite-processing"));
         assert!(calls.iter().any(|(c, _)| c == "pole_networks"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn big_mining_drill_trigger_expands_rock_relay_once_and_preview_never_mutates() {
+        struct RockTriggerMockBridge {
+            replies: Mutex<VecDeque<Json>>,
+            harvest_calls: AtomicUsize,
+            calls: Mutex<Vec<(String, Json)>>,
+            next_job: AtomicUsize,
+        }
+
+        impl crate::core::Bridge for RockTriggerMockBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                self.calls.lock().unwrap().push((cmd.to_owned(), args.clone()));
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 200})),
+                    "set_config" => Ok(json!({})),
+                    "export_prototypes" => {
+                        if args["kind"] == "recipes" {
+                            Ok(json!({
+                                "roboport": {"e": true},
+                                "medium-electric-pole": {"e": true},
+                                "small-electric-pole": {"e": true}
+                            }))
+                        } else if args["kind"] == "technologies" {
+                            Ok(json!({
+                                "big-mining-drill": {"r": false}
+                            }))
+                        } else {
+                            Ok(json!({}))
+                        }
+                    }
+                    "read_map_tags" => Ok(json!({"tags": []})),
+                    "agent_status" => Ok(json!([])),
+                    "harvest_rocks" => {
+                        let n = self.harvest_calls.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Ok(json!({
+                                "ok": true,
+                                "surface": "vulcanus",
+                                "ordered": 2,
+                                "already_ordered": 0,
+                                "available_rocks": 2,
+                                "chests": [{"x": -182, "y": -140, "item_count": 0}],
+                                "robots": 10,
+                                "roboports": [{"x": -178.0, "y": -142.0}],
+                                "outside_rocks": [
+                                    {"x": -100.0, "y": -142.0},
+                                    {"x": -96.0, "y": -140.0},
+                                    {"x": -92.0, "y": -144.0}
+                                ]
+                            }))
+                        } else {
+                            Ok(json!({
+                                "ok": true,
+                                "surface": "vulcanus",
+                                "ordered": 45,
+                                "already_ordered": 0,
+                                "available_rocks": 45,
+                                "chests": [{"x": -182, "y": -140, "item_count": 100}],
+                                "robots": 10,
+                                "roboports": [{"x": -178.0, "y": -142.0}, {"x": -132.0, "y": -142.0}],
+                                "outside_rocks": []
+                            }))
+                        }
+                    }
+                    "check_placement" => {
+                        Ok(json!({"preflight": {"conflict": 0, "player_block": 0}, "conflicts": []}))
+                    }
+                    "build" => {
+                        let job = self.next_job.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"accepted": true, "job": job}))
+                    }
+                    "job_status" => Ok(json!({"id": args["id"], "state": "done"})),
+                    "pole_networks" => Ok(json!({"networks": []})),
+                    "satisfy_research_trigger" => self
+                        .replies
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .ok_or_else(|| Error::Command("rock trigger mock exhausted".into())),
+                    other => Err(Error::Command(format!("unexpected rock trigger call: {other}"))),
+                }
+            }
+        }
+
+        // 1) Non-preview craft_stalled on foundry expands relay roboport once, warms up, and unlocks.
+        let bridge = Arc::new(RockTriggerMockBridge {
+            replies: Mutex::new(VecDeque::from(vec![
+                json!({
+                    "tech": "big-mining-drill",
+                    "surface": "vulcanus",
+                    "researched": false,
+                    "trigger_type": "craft-item",
+                    "item": "foundry",
+                    "required_count": 1,
+                    "machines": {
+                        "total": 1,
+                        "working": 0,
+                        "missing_ingredients": 1,
+                        "output_full": 0,
+                        "unpowered": 0,
+                        "frozen": 0,
+                        "statuses": {"missing_ingredients": 1}
+                    },
+                    "state": "craft_stalled",
+                    "ok": false
+                }),
+                // Still stalled on re-issue while robots fly out; must NOT build a second roboport.
+                json!({
+                    "tech": "big-mining-drill",
+                    "surface": "vulcanus",
+                    "researched": false,
+                    "trigger_type": "craft-item",
+                    "item": "foundry",
+                    "machines": {
+                        "total": 1,
+                        "working": 0,
+                        "missing_ingredients": 1,
+                        "output_full": 0,
+                        "unpowered": 0,
+                        "frozen": 0,
+                        "statuses": {"missing_ingredients": 1}
+                    },
+                    "state": "craft_stalled",
+                    "ok": false
+                }),
+                // Poll after ore arrives and foundry crafts -> triggered!
+                json!({
+                    "tech": "big-mining-drill",
+                    "surface": "vulcanus",
+                    "researched": true,
+                    "trigger_type": "craft-item",
+                    "item": "foundry",
+                    "state": "triggered",
+                    "ok": true
+                }),
+            ])),
+            harvest_calls: AtomicUsize::new(0),
+            calls: Mutex::new(Vec::new()),
+            next_job: AtomicUsize::new(700),
+        });
+        let (ctx, dir) = mock_ctx_dyn("vulcanus", bridge.clone());
+        let res = run_satisfy_research_trigger(
+            &ctx,
+            "big-mining-drill",
+            &json!(384),
+            10,
+            false,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(res["state"], json!("triggered"));
+        assert_eq!(res["auto_rock_harvest"]["marked"], json!(45));
+        let relays = res["auto_rock_harvest"]["relays"].as_array().unwrap();
+        assert_eq!(relays.len(), 1);
+        let calls = bridge.calls.lock().unwrap();
+        let builds: Vec<&Json> = calls
+            .iter()
+            .filter(|(c, _)| c == "build")
+            .map(|(_, a)| a)
+            .collect();
+        // Single-shot guard: at most 1 relay roboport built even across repeated craft_stalled polls.
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0]["label"], json!("rock-relay:vulcanus:1"));
+        assert!(calls.iter().any(|(c, _)| c == "pole_networks"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2) preview=true must NEVER call harvest_rocks, build, or pole_networks.
+        let preview_bridge = Arc::new(TriggerMockBridge::new(vec![json!({
+            "tech": "big-mining-drill",
+            "surface": "vulcanus",
+            "researched": false,
+            "trigger_type": "craft-item",
+            "item": "foundry",
+            "machines": {"total": 1, "working": 0, "missing_ingredients": 1, "output_full": 0},
+            "state": "craft_stalled",
+            "ok": false
+        })]));
+        let (pctx, pdir) = mock_ctx("vulcanus", preview_bridge.clone());
+        let prev = run_satisfy_research_trigger(
+            &pctx,
+            "big-mining-drill",
+            &json!(384),
+            10,
+            true,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(prev["state"], json!("craft_stalled"));
+        assert!(preview_bridge
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(c, _)| c != "harvest_rocks" && c != "build" && c != "pole_networks"));
+        let _ = std::fs::remove_dir_all(&pdir);
     }
 }
