@@ -170,6 +170,8 @@ pub struct BusState {
     pub gaps: Vec<(i64, i64)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lane_gaps: BTreeMap<i64, Vec<(i64, i64)>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lane_caps: BTreeMap<i64, i64>,
     #[serde(default)]
     pub tier_map: indexmap::IndexMap<String, String>,
     #[serde(default)]
@@ -204,6 +206,7 @@ impl BusState {
             reserved: vec![],
             gaps: vec![],
             lane_gaps: BTreeMap::new(),
+            lane_caps: BTreeMap::new(),
             tier_map: Default::default(),
             trim_shared: false,
             meter_out: true,
@@ -245,14 +248,18 @@ impl BusState {
         ln.has_key() || (self.trim_shared && !ln.to_end)
     }
     pub fn key_end(&self, ln: &Lane) -> i64 {
-        if !self.trimmed(ln) {
-            return self.end_x;
-        }
-        std::iter::once(ln.fc)
+        let active = std::iter::once(ln.fc)
             .chain(self.taps.iter().filter(|t| t.lane == ln.index).map(|t| t.x))
             .chain(self.feeds.iter().filter(|f| f.lane == ln.index).map(|f| f.c))
             .max()
-            .unwrap()
+            .unwrap();
+        if !self.trimmed(ln) {
+            return match self.lane_caps.get(&ln.index) {
+                Some(&cap) => self.end_x.min(cap).max(active),
+                None => self.end_x,
+            };
+        }
+        active
     }
     pub fn merged(&self, ln: &Lane) -> f64 {
         self.feeds.iter().filter(|f| f.lane == ln.index && f.c != ln.fc).map(|f| f.rate).sum()
@@ -503,7 +510,10 @@ impl BusManager {
             let own_gaps = st.lane_gaps.get(&ln.index).into_iter().flatten();
             lwins.extend(st.gaps.iter().chain(own_gaps).copied()
                 .filter(|(a, b)| ln.fc < a - 1 && b + 1 <= end));
-            if ln.has_key() || (st.trimmed(ln) && !full) {
+            if ln.has_key()
+                || (st.trimmed(ln) && !full)
+                || (st.lane_caps.contains_key(&ln.index) && !full)
+            {
                 lend = st.key_end(ln);
                 let mut keep = Vec::new();
                 let mut sorted = lwins.clone();

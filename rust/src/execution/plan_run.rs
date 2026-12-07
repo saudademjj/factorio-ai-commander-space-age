@@ -205,7 +205,18 @@ pub(crate) fn run_locked(
             let want: Vec<_> = step.params.get("techs").and_then(Json::as_array).into_iter()
                 .flatten().filter_map(Json::as_str).map(str::to_owned).collect();
             attempted_research.extend(want.iter().cloned());
-            research(ctx, &want, instant_research)?
+            let pending = research(ctx, &want, instant_research)?;
+            let tech_state = ctx.tech();
+            let frontier: Vec<_> = pending
+                .iter()
+                .filter(|t| {
+                    tech_state.techs.get(*t).is_none_or(|td| {
+                        td.prereqs.iter().all(|p| tech_state.researched(p))
+                    })
+                })
+                .cloned()
+                .collect();
+            if frontier.is_empty() { pending } else { frontier }
         } else if instant_research {
             research(ctx, &need, true)?;
             Vec::new()
@@ -429,25 +440,34 @@ pub(crate) fn run_locked(
     }
     let mut result = output(&plan, results, None);
     if mode != "ghost" && plan.steps.iter().any(|step| step.status == "waiting_research") {
-        let mut anchors: Vec<crate::core::Tile> = Vec::new();
-        for step in plan
-            .steps
-            .iter()
-            .filter(|step| step.status == "done" && step.params.get("_power_for_research") == Some(&json!(true)))
-        {
-            if let Some(raw) = step.params.get("_anchors") {
-                anchors.extend(serde_json::from_value::<Vec<crate::core::Tile>>(raw.clone())?);
-            }
-            if let Some(parent) = step.params.get("for").and_then(Json::as_str).and_then(|id| plan.step(id)) {
-                if let Some(raw) = parent.params.get("_anchors") {
+        if plan.steps.iter().any(|step| step.status == "done" && super::power::is_generator_step(&step.kind)) {
+            result["power_link"] = super::power::link(ctx, mode, 400.0, false, true)?;
+            super::power::shield_fulgora_logistics(ctx, mode, true)?;
+        } else {
+            let mut anchors: Vec<crate::core::Tile> = Vec::new();
+            for step in plan
+                .steps
+                .iter()
+                .filter(|step| step.status == "done" && step.params.get("_power_for_research") == Some(&json!(true)))
+            {
+                if let Some(raw) = step.params.get("_anchors") {
                     anchors.extend(serde_json::from_value::<Vec<crate::core::Tile>>(raw.clone())?);
                 }
+                if let Some(parent) = step.params.get("for").and_then(Json::as_str).and_then(|id| plan.step(id)) {
+                    if let Some(raw) = parent.params.get("_anchors") {
+                        anchors.extend(serde_json::from_value::<Vec<crate::core::Tile>>(raw.clone())?);
+                    }
+                }
             }
-        }
-        anchors.sort_unstable();
-        anchors.dedup();
-        if !anchors.is_empty() {
-            result["power_link"] = super::power::link_anchors(ctx, mode, 400.0, &anchors)?;
+            if plan.steps.iter().any(|step| step.status == "done" && step.module_id.is_some()) {
+                anchors.extend(super::power::district_pole_anchors(ctx));
+            }
+            anchors.sort_unstable();
+            anchors.dedup();
+            if !anchors.is_empty() {
+                result["power_link"] = super::power::link_anchors(ctx, mode, 400.0, &anchors)?;
+            }
+            super::power::shield_fulgora_logistics(ctx, mode, true)?;
         }
     }
     if result["left"].as_array().is_some_and(Vec::is_empty) {

@@ -231,8 +231,18 @@ impl InterplanetaryLogistics {
         if pad_coords.is_empty() && dst == canonical_planet(&surf) && !local_ai_pads.is_empty() {
             pad_coords = local_ai_pads.to_vec();
         }
+        let landing_items: Json = if dst == "fulgora"
+            && !self.c.tech().researched("recycling")
+            && clean.get("construction-robot").copied().unwrap_or(0) > 0
+            && clean.get("logistic-robot").copied().unwrap_or(0) > 0
+        {
+            let vault_cbot = clean["construction-robot"].max(1);
+            json!({"construction-robot": vault_cbot})
+        } else {
+            Json::Object(items_json.clone())
+        };
         let landing = if !pad_coords.is_empty() {
-            obj_or_empty(self.c.bridge().call("landing_request", json!({"surface": dst, "pads": pad_coords, "planet": dst, "items": items_json}))?)
+            obj_or_empty(self.c.bridge().call("landing_request", json!({"surface": dst, "pads": pad_coords, "planet": dst, "items": landing_items}))?)
         } else if !all_pads.is_empty() {
             let mut keys: Vec<&String> = clean.keys().collect();
             keys.sort();

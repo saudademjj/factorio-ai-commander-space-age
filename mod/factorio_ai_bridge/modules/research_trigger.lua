@@ -820,7 +820,10 @@ local function handle_craft_item_trigger(args, surface, force, tech, key, orders
         elseif bucket == "frozen" then
           frozen_m = frozen_m + 1
         end
-        if not first_machine then
+        if not first_machine
+            or (first_machine.status ~= "working" and bucket == "working")
+            or (first_machine.status ~= "working" and first_machine.status ~= "output_full" and bucket == "output_full")
+        then
           first_machine = {
             name = m.name,
             recipe = rec and rec.name or nil,

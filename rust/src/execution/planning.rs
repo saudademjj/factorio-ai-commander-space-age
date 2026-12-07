@@ -1902,7 +1902,9 @@ impl Compiler {
         let fuel = match spec["solid_fuel"].as_str() {
             Some("light") => Some("solid-fuel-from-light-oil"),
             Some("heavy") => Some("solid-fuel-from-heavy-oil"),
-            Some("gas") if planet != "aquilo" => Some("solid-fuel-from-petroleum-gas"),
+            Some("gas") if !matches!(planet.as_str(), "aquilo" | "fulgora") => {
+                Some("solid-fuel-from-petroleum-gas")
+            }
             _ => None,
         };
         if let Some(fuel) = fuel.filter(|name| self.data.recipes.contains_key(*name)) {
@@ -6459,5 +6461,78 @@ mod research_bottleneck_guard_tests {
         assert!((available.get("chemical-science-pack").copied().unwrap_or(0.0) - 0.2).abs() < 1e-6, "{available:?}");
         assert!(available.get("utility-science-pack").is_none(), "lab-target utility pack must not be reclaimed: {available:?}");
         assert!(available.get("military-science-pack").is_none(), "lab-prereq military pack must not be reclaimed: {available:?}");
+    }
+
+    #[test]
+    fn fulgora_rocket_part_uses_scrap_solid_fuel_not_crude_oil() {
+        struct NoopBridge;
+        impl crate::core::Bridge for NoopBridge {
+            fn call(&self, _cmd: &str, _args: Json) -> Result<Json> {
+                Ok(json!({}))
+            }
+        }
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut comp = Compiler {
+            data: data.clone(),
+            tech: Arc::new(TechState::everything()),
+            bus: None,
+            plan: Plan::new("p-fulg-rp", "rocket-part", 0.05),
+            tier: Tiers {
+                belt: "fast-transport-belt".into(),
+                inserter: "inserter".into(),
+                pole: "small-electric-pole".into(),
+            },
+            available: IndexMap::new(),
+            mine: true,
+            modules: "none".into(),
+            meters: false,
+            beacons: false,
+            assembler: "assembling-machine-2".into(),
+            furnace: "steel-furnace".into(),
+            surface: "fulgora".into(),
+            recipe_overrides: IndexMap::new(),
+            exclude_recipes: Vec::new(),
+            instant_research: false,
+            has_landing_pad: true,
+        };
+        let spec = json!({
+            "product": "rocket-part",
+            "rate": 0.05,
+            "solid_fuel": "gas",
+            "oil_source": "crude",
+            "reuse": false,
+            "mine": true
+        });
+        let settings = Arc::new(std::sync::RwLock::new(crate::core::Settings::default()));
+        let bridge = Arc::new(NoopBridge);
+        let perception = Arc::new(crate::perception::PerceptionEngine::new(
+            settings.clone(),
+            bridge,
+            Some(data),
+            None,
+        ));
+        let owner = LogisticsContext::new(settings, perception, None, None, None);
+        comp.configure(&spec, &owner, false).unwrap();
+        assert!(
+            !comp.recipe_overrides.contains_key("solid-fuel"),
+            "fulgora must not override solid-fuel with petroleum-gas recipe"
+        );
+        comp.production("rocket-part", 0.05, true).unwrap();
+        assert!(
+            !comp
+                .plan
+                .steps
+                .iter()
+                .any(|s| s.title.contains("basic-oil-processing") || s.title.contains("solid-fuel-from-petroleum-gas")),
+            "fulgora rocket-part must not plan crude-oil refineries: {:?}",
+            comp.plan.steps.iter().map(|s| &s.title).collect::<Vec<_>>()
+        );
+        assert!(
+            comp.plan
+                .steps
+                .iter()
+                .any(|s| s.kind == "sa_scrap_recycler" && s.outputs.contains_key("solid-fuel")),
+            "fulgora rocket-part must source solid-fuel from scrap recycling"
+        );
     }
 }

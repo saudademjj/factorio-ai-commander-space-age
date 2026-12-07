@@ -103,6 +103,32 @@ fn robonet(rt:&Runtime,args:&Parsed)->Result<Json> {
         tx.upsert_assets=entities_to_asset_records(&crate::logistics::base::entlikes(&entities),"ai",
             &ctx.active_district_id(),&label,&label,false);
         crate::execution::district::store(ctx)?.commit(&tx,Some(&ctx.surface()))?;
+        if out["relocated_landing_pad"] == true {
+            let mut req_items = serde_json::Map::new();
+            let ct = p("construction_target").unwrap_or(0);
+            let lt = p("logistic_target").unwrap_or(0);
+            if ct > 0 { req_items.insert("construction-robot".into(), json!(ct)); }
+            if lt > 0 { req_items.insert("logistic-robot".into(), json!(lt)); }
+            if !req_items.is_empty() {
+                if let Ok(pads_raw) = ctx.bridge().call("landing_pads", json!({"surface": ctx.surface()})) {
+                    let coords: Vec<Vec<f64>> = pads_raw
+                        .list_of("pads")
+                        .iter()
+                        .filter(|p| p["ai"] == true)
+                        .filter_map(|p| Some(vec![p["x"].as_f64()?, p["y"].as_f64()?]))
+                        .collect();
+                    if !coords.is_empty() {
+                        let planet = crate::rules::surface_ctx::canonical_planet(&ctx.surface());
+                        out["landing_request"] = ctx.bridge().call("landing_request", json!({
+                            "surface": ctx.surface(),
+                            "pads": coords,
+                            "planet": planet,
+                            "items": req_items,
+                        }))?;
+                    }
+                }
+            }
+        }
     } else {out["ok"]=json!(false);}
     Ok(out)
 }

@@ -63,6 +63,43 @@ fn is_awaiting_trigger_state(state: Option<&str>) -> bool {
     )
 }
 
+fn is_trigger_satisfied(status: &Json) -> bool {
+    status["researched"] == true
+        || matches!(
+            status["state"].as_str(),
+            Some("triggered" | "already_researched")
+        )
+}
+
+fn extract_xy(pos: &Json) -> Option<(f64, f64)> {
+    if let (Some(x), Some(y)) = (pos["x"].as_f64(), pos["y"].as_f64()) {
+        return Some((x, y));
+    }
+    let arr = pos.as_array()?;
+    if arr.len() >= 2 {
+        return Some((arr[0].as_f64()?, arr[1].as_f64()?));
+    }
+    None
+}
+
+fn has_output_full(status: &Json) -> bool {
+    let machines = &status["machines"];
+    machines["output_full"].as_u64().unwrap_or(0) > 0
+        || machines["statuses"]["output_full"].as_u64().unwrap_or(0) > 0
+        || machines["statuses"]["full_output"].as_u64().unwrap_or(0) > 0
+}
+
+fn is_output_full_stall(status: &Json) -> bool {
+    if !has_output_full(status) || extract_xy(&status["target"]["position"]).is_none() {
+        return false;
+    }
+    match status["state"].as_str() {
+        Some("craft_stalled") => true,
+        Some("awaiting_craft") => status["machines"]["working"].as_u64().unwrap_or(0) == 0,
+        _ => false,
+    }
+}
+
 fn is_craft_warming_up(status: &Json) -> bool {
     if status["state"].as_str() != Some("craft_stalled") {
         return false;
@@ -232,13 +269,531 @@ fn enrich_trigger_status(status: &mut Json) {
     }
 }
 
-fn run_satisfy_research_trigger(
+const MAX_TRIGGER_PREREQ_DEPTH: usize = 2;
+
+fn select_trigger_pole(
+    ctx: &crate::logistics::LogisticsContext,
+    data: &crate::rules::gamedata::GameData,
+) -> (String, (i64, i64)) {
+    let tech = ctx.tech();
+    let pole = if tech.entity_enabled("medium-electric-pole", data)
+        && data.poles.contains_key("medium-electric-pole")
+    {
+        "medium-electric-pole".to_owned()
+    } else {
+        let best = tech.best("pole", data, None);
+        if !best.is_empty() && data.poles.contains_key(&best) {
+            best
+        } else {
+            "small-electric-pole".to_owned()
+        }
+    };
+    let size = data.poles.get(&pole).map(|p| p.size).unwrap_or((1, 1));
+    (pole, size)
+}
+
+fn select_trigger_chest(
+    ctx: &crate::logistics::LogisticsContext,
+    data: &crate::rules::gamedata::GameData,
+) -> String {
+    let tech = ctx.tech();
+    for candidate in ["steel-chest", "iron-chest", "wooden-chest"] {
+        if tech.entity_enabled(candidate, data) {
+            return candidate.to_owned();
+        }
+    }
+    "wooden-chest".to_owned()
+}
+
+fn select_trigger_drill(
+    ctx: &crate::logistics::LogisticsContext,
+    data: &crate::rules::gamedata::GameData,
+    status: &Json,
+) -> Option<(String, (i64, i64))> {
+    let tech = ctx.tech();
+    let compatible: Vec<&str> = status["compatible_extractors"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Json::as_str).collect())
+        .unwrap_or_default();
+
+    let pick_if_enabled = |name: &str| -> Option<String> {
+        if tech.entity_enabled(name, data) {
+            Some(name.to_owned())
+        } else {
+            None
+        }
+    };
+
+    let chosen = if compatible.is_empty() {
+        pick_if_enabled("electric-mining-drill")
+            .or_else(|| pick_if_enabled("big-mining-drill"))
+    } else {
+        ["electric-mining-drill", "big-mining-drill"]
+            .into_iter()
+            .filter(|name| compatible.contains(name))
+            .find_map(pick_if_enabled)
+            .or_else(|| {
+                compatible
+                    .iter()
+                    .copied()
+                    .filter(|name| !name.contains("burner"))
+                    .find_map(pick_if_enabled)
+            })
+    }?;
+    let size = data.size_of(&chosen).unwrap_or_else(|_| {
+        if chosen == "big-mining-drill" {
+            (5, 5)
+        } else {
+            (3, 3)
+        }
+    });
+    Some((chosen, size))
+}
+
+fn placement_is_clear(reply: &Json) -> bool {
+    reply["preflight"]["conflict"].as_u64() == Some(0)
+        && reply["preflight"]["player_block"].as_u64().unwrap_or(0) == 0
+}
+
+fn entities_hit_protected(
+    ents: &[crate::geometry::templates::base::Entity],
+    protected: &[crate::logistics::base::Box4],
+) -> bool {
+    ents.iter()
+        .flat_map(crate::geometry::templates::base::Entity::tiles)
+        .any(|t| crate::logistics::base::is_tile_in_boxes(t, protected))
+}
+
+fn build_and_commit_trigger_entities(
+    ctx: &crate::logistics::LogisticsContext,
+    surface: &str,
+    mode: &str,
+    label: &str,
+    ents: &[crate::geometry::templates::base::Entity],
+    link_power: bool,
+) -> Result<Option<Json>> {
+    use crate::world::{entities_to_asset_records, WorldTransaction};
+
+    let specs = ctx.to_specs(ents);
+    let reply = ctx.bridge().call(
+        "build",
+        json!({
+            "entities": specs,
+            "label": label,
+            "mode": mode,
+            "surface": surface,
+            "atomic": true
+        }),
+    )?;
+    if reply["accepted"] != true {
+        return Ok(None);
+    }
+    let Some(job) = reply["job"].as_i64() else {
+        return Ok(None);
+    };
+    let job_state = ctx.wait_job(job, 120.0)?;
+    let built = matches!(job_state["state"].as_str(), Some("done" | "gone"));
+    if built {
+        let mut tx = WorldTransaction::new(label);
+        tx.upsert_assets = entities_to_asset_records(
+            &crate::logistics::base::entlikes(ents),
+            "ai",
+            &ctx.active_district_id(),
+            label,
+            label,
+            false,
+        );
+        crate::execution::district::store(ctx)?.commit(&tx, Some(surface))?;
+    }
+    let mut out = json!({
+        "label": label,
+        "job": job,
+        "state": job_state["state"].clone(),
+        "built": built,
+        "entities": ents.iter().map(|e| json!({"name": e.name, "x": e.x, "y": e.y, "d": e.d})).collect::<Vec<_>>(),
+    });
+    if built && link_power && surface == ctx.surface() {
+        match crate::execution::power::link(ctx, mode, 512.0, false, true) {
+            Ok(link_res) => {
+                out["power_link_ok"] = link_res["ok"].clone();
+                out["power_links"] = json!(link_res.list_of("links").len());
+            }
+            Err(err) => {
+                out["power_link_error"] = json!(err.to_string());
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+fn deploy_trigger_miner(
+    ctx: &crate::logistics::LogisticsContext,
+    surface: &str,
+    tech: &str,
+    status: &Json,
+    protected: &[crate::logistics::base::Box4],
+) -> Result<Option<Json>> {
+    use crate::geometry::templates::base::{Entity, E, N, S, W};
+
+    let resource = status["resources"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    let Some((res_x, res_y)) = extract_xy(&status["target"]["position"]) else {
+        return Ok(None);
+    };
+    if resource.is_empty() {
+        return Ok(None);
+    }
+
+    let data = ctx.data();
+    let Some((drill_name, (dw, dh))) = select_trigger_drill(ctx, &data, status) else {
+        return Ok(None);
+    };
+    let chest_name = select_trigger_chest(ctx, &data);
+    let (pole_name, (pw, ph)) = select_trigger_pole(ctx, &data);
+    let mode = ctx.perception.build_policy().0;
+    let mode_str = mode.as_str();
+
+    let rx = res_x.floor() as i64;
+    let ry = res_y.floor() as i64;
+    const OFFSETS: &[(i64, i64)] = &[
+        (0, 0),
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (-1, 1),
+        (1, -1),
+        (-1, -1),
+        (2, 0),
+        (-2, 0),
+        (0, 2),
+        (0, -2),
+    ];
+
+    let store = crate::execution::district::store(ctx)?;
+    let _guard = store.lock_game_mutation(Some(surface))?;
+    let bridge = ctx.bridge();
+    let mut checks = 0usize;
+    let mut chosen: Option<Vec<Entity>> = None;
+
+    'outer: for &(ox, oy) in OFFSETS {
+        if checks >= 32 {
+            break;
+        }
+        let dx = rx - dw / 2 + ox;
+        let dy = ry - dh / 2 + oy;
+        if rx < dx - 1 || rx > dx + dw || ry < dy - 1 || ry > dy + dh {
+            continue;
+        }
+        let probe_drill = Entity::new(&drill_name, dx, dy, dw, dh, N);
+        if entities_hit_protected(std::slice::from_ref(&probe_drill), protected) {
+            continue;
+        }
+
+        let pole_spots = [
+            (dx - pw, dy + dh / 2),
+            (dx + dw, dy + dh / 2),
+            (dx + dw / 2, dy - ph),
+            (dx + dw / 2, dy + dh),
+            (dx - pw, dy),
+            (dx + dw, dy),
+            (dx, dy - ph),
+            (dx, dy + dh),
+        ];
+
+        let mut drill_verified_clear = false;
+        for dir in [N, E, S, W] {
+            if checks >= 32 {
+                break 'outer;
+            }
+            let (cx, cy) = match dir {
+                N => (dx + dw / 2, dy - 1),
+                E => (dx + dw, dy + dh / 2),
+                S => (dx + dw / 2, dy + dh),
+                W => (dx - 1, dy + dh / 2),
+                _ => unreachable!(),
+            };
+            let chest = Entity::new(&chest_name, cx, cy, 1, 1, N);
+            if entities_hit_protected(std::slice::from_ref(&chest), protected) {
+                continue;
+            }
+            let drill = Entity::new(&drill_name, dx, dy, dw, dh, dir);
+            let mut tried_pole = 0usize;
+            for &(px, py) in &pole_spots {
+                if checks >= 32 || tried_pole >= 4 {
+                    break;
+                }
+                let pole = Entity::new(&pole_name, px, py, pw, ph, N);
+                if pole.tiles().any(|t| t == (cx, cy))
+                    || entities_hit_protected(std::slice::from_ref(&pole), protected)
+                {
+                    continue;
+                }
+                tried_pole += 1;
+                let candidate = vec![drill.clone(), chest.clone(), pole];
+                checks += 1;
+                let check = bridge.call(
+                    "check_placement",
+                    json!({
+                        "surface": surface,
+                        "mode": mode_str,
+                        "entities": ctx.to_specs(&candidate),
+                    }),
+                )?;
+                if placement_is_clear(&check) {
+                    chosen = Some(candidate);
+                    break 'outer;
+                }
+                if !drill_verified_clear && checks < 32 {
+                    checks += 1;
+                    let drill_only = bridge.call(
+                        "check_placement",
+                        json!({
+                            "surface": surface,
+                            "mode": mode_str,
+                            "entities": ctx.to_specs(std::slice::from_ref(&drill)),
+                        }),
+                    )?;
+                    if !placement_is_clear(&drill_only) {
+                        continue 'outer;
+                    }
+                    drill_verified_clear = true;
+                }
+            }
+        }
+    }
+
+    let Some(ents) = chosen else {
+        return Ok(None);
+    };
+    let label = format!("trigger-mine:{tech}:{resource}");
+    build_and_commit_trigger_entities(ctx, surface, mode_str, &label, &ents, true)
+}
+
+fn recover_unpowered_extractor(
+    ctx: &crate::logistics::LogisticsContext,
+    surface: &str,
+    tech: &str,
+    status: &Json,
+    protected: &[crate::logistics::base::Box4],
+) -> Result<Option<Json>> {
+    use crate::geometry::templates::base::{Entity, N};
+
+    if surface != ctx.surface() {
+        return Ok(None);
+    }
+    let mode = ctx.perception.build_policy().0;
+    let mode_str = mode.as_str();
+    let store = crate::execution::district::store(ctx)?;
+    let _guard = store.lock_game_mutation(Some(surface))?;
+
+    if let Ok(link_res) = crate::execution::power::link(ctx, mode_str, 512.0, false, true) {
+        let linked_any = link_res
+            .list_of("links")
+            .iter()
+            .any(|row| row["state"] == "done" || row["accepted"] == true);
+        if linked_any {
+            return Ok(Some(json!({
+                "mode": "power_link",
+                "ok": link_res["ok"].clone(),
+                "links": link_res.list_of("links").len(),
+            })));
+        }
+    }
+
+    let Some((tx, ty)) = extract_xy(&status["target"]["position"]) else {
+        return Ok(None);
+    };
+    let data = ctx.data();
+    let target_name = status["target"]["name"]
+        .as_str()
+        .unwrap_or("electric-mining-drill");
+    let (mw, mh) = data
+        .machine_of(target_name)
+        .map(|m| m.size)
+        .or_else(|| data.size_of(target_name).ok())
+        .unwrap_or((3, 3));
+    let mx = (tx - mw as f64 / 2.0).round() as i64;
+    let my = (ty - mh as f64 / 2.0).round() as i64;
+    let (pole_name, (pw, ph)) = select_trigger_pole(ctx, &data);
+    let pole_spots = [
+        (mx - pw, my + mh / 2),
+        (mx + mw, my + mh / 2),
+        (mx + mw / 2, my - ph),
+        (mx + mw / 2, my + mh),
+        (mx - pw, my),
+        (mx + mw, my),
+        (mx, my - ph),
+        (mx, my + mh),
+    ];
+    let bridge = ctx.bridge();
+    for &(px, py) in &pole_spots {
+        let pole = Entity::new(&pole_name, px, py, pw, ph, N);
+        if entities_hit_protected(std::slice::from_ref(&pole), protected) {
+            continue;
+        }
+        let check = bridge.call(
+            "check_placement",
+            json!({
+                "surface": surface,
+                "mode": mode_str,
+                "entities": ctx.to_specs(std::slice::from_ref(&pole)),
+            }),
+        )?;
+        if placement_is_clear(&check) {
+            let label = format!("trigger-power:{tech}");
+            return build_and_commit_trigger_entities(ctx, surface, mode_str, &label, &[pole], true);
+        }
+    }
+    Ok(None)
+}
+
+fn deploy_output_drain(
+    ctx: &crate::logistics::LogisticsContext,
+    surface: &str,
+    tech: &str,
+    status: &Json,
+    protected: &[crate::logistics::base::Box4],
+) -> Result<Option<Json>> {
+    use crate::geometry::templates::base::{Entity, E, N, S, W};
+
+    let Some((px, py)) = extract_xy(&status["target"]["position"]) else {
+        return Ok(None);
+    };
+    let data = ctx.data();
+    let tech_state = ctx.tech();
+    let target_name = status["target"]["name"]
+        .as_str()
+        .unwrap_or("assembling-machine-2");
+    let (mw, mh) = data
+        .machine_of(target_name)
+        .map(|m| m.size)
+        .or_else(|| data.size_of(target_name).ok())
+        .unwrap_or((3, 3));
+    let mx = (px - mw as f64 / 2.0).round() as i64;
+    let my = (py - mh as f64 / 2.0).round() as i64;
+
+    let short_inserter = if tech_state.entity_enabled("fast-inserter", &data) {
+        "fast-inserter"
+    } else {
+        "inserter"
+    };
+    let long_enabled = tech_state.entity_enabled("long-handed-inserter", &data);
+    let chest_name = select_trigger_chest(ctx, &data);
+    let (pole_name, (pw, ph)) = select_trigger_pole(ctx, &data);
+    let mode = ctx.perception.build_policy().0;
+    let mode_str = mode.as_str();
+
+    // Candidate (inserter_name, ins_xy, ins_dir, chest_xy) where Factorio inserter direction points to pickup (machine) and drops opposite (chest).
+    let mut candidates: Vec<(&str, (i64, i64), i64, (i64, i64))> = Vec::new();
+    // Pass 1: 1-tile reach inserters around all 4 edges.
+    for x in mx..(mx + mw) {
+        candidates.push((short_inserter, (x, my - 1), S, (x, my - 2)));
+        candidates.push((short_inserter, (x, my + mh), N, (x, my + mh + 1)));
+    }
+    for y in my..(my + mh) {
+        candidates.push((short_inserter, (mx - 1, y), E, (mx - 2, y)));
+        candidates.push((short_inserter, (mx + mw, y), W, (mx + mw + 1, y)));
+    }
+    // Pass 2: 2-tile reach long-handed-inserter jumping over adjacent belts/pipes.
+    if long_enabled {
+        for x in mx..(mx + mw) {
+            candidates.push(("long-handed-inserter", (x, my - 2), S, (x, my - 4)));
+            candidates.push(("long-handed-inserter", (x, my + mh + 1), N, (x, my + mh + 3)));
+            if mh >= 2 {
+                candidates.push(("long-handed-inserter", (x, my - 1), S, (x, my - 3)));
+                candidates.push(("long-handed-inserter", (x, my + mh), N, (x, my + mh + 2)));
+            }
+        }
+        for y in my..(my + mh) {
+            candidates.push(("long-handed-inserter", (mx - 2, y), E, (mx - 4, y)));
+            candidates.push(("long-handed-inserter", (mx + mw + 1, y), W, (mx + mw + 3, y)));
+            if mw >= 2 {
+                candidates.push(("long-handed-inserter", (mx - 1, y), E, (mx - 3, y)));
+                candidates.push(("long-handed-inserter", (mx + mw, y), W, (mx + mw + 2, y)));
+            }
+        }
+    }
+
+    let store = crate::execution::district::store(ctx)?;
+    let _guard = store.lock_game_mutation(Some(surface))?;
+    let bridge = ctx.bridge();
+    let mut chosen: Option<Vec<Entity>> = None;
+    let mut pole_added = false;
+
+    for (ins_name, (ix, iy), dir, (cx, cy)) in candidates {
+        let ins = Entity::new(ins_name, ix, iy, 1, 1, dir);
+        let chest = Entity::new(&chest_name, cx, cy, 1, 1, N);
+        let pair = vec![ins.clone(), chest.clone()];
+        if entities_hit_protected(&pair, protected) {
+            continue;
+        }
+        let check = bridge.call(
+            "check_placement",
+            json!({
+                "surface": surface,
+                "mode": mode_str,
+                "entities": ctx.to_specs(&pair),
+            }),
+        )?;
+        if !placement_is_clear(&check) {
+            continue;
+        }
+        // Best-effort adjacent pole so the drain inserter is guaranteed powered.
+        let mut with_pole = None;
+        for (px, py) in [(ix - pw, iy), (ix + 1, iy), (ix, iy - ph), (ix, iy + 1)] {
+            let pole = Entity::new(&pole_name, px, py, pw, ph, N);
+            if pole.tiles().any(|t| {
+                t == (ix, iy)
+                    || t == (cx, cy)
+                    || (t.0 >= mx && t.0 < mx + mw && t.1 >= my && t.1 < my + mh)
+            }) || entities_hit_protected(std::slice::from_ref(&pole), protected)
+            {
+                continue;
+            }
+            let triple = vec![ins.clone(), chest.clone(), pole];
+            let pcheck = bridge.call(
+                "check_placement",
+                json!({
+                    "surface": surface,
+                    "mode": mode_str,
+                    "entities": ctx.to_specs(&triple),
+                }),
+            )?;
+            if placement_is_clear(&pcheck) {
+                with_pole = Some(triple);
+                break;
+            }
+        }
+        if let Some(triple) = with_pole {
+            pole_added = true;
+            chosen = Some(triple);
+        } else {
+            chosen = Some(pair);
+        }
+        break;
+    }
+
+    let Some(ents) = chosen else {
+        return Ok(None);
+    };
+    let label = format!("trigger-drain:{tech}");
+    build_and_commit_trigger_entities(ctx, surface, mode_str, &label, &ents, pole_added)
+}
+
+fn run_satisfy_research_trigger_inner(
     ctx: &crate::logistics::LogisticsContext,
     tech: &str,
     radius: &Json,
     wait_s: u64,
     preview: bool,
     poll_interval: std::time::Duration,
+    depth: usize,
+    visited: &std::collections::HashSet<String>,
 ) -> Result<Json> {
     use std::time::{Duration, Instant};
 
@@ -249,27 +804,219 @@ fn run_satisfy_research_trigger(
         |bus| (bus.x0 as f64, bus.b as f64),
     );
     let bridge = ctx.bridge();
-    let request = json!({
-        "surface":surface,"tech":tech,"center":center,"radius":radius,
-        "dry_run":preview,"protected":ctx.zones()?.1
-    });
-    let mut status = if preview {
-        let mut preview_status = bridge.call("satisfy_research_trigger", request)?;
+    let protected = ctx.zones()?.1;
+    let make_request = || {
+        json!({
+            "surface": surface,
+            "tech": tech,
+            "center": center,
+            "radius": radius,
+            "dry_run": preview,
+            "protected": protected
+        })
+    };
+    if preview {
+        let mut preview_status = bridge.call("satisfy_research_trigger", make_request())?;
         enrich_trigger_status(&mut preview_status);
         return Ok(preview_status);
-    } else {
-        let store = crate::execution::district::store(ctx)?;
-        let _guard = store.lock_game_mutation(Some(&surface))?;
-        bridge.call("satisfy_research_trigger", request)?
-    };
+    }
+
     let wait = Duration::from_secs(wait_s);
     let started = Instant::now();
+    let mut active_visited = visited.clone();
+    active_visited.insert(tech.to_owned());
+
+    let mut status = {
+        let store = crate::execution::district::store(ctx)?;
+        let _guard = store.lock_game_mutation(Some(&surface))?;
+        bridge.call("satisfy_research_trigger", make_request())?
+    };
+
+    // 1) Resolve unmet prerequisites recursively (bounded depth + cycle guard, lock released).
+    let mut resolved_prereqs: Vec<String> = Vec::new();
+    if status["state"].as_str() == Some("waiting_for_prerequisites")
+        && depth < MAX_TRIGGER_PREREQ_DEPTH
+    {
+        let prereqs: Vec<String> = status["prerequisites"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Json::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !prereqs.is_empty() && !prereqs.iter().any(|p| active_visited.contains(p)) {
+            let mut prereq_results = Vec::new();
+            let mut all_ok = true;
+            for prereq in &prereqs {
+                crate::core::taskctl::checkpoint()?;
+                let rem_s = if wait_s == 0 {
+                    0
+                } else {
+                    wait.saturating_sub(started.elapsed()).as_secs().max(1)
+                };
+                let res = run_satisfy_research_trigger_inner(
+                    ctx,
+                    prereq,
+                    radius,
+                    rem_s,
+                    false,
+                    poll_interval,
+                    depth + 1,
+                    &active_visited,
+                )?;
+                let satisfied = is_trigger_satisfied(&res);
+                prereq_results.push(res);
+                if satisfied {
+                    resolved_prereqs.push(prereq.clone());
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let _ = ctx.perception.refresh_game_data();
+                status = {
+                    let store = crate::execution::district::store(ctx)?;
+                    let _guard = store.lock_game_mutation(Some(&surface))?;
+                    bridge.call("satisfy_research_trigger", make_request())?
+                };
+            } else {
+                status["prerequisite_results"] = json!(prereq_results);
+                enrich_trigger_status(&mut status);
+                return Ok(status);
+            }
+        }
+    }
+
     let mut poll_surface = status["surface"]
         .as_str()
         .map_or_else(|| surface.clone(), str::to_owned);
-    while (is_awaiting_trigger_state(status["state"].as_str()) || is_craft_warming_up(&status))
+
+    while status["state"].as_str() == Some("needs_construction_network") && started.elapsed() < wait
+    {
+        let has_pad = bridge
+            .call("landing_pads", json!({"surface": poll_surface}))
+            .ok()
+            .and_then(|res| {
+                res.get("pads")
+                    .and_then(Json::as_array)
+                    .map(|pads| pads.iter().any(|p| p["ai"] == true))
+            })
+            .unwrap_or(false);
+        if !has_pad {
+            break;
+        }
+        crate::core::taskctl::checkpoint()?;
+        if !poll_interval.is_zero() {
+            std::thread::sleep(poll_interval);
+        }
+        let store = crate::execution::district::store(ctx)?;
+        let _guard = store.lock_game_mutation(Some(&surface))?;
+        status = bridge.call("satisfy_research_trigger", make_request())?;
+        if let Some(next_surface) = status["surface"].as_str() {
+            poll_surface = next_surface.to_owned();
+        }
+    }
+
+    // 2) Auto-deploy a solid mining drill + direct-drop chest + pole + power link when needed.
+    let mut auto_mined: Option<Json> = None;
+    if status["state"].as_str() == Some("mining_machine_required")
+        && status["extractor_kind"].as_str() == Some("mining-drill")
+        && extract_xy(&status["target"]["position"]).is_some()
+    {
+        if let Some(deployed) =
+            deploy_trigger_miner(ctx, &poll_surface, tech, &status, &protected)?
+        {
+            auto_mined = Some(deployed);
+            if !poll_interval.is_zero() {
+                std::thread::sleep(poll_interval);
+            }
+            status = {
+                let store = crate::execution::district::store(ctx)?;
+                let _guard = store.lock_game_mutation(Some(&poll_surface))?;
+                bridge.call("satisfy_research_trigger", make_request())?
+            };
+            if let Some(next_surface) = status["surface"].as_str() {
+                poll_surface = next_surface.to_owned();
+            }
+        }
+    }
+
+    // 2b) One-shot power recovery if an existing extractor on the target resource is unpowered.
+    let mut recovered_extractor_power = false;
+    let mut auto_powered_extractor: Option<Json> = None;
+    if status["state"].as_str() == Some("extractor_needs_attention")
+        && status["extractors"]["unpowered"].as_u64().unwrap_or(0) > 0
+    {
+        recovered_extractor_power = true;
+        if let Some(powered) =
+            recover_unpowered_extractor(ctx, &poll_surface, tech, &status, &protected)?
+        {
+            auto_powered_extractor = Some(powered);
+            if !poll_interval.is_zero() {
+                std::thread::sleep(poll_interval);
+            }
+            status = {
+                let store = crate::execution::district::store(ctx)?;
+                let _guard = store.lock_game_mutation(Some(&poll_surface))?;
+                bridge.call("satisfy_research_trigger", make_request())?
+            };
+            if let Some(next_surface) = status["surface"].as_str() {
+                poll_surface = next_surface.to_owned();
+            }
+        }
+    }
+
+    // 3) One-shot output drain when a craft-item trigger stalls on an output_full machine.
+    let mut drained_output = false;
+    let mut drain_started: Option<Instant> = None;
+    let mut drain_warmup_polls: usize = 0;
+    let mut auto_drained: Option<Json> = None;
+    if is_output_full_stall(&status) {
+        drained_output = true;
+        if let Some(deployed) =
+            deploy_output_drain(ctx, &poll_surface, tech, &status, &protected)?
+        {
+            auto_drained = Some(deployed);
+            drain_started = Some(Instant::now());
+            if !poll_interval.is_zero() {
+                std::thread::sleep(poll_interval);
+            }
+            status = {
+                let store = crate::execution::district::store(ctx)?;
+                let _guard = store.lock_game_mutation(Some(&poll_surface))?;
+                bridge.call("satisfy_research_trigger", make_request())?
+            };
+            if let Some(next_surface) = status["surface"].as_str() {
+                poll_surface = next_surface.to_owned();
+            }
+        }
+    }
+
+    let drain_warming_up = |st: &Json, started_at: Option<Instant>, polls: usize| -> bool {
+        let Some(t0) = started_at else {
+            return false;
+        };
+        if !is_output_full_stall(st) {
+            return false;
+        }
+        if poll_interval.is_zero() {
+            polls < 3
+        } else {
+            t0.elapsed() < Duration::from_secs(15)
+        }
+    };
+
+    while (is_awaiting_trigger_state(status["state"].as_str())
+        || is_craft_warming_up(&status)
+        || drain_warming_up(&status, drain_started, drain_warmup_polls))
         && started.elapsed() < wait
     {
+        if drain_started.is_some() && is_output_full_stall(&status) {
+            drain_warmup_polls += 1;
+        }
         crate::core::taskctl::checkpoint()?;
         if !poll_interval.is_zero() {
             std::thread::sleep(poll_interval);
@@ -277,21 +1024,100 @@ fn run_satisfy_research_trigger(
         status = bridge.call(
             "satisfy_research_trigger",
             json!({
-                "surface":poll_surface,"tech":tech,"poll":true
+                "surface": poll_surface,
+                "tech": tech,
+                "poll": true
             }),
         )?;
         if let Some(next_surface) = status["surface"].as_str() {
             poll_surface = next_surface.to_owned();
         }
+        if !recovered_extractor_power
+            && status["state"].as_str() == Some("extractor_needs_attention")
+            && status["extractors"]["unpowered"].as_u64().unwrap_or(0) > 0
+        {
+            recovered_extractor_power = true;
+            if let Some(powered) =
+                recover_unpowered_extractor(ctx, &poll_surface, tech, &status, &protected)?
+            {
+                auto_powered_extractor = Some(powered);
+                if !poll_interval.is_zero() {
+                    std::thread::sleep(poll_interval);
+                }
+                status = {
+                    let store = crate::execution::district::store(ctx)?;
+                    let _guard = store.lock_game_mutation(Some(&poll_surface))?;
+                    bridge.call("satisfy_research_trigger", make_request())?
+                };
+                if let Some(next_surface) = status["surface"].as_str() {
+                    poll_surface = next_surface.to_owned();
+                }
+            }
+        }
+        if !drained_output && is_output_full_stall(&status) {
+            drained_output = true;
+            if let Some(deployed) =
+                deploy_output_drain(ctx, &poll_surface, tech, &status, &protected)?
+            {
+                auto_drained = Some(deployed);
+                drain_started = Some(Instant::now());
+                if !poll_interval.is_zero() {
+                    std::thread::sleep(poll_interval);
+                }
+                status = {
+                    let store = crate::execution::district::store(ctx)?;
+                    let _guard = store.lock_game_mutation(Some(&poll_surface))?;
+                    bridge.call("satisfy_research_trigger", make_request())?
+                };
+                if let Some(next_surface) = status["surface"].as_str() {
+                    poll_surface = next_surface.to_owned();
+                }
+            }
+        }
     }
+
+    if !resolved_prereqs.is_empty() {
+        status["resolved_prerequisites"] = json!(resolved_prereqs);
+    }
+    if let Some(mined) = auto_mined {
+        status["auto_mined"] = mined;
+    }
+    if let Some(powered) = auto_powered_extractor {
+        status["auto_powered_extractor"] = powered;
+    }
+    if let Some(drained) = auto_drained {
+        status["auto_drained"] = drained;
+    }
+
     if is_awaiting_trigger_state(status["state"].as_str()) {
         status["ok"] = json!(false);
         status["timed_out"] = json!(true);
-    } else if status["state"] == "triggered" || status["researched"] == true {
+    } else if is_trigger_satisfied(&status) {
         let _ = ctx.perception.refresh_game_data();
     }
     enrich_trigger_status(&mut status);
     Ok(status)
+}
+
+fn run_satisfy_research_trigger(
+    ctx: &crate::logistics::LogisticsContext,
+    tech: &str,
+    radius: &Json,
+    wait_s: u64,
+    preview: bool,
+    poll_interval: std::time::Duration,
+) -> Result<Json> {
+    let visited = std::collections::HashSet::new();
+    run_satisfy_research_trigger_inner(
+        ctx,
+        tech,
+        radius,
+        wait_s,
+        preview,
+        poll_interval,
+        0,
+        &visited,
+    )
 }
 
 fn satisfy_research_trigger(rt: &Runtime, args: &Parsed) -> Result<Json> {
@@ -919,5 +1745,623 @@ mod research_trigger_tests {
         assert_eq!(craft_thresholds["bioflux-processing"], ("bioflux".into(), 25));
         assert_eq!(craft_thresholds["agricultural-science-pack"], ("bioflux".into(), 100));
         assert_eq!(craft_thresholds["electromagnetic-plant"], ("holmium-plate".into(), 50));
+    }
+
+    struct TriggerBuildMockBridge {
+        replies: Mutex<VecDeque<Json>>,
+        calls: Mutex<Vec<(String, Json)>>,
+        next_job: AtomicUsize,
+        reject_placement: Box<dyn Fn(&Json) -> bool + Send + Sync>,
+    }
+
+    impl TriggerBuildMockBridge {
+        fn new(
+            replies: Vec<Json>,
+            reject_placement: impl Fn(&Json) -> bool + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                replies: Mutex::new(VecDeque::from(replies)),
+                calls: Mutex::new(Vec::new()),
+                next_job: AtomicUsize::new(100),
+                reject_placement: Box::new(reject_placement),
+            }
+        }
+    }
+
+    impl crate::core::Bridge for TriggerBuildMockBridge {
+        fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+            self.calls.lock().unwrap().push((cmd.to_owned(), args.clone()));
+            match cmd {
+                "ping" => Ok(json!({"ok": true, "tick": 10})),
+                "set_config" => Ok(json!({})),
+                "export_prototypes" => {
+                    if args["kind"] == "recipes" {
+                        Ok(json!({
+                            "electric-mining-drill": {"e": true},
+                            "steel-chest": {"e": true},
+                            "iron-chest": {"e": true},
+                            "wooden-chest": {"e": true},
+                            "medium-electric-pole": {"e": true},
+                            "small-electric-pole": {"e": true},
+                            "inserter": {"e": true},
+                            "fast-inserter": {"e": true},
+                            "long-handed-inserter": {"e": true}
+                        }))
+                    } else {
+                        Ok(json!({}))
+                    }
+                }
+                "read_map_tags" => Ok(json!({"tags": []})),
+                "agent_status" => Ok(json!([])),
+                "check_placement" => {
+                    if (self.reject_placement)(&args) {
+                        Ok(json!({"preflight": {"conflict": 1, "player_block": 0}, "conflicts": [{"reason": "blocked"}]}))
+                    } else {
+                        Ok(json!({"preflight": {"conflict": 0, "player_block": 0}, "conflicts": []}))
+                    }
+                }
+                "build" => {
+                    let job = self.next_job.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"accepted": true, "job": job}))
+                }
+                "job_status" => Ok(json!({"id": args["id"], "state": "done"})),
+                "pole_networks" => Ok(json!({"networks": []})),
+                "satisfy_research_trigger" => self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| Error::Command("trigger build mock queue exhausted".into())),
+                other => Err(Error::Command(format!(
+                    "unexpected trigger build mock call: {other}"
+                ))),
+            }
+        }
+    }
+
+    fn mock_ctx_dyn(
+        surface: &str,
+        bridge: Arc<dyn crate::core::Bridge>,
+    ) -> (crate::logistics::LogisticsContext, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "fai-trigger-build-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::world::WorldStore::new(&dir, surface);
+        let settings = Arc::new(RwLock::new(crate::core::Settings {
+            surface: surface.into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(crate::perception::PerceptionEngine::new(
+            settings.clone(),
+            bridge,
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(crate::rules::TechState::everything()),
+        ));
+        let ctx = crate::logistics::LogisticsContext::new(settings, perception, Some(store), None, None);
+        (ctx, dir)
+    }
+
+    #[test]
+    fn prereq_recursion_auto_mines_calcite_and_unlocks_foundry() {
+        let bridge = Arc::new(TriggerBuildMockBridge::new(
+            vec![
+                // Outer foundry: blocked by calcite-processing prereq.
+                json!({
+                    "tech": "foundry",
+                    "surface": "vulcanus",
+                    "researched": false,
+                    "trigger_type": "craft-item",
+                    "prerequisites": ["calcite-processing"],
+                    "state": "waiting_for_prerequisites",
+                    "ok": false
+                }),
+                // Recursive calcite-processing: no drill on calcite patch yet.
+                json!({
+                    "tech": "calcite-processing",
+                    "surface": "vulcanus",
+                    "researched": false,
+                    "trigger_type": "mine-entity",
+                    "trigger_kind": "resource",
+                    "resources": ["calcite"],
+                    "extractor_kind": "mining-drill",
+                    "compatible_extractors": ["burner-mining-drill", "electric-mining-drill"],
+                    "target": {"name": "calcite", "resource_category": "basic-solid", "position": {"x": 45.5, "y": -30.5}},
+                    "state": "mining_machine_required",
+                    "ok": false
+                }),
+                // After deploy_trigger_miner builds drill+chest+pole and links power.
+                json!({
+                    "tech": "calcite-processing",
+                    "surface": "vulcanus",
+                    "researched": false,
+                    "trigger_type": "mine-entity",
+                    "trigger_kind": "resource",
+                    "resources": ["calcite"],
+                    "extractor_kind": "mining-drill",
+                    "state": "awaiting_mining",
+                    "ok": true
+                }),
+                // Poll completes calcite-processing.
+                json!({
+                    "tech": "calcite-processing",
+                    "surface": "vulcanus",
+                    "researched": true,
+                    "trigger_type": "mine-entity",
+                    "state": "triggered",
+                    "ok": true
+                }),
+                // Re-issued outer foundry now unlocked and crafting -> triggered.
+                json!({
+                    "tech": "foundry",
+                    "surface": "vulcanus",
+                    "researched": true,
+                    "trigger_type": "craft-item",
+                    "item": "tungsten-carbide",
+                    "state": "triggered",
+                    "ok": true
+                }),
+            ],
+            |_| false,
+        ));
+        let (ctx, dir) = mock_ctx_dyn("vulcanus", bridge.clone());
+        let res = run_satisfy_research_trigger(
+            &ctx,
+            "foundry",
+            &json!(384),
+            10,
+            false,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(res["state"], json!("triggered"));
+        assert_eq!(res["researched"], json!(true));
+        assert_eq!(res["resolved_prerequisites"], json!(["calcite-processing"]));
+
+        let calls = bridge.calls.lock().unwrap();
+        let builds: Vec<&Json> = calls
+            .iter()
+            .filter(|(c, _)| c == "build")
+            .map(|(_, a)| a)
+            .collect();
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0]["label"], json!("trigger-mine:calcite-processing:calcite"));
+        let ents = builds[0]["entities"].as_array().unwrap();
+        assert_eq!(ents.len(), 3);
+        assert_eq!(ents[0]["n"], json!("electric-mining-drill"));
+        assert_eq!(ents[0]["x"], json!(45.5));
+        assert_eq!(ents[0]["y"], json!(-30.5));
+        // Facing N -> drop chest at (dx + 1, dy - 1) = (45, -33) -> center (45.5, -32.5).
+        assert_eq!(ents[1]["n"], json!("steel-chest"));
+        assert_eq!(ents[1]["x"], json!(45.5));
+        assert_eq!(ents[1]["y"], json!(-32.5));
+        assert_eq!(ents[2]["n"], json!("medium-electric-pole"));
+        assert!(calls.iter().any(|(c, _)| c == "pole_networks"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn craft_stalled_output_full_deploys_single_drain_and_unlocks() {
+        let bridge = Arc::new(TriggerBuildMockBridge::new(
+            vec![
+                // Machine at (-62.5, -24.5) is stalled with full output.
+                json!({
+                    "tech": "foundry",
+                    "surface": "vulcanus",
+                    "researched": false,
+                    "trigger_type": "craft-item",
+                    "item": "tungsten-carbide",
+                    "required_count": 1,
+                    "machines": {
+                        "total": 1,
+                        "working": 0,
+                        "output_full": 1,
+                        "missing_ingredients": 0,
+                        "unpowered": 0,
+                        "frozen": 0,
+                        "statuses": {"output_full": 1}
+                    },
+                    "target": {
+                        "name": "assembling-machine-2",
+                        "recipe": "tungsten-carbide",
+                        "position": {"x": -62.5, "y": -24.5},
+                        "status": "output_full"
+                    },
+                    "state": "craft_stalled",
+                    "ok": false
+                }),
+                // Right after drain build, inserter is mid-first-swing (still output_full for 1 tick).
+                json!({
+                    "tech": "foundry",
+                    "surface": "vulcanus",
+                    "researched": false,
+                    "trigger_type": "craft-item",
+                    "item": "tungsten-carbide",
+                    "machines": {
+                        "total": 1,
+                        "working": 0,
+                        "output_full": 1,
+                        "statuses": {"output_full": 1}
+                    },
+                    "target": {
+                        "name": "assembling-machine-2",
+                        "position": {"x": -62.5, "y": -24.5},
+                        "status": "output_full"
+                    },
+                    "state": "craft_stalled",
+                    "ok": false
+                }),
+                // Next poll: assembler resumed and finished crafting -> triggered!
+                json!({
+                    "tech": "foundry",
+                    "surface": "vulcanus",
+                    "researched": true,
+                    "trigger_type": "craft-item",
+                    "item": "tungsten-carbide",
+                    "state": "triggered",
+                    "ok": true
+                }),
+            ],
+            |_| false,
+        ));
+        let (ctx, dir) = mock_ctx_dyn("vulcanus", bridge.clone());
+        let res = run_satisfy_research_trigger(
+            &ctx,
+            "foundry",
+            &json!(384),
+            10,
+            false,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(res["state"], json!("triggered"));
+        assert_eq!(res["auto_drained"]["built"], json!(true));
+
+        let calls = bridge.calls.lock().unwrap();
+        let builds: Vec<&Json> = calls
+            .iter()
+            .filter(|(c, _)| c == "build")
+            .map(|(_, a)| a)
+            .collect();
+        // Must build drain AT MOST ONCE even though status was still output_full for 1 poll.
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0]["label"], json!("trigger-drain:foundry"));
+        let ents = builds[0]["entities"].as_array().unwrap();
+        assert_eq!(ents[0]["n"], json!("fast-inserter"));
+        // Machine top-left (-64, -26), north edge first slot: inserter (-64, -27) facing S (8), chest (-64, -28).
+        assert_eq!(ents[0]["x"], json!(-63.5));
+        assert_eq!(ents[0]["y"], json!(-26.5));
+        assert_eq!(ents[0]["d"], json!(8));
+        assert_eq!(ents[1]["n"], json!("steel-chest"));
+        assert_eq!(ents[1]["x"], json!(-63.5));
+        assert_eq!(ents[1]["y"], json!(-27.5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn craft_stalled_output_full_falls_back_to_long_handed_inserter_over_belts() {
+        let bridge = Arc::new(TriggerBuildMockBridge::new(
+            vec![
+                json!({
+                    "tech": "foundry",
+                    "surface": "vulcanus",
+                    "researched": false,
+                    "trigger_type": "craft-item",
+                    "item": "tungsten-carbide",
+                    "machines": {"total": 1, "working": 0, "output_full": 1, "statuses": {"output_full": 1}},
+                    "target": {"name": "assembling-machine-2", "position": {"x": 1.5, "y": 1.5}, "status": "output_full"},
+                    "state": "craft_stalled",
+                    "ok": false
+                }),
+                json!({
+                    "tech": "foundry",
+                    "surface": "vulcanus",
+                    "researched": true,
+                    "state": "triggered",
+                    "ok": true
+                }),
+            ],
+            // Block all 1-tile fast-inserter placements so Pass 2 long-handed-inserter must be used.
+            |req| {
+                req["entities"]
+                    .as_array()
+                    .is_some_and(|ents| ents.iter().any(|e| e["n"] == "fast-inserter"))
+            },
+        ));
+        let (ctx, dir) = mock_ctx_dyn("vulcanus", bridge.clone());
+        let res = run_satisfy_research_trigger(
+            &ctx,
+            "foundry",
+            &json!(384),
+            10,
+            false,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(res["state"], json!("triggered"));
+        let calls = bridge.calls.lock().unwrap();
+        let build = calls.iter().find(|(c, _)| c == "build").unwrap();
+        let ents = build.1["entities"].as_array().unwrap();
+        assert_eq!(ents[0]["n"], json!("long-handed-inserter"));
+        // Machine at [0..3)x[0..3), first Pass-2 north slot: ins (0, -2) facing S (8), chest (0, -4).
+        assert_eq!(ents[0]["x"], json!(0.5));
+        assert_eq!(ents[0]["y"], json!(-1.5));
+        assert_eq!(ents[0]["d"], json!(8));
+        assert_eq!(ents[1]["n"], json!("steel-chest"));
+        assert_eq!(ents[1]["x"], json!(0.5));
+        assert_eq!(ents[1]["y"], json!(-3.5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prereq_depth_limit_and_cycle_guard_stop_safely() {
+        // Cycle: tech-a -> tech-b -> tech-a must stop without infinite recursion.
+        let cycle_bridge = Arc::new(TriggerMockBridge::new(vec![
+            json!({
+                "tech": "tech-a",
+                "surface": "vulcanus",
+                "researched": false,
+                "prerequisites": ["tech-b"],
+                "state": "waiting_for_prerequisites",
+                "ok": false
+            }),
+            json!({
+                "tech": "tech-b",
+                "surface": "vulcanus",
+                "researched": false,
+                "prerequisites": ["tech-a"],
+                "state": "waiting_for_prerequisites",
+                "ok": false
+            }),
+        ]));
+        let (ctx, dir) = mock_ctx("vulcanus", cycle_bridge.clone());
+        let res = run_satisfy_research_trigger(
+            &ctx,
+            "tech-a",
+            &json!(384),
+            5,
+            false,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(res["state"], json!("waiting_for_prerequisites"));
+        assert_eq!(res["prerequisite_results"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            cycle_bridge
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(c, _)| c == "satisfy_research_trigger")
+                .count(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Depth limit: depth 0 (t0) -> depth 1 (t1) -> depth 2 (t2 stops recursing on t3).
+        let depth_bridge = Arc::new(TriggerMockBridge::new(vec![
+            json!({"tech": "t0", "surface": "vulcanus", "researched": false, "prerequisites": ["t1"], "state": "waiting_for_prerequisites", "ok": false}),
+            json!({"tech": "t1", "surface": "vulcanus", "researched": false, "prerequisites": ["t2"], "state": "waiting_for_prerequisites", "ok": false}),
+            json!({"tech": "t2", "surface": "vulcanus", "researched": false, "prerequisites": ["t3"], "state": "waiting_for_prerequisites", "ok": false}),
+        ]));
+        let (dctx, ddir) = mock_ctx("vulcanus", depth_bridge.clone());
+        let dres = run_satisfy_research_trigger(
+            &dctx,
+            "t0",
+            &json!(384),
+            5,
+            false,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(dres["state"], json!("waiting_for_prerequisites"));
+        assert_eq!(
+            depth_bridge
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(c, _)| c == "satisfy_research_trigger")
+                .count(),
+            3
+        );
+        let _ = std::fs::remove_dir_all(&ddir);
+    }
+
+    #[test]
+    fn preview_and_pumpjack_never_mutate_or_auto_deploy() {
+        // Preview on waiting_for_prerequisites / mining_machine_required / craft_stalled: strict TriggerMockBridge rejects any build/check_placement/pole_networks.
+        for reply in [
+            json!({
+                "tech": "foundry",
+                "surface": "vulcanus",
+                "researched": false,
+                "prerequisites": ["calcite-processing"],
+                "state": "waiting_for_prerequisites",
+                "ok": false
+            }),
+            json!({
+                "tech": "calcite-processing",
+                "surface": "vulcanus",
+                "researched": false,
+                "resources": ["calcite"],
+                "extractor_kind": "mining-drill",
+                "target": {"name": "calcite", "position": {"x": 10.5, "y": 10.5}},
+                "state": "mining_machine_required",
+                "ok": false
+            }),
+            json!({
+                "tech": "foundry",
+                "surface": "vulcanus",
+                "researched": false,
+                "machines": {"total": 1, "working": 0, "output_full": 1, "statuses": {"output_full": 1}},
+                "target": {"name": "assembling-machine-2", "position": {"x": -62.5, "y": -24.5}},
+                "state": "craft_stalled",
+                "ok": false
+            }),
+        ] {
+            let expected_state = reply["state"].clone();
+            let bridge = Arc::new(TriggerMockBridge::new(vec![reply]));
+            let (ctx, dir) = mock_ctx("vulcanus", bridge.clone());
+            let res = run_satisfy_research_trigger(
+                &ctx,
+                "foundry",
+                &json!(384),
+                5,
+                true,
+                Duration::ZERO,
+            )
+            .unwrap();
+            assert_eq!(res["state"], expected_state);
+            assert!(bridge
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(c, _)| c != "build" && c != "check_placement" && c != "pole_networks"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Non-preview pumpjack (crude-oil) must NOT deploy a mining-drill.
+        let oil_bridge = Arc::new(TriggerMockBridge::new(vec![json!({
+            "tech": "oil-processing",
+            "surface": "nauvis",
+            "researched": false,
+            "trigger_type": "mine-entity",
+            "trigger_kind": "resource",
+            "resources": ["crude-oil"],
+            "extractor_kind": "pumpjack",
+            "compatible_extractors": ["pumpjack"],
+            "target": {"name": "crude-oil", "resource_category": "basic-fluid", "position": {"x": 20.5, "y": 20.5}},
+            "state": "mining_machine_required",
+            "ok": false
+        })]));
+        let (octx, odir) = mock_ctx("nauvis", oil_bridge.clone());
+        let oil = run_satisfy_research_trigger(
+            &octx,
+            "oil-processing",
+            &json!(384),
+            5,
+            false,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(oil["state"], json!("mining_machine_required"));
+        assert!(oil["recommended_action"]
+            .as_str()
+            .unwrap()
+            .contains("crude-oil"));
+        assert!(oil_bridge
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(c, _)| c != "build" && c != "check_placement" && c != "pole_networks"));
+        let _ = std::fs::remove_dir_all(&odir);
+    }
+
+    #[test]
+    fn awaiting_craft_rate_tail_with_output_full_drains_immediately() {
+        let bridge = Arc::new(TriggerBuildMockBridge::new(
+            vec![
+                // rate_1m > 0 causes Lua to report awaiting_craft even though working == 0 and output_full == 1.
+                json!({
+                    "tech": "foundry",
+                    "surface": "vulcanus",
+                    "researched": false,
+                    "trigger_type": "craft-item",
+                    "item": "tungsten-carbide",
+                    "rate_per_s": 0.2,
+                    "machines": {
+                        "total": 1,
+                        "working": 0,
+                        "output_full": 1,
+                        "statuses": {"output_full": 1}
+                    },
+                    "target": {
+                        "name": "assembling-machine-2",
+                        "position": {"x": -62.5, "y": -24.5},
+                        "status": "output_full"
+                    },
+                    "state": "awaiting_craft",
+                    "ok": true
+                }),
+                json!({
+                    "tech": "foundry",
+                    "surface": "vulcanus",
+                    "researched": true,
+                    "state": "triggered",
+                    "ok": true
+                }),
+            ],
+            |_| false,
+        ));
+        let (ctx, dir) = mock_ctx_dyn("vulcanus", bridge.clone());
+        let res = run_satisfy_research_trigger(
+            &ctx,
+            "foundry",
+            &json!(384),
+            10,
+            false,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(res["state"], json!("triggered"));
+        assert_eq!(res["auto_drained"]["built"], json!(true));
+        let calls = bridge.calls.lock().unwrap();
+        let build = calls.iter().find(|(c, _)| c == "build").unwrap();
+        assert_eq!(build.1["label"], json!("trigger-drain:foundry"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpowered_extractor_recovery_adds_pole_and_links_power() {
+        let bridge = Arc::new(TriggerBuildMockBridge::new(
+            vec![
+                json!({
+                    "tech": "calcite-processing",
+                    "surface": "vulcanus",
+                    "researched": false,
+                    "trigger_type": "mine-entity",
+                    "trigger_kind": "resource",
+                    "resources": ["calcite"],
+                    "extractor_kind": "mining-drill",
+                    "extractors": {"built": 1, "working": 0, "unpowered": 1, "blocked": 0, "ghosts": 0, "statuses": {"unpowered": 1}},
+                    "target": {"name": "electric-mining-drill", "position": {"x": 45.5, "y": -30.5}, "status": "unpowered"},
+                    "state": "extractor_needs_attention",
+                    "ok": false
+                }),
+                json!({
+                    "tech": "calcite-processing",
+                    "surface": "vulcanus",
+                    "researched": true,
+                    "state": "triggered",
+                    "ok": true
+                }),
+            ],
+            |_| false,
+        ));
+        let (ctx, dir) = mock_ctx_dyn("vulcanus", bridge.clone());
+        let res = run_satisfy_research_trigger(
+            &ctx,
+            "calcite-processing",
+            &json!(384),
+            10,
+            false,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(res["state"], json!("triggered"));
+        assert_eq!(res["auto_powered_extractor"]["built"], json!(true));
+        let calls = bridge.calls.lock().unwrap();
+        let build = calls.iter().find(|(c, _)| c == "build").unwrap();
+        assert_eq!(build.1["label"], json!("trigger-power:calcite-processing"));
+        assert!(calls.iter().any(|(c, _)| c == "pole_networks"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

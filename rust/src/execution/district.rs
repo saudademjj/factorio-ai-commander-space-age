@@ -380,14 +380,39 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
         snapshot.spatial_registry().query_obstacles(None, &[id.into()], &[], true, true)
     })?;
     let planet = canonical_planet(surface);
+    let existing_fulgora_bus: Option<Tile> = if planet == "fulgora" {
+        store.with_snapshot(Some(surface), |snapshot| {
+            snapshot
+                .district_data
+                .iter()
+                .filter(|(did, _)| did.as_str() != id)
+                .filter_map(|(_, blob)| {
+                    let bus: BusState = serde_json::from_value(blob.get("bus_state")?.clone()).ok()?;
+                    Some((bus.end_x.max(bus.x0), bus.b))
+                })
+                .next()
+        })?
+    } else {
+        None
+    };
+    let center = existing_fulgora_bus.unwrap_or(center);
     // (width, north, south, allow_ore): for large Nauvis/Vulcanus districts, prefer wide
     // obstacle- and water-free corridors (allowing spare ore tiles if no ore-free wide plain
     // exists) before shrinking into a narrow pocket trapped by lakes or existing belts.
     let sizes: &[(usize, usize, usize, bool)] = match planet.as_str() {
+        "fulgora" if existing_fulgora_bus.is_some() => &[
+            (120, 16, 22, false), (120, 14, 22, true),
+            (100, 14, 22, false), (100, 14, 22, true),
+            (80, 12, 22, false), (80, 12, 22, true),
+            (64, 10, 22, false), (64, 10, 22, true),
+        ],
         "fulgora" => &[
-            (220, 26, 26, false), (200, 26, 24, false), (180, 26, 24, false),
-            (160, 26, 22, false), (140, 26, 22, false), (120, 26, 22, false),
-            (160, 24, 22, false), (110, 18, 22, false), (80, 12, 22, false),
+            (220, 26, 26, false), (220, 22, 22, false), (220, 22, 22, true),
+            (200, 26, 24, false), (200, 22, 22, false), (200, 22, 22, true),
+            (180, 26, 24, false), (180, 22, 22, false), (180, 22, 22, true),
+            (160, 26, 22, false), (160, 22, 22, false), (160, 22, 22, true),
+            (140, 26, 22, false), (140, 22, 22, false), (140, 22, 22, true),
+            (120, 24, 22, false), (110, 18, 22, false), (80, 12, 22, false),
         ],
         "gleba" => &[(160, 20, 60, false), (120, 20, 36, false), (80, 16, 28, false), (48, 12, 20, false)],
         "aquilo" => &[(160, 20, 60, false), (120, 20, 36, false), (80, 16, 28, false), (48, 12, 20, false), (24, 8, 16, false)],
@@ -409,7 +434,7 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
             (160, 36, 60, false),
         ],
     };
-    let prefer_full_rank = matches!(planet.as_str(), "fulgora" | "nauvis");
+    let prefer_full_rank = planet == "nauvis" || (planet == "fulgora" && existing_fulgora_bus.is_none());
     let windows: &[i64] = match planet.as_str() {
         "nauvis" => &[1024, 1536],
         "vulcanus" => &[512, 768, 1024, 1536],
