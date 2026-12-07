@@ -6,7 +6,7 @@ use super::mining::{is_supply_err, supply_err, Supplier, SupplyOpts};
 use crate::core::utils::{as_f64, as_i64, lua_list, py_repr, py_round, py_round0, py_tuple_repr, truthy, Error, Json, Map, Result, Tile};
 use crate::geometry::routers::belt_router::FxSet;
 use crate::geometry::routers::rail_router::{place_track_signals, poles_along_rail_checked, route_rail, RailPath, TileTerrain, RAIL_BUDGET};
-use crate::geometry::templates::base::{opposite, Entity, Layout, E, W};
+use crate::geometry::templates::base::{make, opposite, Entity, Layout, E, N, W};
 use crate::geometry::templates::rail::{build_fluid_station, build_train_station, rolling_stock_entities, FluidStationSpec, StationSpec, LOCOMOTIVE, RAIL_RAMP, STRAIGHT_RAIL};
 use crate::perception::scanner::Grid;
 use crate::rules::surface_ctx::canonical_planet;
@@ -815,8 +815,44 @@ impl RailSupplier {
         let pole_blocked = |t: Tile| rail_tiles.contains(&t) || ch.unload_tiles.contains(&t) || ch.load_tiles.contains(&t) || port_keep.contains(&t) || extra_avoid.contains(&t) || blocker.is_blocked(t);
         let (track_poles, power_ok) = poles_along_rail_checked(&rpath.centers, &u_poles, &l_poles, &track_pole, &data, &pole_blocked)?;
         blocker.take_err()?;
+        let mut remote_power_ents: Vec<Entity> = Vec::new();
         if !power_ok {
-            warnings.push(if is_elev { "跨海/跨熔岩高架段超出电杆拉线跨度，远程装货站需本地独立供电（如福尔戈拉避雷网+蓄电池）".into() } else { "沿轨电杆被水域/冰面截断无法贯通，远程装货站需本地独立供电（如阿奎罗本地加热塔/聚变电站）".into() });
+            if canonical_planet(&surf) == "fulgora"
+                && !l_poles.is_empty()
+                && tech.recipe_enabled("lightning-rod")
+                && tech.recipe_enabled("accumulator")
+            {
+                let cb = lua_list(ch.cluster.get("box").unwrap_or(&Value::Null));
+                let cluster_box = if cb.len() >= 4 {
+                    Some((
+                        cb[0].as_f64().unwrap_or(0.0).floor() as i64 - 1,
+                        cb[1].as_f64().unwrap_or(0.0).floor() as i64 - 1,
+                        cb[2].as_f64().unwrap_or(0.0).ceil() as i64 + 1,
+                        cb[3].as_f64().unwrap_or(0.0).ceil() as i64 + 1,
+                    ))
+                } else {
+                    None
+                };
+                let l_out = l_port.outside();
+                let mut blocked_power = |t: Tile| {
+                    pole_blocked(t)
+                        || ((t.0 - l_out.0).abs() <= 2 && (t.1 - l_out.1).abs() <= 2)
+                        || cluster_box.is_some_and(|(x0, y0, x1, y1)| {
+                            t.0 >= x0 && t.0 <= x1 && t.1 >= y0 && t.1 <= y1
+                        })
+                };
+                remote_power_ents = build_fulgora_load_power(
+                    &l_poles,
+                    &pole,
+                    &data,
+                    &mut blocked_power,
+                    4,
+                );
+                blocker.take_err()?;
+            }
+            if remote_power_ents.is_empty() {
+                warnings.push(if is_elev { "跨海/跨熔岩高架段超出电杆拉线跨度，远程装货站需本地独立供电（如福尔戈拉避雷网+蓄电池）".into() } else { "沿轨电杆被水域/冰面截断无法贯通，远程装货站需本地独立供电（如阿奎罗本地加热塔/聚变电站）".into() });
+            }
         }
         let mut bus_poles: Vec<Tile> = anchors.to_vec();
         bus_poles.extend(self.c.bus_poles(None));
@@ -844,6 +880,7 @@ impl RailSupplier {
         planned_infra.extend(ch.load_world.entities.iter().cloned());
         planned_infra.extend(rpath.rails.iter().cloned());
         planned_infra.extend(track_poles.iter().cloned());
+        planned_infra.extend(remote_power_ents.iter().cloned());
         planned_infra.extend(link_poles.iter().cloned());
         let mut infra_tiles: FxSet<Tile> = planned_infra.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
         infra_tiles.extend(extra_avoid.iter().copied());
@@ -1220,6 +1257,97 @@ impl PipeFix for Json {
     }
 }
 
+/// Build up to `max_clusters` local Fulgora lightning-rod + accumulator power
+/// clusters wired into an isolated remote rail loading station's poles so drills
+/// and station inserters run without cross-ocean electric pole links.
+fn build_fulgora_load_power(
+    station_poles: &[Tile],
+    pole: &str,
+    data: &crate::rules::GameData,
+    is_blocked: &mut impl FnMut(Tile) -> bool,
+    max_clusters: usize,
+) -> Vec<Entity> {
+    let Some(ps) = data.poles.get(pole) else {
+        return Vec::new();
+    };
+    let wire_r = (ps.wire_distance - 0.5).min(7.0).max(3.0);
+    let max_d = wire_r.floor() as i64;
+    let mut anchors: Vec<Tile> = station_poles.to_vec();
+    let mut local_occ: HashSet<Tile> = HashSet::new();
+    let mut out: Vec<Entity> = Vec::new();
+    let rod_offsets = [(0, -1), (0, 1), (-1, 0), (1, 0)];
+    let acc_offsets = [(-2, -2), (1, -2), (-2, 1), (1, 1)];
+
+    for _ in 0..max_clusters {
+        let mut cands: Vec<(i64, Tile)> = Vec::new();
+        let mut seen: HashSet<Tile> = HashSet::new();
+        for &(ax, ay) in &anchors {
+            for dx in -max_d..=max_d {
+                for dy in -max_d..=max_d {
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < 9 || (d2 as f64).sqrt() > wire_r {
+                        continue;
+                    }
+                    let t = (ax + dx, ay + dy);
+                    if seen.insert(t) {
+                        cands.push((d2, t));
+                    }
+                }
+            }
+        }
+        cands.sort_unstable_by_key(|&(d2, t)| (d2, t.0, t.1));
+
+        let mut placed_cluster = false;
+        for (_, (kx, ky)) in cands {
+            let Ok(p_ent) = make(data, pole, kx, ky, N) else {
+                continue;
+            };
+            let p_tiles: Vec<Tile> = p_ent.tiles().collect();
+            if p_tiles.iter().any(|&t| local_occ.contains(&t) || is_blocked(t)) {
+                continue;
+            }
+            let mut trial_occ = local_occ.clone();
+            trial_occ.extend(p_tiles.iter().copied());
+
+            let rod = rod_offsets.iter().find_map(|&(rx, ry)| {
+                let ent = make(data, "lightning-rod", kx + rx, ky + ry, N).ok()?;
+                let ok = ent.tiles().all(|t| !trial_occ.contains(&t) && !is_blocked(t));
+                ok.then_some(ent)
+            });
+            let Some(rod) = rod else {
+                continue;
+            };
+            trial_occ.extend(rod.tiles());
+
+            let mut accs = Vec::new();
+            for &(ax, ay) in &acc_offsets {
+                if let Ok(acc) = make(data, "accumulator", kx + ax, ky + ay, N) {
+                    if acc.tiles().all(|t| !trial_occ.contains(&t) && !is_blocked(t)) {
+                        trial_occ.extend(acc.tiles());
+                        accs.push(acc);
+                    }
+                }
+            }
+            if accs.len() < 2 {
+                continue;
+            }
+            local_occ = trial_occ;
+            anchors.push((kx, ky));
+            out.push(p_ent.role("rail-remote-power"));
+            out.push(rod.role("rail-remote-power"));
+            for acc in accs {
+                out.push(acc.role("rail-remote-power"));
+            }
+            placed_cluster = true;
+            break;
+        }
+        if !placed_cluster {
+            break;
+        }
+    }
+    out
+}
+
 pub type DirectRailLogistics = RailSupplier;
 
 #[allow(dead_code)]
@@ -1290,5 +1418,41 @@ mod progress_tests {
         assert!(!loaded.fully_submitted());
         loaded.rust_progress.as_mut().unwrap().phase=RailPhase::Submitted;
         assert!(loaded.fully_submitted());
+    }
+
+    #[test]
+    fn fulgora_remote_load_power_wires_rods_and_accumulators_to_station_poles() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let station_poles = vec![(0, 0), (6, 0)];
+        let blocked_set: HashSet<Tile> = [
+            (0, 0), (6, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0),
+        ].into_iter().collect();
+        let mut is_blocked = |t: Tile| blocked_set.contains(&t);
+        let ents = build_fulgora_load_power(&station_poles, "small-electric-pole", &data, &mut is_blocked, 4);
+        let rods = ents.iter().filter(|e| e.name == "lightning-rod").count();
+        let accs = ents.iter().filter(|e| e.name == "accumulator").count();
+        let poles = ents.iter().filter(|e| e.name == "small-electric-pole").count();
+        assert_eq!(rods, 4);
+        assert_eq!(poles, 4);
+        assert!(accs >= 12, "expected at least 12 accumulators across 4 clusters, got {accs}");
+        // Every cluster pole must connect into the station pole network within wire_distance.
+        let wire = data.poles["small-electric-pole"].wire_distance;
+        let mut net = station_poles.clone();
+        for e in ents.iter().filter(|e| e.name == "small-electric-pole") {
+            let t = e.tile();
+            assert!(
+                net.iter().any(|&p| dist_i(p, t) <= wire),
+                "cluster pole {t:?} unreachable from {net:?}"
+            );
+            net.push(t);
+        }
+        // No overlapping tiles across placed power entities.
+        let mut used = HashSet::new();
+        for e in &ents {
+            for t in e.tiles() {
+                assert!(!blocked_set.contains(&t), "overlapped blocked tile {t:?}");
+                assert!(used.insert(t), "duplicate tile {t:?}");
+            }
+        }
     }
 }

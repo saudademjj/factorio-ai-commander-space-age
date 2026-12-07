@@ -53,6 +53,8 @@ pub const TAP_DETOUR: (f64, f64) = (1.5, 20.0);
 pub const NEST_CLUSTERS: usize = 6;
 /// 每次选址最多对前 N 个按绕障距离排序的矿簇做 RCON 细扫（含无敌人模式，防止失败路径扫描爆炸）。
 pub const MAX_SCAN_CLUSTERS: usize = 6;
+/// Fulgora 群岛地图最近若干矿簇常落在隔海岛屿上，需与 max_sites=12 匹配的细扫预算才能触及同岛矿点。
+pub const FULGORA_SCAN_CLUSTERS: usize = 12;
 /// 选址评分中单座矿场的固定路线开销（防止极小远矿压过正常规模矿场，并支持分支限界早停）。
 pub const SITE_ROUTE_OVERHEAD: f64 = 60.0;
 /// 缩减钻机台数或补充矿场时，拒绝“过远且低产”的劣质小矿点（如 2 台钻机拉 733 格带）。
@@ -93,6 +95,28 @@ fn is_degenerate_remote_micro_mine(
         && site_score > REMOTE_MICRO_DIST
         && rate > 1e-6
         && (site_score / rate) > MAX_TILES_PER_RATE
+}
+
+/// 粗检一个矿簇外框是否已被 `avoid`（例如先前 `不连通` 重试排除的失败矿点）完全覆盖；
+/// 已整体排除的簇不应再占用 `scan_cap` 细扫名额。
+fn cluster_box_avoided(cbox: (i64, i64, i64, i64), avoid: &TS) -> bool {
+    if avoid.is_empty() {
+        return false;
+    }
+    let (bx0, by0, bx1, by1) = cbox;
+    let w = (bx1 - bx0 + 1).max(0);
+    let h = (by1 - by0 + 1).max(0);
+    if w == 0 || h == 0 || w.saturating_mul(h) > 16384 {
+        return false;
+    }
+    for x in bx0..=bx1 {
+        for y in by0..=by1 {
+            if !avoid.contains(&(x, y)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// 预检 `scan_grid` 前的数学下界：窗口内未被 `avoid` 排除的目标矿格若连这个数都不到，必然放不下。
@@ -777,7 +801,8 @@ impl Supplier {
     }
 
     pub fn clusters(&self, resource: &str, near: Tile, radius: i64) -> Result<Vec<Json>> {
-        let limit = if radius > MINE_RADIUS { 16 } else { 8 };
+        let is_fulgora = crate::rules::surface_ctx::canonical_planet(&self.c.surface()) == "fulgora";
+        let limit = if radius > MINE_RADIUS || is_fulgora { 16 } else { 8 };
         let res = self.c.bridge().call(
             "scan_resources",
             json!({"center": {"x": near.0, "y": near.1}, "radius": radius, "names": [resource], "limit": limit, "surface": self.c.surface()}),
@@ -1174,6 +1199,9 @@ impl Supplier {
         let est = self.belt_estimator(near, &cboxes)?;
         let mut order: Vec<(i64, i64, Tile, usize)> = Vec::new();
         for (ci, &(bx0, by0, bx1, by1)) in cboxes.iter().enumerate() {
+            if cluster_box_avoided((bx0, by0, bx1, by1), avoid) {
+                continue;
+            }
             let mut p = (clamp_i(near.0, bx0, bx1), clamp_i(near.1, by0, by1));
             let mut pv = est.est(p);
             let mut x = bx0;
@@ -1194,8 +1222,11 @@ impl Supplier {
         }
         order.sort_by_key(|o| (o.0, o.1));
         // 始终限制按绕障距离排序后的最大 RCON 细扫簇数（含无敌人模式），避免失败路径全簇扫描爆炸。
+        let is_fulgora = crate::rules::surface_ctx::canonical_planet(&self.c.surface()) == "fulgora";
         let scan_cap = if !nests.is_empty() || !demo_boxes.is_empty() {
             NEST_CLUSTERS.min(MAX_SCAN_CLUSTERS)
+        } else if is_fulgora {
+            FULGORA_SCAN_CLUSTERS
         } else {
             MAX_SCAN_CLUSTERS
         };
@@ -2577,6 +2608,10 @@ impl Supplier {
         failed().lock().unwrap().insert((self.c.surface(), sid.into()), FailRec { t: Instant::now(), out: out.clone(), specs: hit, route: false });
     }
 
+    pub fn clear_cached_failure(&self, sid: &str) {
+        failed().lock().unwrap().remove(&(self.c.surface(), sid.to_string()));
+    }
+
     fn conflict_summary(conflicts: &[Json]) -> String {
         let parts: Vec<String> = conflicts
             .iter()
@@ -3706,5 +3741,22 @@ mod tests {
         let pipe_access = bus_cross_pole_access(&st, &pipe_path, None).unwrap();
         assert!(pipe_access.contains(&(24, g.b - 5)));
         assert!(pipe_access.iter().all(|&(_x, y)| !lane_ys.contains(&y)));
+    }
+
+    #[test]
+    fn cluster_box_avoided_skips_fully_excluded_clusters_without_dropping_partial_ones() {
+        let cbox = (472, 136, 496, 168);
+        let mut avoid = TS::default();
+        assert!(!cluster_box_avoided(cbox, &avoid));
+        for x in 472..=496 {
+            for y in 136..=168 {
+                if (x, y) != (496, 168) {
+                    avoid.insert((x, y));
+                }
+            }
+        }
+        assert!(!cluster_box_avoided(cbox, &avoid));
+        avoid.insert((496, 168));
+        assert!(cluster_box_avoided(cbox, &avoid));
     }
 }

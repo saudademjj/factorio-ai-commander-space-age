@@ -536,6 +536,11 @@ fn link_selected(
         let Some((gap, a, id, b)) = nearest else {
             if net.i64_or("gen_ready", 0) == 0 {
                 lacks_source = true;
+            } else if crate::rules::surface_ctx::canonical_planet(&surface) == "fulgora"
+                && sources.len() == 1
+            {
+                // Fulgora lightning/accumulator grids charge during night storms; when this
+                // network is the sole power source on Fulgora, there is no other grid to link.
             } else {
                 overloaded_without_source = true;
             }
@@ -611,6 +616,11 @@ fn link_selected(
                     row["conflicts"] = checked["conflicts"].clone();
                 }
                 RelaySearchResult::Error(message) => {
+                    if crate::rules::surface_ctx::canonical_planet(&surface) == "fulgora"
+                        && net.i64_or("gen_ready", 0) > 0
+                    {
+                        continue;
+                    }
                     row["error"] = json!(message);
                 }
                 RelaySearchResult::None => {}
@@ -1346,11 +1356,17 @@ fn existing_fulgora_rods(ctx: &LogisticsContext) -> Result<Vec<((f64, f64), f64)
     let mut out = Vec::new();
     for a in cov.list_of("attractors") {
         let name = a["name"].as_str().unwrap_or("");
-        let radius = match name {
-            "lightning-collector" => 30.0,
-            "lightning-rod" => 19.0,
+        let fallback = match name {
+            "lightning-collector" => 25.0,
+            "lightning-rod" => 15.0,
             _ => continue,
         };
+        let raw = a["range"]
+            .as_f64()
+            .or_else(|| a["radius"].as_f64())
+            .filter(|&r| r > 0.0)
+            .unwrap_or(fallback);
+        let radius = (raw - 0.5).max(1.0);
         if let (Some(x), Some(y)) = (a["x"].as_f64(), a["y"].as_f64()) {
             out.push(((x, y), radius));
         }
@@ -1384,7 +1400,7 @@ pub(super) fn shield_bus_lightning(ctx: &LogisticsContext, mode: &str) -> Result
     }
     let rows: [&[i64]; 2] = [
         &[bus.b - 23, bus.b - 24, bus.b - 25],
-        &[bus.b + 25, bus.b + 24, bus.b + 26],
+        &[bus.b + 23, bus.b + 24, bus.b + 25],
     ];
     for &x in &xs {
         for &y_opts in &rows {
@@ -1420,7 +1436,7 @@ pub(super) fn shield_bus_lightning(ctx: &LogisticsContext, mode: &str) -> Result
                     crate::geometry::templates::base::N,
                 )?;
                 taken.insert((tx, ty));
-                rods.push(((tx as f64 + 0.5, ty as f64 + 0.5), 22.0));
+                rods.push(((tx as f64 + 0.5, ty as f64 + 0.5), 14.5));
                 planned.push(ent);
             }
         }
@@ -1430,7 +1446,7 @@ pub(super) fn shield_bus_lightning(ctx: &LogisticsContext, mode: &str) -> Result
 
 /// Protect a specific set of Fulgora tiles (e.g. newly built mines, belts,
 /// pipes, pumps, or power relays) with nearby 1x1 lightning rods so every tile
-/// stays well inside Factorio's 25-tile lightning-rod protection radius.
+/// stays strictly inside Factorio's 15-tile lightning-rod protection radius.
 pub(super) fn shield_tiles_lightning(
     ctx: &LogisticsContext,
     tiles: &[Tile],
@@ -1448,12 +1464,41 @@ pub(super) fn shield_tiles_lightning(
         return Ok(());
     }
     let (_, banned) = ctx.zones()?;
-    let bus_keepout = if avoid_future_bus {
-        ctx.bus_state(None).map(|bus| {
-            crate::core::BoxI::new(bus.x0, bus.b - 22, bus.end_x.max(bus.x0 + 180), bus.b + 22)
-        })
+    let active_bus = if avoid_future_bus {
+        ctx.bus_state(None)
     } else {
         None
+    };
+    let blocks_future_bus = |tile: Tile| -> bool {
+        let Some(bus) = active_bus.as_ref() else {
+            return false;
+        };
+        let future_x1 = bus.end_x.max(bus.x0 + 180) + 64;
+        // Never place rods inside bus lanes or the tap/feed corridor.
+        if tile.0 >= bus.x0 - 4
+            && tile.0 < future_x1
+            && tile.1 >= bus.b - 22
+            && tile.1 < bus.b + bus.corridor
+        {
+            return true;
+        }
+        // In the module band, keep future eastward slots and inter-module holes clear,
+        // while allowing 1x1 interior gaps inside already-built modules to shield the bus center.
+        if tile.1 >= bus.b + bus.corridor && tile.1 < bus.b + 24 {
+            if tile.0 > bus.end_x && tile.0 < future_x1 {
+                return true;
+            }
+            if tile.0 >= bus.x0
+                && tile.0 <= bus.end_x
+                && !bus
+                    .modules
+                    .iter()
+                    .any(|m| tile.0 >= m.x && tile.0 < m.x + m.width)
+            {
+                return true;
+            }
+        }
+        false
     };
     let mut taken: HashSet<Tile> = tiles.iter().copied().collect();
     for _pass in 0..2 {
@@ -1469,24 +1514,27 @@ pub(super) fn shield_tiles_lightning(
         let mut planned = Vec::new();
         while let Some(pt) = exposed.first().copied() {
             let (cx, cy) = (pt.0.floor() as i64, pt.1.floor() as i64);
-            let grid = ctx.scan_grid(cx - 12, cy - 12, cx + 13, cy + 13)?;
+            let grid = ctx.scan_grid(cx - 15, cy - 15, cx + 16, cy + 16)?;
             let mut best: Option<(usize, i64, Tile)> = None;
-            for r in 1..=10_i64 {
+            for r in 1..=13_i64 {
                 for dy in -r..=r {
                     for dx in -r..=r {
                         if dx.abs().max(dy.abs()) != r {
+                            continue;
+                        }
+                        if (dx * dx + dy * dy) as f64 > 13.5 * 13.5 {
                             continue;
                         }
                         let tile = (cx + dx, cy + dy);
                         if taken.contains(&tile)
                             || !crate::perception::scanner::is_site_free_ch(grid.at(tile))
                             || crate::logistics::base::is_tile_in_boxes(tile, &banned)
-                            || bus_keepout.is_some_and(|b| b.contains_tile(tile))
+                            || blocks_future_bus(tile)
                         {
                             continue;
                         }
                         let center = (tile.0 as f64 + 0.5, tile.1 as f64 + 0.5);
-                        let cov_n = exposed.iter().filter(|&&q| dist_f(center, q) <= 18.0).count();
+                        let cov_n = exposed.iter().filter(|&&q| dist_f(center, q) <= 13.5).count();
                         let d2 = dx * dx + dy * dy;
                         if best.is_none_or(|(bc, bd, _)| cov_n > bc || (cov_n == bc && d2 < bd)) {
                             best = Some((cov_n, d2, tile));
@@ -1510,9 +1558,9 @@ pub(super) fn shield_tiles_lightning(
             )?;
             let center = (tx as f64 + 0.5, ty as f64 + 0.5);
             taken.insert((tx, ty));
-            rods.push((center, 19.0));
+            rods.push((center, 14.5));
             planned.push(ent);
-            exposed.retain(|&q| dist_f(center, q) > 18.0);
+            exposed.retain(|&q| dist_f(center, q) > 13.5);
             if planned.len() >= 48 {
                 break;
             }
@@ -1543,17 +1591,15 @@ pub(crate) fn shield_fulgora_logistics(
             }
         }
     }
-    if !avoid_future_bus {
-        if let Some(extra) = ctx.with_snap(|snap| {
-            snap.assets
-                .assets
-                .values()
-                .filter(|a| a.owner == "ai" && a.name != "lightning-rod" && a.name != "lightning-collector")
-                .map(|a| (a.x, a.y))
-                .collect::<Vec<_>>()
-        }) {
-            tiles.extend(extra);
-        }
+    if let Some(extra) = ctx.with_snap(|snap| {
+        snap.assets
+            .assets
+            .values()
+            .filter(|a| a.owner == "ai" && a.name != "lightning-rod" && a.name != "lightning-collector")
+            .map(|a| (a.x, a.y))
+            .collect::<Vec<_>>()
+    }) {
+        tiles.extend(extra);
     }
     tiles.sort_unstable();
     tiles.dedup();
@@ -2200,5 +2246,27 @@ mod tests {
         assert_eq!(merged["links"][0]["state"], "done");
         assert!(!bridge.built.lock().unwrap().is_empty(), "must place relay poles to unify idle grids");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fulgora_sole_daytime_lightning_grid_does_not_fail_power_link() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let nets = json!({
+            "networks": [
+                {"id": 593, "poles": [[300.5, 174.5]], "gen_ready": 6, "consumers": 3, "starved": 3}
+            ]
+        });
+        let bridge = Arc::new(RelayMockBridge::new(HashMap::new(), HashSet::new(), nets));
+        let settings = Arc::new(RwLock::new(Settings { surface: "fulgora".into(), ..Settings::default() }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge,
+            Some(data),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, None, Some("bus-fulgora-recycling".into()), None);
+        let res = link(&ctx, "instant", 256.0, false, true).unwrap();
+        assert_eq!(res["ok"], true, "sole daytime Fulgora lightning grid must pass power_link: {res}");
+        assert_eq!(res["power_state"], "no_isolated_power_network");
     }
 }

@@ -211,6 +211,73 @@ fn blocked_trimmed_extension_lanes(
     blocked.into_iter().collect()
 }
 
+fn blocked_to_end_extension_caps(
+    before: &crate::geometry::bus_layout::BusState,
+    trial: &crate::geometry::bus_layout::BusState,
+    pending: &Diff,
+    conflicts: &Json,
+    avoid_water: bool,
+) -> std::collections::BTreeMap<i64, i64> {
+    let geom = before.geom();
+    let mut min_hit: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    for row in conflicts
+        .list_of("conflicts")
+        .iter()
+        .chain(conflicts.list_of("other_obstructions"))
+    {
+        let blocked_reason = match row["reason"].as_str() {
+            Some("cliff") => true,
+            Some("water" | "meltable") => avoid_water,
+            _ => false,
+        };
+        if !blocked_reason {
+            continue;
+        }
+        let (Some(x), Some(y)) = (
+            row["x"].as_f64().map(|v| v.floor() as i64),
+            row["y"].as_f64().map(|v| v.floor() as i64),
+        ) else {
+            continue;
+        };
+        let tile = (x, y);
+        if !pending
+            .add
+            .iter()
+            .any(|e| e.role == "bus-lane" && e.tile() == tile && row["name"] == e.name)
+        {
+            continue;
+        }
+        let Some(lane) = before.lanes.iter().find(|ln| geom.lane_row(ln.index) == y) else {
+            continue;
+        };
+        if before.trimmed(lane) || x <= before.key_end(lane) {
+            continue;
+        }
+        // Only cap `to_end` lanes that the new module did not tap or feed.
+        let before_taps = before.taps.iter().filter(|t| t.lane == lane.index).count();
+        let trial_taps = trial.taps.iter().filter(|t| t.lane == lane.index).count();
+        let before_feeds = before.feeds.iter().filter(|f| f.lane == lane.index).count();
+        let trial_feeds = trial.feeds.iter().filter(|f| f.lane == lane.index).count();
+        if trial_taps > before_taps || trial_feeds > before_feeds {
+            continue;
+        }
+        min_hit
+            .entry(lane.index)
+            .and_modify(|prev| *prev = (*prev).min(x))
+            .or_insert(x);
+    }
+    let mut caps = std::collections::BTreeMap::new();
+    for (idx, hit_x) in min_hit {
+        if let Some(lane) = before.lanes.iter().find(|ln| ln.index == idx) {
+            let cap = (hit_x - 1).min(before.key_end(lane)).max(lane.fc);
+            if before.lane_caps.get(&idx).copied() != Some(cap) {
+                caps.insert(idx, cap);
+            }
+        }
+    }
+    caps
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Proposal {
     pub step: PlanStep,
@@ -491,6 +558,7 @@ pub(crate) fn propose(
             let mut offset = 0;
             let mut nest_slots = Vec::new();
             let mut last_nest = None;
+            let mut last_bus_err: Option<Error> = None;
             let mut beyond_trunks = None;
             let mut trunk_retries = 0;
             // Slots freed between modules (e.g. by demolish_module) are tried first; one
@@ -564,6 +632,10 @@ pub(crate) fn propose(
                     tile_block,
                 ) {
                     Err(_) if hole.is_some() || beyond_trunk => continue,
+                    Err(err) if offset <= MAX_SLOT_OFFSET && matches!(&err, Error::Named(k, _) if k == "BusError") => {
+                        last_bus_err = Some(err);
+                        continue;
+                    }
                     other => other?,
                 };
                 let installed = Layout::with_entities(result.module.entities.clone());
@@ -774,6 +846,27 @@ pub(crate) fn propose(
                             && !filled_water
                             && early_water_tries < 2;
                         if !retried_gap && lane_avoid_retries < MAX_BLOCKED_LANE_RETRIES {
+                            let new_caps = blocked_to_end_extension_caps(
+                                &bm.state,
+                                &trial.state,
+                                &placement,
+                                &conflicts,
+                                !water_fillable_pending,
+                            );
+                            if !new_caps.is_empty() {
+                                if original_bus.is_none() {
+                                    original_bus = Some(bm.full_layout()?);
+                                }
+                                for (lane_idx, cap_x) in new_caps {
+                                    bm.state.lane_caps.insert(lane_idx, cap_x);
+                                }
+                                lane_avoid_retries += 1;
+                                early_water_tries = 0;
+                                early_water_filled = false;
+                                offset = 0;
+                                last = Some((x, conflicts));
+                                continue;
+                            }
                             let newly_blocked: Vec<i64> =
                                 blocked_trimmed_extension_lanes(
                                     &bm.state,
@@ -808,6 +901,11 @@ pub(crate) fn propose(
                 }
             }
             chosen.ok_or_else(|| {
+                if last.is_none() && last_nest.is_none() {
+                    if let Some(err) = last_bus_err {
+                        return err;
+                    }
+                }
                 Error::Named("PlacementError".into(), format!(
                     "找不到 {} 的施工空位：{}",
                     step.id,
@@ -1033,6 +1131,39 @@ fn preflight_fluid_ports(
 ) -> Result<Option<Json>> {
     let data = ctx.data();
     let occupied: HashSet<Tile> = placement.add.iter().flat_map(Entity::tiles).collect();
+    let pipe_tiles: HashMap<Tile, String> = ctx.with_snap(|snap| {
+        let mut map = HashMap::new();
+        for lease in snap.spatial.corridors.values().filter(|c| c.kind == "pipe_trunk") {
+            let fl = lease.corridor_id.rsplit(':').next().unwrap_or("").to_string();
+            for b in &lease.boxes {
+                for y in b.y0..b.y1 {
+                    for x in b.x0..b.x1 {
+                        map.insert((x, y), fl.clone());
+                    }
+                }
+            }
+        }
+        map
+    }).unwrap_or_default();
+    let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+    if !pipe_tiles.is_empty() {
+        for e in &placement.add {
+            if let Some(ef) = e.role.strip_prefix("fluid:") {
+                if matches!(e.name.as_str(), "pipe" | "pipe-to-ground" | "pump") && data.is_fluid(ef) {
+                    let t = e.tile();
+                    if dirs.iter().any(|&(dx, dy)| {
+                        pipe_tiles.get(&(t.0 + dx, t.1 + dy)).is_some_and(|f| f.as_str() != ef)
+                    }) {
+                        return Ok(Some(json!({
+                            "stage": "fluid_port_approach",
+                            "preflight": {"ok": 0, "exists": 0, "clearable": 0, "conflict": 1, "self_block": 0, "player_block": 0},
+                            "conflicts": [{"reason": "foreign_fluid_pipe", "x": t.0, "y": t.1, "name": e.name, "fluid": ef}],
+                        })));
+                    }
+                }
+            }
+        }
+    }
     let mut add = Vec::new();
     let mut seen = HashSet::new();
     for port in ports.iter().filter(|p| {
@@ -1040,6 +1171,21 @@ fn preflight_fluid_ports(
             && p.items.iter().any(|item| data.is_fluid(item))
     }) {
         let target = port.outside();
+        let pf = port.items.first().map(String::as_str).unwrap_or("");
+        let pt = port.tile();
+        if !pipe_tiles.is_empty()
+            && (pipe_tiles.contains_key(&target)
+                || dirs.iter().any(|&(dx, dy)| {
+                    pipe_tiles.get(&(target.0 + dx, target.1 + dy)).is_some_and(|f| f != pf)
+                        || pipe_tiles.get(&(pt.0 + dx, pt.1 + dy)).is_some_and(|f| f != pf)
+                }))
+        {
+            return Ok(Some(json!({
+                "stage": "fluid_port_approach",
+                "preflight": {"ok": 0, "exists": 0, "clearable": 0, "conflict": 1, "self_block": 0, "player_block": 0},
+                "conflicts": [{"reason": "foreign_fluid_pipe", "x": target.0, "y": target.1, "name": "pipe", "fluid": pf}],
+            })));
+        }
         if !occupied.contains(&target) && seen.insert(target) {
             add.push(make(&data, "pipe", target.0, target.1, N)?);
         }
@@ -1282,12 +1428,20 @@ fn place_power(
     let districts = ctx.with_snap(|snap| {
         snap.spatial.districts.values().map(|district| district.bounds).collect::<Vec<_>>()
     }).unwrap_or_default();
+    let bus_corridor = ctx.bus_state(None).map(|bus| {
+        let width = if crate::rules::surface_ctx::canonical_planet(&surface) == "fulgora" { 220 } else { 320 };
+        BoxI::new(bus.x0 - 6, bus.b - 28, bus.x0 + width, bus.b + 32)
+    });
     let factory = super::planning::factory_power_reservation(ctx, plan, &data)?;
     let can_overlay_ice = mode == "instant"
         && crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo"
         && ctx.tech().recipe_enabled("concrete");
     let can_pave_ocean = can_overlay_ice && ctx.tech().recipe_enabled("ice-platform");
-    let radii: &[i64] = if factory.is_some() || steam { &[96, 176, 256, 384] } else { &[96, 176, 256] };
+    let radii: &[i64] = if factory.is_some() || steam || !districts.is_empty() || bus_corridor.is_some() {
+        &[96, 176, 256, 384]
+    } else {
+        &[96, 176, 256]
+    };
     let ocean_modes: &[bool] = if can_pave_ocean { &[false, true] } else { &[false] };
     let mut best: Option<((bool, i64, usize), Layout)> = None;
     let mut checked = HashSet::new();
@@ -1311,8 +1465,8 @@ fn place_power(
                         if factory.is_some_and(|area| area.overlaps(&footprint.expanded(1))) {
                             continue;
                         }
-                        let in_production_area = steam
-                            && districts.iter().any(|district| district.overlaps(&footprint));
+                        let in_production_area = districts.iter().any(|district| district.overlaps(&footprint))
+                            || bus_corridor.is_some_and(|corridor| corridor.overlaps(&footprint));
                         let score = (in_production_area, dx * dx + dy * dy, rotation);
                         let candidate = (score, at);
                         if best.as_ref().is_some_and(|(previous, _)| score >= *previous)

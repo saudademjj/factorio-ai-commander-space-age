@@ -80,7 +80,13 @@ fn keep_free(ctx: &LogisticsContext, s: &Supplier, at: Tile) -> HashSet<Tile> {
 
 // The pending modules are placed after some of the plan's mine routes. Give
 // those routes the same construction envelope before their first placement.
-fn pending_bus_area(bus: &BusState, next_x: i64, plan: &Plan, data: &GameData) -> Option<BoxI> {
+fn pending_bus_area_with_pad(
+    bus: &BusState,
+    next_x: i64,
+    plan: &Plan,
+    data: &GameData,
+    pad_x: i64,
+) -> Option<BoxI> {
     let mut width = 0;
     let mut height = 0;
     let mut new_lanes = HashSet::new();
@@ -105,9 +111,13 @@ fn pending_bus_area(bus: &BusState, next_x: i64, plan: &Plan, data: &GameData) -
     Some(BoxI::new(
         next_x,
         geom.north_edge(bus.rows() + new_lanes.len() as i64 + 1) - 1,
-        next_x + width + super::placement::MAX_SLOT_OFFSET,
+        next_x + width + pad_x,
         geom.slot_y() + height + 8,
     ))
+}
+
+fn pending_bus_area(bus: &BusState, next_x: i64, plan: &Plan, data: &GameData) -> Option<BoxI> {
+    pending_bus_area_with_pad(bus, next_x, plan, data, super::placement::MAX_SLOT_OFFSET)
 }
 
 struct Executor<'a> {
@@ -117,10 +127,11 @@ struct Executor<'a> {
     inserter: String,
     rail_available: bool,
     rail_limit: i64,
+    tight_pending_bus_area: Option<BoxI>,
 }
 
 impl Executor<'_> {
-    fn belt(&mut self, p: &MiningPort) -> Result<Json> {
+    fn belt_once(&mut self, p: &MiningPort) -> Result<Json> {
         // A recorded external inlet can sit just inside the protected lane
         // rows. Reserve only its own approach, facing out of the inlet.
         let outward = (!self.setup.power).then(|| opposite(p.direction));
@@ -150,6 +161,36 @@ impl Executor<'_> {
             ),
             &p.supply_id,
         )
+    }
+
+    fn belt(&mut self, p: &MiningPort) -> Result<Json> {
+        let first = self.belt_once(p)?;
+        if first["ok"] == true {
+            return Ok(first);
+        }
+        let reason = first["reason"].as_str().unwrap_or_default();
+        let blocked_by_envelope = reason.contains("不连通")
+            || reason.contains("放不下")
+            || reason.contains("找不到路线");
+        if blocked_by_envelope
+            && self.tight_pending_bus_area.is_some()
+            && self.rail.sup.pending_bus_area != self.tight_pending_bus_area
+        {
+            // On island/peninsula maps (notably Fulgora), the speculative +MAX_SLOT_OFFSET
+            // eastern detour pad can reach across a narrow dry neck and seal off the only
+            // reachable mine. Retry once with the exact pending module width (+4 buffer).
+            let saved = self.rail.sup.pending_bus_area;
+            self.rail.sup.clear_cached_failure(&p.supply_id);
+            self.rail.sup.pending_bus_area = self.tight_pending_bus_area;
+            let retry = self.belt_once(p);
+            self.rail.sup.pending_bus_area = saved;
+            if let Ok(ref res) = retry {
+                if res["ok"] == true {
+                    return retry;
+                }
+            }
+        }
+        Ok(first)
     }
 
     fn train(&mut self, p: &MiningPort, force_ore: bool) -> Result<Json> {
@@ -358,9 +399,11 @@ pub(super) fn execute_locked(
     let game = ctx.data();
     let tech = ctx.tech();
     let mut rail = RailSupplier::new(ctx.clone(), None)?;
+    let mut tight_pending_bus_area = None;
     if let Some(bus) = ctx.bus_state(None) {
         let next_x = BusManager::new(bus.clone(), game.clone()).next_slot_x(&bus, 0);
         rail.sup.pending_bus_area = pending_bus_area(&bus, next_x, plan, &game);
+        tight_pending_bus_area = pending_bus_area_with_pad(&bus, next_x, plan, &game, 4);
     }
     let existing = rail.sup.recs.keys().cloned().collect();
     let default_belt = ctx
@@ -396,6 +439,7 @@ pub(super) fn execute_locked(
         inserter: tech.best("inserter", &game, None),
         rail_available,
         rail_limit,
+        tight_pending_bus_area,
     };
     let mut results = Vec::new();
     let mut jobs = Vec::new();
@@ -621,5 +665,10 @@ mod tests {
         let area = pending_bus_area(&bus, 50, &plan, &data).unwrap();
         assert_eq!(area.x0, 50);
         assert_eq!(area.y0, bus.geom().north_edge(bus.rows() + 1) - 1);
+        let tight = pending_bus_area_with_pad(&bus, 50, &plan, &data, 4).unwrap();
+        assert_eq!(tight.x0, 50);
+        assert_eq!(tight.y0, area.y0);
+        assert_eq!(tight.y1, area.y1);
+        assert_eq!(area.x1 - tight.x1, super::super::placement::MAX_SLOT_OFFSET - 4);
     }
 }

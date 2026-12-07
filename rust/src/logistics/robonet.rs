@@ -69,11 +69,57 @@ impl RoboLogistics {
         let surf = self.c.surface();
         let planet = canonical_planet(&surf);
         let outer_planet = matches!(planet.as_str(), "vulcanus" | "fulgora" | "gleba" | "aquilo");
+        let fulgora_vault_bootstrap = planet == "fulgora"
+            && o.include_feeder
+            && o.logistic_target == 0
+            && o.construction_target > 0
+            && x0 + x1 == 0
+            && y0 + y1 == 0
+            && !self.c.tech().researched("recycling");
         // When an outer-planet expedition passes an origin-centered landing box (e.g. [-24,-24,24,24])
         // after creating a district on a remote plateau/island (such as Fulgora), anchor the landing
         // robonet + cargo-landing-pad to the active district's bus origin so power_link stays on the
-        // same island without crossing oil/lava/ammonia oceans.
-        if outer_planet && o.include_feeder && x0 + x1 == 0 && y0 + y1 == 0 {
+        // same island without crossing oil/lava/ammonia oceans. For Fulgora's pre-recycling vault
+        // bootstrap (logistic_target == 0), anchor to the nearest fulgoran-ruin-vault island instead.
+        let mut vault_keepout: Option<Tile> = None;
+        if fulgora_vault_bootstrap {
+            let center = self
+                .c
+                .bus_state(None)
+                .map_or((0.0, 0.0), |bus| (bus.x0 as f64, bus.b as f64));
+            let vault_pos = self
+                .c
+                .bridge()
+                .call(
+                    "satisfy_research_trigger",
+                    json!({
+                        "surface": surf,
+                        "tech": "recycling",
+                        "center": [center.0, center.1],
+                        "radius": 512,
+                        "dry_run": true
+                    }),
+                )
+                .ok()
+                .and_then(|res| {
+                    let pos = res.get("target")?.get("position")?;
+                    Some((pos.get("x")?.as_f64()?.round() as i64, pos.get("y")?.as_f64()?.round() as i64))
+                });
+            if let Some((vx, vy)) = vault_pos {
+                vault_keepout = Some((vx, vy));
+                let hw = ((x1 - x0) / 2).max(32);
+                let hh = ((y1 - y0) / 2).max(32);
+                x0 = vx - hw;
+                x1 = vx + hw;
+                y0 = vy - hh;
+                y1 = vy + hh;
+            } else if let Some(bus) = self.c.bus_state(None) {
+                x0 += bus.x0;
+                x1 += bus.x0;
+                y0 += bus.b;
+                y1 += bus.b;
+            }
+        } else if outer_planet && o.include_feeder && x0 + x1 == 0 && y0 + y1 == 0 {
             if let Some(bus) = self.c.bus_state(None) {
                 if !(x0 <= bus.x0 && bus.x0 < x1 && y0 <= bus.b && bus.b < y1) {
                     x0 += bus.x0;
@@ -112,6 +158,15 @@ impl RoboLogistics {
         if !keep.is_empty() {
             add_clipped_boxes(&mut blocked, &keep, sx0, sy0, sx1, sy1);
         }
+        // Keep the fulgoran-ruin-vault footprint untouched so instant placement
+        // cannot destroy the neutral vault before construction robots mine it.
+        if let Some((vx, vy)) = vault_keepout {
+            for dy in -8..=8 {
+                for dx in -8..=8 {
+                    blocked.insert((vx + dx, vy + dy));
+                }
+            }
+        }
         let mut pole = self.c.tech().best("pole", &data, None);
         if !data.poles.contains_key(&pole) {
             pole = "medium-electric-pole".into();
@@ -126,11 +181,12 @@ impl RoboLogistics {
         let mut landing_pad_pos: Option<[i64; 2]> = None;
         let mut selected_sub_zone: Option<i64> = None;
 
+        let mut relocated_landing_pad = false;
         if o.include_feeder {
             let inserter = self.c.tech().best("inserter", &data, None);
             let has_requester = self.c.tech().recipe_enabled("requester-chest");
             let has_pad_tech = self.c.tech().recipe_enabled(LANDING_PAD);
-            let has_pad = if has_pad_tech && (outer_planet || !has_requester) {
+            let mut has_pad = if has_pad_tech && (outer_planet || !has_requester) {
                 self.c
                     .bridge()
                     .call("landing_pads", json!({"surface": surf}))
@@ -140,6 +196,73 @@ impl RoboLogistics {
             } else {
                 true
             };
+            if has_pad
+                && planet == "fulgora"
+                && o.logistic_target > 0
+                && self.c.tech().researched("recycling")
+            {
+                let mut remote_pad: Option<(f64, f64, bool)> = None;
+                let mut cleared_req = false;
+                for attempt in 0..30 {
+                    let pads_res = self.c.bridge().call("landing_pads", json!({"surface": surf})).ok();
+                    let found = pads_res.as_ref().and_then(|r| {
+                        lua_list(r.get("pads").unwrap_or(&Value::Null))
+                            .iter()
+                            .find_map(|p| {
+                                if p.get("ai") != Some(&json!(true)) {
+                                    return None;
+                                }
+                                let px = p.get("x")?.as_f64()?;
+                                let py = p.get("y")?.as_f64()?;
+                                let outside = px < (x0 - 32) as f64
+                                    || px > (x1 + 32) as f64
+                                    || py < (y0 - 32) as f64
+                                    || py > (y1 + 32) as f64;
+                                if !outside {
+                                    return None;
+                                }
+                                let empty = p
+                                    .get("items")
+                                    .and_then(Value::as_object)
+                                    .is_none_or(|m| m.is_empty());
+                                Some((px, py, empty))
+                            })
+                    });
+                    if let Some((px, py, _)) = found {
+                        if !cleared_req {
+                            let _ = self.c.bridge().call(
+                                "landing_request",
+                                json!({"surface": surf, "pads": [[px, py]], "planet": surf, "items": {}}),
+                            );
+                            cleared_req = true;
+                        }
+                    }
+                    remote_pad = found;
+                    match found {
+                        Some((_, _, true)) | None => break,
+                        Some((_, _, false)) if attempt < 29 => {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                        _ => break,
+                    }
+                }
+                if let Some((px, py, true)) = remote_pad {
+                    let mode = self.c.perception.build_policy().0.as_str();
+                    if let Ok(decon) = self.c.bridge().call(
+                        "deconstruct_ai",
+                        json!({
+                            "surface": surf,
+                            "area": [[px - 2.0, py - 2.0], [px + 2.0, py + 2.0]],
+                            "mode": mode
+                        }),
+                    ) {
+                        if decon.get("removed").and_then(Value::as_i64).unwrap_or(0) > 0 {
+                            has_pad = false;
+                            relocated_landing_pad = true;
+                        }
+                    }
+                }
+            }
             let needs_landing_pad = has_pad_tech && !has_pad && (outer_planet || !has_requester);
             let (full_bus_keep, lane_bus_keep) = self.c.active_bus_keepout_boxes();
             let mut tiers: Vec<HashSet<Tile>> = Vec::new();
@@ -232,6 +355,13 @@ impl RoboLogistics {
             }
         }
 
+        if fulgora_vault_bootstrap && effective_ok {
+            let added = attach_fulgora_outpost_power(&mut layout, feeder.as_ref(), &blocked, &data, &pole);
+            for (name, cnt) in added {
+                *bom.entry(name).or_insert(0) += cnt;
+            }
+        }
+
         let rp: Vec<(i64, i64)> = layout.entities.iter().filter(|e| e.name == ROBOPORT).map(|e| (e.x, e.y)).collect();
         let mut summary = json!({
             "ok": effective_ok, "convex": res.convex, "surface": surf,
@@ -241,6 +371,9 @@ impl RoboLogistics {
             "sub_zones": res.sub_zones.iter().map(|z| json!({"zone_id": z.zone_id, "bbox": [z.bbox.0, z.bbox.1, z.bbox.2, z.bbox.3], "roboports": z.roboports, "entities": z.layout.entities.len()})).collect::<Vec<_>>(),
             "warnings": warnings, "recommendation": res.recommendation, "bom": bom,
         });
+        if relocated_landing_pad {
+            summary["relocated_landing_pad"] = json!(true);
+        }
         if let Some(zid) = selected_sub_zone {
             summary["selected_sub_zone"] = json!(zid);
         }
@@ -252,6 +385,95 @@ impl RoboLogistics {
         }
         Ok(RobonetPlan { summary, layout, feeder_layout: feeder })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_fulgora_outpost_power(
+    layout: &mut Layout,
+    feeder: Option<&Layout>,
+    blocked: &HashSet<Tile>,
+    data: &GameData,
+    pole: &str,
+) -> BTreeMap<String, i64> {
+    let mut added = BTreeMap::new();
+    let Some(pole_info) = data.poles.get(pole) else {
+        return added;
+    };
+    let mut occ: HashSet<Tile> = layout.occupancy().keys().copied().collect();
+    if let Some(f) = feeder {
+        occ.extend(f.occupancy().keys().copied());
+    }
+    let existing_poles: Vec<(i64, i64)> = layout
+        .entities
+        .iter()
+        .chain(feeder.into_iter().flat_map(|f| f.entities.iter()))
+        .filter(|e| data.poles.contains_key(&e.name))
+        .map(|e| (e.x, e.y))
+        .collect();
+    if existing_poles.is_empty() {
+        return added;
+    }
+    let max_wire = (pole_info.wire_distance - 0.5).max(3.0);
+    let max_r = (max_wire.floor() as i64).clamp(3, 12);
+    let mut candidates: Vec<(i64, i64, i64)> = Vec::new();
+    for &(px, py) in &existing_poles {
+        for dy in -max_r..=max_r {
+            for dx in -max_r..=max_r {
+                let d2 = dx * dx + dy * dy;
+                if d2 == 0 || (d2 as f64) > max_wire * max_wire {
+                    continue;
+                }
+                candidates.push((d2, px + dx, py + dy));
+            }
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2);
+
+    let tile_free = |t: Tile, extra: &HashSet<Tile>| !blocked.contains(&t) && !occ.contains(&t) && !extra.contains(&t);
+
+    for &(_, kx, ky) in &candidates {
+        let Ok(p_ent) = make(data, pole, kx, ky, N) else {
+            continue;
+        };
+        let mut local_occ = HashSet::new();
+        if p_ent.tiles().any(|t| !tile_free(t, &local_occ)) {
+            continue;
+        }
+        local_occ.extend(p_ent.tiles());
+        let rod_offsets = [(0, -1), (0, 1), (-1, 0), (1, 0)];
+        let rod_ent = rod_offsets.iter().find_map(|&(rx, ry)| {
+            let ent = make(data, "lightning-rod", kx + rx, ky + ry, N).ok()?;
+            let ok = ent.tiles().all(|t| tile_free(t, &local_occ));
+            ok.then_some(ent)
+        });
+        let Some(rod) = rod_ent else {
+            continue;
+        };
+        local_occ.extend(rod.tiles());
+        let acc_offsets = [(-2, -2), (1, -2), (-2, 1), (1, 1)];
+        let mut accs = Vec::new();
+        for &(ax, ay) in &acc_offsets {
+            if let Ok(acc) = make(data, "accumulator", kx + ax, ky + ay, N) {
+                if acc.tiles().all(|t| tile_free(t, &local_occ)) {
+                    local_occ.extend(acc.tiles());
+                    accs.push(acc);
+                }
+            }
+        }
+        if accs.len() >= 2 {
+            *added.entry(p_ent.name.clone()).or_insert(0) += 1;
+            *added.entry(rod.name.clone()).or_insert(0) += 1;
+            *added.entry("accumulator".into()).or_insert(0) += accs.len() as i64;
+            layout.entities.push(p_ent.role("robonet-power"));
+            layout.entities.push(rod.role("robonet-power"));
+            for acc in accs {
+                layout.entities.push(acc.role("robonet-power"));
+            }
+            return added;
+        }
+    }
+    added
 }
 
 #[allow(clippy::too_many_arguments)]
