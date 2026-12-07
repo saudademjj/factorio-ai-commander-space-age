@@ -107,6 +107,15 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 if let Ok(Some(sync)) = sync_construction_tail(ctx, name, &status) {
                     status["construction_tail_sync"] = sync;
                 }
+                match sync_docked_hull_repair_quotas(ctx, name, None, &status) {
+                    Ok(Some(rep)) => {
+                        status["hull_repair_quotas"] = rep;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        status["hull_repair_quotas_error"] = json!(err.to_string());
+                    }
+                }
                 let mut shared_quota_taps_ok = true;
                 let waiting_ghosts = status["exists"] == true
                     && status["hub"] == true
@@ -275,7 +284,13 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                     entry
                 })
                 .collect();
-            logistics.set_platform_schedule(name, &json!(cleaned), args.p("paused").as_bool())
+            let mut result = logistics.set_platform_schedule(
+                name,
+                &json!(cleaned),
+                args.p("paused").as_bool(),
+            )?;
+            sync_prepare_departure_hull_repair(ctx, name, None, &mut result);
+            Ok(result)
         }
         "setup_route" => {
             let from = args.p("from_planet").as_str().unwrap();
@@ -330,6 +345,12 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 &pads,
                 &src_silos,
             )?;
+            sync_prepare_departure_hull_repair(
+                ctx,
+                name,
+                args.p("layout_hint").as_str(),
+                &mut result,
+            );
             if let Some(src_summary) = source_export {
                 result["source_export"] = src_summary;
             }
@@ -488,6 +509,10 @@ fn sync_construction_tail(
         .filter_map(|s| Some([s["x"].as_f64()?, s["y"].as_f64()?]))
         .collect();
     let surface = ctx.surface();
+    let target_surface = status["location"]
+        .as_str()
+        .filter(|p| VALID_PLANETS.contains(p))
+        .unwrap_or(&surface);
     // Distinct RCON command: an older bridge must fail closed instead of
     // mutating by display name via `platform_requests`.
     match plan {
@@ -500,7 +525,7 @@ fn sync_construction_tail(
                     "index": index,
                     "group": group,
                     "expected_action": "clear",
-                    "surface": surface,
+                    "surface": target_surface,
                     "silos": silos,
                 }),
             )
@@ -520,7 +545,7 @@ fn sync_construction_tail(
                     "group": group,
                     "expected_action": "set",
                     "expected_planet": planet,
-                    "surface": surface,
+                    "surface": planet,
                     "silos": silos,
                 }),
             )
@@ -2239,9 +2264,9 @@ fn depot_quota_targets(
     Ok(out)
 }
 
-fn network_item_totals(launch_result: &Json) -> HashMap<String, i64> {
+fn network_item_totals_from_list(list: &[Json]) -> HashMap<String, i64> {
     let mut totals = HashMap::new();
-    for net in crate::core::utils::lua_list(&launch_result["status"]["network"]) {
+    for net in list {
         if let Some(items) = net.get("items").and_then(Json::as_object) {
             for (k, v) in items {
                 if let Some(n) = v.as_i64() {
@@ -2253,17 +2278,26 @@ fn network_item_totals(launch_result: &Json) -> HashMap<String, i64> {
     totals
 }
 
+fn network_item_totals(launch_result: &Json) -> HashMap<String, i64> {
+    network_item_totals_from_list(crate::core::utils::lua_list(
+        &launch_result["status"]["network"],
+    ))
+}
+
 /// 当补给站账本尚未记录 `funded_platforms`（例如首艘船在升级到本版本前已发射），
-/// 仅当起步包组合器已达上限且物流网内库存为 0、同时平台基座（若存在定额）也已耗尽且库存低于半船时，
-/// 才判定首船初始定额已被旧船消耗，需要为新船追补一船定额；避免首船刚建完时误判重复放行。
+/// 判定首船初始定额是否已被旧船消耗：
+/// - 起步包与平台基座均达上限且库存耗尽，或
+/// - 起步包已达上限且至少 2 类核心船体部件组合器均已达上限但物流网库存为 0（覆盖起步包/基座因传送带滞留多产 1 份仍需追补其余部件的场景）。
 fn initial_depot_grant_spent(
     targets: &[QuotaTopUp],
     live_list: &[Json],
     net_items: &HashMap<String, i64>,
 ) -> bool {
+    let mut starter_passed = false;
     let mut starter_spent = false;
     let mut has_foundation = false;
     let mut foundation_spent = false;
+    let mut spent_components = 0usize;
     for (idx, u) in targets.iter().enumerate() {
         let Some(st) = live_list.get(idx).filter(|s| s["ok"] == true) else {
             continue;
@@ -2273,13 +2307,17 @@ fn initial_depot_grant_spent(
         };
         let avail = net_items.get(&u.item).copied().unwrap_or(0);
         if u.item == STARTER_PACK {
+            starter_passed = passed >= g;
             starter_spent = passed >= g && avail == 0;
         } else if u.item == crate::geometry::templates::platform::FOUNDATION {
             has_foundation = true;
             foundation_spent = passed >= g && avail < u.delta / 2;
+        } else if passed >= g && avail == 0 {
+            spent_components += 1;
         }
     }
-    starter_spent && (!has_foundation || foundation_spent)
+    (starter_spent && (!has_foundation || foundation_spent))
+        || (starter_passed && spent_components >= 2)
 }
 
 /// 同一补给站复用发射第 2、3 艘同型太空平台（如 Stage 13 `Fulgora freighter`、Stage 14 `Gleba freighter`、
@@ -2398,6 +2436,580 @@ fn ensure_launch_platform_quotas(
         "updated": updated,
         "funded_platforms": funded,
     })))
+}
+
+fn ghost_repair_demand(status: &Json) -> BTreeMap<String, i64> {
+    let mut demand = BTreeMap::new();
+    if let Some(ghosts) = status.get("ghost_items").and_then(Json::as_object) {
+        for (item, cnt_val) in ghosts {
+            let cnt = cnt_val.as_i64().unwrap_or(0);
+            if cnt > 0 {
+                *demand.entry(item.clone()).or_insert(0) += cnt;
+            }
+        }
+    }
+    let tile_ghosts = status["tile_ghosts"].as_i64().unwrap_or(0);
+    if tile_ghosts > 0
+        && !demand.contains_key(crate::geometry::templates::platform::FOUNDATION)
+    {
+        demand.insert(
+            crate::geometry::templates::platform::FOUNDATION.into(),
+            tile_ghosts,
+        );
+    }
+    demand
+}
+
+fn collect_surface_silos(
+    store: &crate::world::WorldStore,
+    surface: &str,
+) -> Result<Vec<Vec<f64>>> {
+    store.with_snapshot(Some(surface), |snap| {
+        let mut out = Vec::new();
+        let mut dids: Vec<&String> = snap.district_data.keys().collect();
+        dids.sort();
+        for did in dids {
+            let Some(bus) = snap
+                .district_data
+                .get(did)
+                .and_then(|blob| blob.get("bus_state"))
+                .and_then(|v| serde_json::from_value::<BusState>(v.clone()).ok())
+            else {
+                continue;
+            };
+            for m in bus.modules.iter().chain(bus.detached.iter()) {
+                for e in &m.entities {
+                    if e.name == "rocket-silo" {
+                        out.push(center(e));
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Locate the home-surface quota depot serving `platform_name` for hull repairs.
+/// Searches every district on `home_surface` (so calls from remote surfaces such as Vulcanus
+/// still resolve `bus-nauvis-orbit` depots): prefers an exact `funded_platforms` registration,
+/// then highest overlap with `ghost_demand` (and optional `layout_hint` bill), breaking ties by
+/// newest depot module index.
+fn find_home_depot_for_repair(
+    ctx: &LogisticsContext,
+    home_surface: &str,
+    platform_name: &str,
+    layout_hint: Option<&str>,
+    ghost_demand: &BTreeMap<String, i64>,
+) -> Result<Option<(String, String)>> {
+    let store = district::store(ctx)?;
+    let hint_bill: Option<BTreeMap<String, i64>> = layout_hint
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .and_then(|h| {
+            crate::geometry::templates::platform::platform_layout(h, &ctx.data())
+                .ok()
+                .map(|lay| lay.bill())
+        });
+    store.with_snapshot(Some(home_surface), |snap| {
+        let mut dids: Vec<&String> = snap.district_data.keys().collect();
+        dids.sort();
+        // Score tuple: (funded_match, ghost_overlap, bill_overlap, quota_taps, module_idx, district_id, depot_id)
+        let mut best: Option<(bool, usize, usize, usize, usize, String, String)> = None;
+        for did in dids {
+            let Some(bus) = snap
+                .district_data
+                .get(did)
+                .and_then(|blob| blob.get("bus_state"))
+                .and_then(|v| serde_json::from_value::<BusState>(v.clone()).ok())
+            else {
+                continue;
+            };
+            for (midx, m) in bus.modules.iter().enumerate() {
+                if m.kind != "depot" || m.info.get("mall") == Some(&Json::Bool(true)) {
+                    continue;
+                }
+                let quota_items: HashSet<&str> = bus
+                    .taps
+                    .iter()
+                    .filter(|t| t.module == m.id)
+                    .filter_map(|t| bus.lanes.iter().find(|l| l.index == t.lane && l.quota))
+                    .map(|l| l.item.as_str())
+                    .collect();
+                if quota_items.is_empty() {
+                    continue;
+                }
+                let funded_match = m
+                    .info
+                    .get("funded_platforms")
+                    .and_then(Json::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|v| v.as_str() == Some(platform_name))
+                    });
+                let ghost_overlap = ghost_demand
+                    .keys()
+                    .filter(|it| quota_items.contains(it.as_str()))
+                    .count();
+                let bill_overlap = hint_bill
+                    .as_ref()
+                    .map(|bill| {
+                        bill.keys()
+                            .filter(|it| quota_items.contains(it.as_str()))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if !funded_match && ghost_overlap == 0 && bill_overlap == 0 {
+                    continue;
+                }
+                let cand = (
+                    funded_match,
+                    ghost_overlap,
+                    bill_overlap,
+                    quota_items.len(),
+                    midx,
+                    did.clone(),
+                    m.id.clone(),
+                );
+                if best.as_ref().is_none_or(|cur| cand > *cur) {
+                    best = Some(cand);
+                }
+            }
+        }
+        best.map(|(_, _, _, _, _, did, dep)| (did, dep))
+    })
+}
+
+fn clear_hull_repair_grants_on_surface(
+    ctx: &LogisticsContext,
+    home_surface: &str,
+    platform_name: &str,
+) -> Result<()> {
+    let store = district::store(ctx)?;
+    let to_clear: Vec<(String, Json, Vec<String>)> = store.with_snapshot(Some(home_surface), |snap| {
+        let mut out = Vec::new();
+        for (did, blob) in &snap.district_data {
+            let Some(bus) = blob
+                .get("bus_state")
+                .and_then(|v| serde_json::from_value::<BusState>(v.clone()).ok())
+            else {
+                continue;
+            };
+            let depot_ids: Vec<String> = bus
+                .modules
+                .iter()
+                .filter(|m| {
+                    m.kind == "depot"
+                        && m.info
+                            .get("repair_grants")
+                            .and_then(Json::as_object)
+                            .is_some_and(|rg| rg.contains_key(platform_name))
+                })
+                .map(|m| m.id.clone())
+                .collect();
+            if !depot_ids.is_empty() {
+                out.push((did.clone(), blob.clone(), depot_ids));
+            }
+        }
+        out
+    })?;
+    for (did, old, depot_ids) in to_clear {
+        let mut bus: BusState = serde_json::from_value(
+            old.get("bus_state")
+                .cloned()
+                .ok_or_else(|| Error::Command("工业区账本缺少 bus_state".into()))?,
+        )?;
+        for dep_id in depot_ids {
+            if let Some(rg) = bus
+                .module_mut(&dep_id)
+                .and_then(|m| m.info.get_mut("repair_grants"))
+                .and_then(Json::as_object_mut)
+            {
+                rg.remove(platform_name);
+            }
+        }
+        let mut district_data = old.clone();
+        district_data["bus_state"] = serde_json::to_value(&bus)?;
+        let mut tx = WorldTransaction::new(format!("hull_repair_clear:{platform_name}"));
+        tx.expected_district_data.insert(did.clone(), Some(old));
+        tx.district_data_updates.insert(did, district_data);
+        store.commit(&tx, Some(home_surface))?;
+    }
+    Ok(())
+}
+
+/// Strictly idempotent hull-repair quota top-up for a platform docked at its home planet with
+/// unrepaired entity/tile ghosts:
+/// - Matches missing ghost items against `depot_id`'s quota producer modules (`depot_quota_targets`);
+/// - Computes `missing = (ghost_count - hub_count - net_avail).max(0)` and tracks both live
+///   unfulfilled quota `(live.g - live.passed).max(0)` and in-flight items already released during
+///   the current repair episode (`depot.info["repair_grants"][platform][item]`), preventing
+///   duplicate grants while items are crafting, riding belts, or in rocket transit;
+/// - Updates combinators via `quota_cas(expected = live.g, target = live.g + add)` and commits
+///   ledger `grant` + `repair_grants` atomically in a `WorldTransaction`.
+fn ensure_hull_repair_quotas(
+    ctx: &LogisticsContext,
+    depot_id: &str,
+    platform_name: &str,
+    status: &Json,
+) -> Result<Option<Json>> {
+    let surface = ctx.surface();
+    let district_id = ctx.active_district_id();
+    ensure_hull_repair_quotas_in(ctx, &surface, &district_id, depot_id, platform_name, status)
+}
+
+fn ensure_hull_repair_quotas_in(
+    ctx: &LogisticsContext,
+    home_surface: &str,
+    district_id: &str,
+    depot_id: &str,
+    platform_name: &str,
+    status: &Json,
+) -> Result<Option<Json>> {
+    if status["exists"] != true
+        || status["hub"] != true
+        || status["ai_owned"] != true
+        || !status["connection"].is_null()
+    {
+        return Ok(None);
+    }
+    let home = status["stores_planet"].as_str().unwrap_or("nauvis");
+    if status["location"].as_str() != Some(home) || home != home_surface {
+        return Ok(None);
+    }
+    let store = district::store(ctx)?;
+    let Some(old) = store.with_snapshot(Some(home_surface), |snap| {
+        snap.district_data.get(district_id).cloned()
+    })?
+    else {
+        return Ok(None);
+    };
+    let state: BusState = serde_json::from_value(
+        old.get("bus_state")
+            .cloned()
+            .ok_or_else(|| Error::Command("工业区账本缺少 bus_state".into()))?,
+    )?;
+    let Some(depot_mod) = state.module(depot_id) else {
+        return Ok(None);
+    };
+
+    let demand = ghost_repair_demand(status);
+    if demand.is_empty() {
+        let has_record = depot_mod
+            .info
+            .get("repair_grants")
+            .and_then(Json::as_object)
+            .is_some_and(|rg| rg.contains_key(platform_name));
+        if has_record {
+            let mut revised = state;
+            if let Some(rg) = revised
+                .module_mut(depot_id)
+                .and_then(|m| m.info.get_mut("repair_grants"))
+                .and_then(Json::as_object_mut)
+            {
+                rg.remove(platform_name);
+            }
+            let mut district_data = old.clone();
+            district_data["bus_state"] = serde_json::to_value(&revised)?;
+            let mut tx = WorldTransaction::new(format!("hull_repair_clear:{platform_name}"));
+            tx.expected_district_data
+                .insert(district_id.to_string(), Some(old));
+            tx.district_data_updates
+                .insert(district_id.to_string(), district_data);
+            store.commit(&tx, Some(home_surface))?;
+        }
+        return Ok(None);
+    }
+
+    let targets = depot_quota_targets(&state, depot_id, &demand)?;
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let units: Vec<_> = targets
+        .iter()
+        .map(|u| json!({"c": u.const_pos, "i": u.item}))
+        .collect();
+    let live_resp = ctx.bridge().call(
+        "quota_status",
+        json!({"list": units, "surface": home_surface}),
+    )?;
+    let live_list = live_resp.list_of("list");
+
+    let depot_ports: Vec<Point> = depot_mod
+        .entities
+        .iter()
+        .filter_map(depot_intake)
+        .collect();
+    let net_items = if !depot_ports.is_empty()
+        && (home_surface != ctx.surface()
+            || district_id != ctx.active_district_id()
+            || crate::core::utils::lua_list(&status["network"]).is_empty())
+    {
+        let net_raw = ctx.bridge().call(
+            "platform_network",
+            json!({"surface": home_surface, "roboports": depot_ports}),
+        )?;
+        network_item_totals_from_list(crate::core::utils::lua_list(&net_raw))
+    } else {
+        network_item_totals_from_list(crate::core::utils::lua_list(&status["network"]))
+    };
+
+    let hub_items = status.get("hub_items").and_then(Json::as_object);
+    let mut repair_map: serde_json::Map<String, Json> = depot_mod
+        .info
+        .get("repair_grants")
+        .and_then(Json::as_object)
+        .and_then(|rg| rg.get(platform_name))
+        .and_then(Json::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut bus = BusManager::new(state, ctx.data());
+    let mut updated = 0usize;
+    let mut repair_map_dirty = false;
+    let mut topped_up: Vec<Json> = Vec::new();
+    for (idx, u) in targets.iter().enumerate() {
+        let Some(st) = live_list.get(idx).filter(|s| s["ok"] == true) else {
+            continue;
+        };
+        let (Some(live_g), Some(live_passed)) = (st["g"].as_i64(), st["passed"].as_i64()) else {
+            continue;
+        };
+        let ghost_count = u.delta;
+        let hub_count = hub_items
+            .and_then(|h| h.get(&u.item))
+            .and_then(Json::as_i64)
+            .unwrap_or(0);
+        let net_avail = net_items.get(&u.item).copied().unwrap_or(0);
+        let missing = (ghost_count - hub_count - net_avail).max(0);
+        let pending_quota = (live_g - live_passed).max(0);
+        let recorded = repair_map.get(&u.item).and_then(|row| {
+            let b = row["baseline"].as_i64()?;
+            let g = row["grant"].as_i64()?;
+            let gh = row["ghosts"].as_i64()?;
+            let f = row["funded"].as_i64().unwrap_or((g - b).max(0));
+            (live_passed >= b && live_g >= g && gh > 0 && f > 0).then_some((b, g, f, gh))
+        });
+        let (effective_pending, cur_funded, cur_ghosts) =
+            if let Some((b, g, rec_funded, rec_ghosts)) = recorded {
+                let repaired_since = (rec_ghosts - ghost_count).max(0);
+                let rem_funded = (rec_funded - repaired_since).max(0);
+                if ghost_count < rec_ghosts {
+                    repair_map.insert(
+                        u.item.clone(),
+                        json!({
+                            "baseline": b,
+                            "grant": g,
+                            "funded": rem_funded,
+                            "ghosts": ghost_count,
+                        }),
+                    );
+                    repair_map_dirty = true;
+                }
+                (rem_funded, rem_funded, ghost_count.min(rec_ghosts))
+            } else {
+                (pending_quota, 0, ghost_count)
+            };
+        if missing <= 0 {
+            continue;
+        }
+        let need_add = (missing - effective_pending).max(0);
+        if need_add <= 0 {
+            continue;
+        }
+        let expected = i32::try_from(live_g)
+            .map(|v| v as i64)
+            .map_err(|_| Error::Command(format!("产线 {} 的实时定额超出范围", u.module_id)))?;
+        let base_grant = expected.max(live_passed);
+        let target = base_grant
+            .checked_add(need_add)
+            .filter(|&n| i32::try_from(n).is_ok())
+            .ok_or_else(|| {
+                Error::Command(format!("产线 {} 的维修追补定额超出组合器范围", u.module_id))
+            })?;
+        let res = ctx.bridge().call(
+            "quota_cas",
+            json!({
+                "c": u.const_pos,
+                "i": u.item,
+                "expected": expected,
+                "target": target,
+                "surface": home_surface,
+            }),
+        )?;
+        if res["reason"] == "grant_changed" {
+            return Err(Error::Command(format!(
+                "平台 {platform_name} 船体维修追补产线 {}（{}）定额失败：游戏内定额已变动（当前 {:?}，期望 {}）",
+                u.module_id, u.item, res["g"], expected
+            )));
+        }
+        if res["ok"] != true || res["g"] != target {
+            return Err(Error::Command(format!(
+                "平台 {platform_name} 无法安全确认产线 {}（{}）维修定额至 {}",
+                u.module_id, u.item, target
+            )));
+        }
+        if let Some(q) = bus
+            .state
+            .module_mut(&u.module_id)
+            .and_then(|m| m.info.get_mut("quota"))
+            .filter(|q| q.is_object())
+        {
+            q["grant"] = json!(target);
+        }
+        let (baseline, total_funded, peak_ghosts) = match recorded {
+            Some((b, _, _, _)) => (b, cur_funded + need_add, cur_ghosts.max(ghost_count)),
+            None => (live_passed, need_add, ghost_count),
+        };
+        repair_map.insert(
+            u.item.clone(),
+            json!({
+                "baseline": baseline,
+                "grant": target,
+                "funded": total_funded,
+                "ghosts": peak_ghosts,
+            }),
+        );
+        repair_map_dirty = true;
+        topped_up.push(json!({
+            "module": u.module_id,
+            "item": u.item,
+            "from": expected,
+            "to": target,
+            "added": need_add,
+        }));
+        updated += 1;
+    }
+
+    if updated > 0 || repair_map_dirty {
+        if let Some(depot) = bus.state.module_mut(depot_id) {
+            let entry = depot
+                .info
+                .entry("repair_grants")
+                .or_insert_with(|| json!({}));
+            if !entry.is_object() {
+                *entry = json!({});
+            }
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert(platform_name.to_string(), Json::Object(repair_map));
+            }
+        }
+        let mut district_data = old.clone();
+        district_data["bus_state"] = serde_json::to_value(&bus.state)?;
+        let mut tx = WorldTransaction::new(format!("hull_repair_quota:{platform_name}"));
+        tx.expected_district_data
+            .insert(district_id.to_string(), Some(old));
+        tx.district_data_updates
+            .insert(district_id.to_string(), district_data);
+        store.commit(&tx, Some(home_surface))?;
+    }
+
+    Ok(Some(json!({
+        "depot": depot_id,
+        "district": district_id,
+        "surface": home_surface,
+        "updated": updated,
+        "items": topped_up,
+    })))
+}
+
+fn sync_docked_hull_repair_quotas(
+    ctx: &LogisticsContext,
+    platform_name: &str,
+    layout_hint: Option<&str>,
+    status: &Json,
+) -> Result<Option<Json>> {
+    if status["exists"] != true
+        || status["hub"] != true
+        || status["ai_owned"] != true
+        || !status["connection"].is_null()
+    {
+        return Ok(None);
+    }
+    let home = status["stores_planet"].as_str().unwrap_or("nauvis");
+    if status["location"].as_str() != Some(home) {
+        return Ok(None);
+    }
+    let demand = ghost_repair_demand(status);
+    if demand.is_empty() {
+        clear_hull_repair_grants_on_surface(ctx, home, platform_name)?;
+        return Ok(None);
+    }
+    let Some((district_id, depot_id)) =
+        find_home_depot_for_repair(ctx, home, platform_name, layout_hint, &demand)?
+    else {
+        return Ok(None);
+    };
+    if home == ctx.surface() && district_id == ctx.active_district_id() {
+        ensure_hull_repair_quotas(ctx, &depot_id, platform_name, status)
+    } else {
+        ensure_hull_repair_quotas_in(ctx, home, &district_id, &depot_id, platform_name, status)
+    }
+}
+
+/// During `prepare_departure` (from `setup_route` or `set_schedule`), when the platform is parked
+/// at its home planet with unrepaired entity/tile ghosts, top up damaged component quotas on the
+/// matching home depot and synchronize `<1.0t` repair remainders into `fai:tail:<index>`.
+/// Once ghosts drop to 0, clear any lingering tail section and repair grant records.
+fn sync_prepare_departure_hull_repair(
+    ctx: &LogisticsContext,
+    name: &str,
+    layout_hint: Option<&str>,
+    result: &mut Json,
+) {
+    if result.get("stage").and_then(Json::as_str) != Some("prepare_departure") {
+        return;
+    }
+    let Ok(store) = district::store(ctx) else {
+        return;
+    };
+    let initial_surface = "nauvis";
+    let initial_silos = collect_surface_silos(store, initial_surface).unwrap_or_default();
+    let Ok(mut status) = ctx.bridge().call(
+        "platform_status",
+        json!({"name": name, "surface": initial_surface, "silos": initial_silos}),
+    ) else {
+        return;
+    };
+    if status["exists"] != true
+        || status["hub"] != true
+        || status["ai_owned"] != true
+        || !status["connection"].is_null()
+    {
+        return;
+    }
+    let home = status["stores_planet"].as_str().unwrap_or("nauvis").to_string();
+    if status["location"].as_str() != Some(home.as_str()) {
+        return;
+    }
+    if home != initial_surface {
+        let home_silos = collect_surface_silos(store, &home).unwrap_or_default();
+        if let Ok(refreshed) = ctx.bridge().call(
+            "platform_status",
+            json!({"name": name, "surface": home, "silos": home_silos}),
+        ) {
+            status = refreshed;
+        }
+    }
+    let has_ghosts = status["entity_ghosts"].as_u64().unwrap_or(0) > 0
+        || status["tile_ghosts"].as_u64().unwrap_or(0) > 0;
+    if has_ghosts {
+        match sync_docked_hull_repair_quotas(ctx, name, layout_hint, &status) {
+            Ok(Some(rep)) => {
+                result["hull_repair_quotas"] = rep;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                result["hull_repair_quotas_error"] = json!(err.to_string());
+            }
+        }
+        if let Ok(Some(sync)) = sync_construction_tail(ctx, name, &status) {
+            result["construction_tail_sync"] = sync;
+        }
+    } else {
+        if let Ok(Some(sync)) = sync_construction_tail(ctx, name, &status) {
+            result["construction_tail_sync"] = sync;
+        }
+        let _ = clear_hull_repair_grants_on_surface(ctx, &home, name);
+    }
 }
 
 #[cfg(test)]
@@ -3999,6 +4611,412 @@ mod tests {
         assert_eq!(r5["updated"], 4);
         assert_eq!(bridge.state.lock().unwrap()[STARTER_PACK].0, 5);
         assert_eq!(bridge.state.lock().unwrap()["firearm-magazine"].0, mag_n * 5);
+
+        // 8) Legacy depot with over-delivered starter+foundation still in chests, while >=2 core
+        //    component quotas hit cap and have 0 stock -> still triggers top-up cleanly.
+        use super::{initial_depot_grant_spent, QuotaTopUp};
+        let targets = vec![
+            QuotaTopUp { module_id: "m1".into(), item: STARTER_PACK.into(), const_pos: json!([0, 0]), expected: 1, delta: 1, target: 2 },
+            QuotaTopUp { module_id: "m2".into(), item: FOUNDATION.into(), const_pos: json!([1, 0]), expected: fnd_n, delta: fnd_n, target: fnd_n * 2 },
+            QuotaTopUp { module_id: "m3".into(), item: "gun-turret".into(), const_pos: json!([2, 0]), expected: 6, delta: 6, target: 12 },
+            QuotaTopUp { module_id: "m4".into(), item: "thruster".into(), const_pos: json!([3, 0]), expected: 2, delta: 2, target: 4 },
+        ];
+        let live = vec![
+            json!({"ok": true, "g": 1, "passed": 2}),
+            json!({"ok": true, "g": fnd_n, "passed": fnd_n}),
+            json!({"ok": true, "g": 6, "passed": 6}),
+            json!({"ok": true, "g": 2, "passed": 2}),
+        ];
+        let net_overdelivered = HashMap::from([
+            (STARTER_PACK.to_string(), 1i64),
+            (FOUNDATION.to_string(), fnd_n),
+        ]);
+        assert!(
+            initial_depot_grant_spent(&targets, &live, &net_overdelivered),
+            "spent component quotas with 0 stock must trigger top-up even if starter/foundation over-delivered"
+        );
+        let net_fresh = HashMap::from([
+            (STARTER_PACK.to_string(), 1i64),
+            (FOUNDATION.to_string(), fnd_n),
+            ("gun-turret".to_string(), 6i64),
+            ("thruster".to_string(), 2i64),
+        ]);
+        assert!(
+            !initial_depot_grant_spent(&targets, &live, &net_fresh),
+            "fresh unspent depot holding its initial stock must not double-grant"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hull_repair_quotas_idempotent_and_prepare_departure_tail_sync() {
+        use super::{ensure_hull_repair_quotas, sync_prepare_departure_hull_repair};
+        use crate::core::{Bridge, Settings};
+        use crate::geometry::bus_layout::{BusManager, FeedRec, Lane, ModuleRec, TapRec};
+        use crate::logistics::LogisticsContext;
+        use crate::perception::PerceptionEngine;
+        use crate::rules::{gamedata::bundled_space_age, tech::TechState};
+        use crate::world::{WorldStore, WorldTransaction};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, RwLock};
+
+        struct HullRepairBridge {
+            // item -> (grant, passed)
+            quotas: Mutex<HashMap<String, (i64, i64)>>,
+            net_items: Mutex<HashMap<String, i64>>,
+            status_reply: Mutex<crate::core::Json>,
+            cas_calls: Mutex<Vec<(String, i64, i64, String)>>,
+            tail_calls: Mutex<Vec<crate::core::Json>>,
+        }
+        impl Bridge for HullRepairBridge {
+            fn call(&self, command: &str, args: crate::core::Json) -> crate::core::Result<crate::core::Json> {
+                match command {
+                    "quota_status" => {
+                        let st = self.quotas.lock().unwrap();
+                        let list: Vec<_> = args["list"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|row| {
+                                let item = row["i"].as_str().unwrap_or("");
+                                if let Some(&(g, p)) = st.get(item) {
+                                    json!({"ok": true, "g": g, "passed": p})
+                                } else {
+                                    json!({"ok": false})
+                                }
+                            })
+                            .collect();
+                        Ok(json!({"list": list}))
+                    }
+                    "quota_cas" => {
+                        let item = args["i"].as_str().unwrap().to_string();
+                        let expected = args["expected"].as_i64().unwrap();
+                        let target = args["target"].as_i64().unwrap();
+                        let surf = args["surface"].as_str().unwrap_or("").to_string();
+                        self.cas_calls
+                            .lock()
+                            .unwrap()
+                            .push((item.clone(), expected, target, surf));
+                        let mut st = self.quotas.lock().unwrap();
+                        let entry = st.get_mut(&item).expect("mock quota item");
+                        if entry.0 == target {
+                            return Ok(json!({"ok": true, "g": target, "passed": entry.1}));
+                        }
+                        if entry.0 != expected {
+                            return Ok(json!({"ok": false, "reason": "grant_changed", "g": entry.0, "passed": entry.1}));
+                        }
+                        entry.0 = target;
+                        Ok(json!({"ok": true, "g": target, "passed": entry.1}))
+                    }
+                    "platform_network" => {
+                        let items = self.net_items.lock().unwrap().clone();
+                        Ok(json!([{"items": items}]))
+                    }
+                    "platform_status" => Ok(self.status_reply.lock().unwrap().clone()),
+                    "platform_tail_sync" => {
+                        self.tail_calls.lock().unwrap().push(args.clone());
+                        Ok(json!({
+                            "ok": true,
+                            "applied": true,
+                            "action": args["expected_action"],
+                            "group": args["group"],
+                            "planet": args["expected_planet"],
+                        }))
+                    }
+                    other => panic!("unexpected bridge call: {other}"),
+                }
+            }
+        }
+
+        let data = bundled_space_age();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-hull-repair-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "nauvis");
+
+        let mut bus = BusManager::create(
+            0, 0, &[], "transport-belt", 6, 4, "small-electric-pole",
+            &indexmap::IndexMap::new(), data.clone(), true,
+        )
+        .unwrap();
+        let mk_mod = |id: &str, kind: &str, x: i64, info: crate::core::Map| ModuleRec {
+            id: id.into(), name: id.into(), kind: kind.into(),
+            x, y: 0, width: 8, height: 8, entities: vec![], ports: vec![],
+            external: vec![], warnings: vec![], info,
+        };
+        let mut quotas = HashMap::new();
+        for (i, (item, grant)) in [
+            ("gun-turret", 6i64),
+            ("stone-wall", 23i64),
+            ("chemical-plant", 3i64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lane_idx = i as i64;
+            let mod_id = format!("p18:s{}-{item}", 22 + i);
+            let fc = 100 + i as i64 * 12;
+            bus.state.lanes.push(Lane {
+                index: lane_idx, item: item.into(), fc, from_west: false,
+                supply: 0.1, demand: 0.1, key: Some(format!("p18:{item}")), to_end: false, quota: true,
+            });
+            let mut info = crate::core::Map::new();
+            info.insert("product".into(), json!(item));
+            info.insert("quota".into(), json!({"item": item, "grant": grant, "const": [100 + i as i64, 5]}));
+            bus.state.modules.push(mk_mod(&mod_id, "production", fc, info));
+            bus.state.feeds.push(FeedRec { lane: lane_idx, c: fc, module: mod_id, port: "out".into(), rate: 0.1 });
+            bus.state.taps.push(TapRec {
+                lane: lane_idx, x: 300, module: "p18:s80-depot".into(),
+                port: item.into(), rate: 0.1, share_output: false,
+            });
+            quotas.insert(item.to_string(), (grant, grant));
+        }
+        let mut dep_info = crate::core::Map::new();
+        dep_info.insert("funded_platforms".into(), json!(["Vulcanus freighter"]));
+        let mut dep_mod = mk_mod("p18:s80-depot", "depot", 300, dep_info);
+        dep_mod.entities.push(
+            crate::geometry::templates::base::Entity::new("roboport", 300, 0, 4, 4, 0)
+                .role("depot"),
+        );
+        bus.state.modules.push(dep_mod);
+
+        let mut tx = WorldTransaction::new("seed-hull-repair-depot");
+        tx.district_data_updates.insert(
+            "bus-nauvis-orbit".into(),
+            json!({"bus_state": serde_json::to_value(&bus.state).unwrap()}),
+        );
+        store.commit(&tx, Some("nauvis")).unwrap();
+
+        let bridge = Arc::new(HullRepairBridge {
+            quotas: Mutex::new(quotas),
+            net_items: Mutex::new(HashMap::new()),
+            status_reply: Mutex::new(json!({})),
+            cas_calls: Mutex::new(Vec::new()),
+            tail_calls: Mutex::new(Vec::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(data.clone()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings.clone(),
+            perception.clone(),
+            Some(store.clone()),
+            Some("bus-nauvis-orbit".into()),
+            None,
+        );
+
+        let damaged_status = json!({
+            "exists": true,
+            "hub": true,
+            "ai_owned": true,
+            "index": 2,
+            "location": "nauvis",
+            "stores_planet": "nauvis",
+            "connection": null,
+            "request_missing": true,
+            "entity_ghosts": 4,
+            "tile_ghosts": 0,
+            "ghost_items": {"gun-turret": 4},
+            "ghost_weights": {"gun-turret": 50000},
+            "hub_items": {},
+            "network": [{"items": {}}],
+            "silos": []
+        });
+
+        // 1) First poll: gun-turret g=6, passed=6, missing=4 -> tops up 6 -> 10.
+        let r1 = ensure_hull_repair_quotas(&ctx, "p18:s80-depot", "Vulcanus freighter", &damaged_status)
+            .unwrap()
+            .expect("first repair top-up");
+        assert_eq!(r1["updated"], 1);
+        assert_eq!(bridge.quotas.lock().unwrap()["gun-turret"], (10, 6));
+        assert_eq!(bridge.cas_calls.lock().unwrap().len(), 1);
+        assert_eq!(bridge.cas_calls.lock().unwrap()[0], ("gun-turret".into(), 6, 10, "nauvis".into()));
+
+        // 2) Second poll while crafting (passed=6, g=10): zero duplicate top-up.
+        let r2 = ensure_hull_repair_quotas(&ctx, "p18:s80-depot", "Vulcanus freighter", &damaged_status)
+            .unwrap()
+            .expect("second repair poll");
+        assert_eq!(r2["updated"], 0);
+        assert_eq!(bridge.cas_calls.lock().unwrap().len(), 1);
+
+        // 3) Third poll while crafted turrets are riding belt to depot (passed=10, g=10, net=0): zero runaway.
+        bridge.quotas.lock().unwrap().insert("gun-turret".into(), (10, 10));
+        let r3 = ensure_hull_repair_quotas(&ctx, "p18:s80-depot", "Vulcanus freighter", &damaged_status)
+            .unwrap()
+            .expect("belt-in-transit poll");
+        assert_eq!(r3["updated"], 0);
+        assert_eq!(bridge.cas_calls.lock().unwrap().len(), 1);
+
+        // 4) In-stock / in-hub coverage on a separate damaged item (chemical-plant): zero top-up.
+        let stocked_status = json!({
+            "exists": true,
+            "hub": true,
+            "ai_owned": true,
+            "index": 2,
+            "location": "nauvis",
+            "stores_planet": "nauvis",
+            "connection": null,
+            "request_missing": true,
+            "entity_ghosts": 3,
+            "tile_ghosts": 0,
+            "ghost_items": {"chemical-plant": 3},
+            "hub_items": {"chemical-plant": 1},
+            "network": [{"items": {"chemical-plant": 2}}],
+            "silos": []
+        });
+        let r4 = ensure_hull_repair_quotas(&ctx, "p18:s80-depot", "Vulcanus freighter", &stocked_status)
+            .unwrap()
+            .expect("stocked item poll");
+        assert_eq!(r4["updated"], 0);
+        assert_eq!(bridge.quotas.lock().unwrap()["chemical-plant"], (3, 3));
+        assert_eq!(bridge.cas_calls.lock().unwrap().len(), 1);
+
+        // 5) Repaired (ghost=0): zero top-up and clears repair_grants episode cleanly.
+        let repaired_status = json!({
+            "exists": true,
+            "hub": true,
+            "ai_owned": true,
+            "index": 2,
+            "location": "nauvis",
+            "stores_planet": "nauvis",
+            "connection": null,
+            "request_missing": true,
+            "entity_ghosts": 0,
+            "tile_ghosts": 0,
+            "hub_items": {},
+            "network": [{"items": {}}],
+            "silos": []
+        });
+        let r5 = ensure_hull_repair_quotas(&ctx, "p18:s80-depot", "Vulcanus freighter", &repaired_status)
+            .unwrap();
+        assert!(r5.is_none());
+        assert_eq!(bridge.cas_calls.lock().unwrap().len(), 1);
+
+        // 6) Cross-surface prepare_departure (ctx on vulcanus, ship docked at nauvis with <1.0t
+        //    damaged walls & turrets, NO layout_hint): locates p18:s80-depot on nauvis, tops up
+        //    quotas (stone-wall 23->33, gun-turret 10->12), and triggers platform_tail_sync!
+        {
+            let mut s = settings.write().unwrap();
+            s.surface = "vulcanus".into();
+        }
+        let ctx_vulc = LogisticsContext::new(
+            settings.clone(),
+            perception,
+            Some(store.clone()),
+            Some("bus-vulcanus-metallurgy".into()),
+            None,
+        );
+        *bridge.status_reply.lock().unwrap() = json!({
+            "exists": true,
+            "hub": true,
+            "ai_owned": true,
+            "index": 2,
+            "location": "nauvis",
+            "stores_planet": "nauvis",
+            "connection": null,
+            "request_missing": true,
+            "entity_ghosts": 12,
+            "tile_ghosts": 0,
+            "ghost_items": {"gun-turret": 2, "stone-wall": 10},
+            "ghost_weights": {"gun-turret": 50000, "stone-wall": 10000},
+            "hub_items": {},
+            "silos": []
+        });
+        let mut route_res = json!({
+            "ok": true,
+            "stage": "prepare_departure",
+            "departure": {"ready": false, "reason": "awaiting_hull_repairs", "entity_ghosts": 12, "tile_ghosts": 0}
+        });
+        sync_prepare_departure_hull_repair(&ctx_vulc, "Vulcanus freighter", None, &mut route_res);
+        assert_eq!(route_res["hull_repair_quotas"]["depot"], "p18:s80-depot");
+        assert_eq!(route_res["hull_repair_quotas"]["surface"], "nauvis");
+        assert_eq!(route_res["hull_repair_quotas"]["updated"], 2);
+        assert_eq!(bridge.quotas.lock().unwrap()["gun-turret"], (12, 10));
+        assert_eq!(bridge.quotas.lock().unwrap()["stone-wall"], (33, 23));
+        assert_eq!(route_res["construction_tail_sync"]["applied"], true);
+        let tcalls = bridge.tail_calls.lock().unwrap();
+        assert_eq!(tcalls.len(), 1);
+        assert_eq!(tcalls[0]["expected_action"], "set");
+        assert_eq!(tcalls[0]["expected_planet"], "nauvis");
+        assert_eq!(tcalls[0]["surface"], "nauvis");
+
+        // 7) Overshoot regression (live_passed > live_g, e.g. fast-inserter hand size 3:
+        //    g=12, passed=14, ghost=4 -> must target 14+4=18 so combinator actually releases 4,
+        //    NOT 12+4=16 which would stall at 2 remaining ghosts). Also verify partial repair
+        //    (ghost 4 -> 2) deducts repaired_since without double-granting or deadlocking.
+        {
+            let mut s = settings.write().unwrap();
+            s.surface = "nauvis".into();
+        }
+        assert!(ensure_hull_repair_quotas(&ctx, "p18:s80-depot", "Vulcanus freighter", &repaired_status)
+            .unwrap()
+            .is_none());
+        bridge.quotas.lock().unwrap().insert("gun-turret".into(), (12, 14));
+        let r7 = ensure_hull_repair_quotas(&ctx, "p18:s80-depot", "Vulcanus freighter", &damaged_status)
+            .unwrap()
+            .expect("overshoot repair top-up");
+        assert_eq!(r7["updated"], 1);
+        assert_eq!(bridge.quotas.lock().unwrap()["gun-turret"], (18, 14));
+        // Partial repair: 2 of 4 landed and built (ghost 4 -> 2), remaining 2 riding belt (passed=18).
+        bridge.quotas.lock().unwrap().insert("gun-turret".into(), (18, 18));
+        let partial_damaged = json!({
+            "exists": true,
+            "hub": true,
+            "ai_owned": true,
+            "index": 2,
+            "location": "nauvis",
+            "stores_planet": "nauvis",
+            "connection": null,
+            "request_missing": true,
+            "entity_ghosts": 2,
+            "tile_ghosts": 0,
+            "ghost_items": {"gun-turret": 2},
+            "hub_items": {},
+            "network": [{"items": {}}],
+            "silos": []
+        });
+        let r7_mid = ensure_hull_repair_quotas(&ctx, "p18:s80-depot", "Vulcanus freighter", &partial_damaged)
+            .unwrap()
+            .expect("partial repair poll");
+        assert_eq!(r7_mid["updated"], 0);
+        // Concurrent second ship tops up live_g 18 -> 24, and our ship takes +3 new ghosts (2 -> 5):
+        // 2 turrets from our original 4 were already repaired in r7_mid (leaving 2 in flight), so
+        // must release +3 for our ship (24 -> 27), never treating the other ship's +6 as ours.
+        bridge.quotas.lock().unwrap().insert("gun-turret".into(), (24, 18));
+        let more_damaged = json!({
+            "exists": true,
+            "hub": true,
+            "ai_owned": true,
+            "index": 2,
+            "location": "nauvis",
+            "stores_planet": "nauvis",
+            "connection": null,
+            "request_missing": true,
+            "entity_ghosts": 5,
+            "tile_ghosts": 0,
+            "ghost_items": {"gun-turret": 5},
+            "hub_items": {},
+            "network": [{"items": {}}],
+            "silos": []
+        });
+        let r7_more = ensure_hull_repair_quotas(&ctx, "p18:s80-depot", "Vulcanus freighter", &more_damaged)
+            .unwrap()
+            .expect("concurrent-ship isolated delta poll");
+        assert_eq!(r7_more["updated"], 1);
+        assert_eq!(bridge.quotas.lock().unwrap()["gun-turret"], (27, 18));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
