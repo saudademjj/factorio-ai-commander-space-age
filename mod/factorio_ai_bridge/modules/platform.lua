@@ -230,7 +230,7 @@ local function platform_ghosts(a, p)
 end
 
 local STORES_ROCKET_CAPACITY_GRAMS = 1000000
-local STORES_WAIT_MAX_TICKS = 600000
+local STORES_WAIT_MAX_TICKS = 1800000
 
 --- Configure a persistent Hub logistic section (`fai:stores:<index>`) for ship ammo, fuel, and
 --- repair packs so armed hulls automatically stock and refill from their launch planet.
@@ -891,43 +891,46 @@ local function propellant_departure_state(p, owner)
   return state
 end
 
-local function home_surface_has_supply(force, planet, item, min_pack)
+local function home_surface_has_supply(force, planet, item, _min_pack)
   local surf = game.get_surface(planet)
   if not (surf and surf.valid) then return false end
+  local silos = surf.find_entities_filtered { type = "rocket-silo", force = force }
+  if #silos == 0 then return false end
   local nets = force.logistic_networks and force.logistic_networks[surf.name]
   if nets then
     for _, net in pairs(nets) do
-      if net.valid and net.get_item_count(item) >= min_pack then
+      if net.valid and net.get_item_count(item) >= 1 then
         return true
       end
     end
   end
-  for _, silo in ipairs(surf.find_entities_filtered { type = "rocket-silo", force = force }) do
+  for _, silo in ipairs(silos) do
     local ok_i, inv = pcall(function() return silo.get_inventory(defines.inventory.rocket_silo_rocket) end)
     if ok_i and inv and inv.get_item_count(item) > 0 then
       return true
     end
   end
+  for _, machine in ipairs(surf.find_entities_filtered { type = "assembling-machine", force = force }) do
+    local ok_r, recipe = pcall(function() return machine.get_recipe() end)
+    if ok_r and recipe and recipe.products then
+      for _, prod in ipairs(recipe.products) do
+        if prod.type == "item" and prod.name == item then
+          return true
+        end
+      end
+    end
+  end
   return false
 end
 
-local function hub_store_min_need(force, item, target)
-  local need = math.max(1, math.floor(target * 0.8))
-  if item == "firearm-magazine" and force and force.technologies then
-    local pd4 = force.technologies["physical-projectile-damage-4"]
-    if pd4 and pd4.researched then
-      need = math.min(need, 100)
-    end
-  end
-  return need
+local function hub_store_min_need(_force, _item, target)
+  return math.max(1, math.floor(target * 0.8))
 end
 
---- Read-only departure gate for hub stores: while parked above the launch planet, wait until
---- available ground ammo/fuel/repair reserves reach the hub so armed hulls never depart empty.
+--- Read-only departure gate for hull repairs and hub stores: while parked above the launch planet,
+--- never depart with unrepaired entity/tile ghosts, and wait until available ground ammo/fuel/repair
+--- reserves reach the hub so armed hulls never depart damaged or empty.
 local function hub_stores_departure_state(p, owner)
-  if type(owner.hub_stores) ~= "table" or next(owner.hub_stores) == nil then
-    return { ready = true }
-  end
   if not p.space_location then
     return { ready = true, reason = "in_transit" }
   end
@@ -938,7 +941,30 @@ local function hub_stores_departure_state(p, owner)
   if not (p.hub and p.hub.valid) then
     return { ready = false, reason = "hub_missing" }
   end
-  configure_hub_stores(p, home, owner.hub_stores)
+  local has_stores = type(owner.hub_stores) == "table" and next(owner.hub_stores) ~= nil
+  if has_stores then
+    configure_hub_stores(p, home, owner.hub_stores)
+  end
+  local eg = p.surface.count_entities_filtered { name = "entity-ghost", force = p.force }
+  local tg = p.surface.count_entities_filtered { name = "tile-ghost", force = p.force }
+  if eg > 0 or tg > 0 then
+    if not owner.stores_wait_tick or not owner.stores_wait_last_poll or (game.tick - owner.stores_wait_last_poll) > 36000 then
+      owner.stores_wait_tick = game.tick
+    end
+    owner.stores_wait_last_poll = game.tick
+    local waited = game.tick - owner.stores_wait_tick
+    if waited >= STORES_WAIT_MAX_TICKS then
+      owner.stores_wait_tick = nil
+      owner.stores_wait_last_poll = nil
+      return { ready = true, reason = "stores_wait_timeout", entity_ghosts = eg, tile_ghosts = tg }
+    end
+    return { ready = false, reason = "awaiting_hull_repairs", entity_ghosts = eg, tile_ghosts = tg, waited_ticks = waited }
+  end
+  if not has_stores then
+    owner.stores_wait_tick = nil
+    owner.stores_wait_last_poll = nil
+    return { ready = true }
+  end
   local hub_inv = p.hub.get_inventory(defines.inventory.hub_main)
   local missing = {}
   for _, item in ipairs(util.sorted_keys(owner.hub_stores)) do
@@ -959,12 +985,17 @@ local function hub_stores_departure_state(p, owner)
   end
   if next(missing) == nil then
     owner.stores_wait_tick = nil
+    owner.stores_wait_last_poll = nil
     return { ready = true }
   end
-  owner.stores_wait_tick = owner.stores_wait_tick or game.tick
+  if not owner.stores_wait_tick or not owner.stores_wait_last_poll or (game.tick - owner.stores_wait_last_poll) > 36000 then
+    owner.stores_wait_tick = game.tick
+  end
+  owner.stores_wait_last_poll = game.tick
   local waited = game.tick - owner.stores_wait_tick
   if waited >= STORES_WAIT_MAX_TICKS then
     owner.stores_wait_tick = nil
+    owner.stores_wait_last_poll = nil
     return { ready = true, reason = "stores_wait_timeout", missing = missing }
   end
   return { ready = false, reason = "awaiting_hub_stores", missing = missing, waited_ticks = waited }
@@ -1232,12 +1263,10 @@ function P.set_schedule(a)
         if not src_dep.ready then
           return { ok = true, stage = "prepare_departure", platform_index = p.index, departure = src_dep }
         end
-        if owner.hub_stores then
-          local stores = hub_stores_departure_state(p, owner)
-          if not stores.ready then
-            pcall(function() p.paused = true end)
-            return { ok = true, stage = "prepare_departure", platform_index = p.index, departure = stores }
-          end
+        local stores = hub_stores_departure_state(p, owner)
+        if not stores.ready then
+          pcall(function() p.paused = true end)
+          return { ok = true, stage = "prepare_departure", platform_index = p.index, departure = stores }
         end
         local prop = propellant_departure_state(p, owner)
         if not prop.ready then
@@ -1327,6 +1356,9 @@ local function platform_status(a, p)
   if out.hub then
     local owner = owner_table(force)[p.name]
     out.ai_owned = (owner ~= nil and owner.index == p.index) or false
+    if out.ai_owned and owner.stores_planet then
+      out.stores_planet = owner.stores_planet
+    end
     out.request_missing = p.hub.request_missing_construction_materials == true
     local s = p.surface
     out.foundation = s.count_tiles_filtered { name = "space-platform-foundation" }
