@@ -434,7 +434,8 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
             (160, 36, 60, false),
         ],
     };
-    let prefer_full_rank = planet == "nauvis" || (planet == "fulgora" && existing_fulgora_bus.is_none());
+    let prefer_full_rank = matches!(planet.as_str(), "nauvis" | "vulcanus")
+        || (planet == "fulgora" && existing_fulgora_bus.is_none());
     let windows: &[i64] = match planet.as_str() {
         "nauvis" => &[1024, 1536],
         "vulcanus" => &[512, 768, 1024, 1536],
@@ -865,5 +866,65 @@ mod tests {
         let cliff_picked = nearest_site_matching(&cliff_grid, (0, 134), (640, 36, 60), &[], 640, is_free_ch)
             .expect("should shift clear of cliff line at y=100");
         assert!(cliff_picked.1 - 36 > 100 || cliff_picked.1 + 60 <= 100, "picked site includes cliff in bounds.y0..y1: {cliff_picked:?}");
+    }
+
+    #[test]
+    fn vulcanus_auto_origin_prefers_wide_plain_over_narrow_512_pocket() {
+        use std::sync::{Arc, RwLock};
+        struct VulcanusSiteMockBridge;
+        impl crate::core::Bridge for VulcanusSiteMockBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 100})),
+                    "set_config" | "export_prototypes" => Ok(json!({})),
+                    "read_map_tags" => Ok(json!({"tags": []})),
+                    "agent_status" => Ok(json!([])),
+                    "scan_area" => {
+                        let ((x0, y0), (x1, y1)): ((i64, i64), (i64, i64)) =
+                            serde_json::from_value(args["area"].clone())?;
+                        let mut rows = Vec::with_capacity((y1 - y0) as usize);
+                        for y in y0..y1 {
+                            let mut row = String::with_capacity((x1 - x0) as usize);
+                            for x in x0..x1 {
+                                // Inside the initial 512x512 window (-256..256), only a narrow 140-wide pocket
+                                // at x in -60..80, y in -40..40 is dry; outside it, y in -380..-260 and x in -200..200
+                                // is a wide 360+ dry plain visible in the 768/1024 window.
+                                let in_narrow_pocket = (-60..80).contains(&x) && (-40..40).contains(&y);
+                                let in_wide_plain = (-200..200).contains(&x) && (-380..-260).contains(&y);
+                                row.push(if in_narrow_pocket || in_wide_plain { '.' } else { 'L' });
+                            }
+                            rows.push(row);
+                        }
+                        Ok(json!({"x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows}))
+                    }
+                    other => Err(Error::Command(format!("unexpected vulcanus site mock call: {other}"))),
+                }
+            }
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-vulc-origin-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Arc::new(RwLock::new(crate::core::Settings {
+            surface: "vulcanus".into(),
+            state_file: dir.join("world_state.json"),
+            ..Default::default()
+        }));
+        let store = WorldStore::new(&dir, "vulcanus");
+        let perception = Arc::new(crate::perception::PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(VulcanusSiteMockBridge),
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(crate::rules::TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), None, None);
+        let picked = auto_origin(&ctx, crate::execution::district::store(&ctx).unwrap(), "vulcanus", "bus-vulcanus-bootstrap").unwrap();
+        assert!(
+            picked.1 <= -260 && picked.1 >= -380,
+            "vulcanus must prefer the 360-wide plain over the 140-wide pocket in the 512 window: got {picked:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
