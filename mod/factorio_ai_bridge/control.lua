@@ -304,6 +304,7 @@ local handlers = {
   platform_network = PF.network,
   platform_schedule = function(a) return (PF.set_schedule or PF.schedule)(a) end,
   platform_requests = PF.set_requests,
+  platform_retire_stranded = PF.retire_stranded,
   platform_tail_sync = PF.sync_construction_tail,
   landing_pads = PF.landing_pads,
   landing_request = PF.landing_request,
