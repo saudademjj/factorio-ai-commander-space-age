@@ -3,7 +3,7 @@ use crate::core::{BuildMode, Error, Json, JsonExt, Result};
 use crate::execution::{district, plan_run, Runtime};
 use crate::geometry::{
     bus_layout::{BusManager, BusState},
-    routers::robonet_geom::{covers, linked, roboport_chain, FBox},
+    routers::robonet_geom::{covers, linked, roboport_chain_ex, FBox},
     terrain_math::is_liquid_char,
     templates::{
         base::{Entity, N, S},
@@ -351,6 +351,9 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 args.p("layout_hint").as_str(),
                 &mut result,
             );
+            let robonet_failed = source_export
+                .as_ref()
+                .is_some_and(|s| s["robonet_link_ok"] == false);
             if let Some(src_summary) = source_export {
                 result["source_export"] = src_summary;
             }
@@ -363,6 +366,12 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                     warnings.push(json!(w));
                 }
                 result["warnings"] = json!(warnings);
+            }
+            if robonet_failed {
+                result["ok"] = json!(false);
+                result["error"] = json!(format!(
+                    "{src} 发射井出口物流网未能连通到含可用物流机器人的地表网络，请先排查供电或障碍后重试"
+                ));
             }
             Ok(result)
         }
@@ -977,7 +986,7 @@ fn connect_depot(
         let Some((start, end, goal)) = depot_link_anchors(&from, &joins, silos) else {
             return Err(Error::Command("需要补给站和发射井才能连接物流网".into()));
         };
-        const PAD: i64 = 48;
+        const PAD: i64 = 128;
         let x0 = (start.0.min(end.0).floor() as i64) - PAD;
         let y0 = (start.1.min(end.1).floor() as i64) - PAD;
         let x1 = (start.0.max(end.0).ceil() as i64) + PAD;
@@ -1016,14 +1025,27 @@ fn connect_depot(
             .into_iter()
             .filter(|e| data.poles.contains_key(&e.name) && live.contains(&e.center()))
             .collect();
-        let pole = ctx.tech().best("pole", &data, None);
+        let (pole, bridge_pole) = choose_robonet_poles(ctx, &data);
         // Only join relays within the scanned corridor.
         let joins: Vec<_> = joins
             .into_iter()
             .filter(|&(x, y)| x >= x0 as f64 && x < x1 as f64 && y >= y0 as f64 && y < y1 as f64)
             .collect();
+        let scan_bounds = Some((x0, y0, x1, y1));
         let find = |obstacles: &HashSet<_>, search| -> Result<_> {
-            Ok(roboport_chain(&data, obstacles, &poles, start, goal, &pole, search, 96, &joins)?
+            Ok(roboport_chain_ex(
+                &data,
+                obstacles,
+                &poles,
+                start,
+                goal,
+                &pole,
+                bridge_pole,
+                search,
+                96,
+                &joins,
+                scan_bounds,
+            )?
             .filter(|chain| {
                 !chain.is_empty()
                     && chain.iter().all(|e| {
@@ -1032,10 +1054,7 @@ fn connect_depot(
                     })
             }))
         };
-        let mut chain = find(&blocked, 12)?;
-        if chain.is_none() {
-            chain = find(&blocked, 24)?;
-        }
+        let mut chain = find(&blocked, 24)?;
         let mut fill_route = false;
         if chain.is_none() && mode == BuildMode::Instant && ctx.tech().recipe_enabled("landfill")
             && matches!(crate::rules::surface_ctx::canonical_planet(&surface).as_str(), "nauvis" | "gleba")
@@ -1147,6 +1166,57 @@ fn near_point(a: Point, b: Point) -> bool {
     (a.0 - b.0).abs() <= 0.5 && (a.1 - b.1).abs() <= 0.5
 }
 
+fn choose_robonet_poles(
+    ctx: &LogisticsContext,
+    data: &crate::rules::gamedata::GameData,
+) -> (String, Option<&'static str>) {
+    let pole = if ctx.tech().entity_enabled("medium-electric-pole", data)
+        && data.poles.contains_key("medium-electric-pole")
+    {
+        "medium-electric-pole".to_owned()
+    } else {
+        ctx.tech().best("pole", data, None)
+    };
+    let bridge_pole = (ctx.tech().entity_enabled("big-electric-pole", data)
+        && data.poles.contains_key("big-electric-pole"))
+    .then_some("big-electric-pole");
+    (pole, bridge_pole)
+}
+
+fn pick_robonet_target(
+    ctx: &LogisticsContext,
+    surface: &str,
+    seed: Point,
+    external_ports: &[Point],
+) -> Option<Point> {
+    if external_ports.is_empty() {
+        return None;
+    }
+    let mut sorted = external_ports.to_vec();
+    sorted.sort_by(|a, b| {
+        let da = (a.0 - seed.0).hypot(a.1 - seed.1);
+        let db = (b.0 - seed.0).hypot(b.1 - seed.1);
+        da.total_cmp(&db)
+    });
+    let coords: Vec<[f64; 2]> = sorted.iter().map(|&(x, y)| [x, y]).collect();
+    if let Ok(val) = ctx
+        .bridge()
+        .call("platform_network", json!({"surface": surface, "roboports": coords}))
+    {
+        for row in crate::core::utils::lua_list(&val) {
+            if row["robots"].as_u64().is_some_and(|n| n > 0) {
+                if let (Some(rx), Some(ry)) = (row["x"].as_f64(), row["y"].as_f64()) {
+                    if let Some(&matched) = sorted.iter().find(|&&p| near_point(p, (rx, ry))) {
+                        return Some(matched);
+                    }
+                    return Some((rx, ry));
+                }
+            }
+        }
+    }
+    sorted.first().copied()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn link_export_roboports(
     ctx: &LogisticsContext,
@@ -1179,7 +1249,7 @@ fn link_export_roboports(
     let Some((start, end, goal)) = depot_link_anchors(&from, &joins, target_boxes) else {
         return Ok((false, Some(format!("{depot_id} 缺少 {tag} 目标，跳过物流网串联"))));
     };
-    const PAD: i64 = 48;
+    const PAD: i64 = 128;
     let x0 = (start.0.min(end.0).floor() as i64) - PAD;
     let y0 = (start.1.min(end.1).floor() as i64) - PAD;
     let x1 = (start.0.max(end.0).ceil() as i64) + PAD;
@@ -1257,26 +1327,52 @@ fn link_export_roboports(
             poles.push(e);
         }
     }
-    let pole = ctx.tech().best("pole", &data, None);
+    for &lp in &live {
+        let half_x = (lp.0 - lp.0.floor() - 0.5).abs() < 0.25;
+        let half_y = (lp.1 - lp.1.floor() - 0.5).abs() < 0.25;
+        if half_x
+            && half_y
+            && lp.0 >= x0 as f64
+            && lp.0 < x1 as f64
+            && lp.1 >= y0 as f64
+            && lp.1 < y1 as f64
+            && !poles.iter().any(|p| near_point(lp, p.center()))
+        {
+            let tx = lp.0.floor() as i64;
+            let ty = lp.1.floor() as i64;
+            if seen_poles.insert(("small-electric-pole".to_owned(), tx, ty)) {
+                poles.push(Entity::new("small-electric-pole", tx, ty, 1, 1, 0));
+            }
+        }
+    }
+    let (pole, bridge_pole) = choose_robonet_poles(ctx, &data);
     let joins: Vec<_> = joins
         .into_iter()
         .filter(|&(x, y)| x >= x0 as f64 && x < x1 as f64 && y >= y0 as f64 && y < y1 as f64)
         .collect();
+    let scan_bounds = Some((x0, y0, x1, y1));
     let find = |obstacles: &HashSet<_>, search| -> Result<_> {
-        Ok(
-            roboport_chain(&data, obstacles, &poles, start, goal, &pole, search, 96, &joins)?
-                .filter(|chain| {
-                    chain.iter().all(|e| {
-                        e.tiles()
-                            .all(|(x, y)| x >= x0 && x < x1 && y >= y0 && y < y1)
-                    })
-                }),
-        )
+        Ok(roboport_chain_ex(
+            &data,
+            obstacles,
+            &poles,
+            start,
+            goal,
+            &pole,
+            bridge_pole,
+            search,
+            96,
+            &joins,
+            scan_bounds,
+        )?
+        .filter(|chain| {
+            chain.iter().all(|e| {
+                e.tiles()
+                    .all(|(x, y)| x >= x0 && x < x1 && y >= y0 && y < y1)
+            })
+        }))
     };
-    let mut chain = find(&blocked, 12)?;
-    if chain.is_none() {
-        chain = find(&blocked, 24)?;
-    }
+    let mut chain = find(&blocked, 24)?;
     let mut fill_route = false;
     let planet = crate::rules::surface_ctx::canonical_planet(&surface);
     let can_fill = match planet.as_str() {
@@ -1360,7 +1456,7 @@ fn link_export_roboports(
         short_hash(&[&surface, &district_id, depot_id, tag])
     );
     let mut recorded = store.with_snapshot(Some(&surface), |s| s.plans.get(&id).cloned())?;
-    if recorded.is_none() {
+    if recorded.as_ref().is_none_or(|r| r.status == "abandoned") {
         let mut plan = Plan::new(&id, &format!("export-link:{tag}"), 0.0);
         plan.district_id = district_id;
         let mut step = PlanStep::new("link", "robonet", &format!("串联 {depot_id} 到 {tag} 物流网"));
@@ -1768,6 +1864,7 @@ fn ensure_route_source_export(
     // to the landing-pad robonet feeder that holds logistic robots.
     let mut linked_silos = 0usize;
     let mut linked_robonet = 0usize;
+    let mut robonet_link_ok = true;
     let load_ports = |store: &crate::world::WorldStore| -> Result<(Option<BusState>, Vec<Point>)> {
         store.with_snapshot(Some(src), |snap| {
             let bus = snap
@@ -1810,11 +1907,7 @@ fn ensure_route_source_export(
                 .any(|&p| comp.iter().any(|&c| near_point(p, c)));
             if !external_connected && !external_ports.is_empty() {
                 let seed0 = relay_seeds[0];
-                if let Some(&ext) = external_ports.iter().min_by(|a, b| {
-                    let da = (a.0 - seed0.0).hypot(a.1 - seed0.1);
-                    let db = (b.0 - seed0.0).hypot(b.1 - seed0.1);
-                    da.total_cmp(&db)
-                }) {
+                if let Some(ext) = pick_robonet_target(&src_ctx, src, seed0, &external_ports) {
                     let target_box = (ext.0 - 2.0, ext.1 - 2.0, ext.0 + 2.0, ext.1 + 2.0);
                     let relay_dep = relay_depot_id.as_deref().unwrap_or("silo-export-relay");
                     let (ok, warn) = link_export_roboports(
@@ -1836,6 +1929,8 @@ fn ensure_route_source_export(
                             fresh_bus = b;
                             asset_ports = ap;
                         }
+                    } else if mode != BuildMode::Ghost {
+                        robonet_link_ok = false;
                     }
                 }
             }
@@ -1900,11 +1995,7 @@ fn ensure_route_source_export(
                     .any(|&p| comp.iter().any(|&c| near_point(p, c)));
                 if !external_connected && !external_ports.is_empty() {
                     let seed0 = seeds[0];
-                    if let Some(&ext) = external_ports.iter().min_by(|a, b| {
-                        let da = (a.0 - seed0.0).hypot(a.1 - seed0.1);
-                        let db = (b.0 - seed0.0).hypot(b.1 - seed0.1);
-                        da.total_cmp(&db)
-                    }) {
+                    if let Some(ext) = pick_robonet_target(&src_ctx, src, seed0, &external_ports) {
                         let target_box = (ext.0 - 2.0, ext.1 - 2.0, ext.0 + 2.0, ext.1 + 2.0);
                         let (ok, warn) = link_export_roboports(
                             &src_ctx,
@@ -1925,6 +2016,8 @@ fn ensure_route_source_export(
                                 fresh_bus = b;
                                 asset_ports = ap;
                             }
+                        } else if mode != BuildMode::Ghost {
+                            robonet_link_ok = false;
                         }
                     }
                 }
@@ -1989,6 +2082,69 @@ fn ensure_route_source_export(
                 }
             }
         }
+        if mode != BuildMode::Ghost {
+            let all_ports = collect_all_roboports(&fresh_bus, &asset_ports);
+            let mut silo_export_ports: Vec<Point> = relay_seeds.clone();
+            for dep_id in &export_ids {
+                for pt in fresh_bus
+                    .modules
+                    .iter()
+                    .find(|m| m.id == *dep_id)
+                    .into_iter()
+                    .flat_map(|m| m.entities.iter())
+                    .filter_map(depot_intake)
+                {
+                    if !silo_export_ports.iter().any(|&q| near_point(pt, q)) {
+                        silo_export_ports.push(pt);
+                    }
+                }
+            }
+            for &pt in &all_ports {
+                if covers_silo(pt, &silo_bounds)
+                    && !silo_export_ports.iter().any(|&q| near_point(pt, q))
+                {
+                    silo_export_ports.push(pt);
+                }
+            }
+            let other_ports: Vec<Point> = all_ports
+                .iter()
+                .copied()
+                .filter(|&p| !silo_export_ports.iter().any(|&s| near_point(p, s)))
+                .collect();
+            if !silo_export_ports.is_empty() && !other_ports.is_empty() {
+                let coords: Vec<[f64; 2]> = silo_export_ports
+                    .iter()
+                    .chain(&other_ports)
+                    .map(|&(x, y)| [x, y])
+                    .collect();
+                if let Ok(val) = src_ctx
+                    .bridge()
+                    .call("platform_network", json!({"surface": src, "roboports": coords}))
+                {
+                    let mut saw_silo = false;
+                    let mut silo_robots = 0u64;
+                    let mut other_robots = 0u64;
+                    for row in crate::core::utils::lua_list(&val) {
+                        let Some((rx, ry)) = row["x"].as_f64().zip(row["y"].as_f64()) else {
+                            continue;
+                        };
+                        let bots = row["robots"].as_u64().unwrap_or(0);
+                        if silo_export_ports.iter().any(|&s| near_point(s, (rx, ry))) {
+                            saw_silo = true;
+                            silo_robots = silo_robots.max(bots);
+                        } else if row["robots"].as_u64().is_some() {
+                            other_robots = other_robots.max(bots);
+                        }
+                    }
+                    if saw_silo && silo_robots == 0 && other_robots > 0 {
+                        robonet_link_ok = false;
+                        warnings.push(format!(
+                            "{src} 发射井出口物流网含 0 台物流机器人，但地表其他物流网有 {other_robots} 台物流机器人尚未连通"
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     let summary = json!({
@@ -1999,6 +2155,7 @@ fn ensure_route_source_export(
         "plan": built_plan,
         "linked_silos": linked_silos,
         "linked_robonet": linked_robonet,
+        "robonet_link_ok": robonet_link_ok,
         "silos": all_silos.len(),
     });
     Ok((all_silos, summary, warnings))
@@ -5026,6 +5183,230 @@ mod tests {
             .expect("concurrent-ship isolated delta poll");
         assert_eq!(r7_more["updated"], 1);
         assert_eq!(bridge.quotas.lock().unwrap()["gun-turret"], (27, 18));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_route_source_export_reports_robonet_link_ok_false_when_isolated_silo_has_zero_robots() {
+        use super::ensure_route_source_export;
+        use crate::core::{Bridge, BuildMode, Error, Json, JsonExt, Result, Settings};
+        use crate::geometry::bus_layout::BusManager;
+        use crate::geometry::templates::production;
+        use crate::logistics::{base::entlikes, LogisticsContext};
+        use crate::perception::scanner::PerceptionEngine;
+        use crate::rules::TechState;
+        use crate::world::{ledgers::entities_to_asset_records, WorldStore, WorldTransaction};
+        use indexmap::IndexMap;
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex, RwLock};
+
+        struct LavaBlockedBridge {
+            jobs: Mutex<Vec<Json>>,
+            vulcanus_poles: Mutex<Vec<[f64; 2]>>,
+            block_corridor: bool,
+        }
+        impl Bridge for LavaBlockedBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 100})),
+                    "export_prototypes" => Ok(json!({})),
+                    "set_config" => Ok(json!({"ok": true})),
+                    "get_config" => Ok(json!({
+                        "human_margin": 2,
+                        "build_mode": "instant",
+                        "build_mode_from_game": true,
+                        "free_materials": false,
+                        "auto_craft": false
+                    })),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "enemy_bases" => Ok(json!({"bases": [], "demolishers": []})),
+                    "job_status" => {
+                        let jobs = self.jobs.lock().unwrap();
+                        if let Some(id) = args["id"].as_u64() {
+                            Ok(jobs
+                                .iter()
+                                .find(|j| j["id"].as_u64() == Some(id))
+                                .cloned()
+                                .unwrap_or_else(|| json!({"id": id, "state": "gone"})))
+                        } else {
+                            Ok(json!(jobs.clone()))
+                        }
+                    }
+                    "check_placement" => {
+                        let n = args.list_of("entities").len();
+                        Ok(json!({"preflight": {"conflict": 0, "exists": 0, "ok": n}, "conflicts": []}))
+                    }
+                    "build" => {
+                        let mut jobs = self.jobs.lock().unwrap();
+                        let jid = (jobs.len() + 1) as u64;
+                        let n = args.list_of("entities").len();
+                        let mut poles = self.vulcanus_poles.lock().unwrap();
+                        for e in args.list_of("entities") {
+                            if e["name"].as_str().is_some_and(|s| s.contains("pole")) {
+                                if let (Some(x), Some(y)) = (e["x"].as_f64(), e["y"].as_f64()) {
+                                    poles.push([x, y]);
+                                }
+                            }
+                        }
+                        jobs.push(json!({
+                            "id": jid,
+                            "label": args["label"],
+                            "state": "done",
+                            "placed": n,
+                            "built": n,
+                            "failed": 0
+                        }));
+                        Ok(json!({"ok": true, "accepted": true, "job": jid, "state": "done", "placed": n, "built": n}))
+                    }
+                    "pole_networks" => {
+                        let poles = self.vulcanus_poles.lock().unwrap().clone();
+                        Ok(json!({"networks": [{"id": 1, "gen_ready": 1, "poles": poles}]}))
+                    }
+                    "platform_network" => {
+                        // Simulate isolated silo network (0 robots) vs external landing robonet (20 robots).
+                        let mut out = Vec::new();
+                        for pos in args.list_of("roboports") {
+                            let (Some(x), Some(y)) = (pos[0].as_f64(), pos[1].as_f64()) else {
+                                continue;
+                            };
+                            let robots = if y < -80.0 { 20 } else { 0 };
+                            out.push(json!({"x": x, "y": y, "robots": robots, "idle": robots, "items": {}, "cells": 1}));
+                        }
+                        Ok(json!(out))
+                    }
+                    "scan_area" => {
+                        let a = args["area"].as_array().unwrap();
+                        let x0 = a[0][0].as_i64().unwrap();
+                        let y0 = a[0][1].as_i64().unwrap();
+                        let x1 = a[1][0].as_i64().unwrap();
+                        let y1 = a[1][1].as_i64().unwrap();
+                        let mut rows = Vec::with_capacity((y1 - y0).max(1) as usize);
+                        for y in y0..y1 {
+                            let mut row = String::with_capacity((x1 - x0).max(1) as usize);
+                            for x in x0..x1 {
+                                // Solid uncrossable lava band across y in [-75, -15) when block_corridor is true.
+                                if self.block_corridor && (-75..-15).contains(&y) {
+                                    row.push('~');
+                                } else {
+                                    let _ = x;
+                                    row.push('.');
+                                }
+                            }
+                            rows.push(row);
+                        }
+                        Ok(json!({"x0": x0, "y0": y0, "rows": rows}))
+                    }
+                    other => Err(Error::Command(format!("unexpected lava mock call: {other}"))),
+                }
+            }
+        }
+
+        let data = crate::rules::gamedata::bundled_space_age();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-robonet-link-fail-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "vulcanus");
+
+        let vulc_items = vec!["metallurgic-science-pack".to_string()];
+        let vulc_supply = IndexMap::from([("metallurgic-science-pack".to_string(), 0.5)]);
+        let mut vulc_bus = BusManager::create(
+            0,
+            0,
+            &vulc_items,
+            "transport-belt",
+            6,
+            4,
+            "medium-electric-pole",
+            &vulc_supply,
+            data.clone(),
+            true,
+        )
+        .unwrap();
+        let silo_lay = production::layout(
+            "silo",
+            &json!({
+                "items": ["low-density-structure", "processing-unit", "rocket-fuel"],
+                "recipe": "rocket-part",
+                "belt": "transport-belt",
+                "inserter": "fast-inserter",
+                "pole": "medium-electric-pole"
+            }),
+            &data,
+        )
+        .unwrap();
+        vulc_bus
+            .add_module(&silo_lay, Some("p1:silo"), "silo", Some(0))
+            .unwrap();
+        let vulc_poles: Vec<[f64; 2]> = vulc_bus
+            .full_layout()
+            .unwrap()
+            .entities
+            .iter()
+            .filter(|e| data.poles.contains_key(&e.name))
+            .map(|e| {
+                let (cx, cy) = e.center();
+                [cx, cy]
+            })
+            .collect();
+        let mut vtx = WorldTransaction::new("seed-vulcanus-blocked");
+        vtx.district_data_updates.insert(
+            "bus-vulcanus-metallurgy".into(),
+            json!({"bus_state": serde_json::to_value(&vulc_bus.state).unwrap()}),
+        );
+        // External robot-bearing roboport far across an impassable 60-tile lava sea.
+        let robonet_ents = vec![Entity::new(ROBOPORT, 0, -110, 4, 4, 0)];
+        vtx.upsert_assets = entities_to_asset_records(
+            &entlikes(&robonet_ents),
+            "ai",
+            "bus-vulcanus-metallurgy",
+            "robonet",
+            "robonet",
+            false,
+        );
+        store.commit(&vtx, Some("vulcanus")).unwrap();
+
+        let bridge = Arc::new(LavaBlockedBridge {
+            jobs: Mutex::new(Vec::new()),
+            vulcanus_poles: Mutex::new(vulc_poles),
+            block_corridor: true,
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "vulcanus".into(),
+            ..Default::default()
+        }));
+        let bridge_dyn: Arc<dyn Bridge> = bridge.clone();
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge_dyn,
+            Some(data),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store),
+            Some("bus-vulcanus-metallurgy".into()),
+            None,
+        );
+        let route_items = BTreeMap::from([("metallurgic-science-pack".to_string(), 500)]);
+        let (_silos, summary, warnings) =
+            ensure_route_source_export(&ctx, "vulcanus", &route_items, BuildMode::Instant).unwrap();
+        assert_eq!(
+            summary["robonet_link_ok"],
+            json!(false),
+            "impassable lava wall + 0-robot silo network must report robonet_link_ok=false"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("0 台物流机器人")),
+            "expected explicit 0-robot warning, got {warnings:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

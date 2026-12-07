@@ -9,7 +9,8 @@ use crate::rules::gamedata::GameData;
 use crate::rules::surface_ctx::{canonical_planet, planet_profile};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 
 pub type FBox = (f64, f64, f64, f64);
 pub const REQUESTER: &str = "requester-chest";
@@ -48,16 +49,63 @@ fn pole_footprint_clear(pole: &Entity, roboport: FBox, blocked: &HashSet<Tile>) 
     })
 }
 
-fn power_for(data: &GameData, b: FBox, blocked: &HashSet<Tile>, poles: &[Entity], pole: &str) -> Result<Option<Vec<Entity>>> {
-    let near: Vec<&Entity> = poles.iter().filter(|p| (p.center().0 - (b.0 + b.2) / 2.0).abs() < 20.0 && (p.center().1 - (b.1 + b.3) / 2.0).abs() < 20.0).collect();
-    if near.iter().any(|p| supplies(p, b, data)) {
-        return Ok(Some(vec![]));
+fn entity_in_bounds(e: &Entity, bounds: Option<(i64, i64, i64, i64)>) -> bool {
+    bounds.is_none_or(|(x0, y0, x1, y1)| {
+        e.x >= x0 && e.x + e.w <= x1 && e.y >= y0 && e.y + e.h <= y1
+    })
+}
+
+fn entities_overlap(a: &Entity, b: &Entity) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+fn poles_wire_linked(data: &GameData, a: &Entity, b: &Entity) -> bool {
+    let reach = wire(data, &a.name).min(wire(data, &b.name));
+    dist(a.center(), b.center()) <= reach - 1e-6
+}
+
+#[derive(Clone, Copy)]
+struct HeapEntry {
+    f: f64,
+    g: usize,
+    idx: usize,
+}
+
+impl PartialEq for HeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.idx == other.idx && self.g == other.g && self.f.to_bits() == other.f.to_bits()
     }
-    let sw = wire(data, pole);
+}
+
+impl Eq for HeapEntry {}
+
+impl PartialOrd for HeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f
+            .total_cmp(&self.f)
+            .then_with(|| other.g.cmp(&self.g))
+            .then_with(|| other.idx.cmp(&self.idx))
+    }
+}
+
+fn collect_consumer_poles(
+    data: &GameData,
+    b: FBox,
+    blocked: &HashSet<Tile>,
+    pole: &str,
+    bounds: Option<(i64, i64, i64, i64)>,
+) -> Result<Vec<Entity>> {
     let (x0, y0, x1, y1) = (b.0 as i64, b.1 as i64, b.2 as i64, b.3 as i64);
     let mut cand: Vec<Tile> = Vec::new();
-    for x in (x0 - 2)..(x1 + 2) {
-        for y in (y0 - 2)..(y1 + 2) {
+    for x in (x0 - 3)..=(x1 + 2) {
+        for y in (y0 - 3)..=(y1 + 2) {
             if !(x0 <= x && x < x1 && y0 <= y && y < y1) && !blocked.contains(&(x, y)) {
                 cand.push((x, y));
             }
@@ -68,19 +116,384 @@ fn power_for(data: &GameData, b: FBox, blocked: &HashSet<Tile>, poles: &[Entity]
     cand.sort_by(|a, c| {
         let ka = ((a.0 as f64 + 0.5 - mx).abs() + (a.1 as f64 + 0.5 - my).abs(), *a);
         let kc = ((c.0 as f64 + 0.5 - mx).abs() + (c.1 as f64 + 0.5 - my).abs(), *c);
-        ka.partial_cmp(&kc).unwrap()
+        ka.0.total_cmp(&kc.0).then_with(|| ka.1.cmp(&kc.1))
     });
-    let mut candidates = Vec::new();
+    let mut out = Vec::new();
     for t in cand {
         let p = make(data, pole, t.0, t.1, N)?.role("robonet");
-        if !pole_footprint_clear(&p, b, blocked) || !supplies(&p, b, data) {
+        if !entity_in_bounds(&p, bounds)
+            || !pole_footprint_clear(&p, b, blocked)
+            || !supplies(&p, b, data)
+        {
             continue;
         }
-        if near.iter().any(|q| dist(p.center(), q.center()) <= sw.min(wire(data, &q.name)) + 1e-9) {
-            return Ok(Some(vec![p]));
-        }
-        candidates.push(p);
+        out.push(p);
     }
+    Ok(out)
+}
+
+fn greedy_pole_bridge(
+    data: &GameData,
+    b: FBox,
+    blocked: &HashSet<Tile>,
+    targets: &[&Entity],
+    start: Entity,
+    hop_pole: &str,
+    bounds: Option<(i64, i64, i64, i64)>,
+) -> Result<Option<Vec<Entity>>> {
+    let Some(&anchor) = targets.first() else {
+        return Ok(None);
+    };
+    let goal_pt = anchor.center();
+    let hop_wire = wire(data, hop_pole);
+    let mut chain = vec![start];
+    let mut used: HashSet<Tile> = chain[0].tiles().collect();
+    for _ in 0..20 {
+        let cur_ent = chain.last().unwrap();
+        if targets.iter().any(|q| poles_wire_linked(data, cur_ent, q)) {
+            return Ok(Some(chain));
+        }
+        let cur = cur_ent.center();
+        let cur_wire = wire(data, &cur_ent.name);
+        let edge_reach = cur_wire.min(hop_wire);
+        let radius = edge_reach.floor() as i64;
+        let cur_dist = dist(cur, goal_pt);
+        let mut best_next: Option<(f64, Entity)> = None;
+        let (rx0, rx1, ry0, ry1) = if radius <= 12 {
+            let cx = cur.0.floor() as i64;
+            let cy = cur.1.floor() as i64;
+            (cx - radius, cx + radius, cy - radius, cy + radius)
+        } else {
+            let step = (edge_reach - 1.0).max(1.0);
+            let k = if cur_dist > 1e-6 { (step / cur_dist).min(1.0) } else { 0.0 };
+            let (tx, ty) = (cur.0 + (goal_pt.0 - cur.0) * k, cur.1 + (goal_pt.1 - cur.1) * k);
+            let ix = tx.floor() as i64;
+            let iy = ty.floor() as i64;
+            (ix - 6, ix + 6, iy - 6, iy + 6)
+        };
+        for x in rx0..=rx1 {
+            for y in ry0..=ry1 {
+                if blocked.contains(&(x, y)) || used.contains(&(x, y)) {
+                    continue;
+                }
+                let nxt = make(data, hop_pole, x, y, N)?.role("robonet");
+                if !entity_in_bounds(&nxt, bounds)
+                    || !poles_wire_linked(data, cur_ent, &nxt)
+                    || !pole_footprint_clear(&nxt, b, blocked)
+                    || nxt.tiles().any(|tile| used.contains(&tile))
+                    || targets.iter().any(|q| entities_overlap(&nxt, q))
+                {
+                    continue;
+                }
+                let sc = dist(nxt.center(), goal_pt);
+                let direct_hit = targets.iter().any(|q| poles_wire_linked(data, &nxt, q));
+                if (direct_hit || sc < cur_dist - 0.5)
+                    && best_next.as_ref().is_none_or(|best| sc < best.0)
+                {
+                    best_next = Some((sc, nxt));
+                }
+            }
+        }
+        let Some((_, nxt)) = best_next else { break };
+        used.extend(nxt.tiles());
+        chain.push(nxt);
+    }
+    if targets.iter().any(|q| poles_wire_linked(data, chain.last().unwrap(), q)) {
+        return Ok(Some(chain));
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn astar_pole_bridge(
+    data: &GameData,
+    b: FBox,
+    blocked: &HashSet<Tile>,
+    targets: &[&Entity],
+    starts: &[Entity],
+    hop_pole: &str,
+    bounds: Option<(i64, i64, i64, i64)>,
+) -> Result<Option<Vec<Entity>>> {
+    if targets.is_empty() || starts.is_empty() {
+        return Ok(None);
+    }
+    let hop_wire = wire(data, hop_pole);
+    let (pw, ph) = data.size_of(hop_pole)?;
+    let cell: i64 = if hop_wire >= 20.0 { 6 } else { 3 };
+    let mx = (b.0 + b.2) / 2.0;
+    let my = (b.1 + b.3) / 2.0;
+    let max_box = (
+        (mx - 176.0).floor() as i64,
+        (my - 176.0).floor() as i64,
+        (mx + 176.0).ceil() as i64,
+        (my + 176.0).ceil() as i64,
+    );
+    let eff_bounds = match bounds {
+        Some((x0, y0, x1, y1)) => (
+            x0.max(max_box.0),
+            y0.max(max_box.1),
+            x1.min(max_box.2),
+            y1.min(max_box.3),
+        ),
+        None => max_box,
+    };
+
+    struct PoleNode {
+        ent: Entity,
+        parent: Option<usize>,
+        g: usize,
+    }
+
+    let heuristic = |pt: (f64, f64)| -> f64 {
+        targets
+            .iter()
+            .map(|q| {
+                let qw = wire(data, &q.name).min(hop_wire);
+                (dist(pt, q.center()) - qw).max(0.0) / hop_wire.max(1.0)
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+
+    let mut nodes: Vec<PoleNode> = Vec::new();
+    let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::new();
+    let mut best_g: HashMap<(i64, i64), usize> = HashMap::new();
+
+    for st in starts {
+        if targets.iter().any(|q| poles_wire_linked(data, st, q)) {
+            return Ok(Some(vec![st.clone()]));
+        }
+        let key = (st.x.div_euclid(cell), st.y.div_euclid(cell));
+        if best_g.get(&key).is_some_and(|&prev| prev <= 1) {
+            continue;
+        }
+        best_g.insert(key, 1);
+        let idx = nodes.len();
+        let f = 1.0 + 1.15 * heuristic(st.center());
+        nodes.push(PoleNode {
+            ent: st.clone(),
+            parent: None,
+            g: 1,
+        });
+        heap.push(HeapEntry { f, g: 1, idx });
+    }
+
+    let dirs_count: usize = if hop_wire >= 20.0 { 16 } else { 12 };
+    let radii_fracs: &[f64] = if hop_wire >= 20.0 {
+        &[0.95, 0.70, 0.44]
+    } else {
+        &[0.94, 0.62]
+    };
+
+    let mut expansions = 0usize;
+    const MAX_EXPANSIONS: usize = 450;
+    const MAX_DEPTH: usize = 22;
+
+    while let Some(cur_entry) = heap.pop() {
+        let u_idx = cur_entry.idx;
+        let u_g = nodes[u_idx].g;
+        if u_g >= MAX_DEPTH {
+            continue;
+        }
+        let u_key = (
+            nodes[u_idx].ent.x.div_euclid(cell),
+            nodes[u_idx].ent.y.div_euclid(cell),
+        );
+        if best_g.get(&u_key).is_some_and(|&bg| bg < u_g) {
+            continue;
+        }
+        expansions += 1;
+        if expansions > MAX_EXPANSIONS {
+            break;
+        }
+        let u_ent = nodes[u_idx].ent.clone();
+        let uc = u_ent.center();
+        let uw = wire(data, &u_ent.name);
+        let edge_reach = uw.min(hop_wire);
+
+        let overlaps_ancestor = |cand: &Entity, nodes: &[PoleNode]| -> bool {
+            let mut a = Some(u_idx);
+            while let Some(ai) = a {
+                if entities_overlap(cand, &nodes[ai].ent) {
+                    return true;
+                }
+                a = nodes[ai].parent;
+            }
+            false
+        };
+
+        // Direct step-down check toward any live pole reachable in 1 more hop.
+        for &q in targets {
+            let qw = wire(data, &q.name).min(hop_wire);
+            let dq = dist(uc, q.center());
+            if dq > edge_reach + qw {
+                continue;
+            }
+            let frac = if dq > 1e-6 {
+                ((dq - (qw - 1.5).max(1.0)).max(0.0) / dq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let ideal_x = (uc.0 + (q.center().0 - uc.0) * frac - pw as f64 / 2.0).round() as i64;
+            let ideal_y = (uc.1 + (q.center().1 - uc.1) * frac - ph as f64 / 2.0).round() as i64;
+            let scan_r = (qw.ceil() as i64).min(6);
+            for dx in -scan_r..=scan_r {
+                for dy in -scan_r..=scan_r {
+                    let tx = ideal_x + dx;
+                    let ty = ideal_y + dy;
+                    if blocked.contains(&(tx, ty)) {
+                        continue;
+                    }
+                    let nxt = make(data, hop_pole, tx, ty, N)?.role("robonet");
+                    if !entity_in_bounds(&nxt, Some(eff_bounds))
+                        || !poles_wire_linked(data, &u_ent, &nxt)
+                        || !poles_wire_linked(data, &nxt, q)
+                        || !pole_footprint_clear(&nxt, b, blocked)
+                        || targets.iter().any(|t| entities_overlap(&nxt, t))
+                        || overlaps_ancestor(&nxt, &nodes)
+                    {
+                        continue;
+                    }
+                    let mut chain = vec![nxt];
+                    let mut a = Some(u_idx);
+                    while let Some(ai) = a {
+                        chain.push(nodes[ai].ent.clone());
+                        a = nodes[ai].parent;
+                    }
+                    chain.reverse();
+                    return Ok(Some(chain));
+                }
+            }
+        }
+
+        let nearest_target = targets
+            .iter()
+            .min_by(|a, c| dist(uc, a.center()).total_cmp(&dist(uc, c.center())))
+            .unwrap()
+            .center();
+        let base_ang = (nearest_target.1 - uc.1).atan2(nearest_target.0 - uc.0);
+
+        for &rf in radii_fracs {
+            let r = (edge_reach - 0.5).max(1.0) * rf;
+            for k in 0..dirs_count {
+                let ang = base_ang + (k as f64) * std::f64::consts::TAU / (dirs_count as f64);
+                let px = (uc.0 + r * ang.cos() - pw as f64 / 2.0).round() as i64;
+                let py = (uc.1 + r * ang.sin() - ph as f64 / 2.0).round() as i64;
+                let mut placed: Option<Entity> = None;
+                'jitter: for rad in 0..=2_i64 {
+                    for dx in -rad..=rad {
+                        for dy in -rad..=rad {
+                            if dx.abs().max(dy.abs()) != rad {
+                                continue;
+                            }
+                            let tx = px + dx;
+                            let ty = py + dy;
+                            if blocked.contains(&(tx, ty)) {
+                                continue;
+                            }
+                            let nxt = make(data, hop_pole, tx, ty, N)?.role("robonet");
+                            if !entity_in_bounds(&nxt, Some(eff_bounds))
+                                || !poles_wire_linked(data, &u_ent, &nxt)
+                                || !pole_footprint_clear(&nxt, b, blocked)
+                                || targets.iter().any(|t| entities_overlap(&nxt, t))
+                                || overlaps_ancestor(&nxt, &nodes)
+                            {
+                                continue;
+                            }
+                            placed = Some(nxt);
+                            break 'jitter;
+                        }
+                    }
+                }
+                let Some(nxt) = placed else { continue };
+                if targets.iter().any(|q| poles_wire_linked(data, &nxt, q)) {
+                    let mut chain = vec![nxt];
+                    let mut a = Some(u_idx);
+                    while let Some(ai) = a {
+                        chain.push(nodes[ai].ent.clone());
+                        a = nodes[ai].parent;
+                    }
+                    chain.reverse();
+                    return Ok(Some(chain));
+                }
+                let next_g = u_g + 1;
+                let key = (nxt.x.div_euclid(cell), nxt.y.div_euclid(cell));
+                if best_g.get(&key).is_some_and(|&bg| bg <= next_g) {
+                    continue;
+                }
+                best_g.insert(key, next_g);
+                let h = heuristic(nxt.center());
+                let idx = nodes.len();
+                nodes.push(PoleNode {
+                    ent: nxt,
+                    parent: Some(u_idx),
+                    g: next_g,
+                });
+                heap.push(HeapEntry {
+                    f: next_g as f64 + 1.15 * h,
+                    g: next_g,
+                    idx,
+                });
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+fn power_for(
+    data: &GameData,
+    b: FBox,
+    blocked: &HashSet<Tile>,
+    poles: &[Entity],
+    pole: &str,
+) -> Result<Option<Vec<Entity>>> {
+    power_for_ex(data, b, blocked, poles, pole, None, None)
+}
+
+fn power_for_ex(
+    data: &GameData,
+    b: FBox,
+    blocked: &HashSet<Tile>,
+    poles: &[Entity],
+    pole: &str,
+    bridge_pole: Option<&str>,
+    bounds: Option<(i64, i64, i64, i64)>,
+) -> Result<Option<Vec<Entity>>> {
+    let mx = (b.0 + b.2) / 2.0;
+    let my = (b.1 + b.3) / 2.0;
+    let near: Vec<&Entity> = poles
+        .iter()
+        .filter(|p| (p.center().0 - mx).abs() < 20.0 && (p.center().1 - my).abs() < 20.0)
+        .collect();
+    if near.iter().any(|p| supplies(p, b, data)) {
+        return Ok(Some(vec![]));
+    }
+    let sw = wire(data, pole);
+    let active_bridge = bridge_pole.filter(|&bp| {
+        bp != pole && data.poles.contains_key(bp) && wire(data, bp) > sw
+    });
+    let candidates = collect_consumer_poles(data, b, blocked, pole, bounds)?;
+    for p in &candidates {
+        if near.iter().any(|q| poles_wire_linked(data, p, q)) {
+            return Ok(Some(vec![p.clone()]));
+        }
+    }
+    let bridge_candidates = if let Some(bp) = active_bridge {
+        let bw = wire(data, bp);
+        let bc = collect_consumer_poles(data, b, blocked, bp, bounds)?;
+        for p in &bc {
+            if poles
+                .iter()
+                .filter(|q| dist(p.center(), q.center()) <= bw + 1.0)
+                .any(|q| poles_wire_linked(data, p, q))
+            {
+                return Ok(Some(vec![p.clone()]));
+            }
+        }
+        bc
+    } else {
+        Vec::new()
+    };
     // A strand along the main bus may pass just beyond the reach of a single
     // new pole beside the roboport. Keep the port connected via one relay.
     let radius = sw.floor() as i64;
@@ -93,13 +506,14 @@ fn power_for(data: &GameData, b: FBox, blocked: &HashSet<Tile>, poles: &[Entity]
                         continue;
                     }
                     let relay = make(data, pole, x, y, N)?.role("robonet");
-                    if dist(consumer.center(), relay.center()) > sw + 1e-9
+                    if !entity_in_bounds(&relay, bounds)
+                        || !poles_wire_linked(data, consumer, &relay)
                         || !pole_footprint_clear(&relay, b, blocked)
                         || relay.tiles().any(|tile| occupied.contains(&tile))
                     {
                         continue;
                     }
-                    if near.iter().any(|q| dist(relay.center(), q.center()) <= sw.min(wire(data, &q.name)) + 1e-9) {
+                    if near.iter().any(|q| poles_wire_linked(data, &relay, q)) {
                         return Ok(Some(vec![consumer.clone(), relay]));
                     }
                 }
@@ -107,57 +521,411 @@ fn power_for(data: &GameData, b: FBox, blocked: &HashSet<Tile>, poles: &[Entity]
         }
     }
     // Cross-district roboport chains may step up to ROBOPORT_LINK (50 tiles) across
-    // unpowered open ground. Bridge power greedily from the nearest live pole.
-    if let Some(anchor) = poles
+    // unpowered terrain, lava pools, or cliff bands. Bridge power via greedy straight
+    // line first, then bounded A* obstacle-avoidance routing.
+    let mut targets: Vec<&Entity> = poles
         .iter()
-        .filter(|p| dist(p.center(), (mx, my)) <= (ROBOPORT_LINK + 24) as f64)
-        .min_by(|a, c| dist(a.center(), (mx, my)).total_cmp(&dist(c.center(), (mx, my))))
-    {
-        let goal_pt = anchor.center();
-        for consumer in candidates.into_iter().take(4) {
-            let mut chain = vec![consumer];
-            let mut used: HashSet<Tile> = chain[0].tiles().collect();
-            let mut ok = false;
-            for _ in 0..16 {
-                let cur = chain.last().unwrap().center();
-                if poles
-                    .iter()
-                    .any(|q| dist(cur, q.center()) <= sw.min(wire(data, &q.name)) + 1e-9)
-                {
-                    ok = true;
-                    break;
+        .filter(|p| dist(p.center(), (mx, my)) <= 160.0)
+        .collect();
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    targets.sort_by(|a, c| {
+        dist(a.center(), (mx, my))
+            .total_cmp(&dist(c.center(), (mx, my)))
+            .then_with(|| (a.x, a.y).cmp(&(c.x, c.y)))
+    });
+    targets.truncate(48);
+
+    let hop_pole = active_bridge.unwrap_or(pole);
+    let mut starts: Vec<Entity> = Vec::new();
+    if active_bridge.is_some() {
+        starts.extend(bridge_candidates.iter().take(4).cloned());
+        starts.extend(candidates.iter().take(2).cloned());
+    } else {
+        starts.extend(candidates.iter().take(4).cloned());
+    }
+    for st in &starts {
+        if let Some(chain) = greedy_pole_bridge(data, b, blocked, &targets, st.clone(), hop_pole, bounds)? {
+            return Ok(Some(chain));
+        }
+    }
+    astar_pole_bridge(data, b, blocked, &targets, &starts, hop_pole, bounds)
+}
+
+fn roboport_cell_spots(
+    cx: i64,
+    cy: i64,
+    cell: i64,
+    w: i64,
+    h: i64,
+    blocked: &HashSet<Tile>,
+    bounds: (i64, i64, i64, i64),
+    limit: usize,
+) -> Vec<(i64, i64)> {
+    let (bx0, by0, bx1, by1) = bounds;
+    let x0 = cx * cell;
+    let y0 = cy * cell;
+    let max_ox = cell - w;
+    let max_oy = cell - h;
+    if max_ox < 0 || max_oy < 0 {
+        return Vec::new();
+    }
+    let mid_ox = max_ox / 2;
+    let mid_oy = max_oy / 2;
+    let mut offsets: Vec<(i64, i64)> = Vec::with_capacity(((max_ox + 1) * (max_oy + 1)) as usize);
+    for ox in 0..=max_ox {
+        for oy in 0..=max_oy {
+            offsets.push((ox, oy));
+        }
+    }
+    offsets.sort_by_key(|&(ox, oy)| ((ox - mid_ox).abs() + (oy - mid_oy).abs(), ox, oy));
+    let mut out = Vec::new();
+    for (ox, oy) in offsets {
+        let rx = x0 + ox;
+        let ry = y0 + oy;
+        if rx < bx0 || rx + w > bx1 || ry < by0 || ry + h > by1 {
+            continue;
+        }
+        if (0..w).any(|i| (0..h).any(|j| blocked.contains(&(rx + i, ry + j)))) {
+            continue;
+        }
+        out.push((rx, ry));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn astar_roboport_path(
+    blocked: &HashSet<Tile>,
+    power_failed: &HashSet<(i64, i64)>,
+    cell_cache: &mut HashMap<(i64, i64), Option<(i64, i64)>>,
+    start: (f64, f64),
+    goal: FBox,
+    joins: &[(f64, f64)],
+    w: i64,
+    h: i64,
+    max_hops: usize,
+    bounds: (i64, i64, i64, i64),
+) -> Option<Vec<(i64, i64)>> {
+    const CELL: i64 = 16;
+    let link = ROBOPORT_LINK as f64;
+    let rng = ROBOPORT_RANGE as f64;
+    let goal_c = ((goal.0 + goal.2) / 2.0, (goal.1 + goal.3) / 2.0);
+    let is_goal = |c: (f64, f64)| -> bool {
+        covers(c, goal, rng) || joins.iter().any(|j| linked(c, *j, link))
+    };
+    let heuristic = |c: (f64, f64)| -> f64 {
+        let mut best = (((goal_c.0 - c.0).abs().max((goal_c.1 - c.1).abs()) - rng).max(0.0)) / link;
+        for j in joins {
+            let h = (((j.0 - c.0).abs().max((j.1 - c.1).abs()) - link).max(0.0)) / link;
+            if h < best {
+                best = h;
+            }
+        }
+        best
+    };
+
+    struct RpNode {
+        pos: Option<(i64, i64)>,
+        center: (f64, f64),
+        cell: (i64, i64),
+        parent: Option<usize>,
+        g: usize,
+        g_cost: f64,
+    }
+
+    let start_cell = (
+        ((start.0 - w as f64 / 2.0).floor() as i64).div_euclid(CELL),
+        ((start.1 - h as f64 / 2.0).floor() as i64).div_euclid(CELL),
+    );
+    let mut nodes: Vec<RpNode> = vec![RpNode {
+        pos: None,
+        center: start,
+        cell: start_cell,
+        parent: None,
+        g: 0,
+        g_cost: 0.0,
+    }];
+    let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::new();
+    let mut best_cost: HashMap<(i64, i64), f64> = HashMap::new();
+    heap.push(HeapEntry {
+        f: 1.1 * heuristic(start),
+        g: 0,
+        idx: 0,
+    });
+
+    let (bx0, by0, bx1, by1) = bounds;
+    let min_cx = bx0.div_euclid(CELL);
+    let max_cx = (bx1 - w).div_euclid(CELL);
+    let min_cy = by0.div_euclid(CELL);
+    let max_cy = (by1 - h).div_euclid(CELL);
+
+    let mut expansions = 0usize;
+    const MAX_EXPANSIONS: usize = 4500;
+
+    while let Some(entry) = heap.pop() {
+        let u_idx = entry.idx;
+        let u_g = nodes[u_idx].g;
+        let u_g_cost = nodes[u_idx].g_cost;
+        let u_cell = nodes[u_idx].cell;
+        let uc = nodes[u_idx].center;
+        if u_idx > 0 && best_cost.get(&u_cell).is_some_and(|&bc| bc + 1e-6 < u_g_cost) {
+            continue;
+        }
+        if is_goal(uc) {
+            let mut path = Vec::new();
+            let mut a = Some(u_idx);
+            while let Some(ai) = a {
+                if let Some(pos) = nodes[ai].pos {
+                    path.push(pos);
                 }
-                let mut best_next: Option<(f64, Entity)> = None;
-                let cx = cur.0.floor() as i64;
-                let cy = cur.1.floor() as i64;
-                for x in (cx - radius)..=(cx + radius) {
-                    for y in (cy - radius)..=(cy + radius) {
-                        if blocked.contains(&(x, y)) || used.contains(&(x, y)) {
+                a = nodes[ai].parent;
+            }
+            path.reverse();
+            return Some(path);
+        }
+        if u_g >= max_hops {
+            continue;
+        }
+        expansions += 1;
+        if expansions > MAX_EXPANSIONS {
+            break;
+        }
+
+        // Direct finishing hop check when close enough to finish in 1 roboport.
+        if heuristic(uc) <= 1.5 {
+            let mut aim_pts: Vec<(f64, f64)> = vec![goal_c];
+            aim_pts.extend(joins.iter().copied());
+            for aim in aim_pts {
+                let cd = (aim.0 - uc.0).abs().max((aim.1 - uc.1).abs());
+                if cd > link + rng + 24.0 {
+                    continue;
+                }
+                let mid_x = ((uc.0 + aim.0) * 0.5 - w as f64 / 2.0).round() as i64;
+                let mid_y = ((uc.1 + aim.1) * 0.5 - h as f64 / 2.0).round() as i64;
+                for dx in -12..=12_i64 {
+                    for dy in -12..=12_i64 {
+                        let rx = mid_x + dx;
+                        let ry = mid_y + dy;
+                        if rx < bx0 || rx + w > bx1 || ry < by0 || ry + h > by1 {
                             continue;
                         }
-                        let nxt = make(data, pole, x, y, N)?.role("robonet");
-                        if dist(cur, nxt.center()) > sw - 1e-6
-                            || !pole_footprint_clear(&nxt, b, blocked)
-                            || nxt.tiles().any(|tile| used.contains(&tile))
-                        {
+                        let rc = (rx as f64 + w as f64 / 2.0, ry as f64 + h as f64 / 2.0);
+                        if !linked(rc, uc, link) || !is_goal(rc) {
                             continue;
                         }
-                        let sc = dist(nxt.center(), goal_pt);
-                        if sc < dist(cur, goal_pt) - 0.5 && best_next.as_ref().is_none_or(|b| sc < b.0) {
-                            best_next = Some((sc, nxt));
+                        if (0..w).any(|i| (0..h).any(|j| blocked.contains(&(rx + i, ry + j)))) {
+                            continue;
                         }
+                        let cell_key = (rx.div_euclid(CELL), ry.div_euclid(CELL));
+                        if power_failed.contains(&cell_key) {
+                            continue;
+                        }
+                        let mut overlaps = false;
+                        let mut a = Some(u_idx);
+                        while let Some(ai) = a {
+                            if let Some((px, py)) = nodes[ai].pos {
+                                if rx < px + w && rx + w > px && ry < py + h && ry + h > py {
+                                    overlaps = true;
+                                    break;
+                                }
+                            }
+                            a = nodes[ai].parent;
+                        }
+                        if overlaps {
+                            continue;
+                        }
+                        let mut path = vec![(rx, ry)];
+                        let mut a = Some(u_idx);
+                        while let Some(ai) = a {
+                            if let Some(pos) = nodes[ai].pos {
+                                path.push(pos);
+                            }
+                            a = nodes[ai].parent;
+                        }
+                        path.reverse();
+                        return Some(path);
                     }
                 }
-                let Some((_, nxt)) = best_next else { break };
-                used.extend(nxt.tiles());
-                chain.push(nxt);
             }
-            if ok {
-                return Ok(Some(chain));
+        }
+
+        for dcx in -4..=4_i64 {
+            let ncx = u_cell.0 + dcx;
+            if ncx < min_cx || ncx > max_cx {
+                continue;
+            }
+            for dcy in -4..=4_i64 {
+                if dcx == 0 && dcy == 0 {
+                    continue;
+                }
+                let ncy = u_cell.1 + dcy;
+                if ncy < min_cy || ncy > max_cy {
+                    continue;
+                }
+                let ncell = (ncx, ncy);
+                if power_failed.contains(&ncell) {
+                    continue;
+                }
+                let spot = *cell_cache.entry(ncell).or_insert_with(|| {
+                    roboport_cell_spots(ncx, ncy, CELL, w, h, blocked, bounds, 1)
+                        .into_iter()
+                        .next()
+                });
+                let Some((rx, ry)) = spot else { continue };
+                let rc = (rx as f64 + w as f64 / 2.0, ry as f64 + h as f64 / 2.0);
+                if !linked(rc, uc, link) {
+                    continue;
+                }
+                let next_g = u_g + 1;
+                let step_tie = 0.002 * dist(uc, rc) / link;
+                let next_g_cost = u_g_cost + 1.0 + step_tie;
+                if best_cost.get(&ncell).is_some_and(|&bc| bc <= next_g_cost + 1e-6) {
+                    continue;
+                }
+                best_cost.insert(ncell, next_g_cost);
+                let idx = nodes.len();
+                let h_val = heuristic(rc);
+                nodes.push(RpNode {
+                    pos: Some((rx, ry)),
+                    center: rc,
+                    cell: ncell,
+                    parent: Some(u_idx),
+                    g: next_g,
+                    g_cost: next_g_cost,
+                });
+                heap.push(HeapEntry {
+                    f: next_g_cost + 1.1 * h_val,
+                    g: next_g,
+                    idx,
+                });
             }
         }
     }
-    Ok(None)
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn power_roboport_path(
+    data: &GameData,
+    blocked: &HashSet<Tile>,
+    poles: &[Entity],
+    start: (f64, f64),
+    goal: FBox,
+    joins: &[(f64, f64)],
+    pole: &str,
+    bridge_pole: Option<&str>,
+    bounds: (i64, i64, i64, i64),
+    w: i64,
+    h: i64,
+    path: &[(i64, i64)],
+    reverse: bool,
+) -> Result<std::result::Result<Vec<Entity>, (i64, i64)>> {
+    const CELL: i64 = 16;
+    let link = ROBOPORT_LINK as f64;
+    let rng = ROBOPORT_RANGE as f64;
+    let mut coords: Vec<(i64, i64)> = path.to_vec();
+    let mut sim_blocked = blocked.clone();
+    for &(rx, ry) in &coords {
+        for i in 0..w {
+            for j in 0..h {
+                sim_blocked.insert((rx + i, ry + j));
+            }
+        }
+    }
+    let mut sim_poles = poles.to_vec();
+    let mut out = Vec::new();
+    let order: Vec<usize> = if reverse {
+        (0..coords.len()).rev().collect()
+    } else {
+        (0..coords.len()).collect()
+    };
+
+    for idx in order {
+        let (rx, ry) = coords[idx];
+        let rp_box = (rx as f64, ry as f64, (rx + w) as f64, (ry + h) as f64);
+        let center = (rx as f64 + w as f64 / 2.0, ry as f64 + h as f64 / 2.0);
+        let local: Vec<Entity> = sim_poles
+            .iter()
+            .filter(|p| {
+                (p.center().0 - center.0)
+                    .abs()
+                    .max((p.center().1 - center.1).abs())
+                    <= 176.0
+            })
+            .cloned()
+            .collect();
+        let mut chosen_pos = (rx, ry);
+        let mut pw_opt =
+            power_for_ex(data, rp_box, &sim_blocked, &local, pole, bridge_pole, Some(bounds))?;
+        if pw_opt.is_none() {
+            let cell = (rx.div_euclid(CELL), ry.div_euclid(CELL));
+            let prev_c = if idx == 0 {
+                start
+            } else {
+                let (px, py) = coords[idx - 1];
+                (px as f64 + w as f64 / 2.0, py as f64 + h as f64 / 2.0)
+            };
+            let next_c = coords.get(idx + 1).map(|&(nx, ny)| {
+                (nx as f64 + w as f64 / 2.0, ny as f64 + h as f64 / 2.0)
+            });
+            // Temporarily release this hop's reserved footprint while testing alternate spots.
+            for i in 0..w {
+                for j in 0..h {
+                    if !blocked.contains(&(rx + i, ry + j)) {
+                        sim_blocked.remove(&(rx + i, ry + j));
+                    }
+                }
+            }
+            for (ax, ay) in roboport_cell_spots(cell.0, cell.1, CELL, w, h, &sim_blocked, bounds, 6) {
+                if (ax, ay) == (rx, ry) {
+                    continue;
+                }
+                let ac = (ax as f64 + w as f64 / 2.0, ay as f64 + h as f64 / 2.0);
+                if !linked(ac, prev_c, link) {
+                    continue;
+                }
+                let next_ok = match next_c {
+                    Some(nc) => linked(ac, nc, link),
+                    None => covers(ac, goal, rng) || joins.iter().any(|j| linked(ac, *j, link)),
+                };
+                if !next_ok {
+                    continue;
+                }
+                let alt_box = (ax as f64, ay as f64, (ax + w) as f64, (ay + h) as f64);
+                if let Some(pw) =
+                    power_for_ex(data, alt_box, &sim_blocked, &local, pole, bridge_pole, Some(bounds))?
+                {
+                    chosen_pos = (ax, ay);
+                    pw_opt = Some(pw);
+                    break;
+                }
+            }
+            coords[idx] = chosen_pos;
+            for i in 0..w {
+                for j in 0..h {
+                    sim_blocked.insert((chosen_pos.0 + i, chosen_pos.1 + j));
+                }
+            }
+        }
+        let Some(pw) = pw_opt else {
+            return Ok(Err((chosen_pos.0.div_euclid(CELL), chosen_pos.1.div_euclid(CELL))));
+        };
+        let rp = make(data, ROBOPORT, chosen_pos.0, chosen_pos.1, N)?.role("robonet");
+        for e in &pw {
+            sim_blocked.extend(e.tiles());
+            if data.poles.contains_key(&e.name) {
+                sim_poles.push(e.clone());
+            }
+        }
+        out.push(rp);
+        out.extend(pw);
+    }
+    Ok(Ok(out))
 }
 
 /// 从中心在 start 的指令平台连到盖住 goal 为止。已盖住返回 []，连不过去返回 None。
@@ -172,68 +940,200 @@ pub fn roboport_chain(
     max_hops: usize,
     joins: &[(f64, f64)],
 ) -> Result<Option<Vec<Entity>>> {
-    let mut out: Vec<Entity> = Vec::new();
-    let mut blocked = blocked.clone();
-    let mut poles = poles.to_vec();
-    let mut cur = start;
+    roboport_chain_ex(data, blocked, poles, start, goal, pole, None, search, max_hops, joins, None)
+}
+
+/// 扩展版指令平台链规划：支持可选长距桥接电杆（如 big-electric-pole）与边界约束，
+/// 先执行快速直线贪心推进，受熔岩/悬崖阻挡时自动回退至有界 A* 绕障规划并逐跳补电。
+#[allow(clippy::too_many_arguments)]
+pub fn roboport_chain_ex(
+    data: &GameData,
+    blocked: &HashSet<Tile>,
+    poles: &[Entity],
+    start: (f64, f64),
+    goal: FBox,
+    pole: &str,
+    bridge_pole: Option<&str>,
+    search: i64,
+    max_hops: usize,
+    joins: &[(f64, f64)],
+    bounds: Option<(i64, i64, i64, i64)>,
+) -> Result<Option<Vec<Entity>>> {
     let link = ROBOPORT_LINK as f64;
     let rng = ROBOPORT_RANGE as f64;
+    if covers(start, goal, rng) || joins.iter().any(|j| linked(start, *j, link)) {
+        return Ok(Some(vec![]));
+    }
+    let (w, h) = data.size_of(ROBOPORT)?;
     let mut gc = ((goal.0 + goal.2) / 2.0, (goal.1 + goal.3) / 2.0);
     if !joins.is_empty() {
-        let near = *joins.iter().min_by(|a, b| dist(**a, start).partial_cmp(&dist(**b, start)).unwrap()).unwrap();
+        let near = *joins
+            .iter()
+            .min_by(|a, b| dist(**a, start).total_cmp(&dist(**b, start)))
+            .unwrap();
         if dist(near, start) < dist(gc, start) {
             gc = near;
         }
     }
-    let (w, h) = data.size_of(ROBOPORT)?;
-    for _ in 0..max_hops {
-        if covers(cur, goal, rng) || joins.iter().any(|j| linked(cur, *j, link)) {
+
+    // Fast path: straight-line greedy chain (zero overhead on open terrain).
+    {
+        let mut out: Vec<Entity> = Vec::new();
+        let mut sim_blocked = blocked.clone();
+        let mut sim_poles = poles.to_vec();
+        let mut cur = start;
+        let mut greedy_ok = false;
+        for _ in 0..max_hops {
+            if covers(cur, goal, rng) || joins.iter().any(|j| linked(cur, *j, link)) {
+                greedy_ok = true;
+                break;
+            }
+            let d = (gc.0 - cur.0).abs().max((gc.1 - cur.1).abs());
+            let k = if d > 0.0 { 1f64.min((link - 4.0) / d) } else { 0.0 };
+            let (tx, ty) = (cur.0 + (gc.0 - cur.0) * k, cur.1 + (gc.1 - cur.1) * k);
+            let mut best: Option<(f64, Vec<Entity>)> = None;
+            let local: Vec<Entity> = sim_poles
+                .iter()
+                .filter(|p| {
+                    (p.center().0 - tx)
+                        .abs()
+                        .max((p.center().1 - ty).abs())
+                        < (search + ROBOPORT_LINK + 64) as f64
+                })
+                .cloned()
+                .collect();
+            let bx = (tx - w as f64 / 2.0) as i64;
+            let by = (ty - h as f64 / 2.0) as i64;
+            let mut spots: Vec<(f64, i64, i64)> = Vec::new();
+            for x in (bx - search)..=(bx + search) {
+                for y in (by - search)..=(by + search) {
+                    if let Some((x0, y0, x1, y1)) = bounds {
+                        if x < x0 || x + w > x1 || y < y0 || y + h > y1 {
+                            continue;
+                        }
+                    }
+                    let c = (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0);
+                    if !linked(c, cur, link) {
+                        continue;
+                    }
+                    if (0..w).any(|i| (0..h).any(|j| sim_blocked.contains(&(x + i, y + j)))) {
+                        continue;
+                    }
+                    let score = (gc.0 - c.0).abs().max((gc.1 - c.1).abs()) + 0.01 * dist(c, (tx, ty));
+                    spots.push((score, x, y));
+                }
+            }
+            spots.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (score, x, y) in spots {
+                let rp_box = (x as f64, y as f64, (x + w) as f64, (y + h) as f64);
+                let Some(pw) =
+                    power_for_ex(data, rp_box, &sim_blocked, &local, pole, bridge_pole, bounds)?
+                else {
+                    continue;
+                };
+                let mut v = vec![make(data, ROBOPORT, x, y, N)?.role("robonet")];
+                v.extend(pw);
+                best = Some((score, v));
+                break;
+            }
+            let Some((_, ents)) = best else { break };
+            for e in &ents {
+                sim_blocked.extend(e.tiles());
+                if data.poles.contains_key(&e.name) {
+                    sim_poles.push(e.clone());
+                }
+            }
+            cur = ents[0].center();
+            out.extend(ents);
+        }
+        if greedy_ok || covers(cur, goal, rng) || joins.iter().any(|j| linked(cur, *j, link)) {
             return Ok(Some(out));
         }
-        let d = (gc.0 - cur.0).abs().max((gc.1 - cur.1).abs());
-        let k = if d > 0.0 { 1f64.min((link - 4.0) / d) } else { 0.0 };
-        let (tx, ty) = (cur.0 + (gc.0 - cur.0) * k, cur.1 + (gc.1 - cur.1) * k);
-        let mut best: Option<(f64, Vec<Entity>)> = None;
-        let local: Vec<Entity> = poles
-            .iter()
-            .filter(|p| (p.center().0 - tx).abs().max((p.center().1 - ty).abs()) < (search + ROBOPORT_LINK + 24) as f64)
-            .cloned()
-            .collect();
-        let bx = (tx - w as f64 / 2.0) as i64;
-        let by = (ty - h as f64 / 2.0) as i64;
-        let mut spots: Vec<(f64, i64, i64)> = Vec::new();
-        for x in (bx - search)..=(bx + search) {
-            for y in (by - search)..=(by + search) {
-                let c = (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0);
-                if !linked(c, cur, link) {
-                    continue;
-                }
-                if (0..w).any(|i| (0..h).any(|j| blocked.contains(&(x + i, y + j)))) {
-                    continue;
-                }
-                let score = (gc.0 - c.0).abs().max((gc.1 - c.1).abs()) + 0.01 * dist(c, (tx, ty));
-                spots.push((score, x, y));
-            }
-        }
-        spots.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (score, x, y) in spots {
-            let Some(pw) = power_for(data, (x as f64, y as f64, (x + w) as f64, (y + h) as f64), &blocked, &local, pole)? else { continue };
-            let mut v = vec![make(data, ROBOPORT, x, y, N)?.role("robonet")];
-            v.extend(pw);
-            best = Some((score, v));
-            break;
-        }
-        let Some((_, ents)) = best else { return Ok(None) };
-        for e in &ents {
-            blocked.extend(e.tiles());
-            if data.poles.contains_key(&e.name) {
-                poles.push(e.clone());
-            }
-        }
-        cur = ents[0].center();
-        out.extend(ents);
     }
-    Ok(if covers(cur, goal, rng) || joins.iter().any(|j| linked(cur, *j, link)) { Some(out) } else { None })
+
+    // Fallback: bounded A* roboport router around lava lakes and cliff walls,
+    // with per-hop power verification and retry on power-isolated cells.
+    let eff_bounds = bounds.unwrap_or_else(|| {
+        let mut x0 = start.0.min(goal.0).floor() as i64;
+        let mut y0 = start.1.min(goal.1).floor() as i64;
+        let mut x1 = start.0.max(goal.2).ceil() as i64;
+        let mut y1 = start.1.max(goal.3).ceil() as i64;
+        for j in joins {
+            x0 = x0.min(j.0.floor() as i64);
+            y0 = y0.min(j.1.floor() as i64);
+            x1 = x1.max(j.0.ceil() as i64);
+            y1 = y1.max(j.1.ceil() as i64);
+        }
+        for &(tx, ty) in blocked {
+            x0 = x0.min(tx);
+            y0 = y0.min(ty);
+            x1 = x1.max(tx + 1);
+            y1 = y1.max(ty + 1);
+        }
+        (x0 - 128, y0 - 128, x1 + 128, y1 + 128)
+    });
+
+    let mut power_failed: HashSet<(i64, i64)> = HashSet::new();
+    let mut cell_cache: HashMap<(i64, i64), Option<(i64, i64)>> = HashMap::new();
+    for _ in 0..8 {
+        let Some(path) = astar_roboport_path(
+            blocked,
+            &power_failed,
+            &mut cell_cache,
+            start,
+            goal,
+            joins,
+            w,
+            h,
+            max_hops,
+            eff_bounds,
+        ) else {
+            return Ok(None);
+        };
+        if path.is_empty() {
+            return Ok(Some(vec![]));
+        }
+        match power_roboport_path(
+            data,
+            blocked,
+            poles,
+            start,
+            goal,
+            joins,
+            pole,
+            bridge_pole,
+            eff_bounds,
+            w,
+            h,
+            &path,
+            false,
+        )? {
+            Ok(ents) => return Ok(Some(ents)),
+            Err(failed_cell) => {
+                if let Ok(ents) = power_roboport_path(
+                    data,
+                    blocked,
+                    poles,
+                    start,
+                    goal,
+                    joins,
+                    pole,
+                    bridge_pole,
+                    eff_bounds,
+                    w,
+                    h,
+                    &path,
+                    true,
+                )? {
+                    return Ok(Some(ents));
+                }
+                if !power_failed.insert(failed_cell) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Clone)]
@@ -1266,5 +2166,170 @@ mod depot_chain_tests {
         assert_eq!(aq.entities.iter().filter(|e| e.name == LANDING_PAD).count(), 1);
         assert!(aq.entities.iter().any(|e| e.name == "heat-pipe"));
         assert!(aq.entities.iter().any(|e| e.name == "heating-tower"));
+    }
+
+    #[test]
+    fn astar_roboport_chain_routes_960_tiles_around_lava_lakes_and_cliffs_with_big_poles() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let start = (637.0, 456.0);
+        let join = (-178.0, -58.0);
+        let goal = (join.0 - 2.0, join.1 - 2.0, join.0 + 2.0, join.1 + 2.0);
+        let bounds = (-306, -186, 765, 584);
+
+        // Build multiple 40-80 tile wide lava lakes and cliff walls straddling the direct
+        // line from (637, 456) to (-178, -58) so straight-line greedy fails.
+        let mut blocked: HashSet<Tile> = HashSet::new();
+        let barriers: &[(i64, i64, i64, i64)] = &[
+            // Wide lava lake 1 blocking the direct diagonal near (430, 320)
+            (390, 260, 470, 390),
+            // Wide lava lake 2 blocking the middle around (180, 160)
+            (130, 90, 230, 230),
+            // Cliff belt + lava channel blocking near (-40, 20)
+            (-90, -40, 10, 95),
+            // Smaller 26-tile lava strip right near the start path (bridgeable by big-electric-pole)
+            (535, 340, 561, 490),
+        ];
+        for &(x0, y0, x1, y1) in barriers {
+            for x in x0..x1 {
+                for y in y0..y1 {
+                    blocked.insert((x, y));
+                }
+            }
+        }
+        // Live powered pole anchored beside the start roboport (637, 456)
+        let start_pole = make(&data, "medium-electric-pole", 640, 456, N).unwrap();
+        blocked.extend(start_pole.tiles());
+        let poles = vec![start_pole.clone()];
+
+        // First verify pure straight-line greedy (simulated via small search without A* by checking
+        // the direct line hits blocked terrain).
+        let direct_blocked = (0..=20).any(|k| {
+            let t = k as f64 / 20.0;
+            let x = (start.0 + (join.0 - start.0) * t).round() as i64;
+            let y = (start.1 + (join.1 - start.1) * t).round() as i64;
+            blocked.contains(&(x, y))
+        });
+        assert!(direct_blocked, "test barriers must intersect direct start->join line");
+
+        let chain = roboport_chain_ex(
+            &data,
+            &blocked,
+            &poles,
+            start,
+            goal,
+            "medium-electric-pole",
+            Some("big-electric-pole"),
+            24,
+            96,
+            &[join],
+            Some(bounds),
+        )
+        .unwrap()
+        .expect("A* roboport_chain_ex must find a powered path around lava lakes & cliffs");
+        assert!(!chain.is_empty());
+
+        // 1. Every entity stays within bounds, avoids blocked tiles, and has zero self-overlaps.
+        let mut occupied: HashSet<Tile> = HashSet::new();
+        let mut rps: Vec<(f64, f64)> = vec![start];
+        for e in &chain {
+            assert!(
+                entity_in_bounds(e, Some(bounds)),
+                "{} at ({},{}) outside scan bounds",
+                e.name,
+                e.x,
+                e.y
+            );
+            for t in e.tiles() {
+                assert!(!blocked.contains(&t), "{} collides with obstacle at {:?}", e.name, t);
+                assert!(occupied.insert(t), "{} overlaps another chain entity at {:?}", e.name, t);
+            }
+            if e.name == ROBOPORT {
+                rps.push(e.center());
+            }
+        }
+        assert!(
+            chain.iter().any(|e| e.name == "big-electric-pole"),
+            "long cross-obstacle bridge should utilize unlocked big-electric-pole"
+        );
+
+        // 2. All roboports form a single connected logistic graph from start to join (Chebyshev <= 50).
+        rps.push(join);
+        let mut seen = vec![false; rps.len()];
+        let mut q = VecDeque::from([0usize]);
+        seen[0] = true;
+        while let Some(u) = q.pop_front() {
+            for v in 0..rps.len() {
+                if !seen[v] && linked(rps[u], rps[v], ROBOPORT_LINK as f64) {
+                    seen[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        assert!(
+            seen.iter().all(|&s| s),
+            "every placed roboport and the destination join must form one linked logistic network"
+        );
+
+        // 3. check_power reports 0 unpowered entities and a single connected power component with start_pole.
+        let lay = Layout {
+            name: "astar_test".into(),
+            entities: chain,
+            ..Default::default()
+        };
+        let rep = check_power(&lay, &data, &poles);
+        assert!(
+            rep.unpowered.is_empty(),
+            "all roboports must be powered, unpowered: {:?}",
+            rep.unpowered
+        );
+        assert_eq!(
+            rep.components, 1,
+            "all poles must form 1 connected electric component with start_pole"
+        );
+    }
+
+    #[test]
+    fn astar_power_for_detours_around_wide_lava_moat() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let port = (50.0, 0.0, 54.0, 4.0);
+        let anchor = make(&data, "medium-electric-pole", 4, 1, N).unwrap();
+        // 38-tile-wide lava lake (too wide even for a single 32-tile big-electric-pole jump!)
+        // spanning y in [-22, 22), forcing A* pole routing around the north/south edge.
+        let mut blocked: HashSet<Tile> = HashSet::new();
+        for x in 10..48 {
+            for y in -22..22 {
+                blocked.insert((x, y));
+            }
+        }
+        let chain = power_for_ex(
+            &data,
+            port,
+            &blocked,
+            std::slice::from_ref(&anchor),
+            "medium-electric-pole",
+            Some("big-electric-pole"),
+            Some((-40, -60, 90, 60)),
+        )
+        .unwrap()
+        .expect("A* power_for_ex must route around a 38-tile lava moat");
+        assert!(!chain.is_empty());
+        assert!(chain.iter().any(|p| supplies(p, port, &data)));
+        let mut seen: HashSet<Tile> = HashSet::new();
+        for p in &chain {
+            for t in p.tiles() {
+                assert!(!blocked.contains(&t), "pole overlaps lava at {t:?}");
+                assert!(seen.insert(t), "poles overlap each other at {t:?}");
+            }
+        }
+        let mut ents = chain;
+        ents.push(make(&data, ROBOPORT, 50, 0, N).unwrap());
+        let lay = Layout {
+            name: "moat_power_test".into(),
+            entities: ents,
+            ..Default::default()
+        };
+        let rep = check_power(&lay, &data, std::slice::from_ref(&anchor));
+        assert!(rep.unpowered.is_empty(), "roboport must be powered");
+        assert_eq!(rep.components, 1, "must connect to anchor in 1 electric component");
     }
 }
