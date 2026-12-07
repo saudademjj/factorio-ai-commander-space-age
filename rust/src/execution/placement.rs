@@ -2007,6 +2007,358 @@ fn place_pad_unloader(
     )))
 }
 
+pub(crate) const ROCK_HARVEST_MIN_MARKED: u64 = 10;
+const ROCK_RELAY_STEP_TILES: f64 = 46.0;
+const ROCK_RELAY_MAX_LINK_DIST: f64 = 49.0;
+const ROCK_RELAY_MAX_HOPS: usize = 2;
+
+pub(crate) fn harvest_marked_count(harvest: &Json) -> u64 {
+    harvest["ordered"].as_u64().unwrap_or(0) + harvest["already_ordered"].as_u64().unwrap_or(0)
+}
+
+fn parse_xy_point(v: &Json) -> Option<(f64, f64)> {
+    if let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64()) {
+        return Some((x, y));
+    }
+    let arr = v.as_array()?;
+    if arr.len() >= 2 {
+        return Some((arr[0].as_f64()?, arr[1].as_f64()?));
+    }
+    None
+}
+
+fn select_relay_pole(ctx: &LogisticsContext, data: &GameData) -> (String, (i64, i64)) {
+    let tech = ctx.tech();
+    let pole = if tech.entity_enabled("medium-electric-pole", data)
+        && data.poles.contains_key("medium-electric-pole")
+    {
+        "medium-electric-pole".to_owned()
+    } else {
+        let best = tech.best("pole", data, None);
+        if !best.is_empty() && data.poles.contains_key(&best) {
+            best
+        } else {
+            "small-electric-pole".to_owned()
+        }
+    };
+    let size = data.poles.get(&pole).map(|p| p.size).unwrap_or((1, 1));
+    (pole, size)
+}
+
+/// Expand the surface construction roboport network by 1–2 linked relay roboports (each strictly
+/// <= 50 tiles from an existing roboport so they merge into the same logistic network) toward the
+/// densest uncovered rock cluster within 160 tiles, connect power, and re-run `harvest_rocks`.
+/// Caller must hold `lock_game_mutation` on `surface`.
+pub(crate) fn expand_rock_harvest_roboport(
+    ctx: &LogisticsContext,
+    surface: &str,
+    item: &str,
+    max_rocks: i64,
+    mode: &str,
+    banned: &[Box4],
+    initial_harvest: &Json,
+    settle: std::time::Duration,
+) -> Result<(Json, Vec<Json>)> {
+    let mut harvest = initial_harvest.clone();
+    let mut relays = Vec::new();
+    let data = ctx.data();
+    if !ctx.tech().entity_enabled("roboport", &data) {
+        return Ok((harvest, relays));
+    }
+    let (pole_name, (pw, ph)) = select_relay_pole(ctx, &data);
+    let mut extra_ports: Vec<(f64, f64)> = Vec::new();
+    let bridge = ctx.bridge();
+    let store = district::store(ctx)?;
+
+    for hop in 0..ROCK_RELAY_MAX_HOPS {
+        if harvest["ok"] != true || harvest_marked_count(&harvest) >= ROCK_HARVEST_MIN_MARKED {
+            break;
+        }
+        let mut ports: Vec<(f64, f64)> = harvest
+            .list_of("roboports")
+            .iter()
+            .filter_map(parse_xy_point)
+            .collect();
+        for &ep in &extra_ports {
+            if ports
+                .iter()
+                .all(|&(px, py)| (px - ep.0).abs() >= 1.0 || (py - ep.1).abs() >= 1.0)
+            {
+                ports.push(ep);
+            }
+        }
+        if ports.is_empty() {
+            ports = store.with_snapshot(Some(surface), |snap| {
+                snap.assets
+                    .assets
+                    .values()
+                    .filter(|a| a.owner == "ai" && a.name == "roboport")
+                    .map(|a| (a.x as f64 + 2.0, a.y as f64 + 2.0))
+                    .collect::<Vec<_>>()
+            })?;
+        }
+        if ports.is_empty() {
+            break;
+        }
+
+        let raw_outside: Vec<(f64, f64)> = harvest
+            .list_of("outside_rocks")
+            .iter()
+            .filter_map(parse_xy_point)
+            .filter(|&(rx, ry)| {
+                ports
+                    .iter()
+                    .all(|&(px, py)| (rx - px).abs() > 54.0 || (ry - py).abs() > 54.0)
+            })
+            .collect();
+        let near_outside: Vec<(f64, f64)> = raw_outside
+            .iter()
+            .copied()
+            .filter(|&(rx, ry)| {
+                ports
+                    .iter()
+                    .any(|&(px, py)| (rx - px).hypot(ry - py) <= 160.0)
+            })
+            .collect();
+        let outside = if near_outside.is_empty() {
+            raw_outside
+        } else {
+            near_outside
+        };
+
+        // Rank (anchor, unit_dir) pairs by how many uncovered rocks fall into the new roboport's
+        // 55-tile construction square (plus 2-hop 101-tile lookahead).
+        let mut dir_candidates: Vec<(i64, (f64, f64), (f64, f64))> = Vec::new();
+        if !outside.is_empty() {
+            for &(ax, ay) in &ports {
+                for step in 0..16usize {
+                    let angle = (step as f64) * std::f64::consts::TAU / 16.0;
+                    let (ux, uy) = (angle.cos(), angle.sin());
+                    let (tx, ty) = (
+                        ax + ux * ROCK_RELAY_STEP_TILES,
+                        ay + uy * ROCK_RELAY_STEP_TILES,
+                    );
+                    let mut one_hop = 0i64;
+                    let mut two_hop = 0i64;
+                    for &(rx, ry) in &outside {
+                        let cheb = (rx - tx).abs().max((ry - ty).abs());
+                        if cheb <= 54.0 {
+                            one_hop += 1;
+                        } else if cheb <= 101.0 {
+                            two_hop += 1;
+                        }
+                    }
+                    let score = one_hop * 100 + two_hop * 10;
+                    if score > 0 {
+                        dir_candidates.push((score, (ax, ay), (ux, uy)));
+                    }
+                }
+            }
+            dir_candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+        }
+        if dir_candidates.is_empty() {
+            let anchor = ports[0];
+            for step in 0..8usize {
+                let angle = (step as f64) * std::f64::consts::TAU / 8.0;
+                dir_candidates.push((1, anchor, (angle.cos(), angle.sin())));
+            }
+        }
+
+        const JITTER: &[(i64, i64)] = &[
+            (0, 0),
+            (2, 0),
+            (-2, 0),
+            (0, 2),
+            (0, -2),
+            (4, 0),
+            (-4, 0),
+            (0, 4),
+            (0, -4),
+            (4, 4),
+            (-4, 4),
+            (4, -4),
+            (-4, -4),
+            (6, 0),
+            (-6, 0),
+            (0, 6),
+            (0, -6),
+        ];
+
+        let mut checks = 0usize;
+        let mut chosen: Option<((f64, f64), (f64, f64), Vec<Entity>)> = None;
+
+        'search: for &(_, (ax, ay), (ux, uy)) in dir_candidates.iter().take(8) {
+            if checks >= 48 {
+                break;
+            }
+            for step_dist in [ROCK_RELAY_STEP_TILES, 36.0] {
+                if checks >= 48 {
+                    break 'search;
+                }
+                let base_rx = (ax + ux * step_dist - 2.0).round() as i64;
+                let base_ry = (ay + uy * step_dist - 2.0).round() as i64;
+                for &(ox, oy) in JITTER {
+                    if checks >= 48 {
+                        break 'search;
+                    }
+                    let (rx, ry) = (base_rx + ox, base_ry + oy);
+                    let (cx, cy) = (rx as f64 + 2.0, ry as f64 + 2.0);
+                    let dx = (cx - ax).abs();
+                    let dy = (cy - ay).abs();
+                    // Hard same-logistic-network invariant: strictly <= 49 Chebyshev and <= 50 Euclidean.
+                    if dx > ROCK_RELAY_MAX_LINK_DIST
+                        || dy > ROCK_RELAY_MAX_LINK_DIST
+                        || dx.hypot(dy) > 50.0
+                        || dx.max(dy) < 18.0
+                    {
+                        continue;
+                    }
+                    if ports
+                        .iter()
+                        .any(|&(px, py)| (cx - px).abs() < 6.0 && (cy - py).abs() < 6.0)
+                    {
+                        continue;
+                    }
+                    let port = Entity::new("roboport", rx, ry, 4, 4, N).role("rock-relay");
+                    if port
+                        .tiles()
+                        .any(|t| crate::logistics::base::is_tile_in_boxes(t, banned))
+                    {
+                        continue;
+                    }
+                    let pole_spots = [
+                        (rx - pw, ry + 2),
+                        (rx + 4, ry + 2),
+                        (rx + 2, ry - ph),
+                        (rx + 2, ry + 4),
+                        (rx - pw, ry),
+                        (rx + 4, ry),
+                        (rx, ry - ph),
+                        (rx, ry + 4),
+                    ];
+                    let mut port_verified_clear = false;
+                    let mut tried_poles = 0usize;
+                    for &(px, py) in &pole_spots {
+                        if checks >= 48 || tried_poles >= 3 {
+                            break;
+                        }
+                        let pole = Entity::new(&pole_name, px, py, pw, ph, N).role("rock-relay");
+                        if pole
+                            .tiles()
+                            .any(|t| crate::logistics::base::is_tile_in_boxes(t, banned))
+                        {
+                            continue;
+                        }
+                        tried_poles += 1;
+                        let candidate = vec![port.clone(), pole];
+                        checks += 1;
+                        let check = bridge.call(
+                            "check_placement",
+                            json!({
+                                "surface": surface,
+                                "mode": mode,
+                                "entities": ctx.to_specs(&candidate),
+                            }),
+                        )?;
+                        let clear = check["preflight"]["conflict"].as_u64() == Some(0)
+                            && check["preflight"]["player_block"].as_u64().unwrap_or(0) == 0;
+                        if clear {
+                            chosen = Some(((ax, ay), (cx, cy), candidate));
+                            break 'search;
+                        }
+                        if !port_verified_clear && checks < 48 {
+                            checks += 1;
+                            let port_only = bridge.call(
+                                "check_placement",
+                                json!({
+                                    "surface": surface,
+                                    "mode": mode,
+                                    "entities": ctx.to_specs(std::slice::from_ref(&port)),
+                                }),
+                            )?;
+                            let port_ok = port_only["preflight"]["conflict"].as_u64() == Some(0)
+                                && port_only["preflight"]["player_block"].as_u64().unwrap_or(0) == 0;
+                            if !port_ok {
+                                break;
+                            }
+                            port_verified_clear = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(((ax, ay), (cx, cy), ents)) = chosen else {
+            break;
+        };
+        let label = format!("rock-relay:{surface}:{}", hop + 1);
+        let reply = bridge.call(
+            "build",
+            json!({
+                "entities": ctx.to_specs(&ents),
+                "label": label,
+                "mode": mode,
+                "surface": surface,
+                "atomic": true,
+            }),
+        )?;
+        if reply["accepted"] != true {
+            break;
+        }
+        let Some(job) = reply["job"].as_i64() else {
+            break;
+        };
+        let job_state = ctx.wait_job(job, 120.0)?;
+        let built = matches!(job_state["state"].as_str(), Some("done" | "gone"));
+        if !built {
+            break;
+        }
+        let mut tx = WorldTransaction::new(&label);
+        tx.upsert_assets = entities_to_asset_records(
+            &entlikes(&ents),
+            "ai",
+            &ctx.active_district_id(),
+            &label,
+            &label,
+            false,
+        );
+        store.commit(&tx, Some(surface))?;
+        extra_ports.push((cx, cy));
+
+        let mut link_ok = Json::Null;
+        if surface == ctx.surface() {
+            if let Ok(link_res) = super::power::link(ctx, mode, 512.0, false, true) {
+                link_ok = link_res["ok"].clone();
+            }
+        }
+        if !settle.is_zero() {
+            std::thread::sleep(settle);
+        }
+        harvest = bridge.call(
+            "harvest_rocks",
+            json!({
+                "surface": surface,
+                "item": item,
+                "max_rocks": max_rocks,
+                "protected": banned,
+            }),
+        )?;
+        relays.push(json!({
+            "hop": hop + 1,
+            "label": label,
+            "job": job,
+            "anchor": [ax, ay],
+            "center": [cx, cy],
+            "distance": ((cx - ax).hypot(cy - ay) * 10.0).round() / 10.0,
+            "pole": pole_name,
+            "power_link_ok": link_ok,
+            "marked_after": harvest_marked_count(&harvest),
+        }));
+    }
+
+    Ok((harvest, relays))
+}
+
 fn place_rock_unloader(
     ctx: &LogisticsContext,
     step: &PlanStep,
@@ -2043,7 +2395,7 @@ fn place_rock_unloader(
         .unwrap_or(45);
 
     let (_, banned) = ctx.zones()?;
-    let harvest = ctx.bridge().call(
+    let mut harvest = ctx.bridge().call(
         "harvest_rocks",
         json!({
             "surface": surface,
@@ -2057,6 +2409,24 @@ fn place_rock_unloader(
             "{surface} 无法调度建筑机器人开采火山岩（{}）",
             harvest["reason"].as_str().unwrap_or("unknown")
         )));
+    }
+    if harvest_marked_count(&harvest) < ROCK_HARVEST_MIN_MARKED {
+        let (expanded, relays) = expand_rock_harvest_roboport(
+            ctx,
+            &surface,
+            item,
+            max_rocks,
+            mode,
+            &banned,
+            &harvest,
+            std::time::Duration::from_millis(250),
+        )?;
+        if expanded["ok"] == true {
+            harvest = expanded;
+        }
+        if !relays.is_empty() {
+            next.params.insert("_rock_harvest_relays".into(), json!(relays));
+        }
     }
     let mut chests: Vec<(i64, i64, i64)> = harvest
         .list_of("chests")
@@ -2926,6 +3296,141 @@ mod wall_tests {
             store.commit(&prop.delta, Some("aquilo")).unwrap();
         }
         assert_eq!(used_ports.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn place_rock_unloader_expands_same_network_roboport_relay_when_marked_low() {
+        use super::{place_rock_unloader, Error, Json, LogisticsContext, PlanStep, Result};
+        use crate::core::{Bridge, Settings};
+        use crate::perception::PerceptionEngine;
+        use crate::rules::{gamedata::bundled_space_age, tech::TechState};
+        use crate::world::WorldStore;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex, RwLock,
+        };
+
+        struct RockRelayBridge {
+            harvest_calls: AtomicUsize,
+            calls: Mutex<Vec<(String, Json)>>,
+            next_job: AtomicUsize,
+        }
+
+        impl Bridge for RockRelayBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                self.calls.lock().unwrap().push((cmd.to_owned(), args.clone()));
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 100})),
+                    "set_config" | "export_prototypes" => Ok(json!({})),
+                    "read_map_tags" => Ok(json!({"tags": []})),
+                    "agent_status" => Ok(json!([])),
+                    "harvest_rocks" => {
+                        let n = self.harvest_calls.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Ok(json!({
+                                "ok": true,
+                                "surface": "vulcanus",
+                                "ordered": 2,
+                                "already_ordered": 0,
+                                "available_rocks": 2,
+                                "chests": [{"x": -182, "y": -140, "item_count": 0}],
+                                "robots": 10,
+                                "roboports": [{"x": -178.0, "y": -142.0}],
+                                "outside_rocks": [
+                                    {"x": -100.0, "y": -142.0},
+                                    {"x": -96.0, "y": -140.0},
+                                    {"x": -92.0, "y": -144.0},
+                                    {"x": -88.0, "y": -142.0}
+                                ]
+                            }))
+                        } else {
+                            Ok(json!({
+                                "ok": true,
+                                "surface": "vulcanus",
+                                "ordered": 45,
+                                "already_ordered": 0,
+                                "available_rocks": 45,
+                                "chests": [{"x": -182, "y": -140, "item_count": 200}],
+                                "robots": 10,
+                                "roboports": [{"x": -178.0, "y": -142.0}, {"x": -132.0, "y": -142.0}],
+                                "outside_rocks": []
+                            }))
+                        }
+                    }
+                    "check_placement" => {
+                        Ok(json!({"preflight": {"conflict": 0, "player_block": 0}, "conflicts": []}))
+                    }
+                    "build" => {
+                        let job = self.next_job.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"accepted": true, "job": job}))
+                    }
+                    "job_status" => Ok(json!({"id": args["id"], "state": "done"})),
+                    "pole_networks" => Ok(json!({"networks": []})),
+                    other => Err(Error::Command(format!("unexpected rock relay call: {other}"))),
+                }
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-rock-relay-test-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "vulcanus");
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "vulcanus".into(),
+            state_file: dir.join("world_state.json"),
+            ..Default::default()
+        }));
+        let bridge = Arc::new(RockRelayBridge {
+            harvest_calls: AtomicUsize::new(0),
+            calls: Mutex::new(Vec::new()),
+            next_job: AtomicUsize::new(500),
+        });
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store),
+            Some("bus-vulcanus-bootstrap-2".into()),
+            None,
+        )
+        .with_surface_and_district("vulcanus", "bus-vulcanus-bootstrap-2");
+
+        let mut step = PlanStep::new("s20-raw-rock-unload", "rock_unloader", "卸出火山岩钨矿");
+        step.params.insert("item".into(), json!("tungsten-ore"));
+        step.params.insert("belt".into(), json!("fast-transport-belt"));
+        step.params.insert("inserter".into(), json!("fast-inserter"));
+        step.params.insert("pole".into(), json!("medium-electric-pole"));
+        step.params.insert("max_rocks".into(), json!(45));
+        let mut next = step.clone();
+        let diff = place_rock_unloader(&ctx, &step, &mut next, "p4:s20", "instant").unwrap();
+        assert!(!diff.add.is_empty());
+
+        let relays = next.params["_rock_harvest_relays"].as_array().unwrap();
+        assert_eq!(relays.len(), 1);
+        let dist = relays[0]["distance"].as_f64().unwrap();
+        assert!((18.0..=50.0).contains(&dist), "relay must stay within <=50 tiles for same logistic network, got {dist}");
+        assert_eq!(relays[0]["marked_after"], json!(45));
+        assert_eq!(bridge.harvest_calls.load(Ordering::SeqCst), 2);
+
+        let calls = bridge.calls.lock().unwrap();
+        let build = calls.iter().find(|(c, _)| c == "build").unwrap();
+        assert_eq!(build.1["label"], json!("rock-relay:vulcanus:1"));
+        let ents = build.1["entities"].as_array().unwrap();
+        assert_eq!(ents[0]["n"], json!("roboport"));
+        assert_eq!(ents[1]["n"], json!("medium-electric-pole"));
+        assert!(calls.iter().any(|(c, _)| c == "pole_networks"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
