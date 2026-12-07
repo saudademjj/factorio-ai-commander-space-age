@@ -165,6 +165,8 @@ More prompt examples from starter base to Space Age planets live in [docs/EXAMPL
 | OpenCode Go | `opencode-go` | `OPENCODE_API_KEY` |
 | OpenAI-compatible | `openai` with a base URL | `FAI_LLM_API_KEY`, or `--api-key` |
 
+For copyable setup examples and token guardrails, see [Configure an LLM provider](docs/LLM_PROVIDERS.md).
+
 For a custom endpoint, set the URL and key the same way: `FAI_LLM_BASE_URL` with `FAI_LLM_API_KEY`, both in `config.toml`, or `--base-url` with `--api-key`. When the URL changes, a key from another source is dropped, so pairing `FAI_LLM_API_KEY` with `--base-url` sends no key.
 
 </details>
