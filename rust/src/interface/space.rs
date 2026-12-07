@@ -744,7 +744,16 @@ fn quota_shared_taps_scoped(
             }
         }
     }
-    selected.into_iter().collect()
+    let north_mods: HashSet<&str> = bus
+        .detached
+        .iter()
+        .filter(|m| m.info.get("north_tap_groups").is_some())
+        .map(|m| m.id.as_str())
+        .collect();
+    selected
+        .into_iter()
+        .filter(|&index| !north_mods.contains(bus.taps[index].module.as_str()))
+        .collect()
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

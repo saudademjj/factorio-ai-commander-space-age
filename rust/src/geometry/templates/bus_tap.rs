@@ -91,6 +91,48 @@ pub fn tap_structure(g: &BusGeom, data: &GameData, k: i64, x: i64) -> Result<Str
     Ok(Structure { kind: "tap", lane: k, col: x, entities: ents, windows, corridor_tile: (col, b + 1), corridor_dir: S, splitter_col: Some(x) })
 }
 
+/// Northward mirror of `tap_structure`: taps lane `k` via an East-facing splitter at `(x, y - 1)`
+/// (bottom/right half on lane `k`, top/left half exiting north into `col = x + 1`), then jumps
+/// across all higher 4-lane groups `(gi + 1)..groups` with `underground-belt` pairs to emerge at
+/// `(x + 1, b - GROUP_PITCH * (groups - 1) - 5)` facing `N`.
+pub fn north_tap_structure(g: &BusGeom, data: &GameData, k: i64, x: i64, groups: i64) -> Result<Structure> {
+    let (gi, j) = (k.div_euclid(GROUP), k.rem_euclid(GROUP));
+    let total_groups = groups.max(gi + 1);
+    let y = g.lane_row(k);
+    let b = g.b;
+    let ug = data.underground_for(&g.belt)?;
+    let mut ents = vec![{
+        let mut e = make(data, &data.splitter_for(&g.belt)?, x, y - 1, E)?.role("bus-tap");
+        e.out_prio = Some("left".into());
+        e
+    }];
+    let col = x + 1;
+    let top_of_group = b - GROUP_PITCH * gi - 5;
+    for yy in (top_of_group..=(y - 1)).rev() {
+        ents.push(make(data, &g.belt, col, yy, N)?.role("bus-tap"));
+    }
+    for gg in (gi + 1)..total_groups {
+        ents.push(make(data, &ug, col, b - GROUP_PITCH * gg, N)?.ug_kind("input").role("bus-tap"));
+        ents.push(make(data, &ug, col, b - GROUP_PITCH * gg - 5, N)?.ug_kind("output").role("bus-tap"));
+    }
+    let mut windows = Vec::new();
+    for jj in (j + 1)..GROUP {
+        let a = if jj == j + 1 { x } else { col };
+        windows.push(Window { lane: gi * GROUP + jj, a, b: col });
+    }
+    let exit_y = b - GROUP_PITCH * (total_groups - 1) - 5;
+    Ok(Structure {
+        kind: "tap_north",
+        lane: k,
+        col: x,
+        entities: ents,
+        windows,
+        corridor_tile: (col, exit_y),
+        corridor_dir: N,
+        splitter_col: Some(x),
+    })
+}
+
 pub fn feed_structure(g: &BusGeom, data: &GameData, k: i64, c: i64) -> Result<Structure> {
     let (gi, j) = (k.div_euclid(GROUP), k.rem_euclid(GROUP));
     let y = g.lane_row(k);
