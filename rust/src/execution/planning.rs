@@ -1166,6 +1166,79 @@ pub(crate) fn plan(ctx: &LogisticsContext, goal: &str, spec: &Json) -> Result<Js
     let surf = ctx.surface();
     let store = district::store(ctx)?;
     let _lease = store.lock_game_mutation(Some(&surf))?;
+    plan_locked(ctx, goal, spec, None)
+}
+
+fn try_overflow_to_new_district(
+    ctx: &LogisticsContext,
+    store: &crate::world::WorldStore,
+    surf: &str,
+    from_did: &str,
+    goal: &str,
+    spec: &Json,
+) -> Result<Option<Json>> {
+    let prev_active = ctx.active_district_id();
+    let base = from_did.strip_prefix("bus-").unwrap_or(from_did);
+    let mut reused_tried = false;
+
+    for n in 2..=32u32 {
+        let cand = district::district_id(&format!("{base}-{n}"))?;
+        let created_new = match ctx.bus_state(Some(&cand)) {
+            Some(bus) if !bus.modules.is_empty() => continue,
+            Some(_) => {
+                if reused_tried {
+                    continue;
+                }
+                reused_tried = true;
+                false
+            }
+            None => {
+                let branch_owner = ctx.with_district(&cand);
+                if district::init(&branch_owner, None, &[], &IndexMap::new(), None).is_err() {
+                    return Ok(None);
+                }
+                true
+            }
+        };
+
+        let mut overflow_spec = spec.clone();
+        if let Some(obj) = overflow_spec.as_object_mut() {
+            obj.insert("district".into(), json!(cand));
+            obj.insert("reuse".into(), json!(false));
+        }
+
+        match plan_locked(ctx, goal, &overflow_spec, Some(from_did)) {
+            Ok(out) => {
+                if !created_new && ctx.active_district_id() != cand {
+                    let mut tx = WorldTransaction::new(format!("overflow_switch:{cand}"));
+                    tx.set_active_district = Some(cand.clone());
+                    store.commit(&tx, Some(surf))?;
+                }
+                return Ok(Some(out));
+            }
+            Err(_) => {
+                if created_new {
+                    let mut rollback = WorldTransaction::new(format!("rollback_overflow:{cand}"));
+                    rollback.release_districts.push(cand.clone());
+                    rollback.remove_district_data.push(cand);
+                    rollback.set_active_district = Some(prev_active.clone());
+                    let _ = store.commit(&rollback, Some(surf));
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn plan_locked(
+    ctx: &LogisticsContext,
+    goal: &str,
+    spec: &Json,
+    overflow_from: Option<&str>,
+) -> Result<Json> {
+    let surf = ctx.surface();
+    let store = district::store(ctx)?;
     let data = ctx.data();
     let tech = ctx.tech();
     let existing = store.plans(Some(&surf))?;
@@ -1731,7 +1804,22 @@ pub(crate) fn plan(ctx: &LogisticsContext, goal: &str, spec: &Json) -> Result<Js
     }
     if matches!(goal, "production" | "research") && !macro_goal && spec["allow_partial"] != true {
         if let Some(bus) = &compiler.bus {
-            check_room(&owner, &did, bus, &compiler.plan, &compiler.data)?;
+            if let Err(room_err) = check_room(&owner, &did, bus, &compiler.plan, &compiler.data) {
+                let can_overflow = overflow_from.is_none()
+                    && goal == "production"
+                    && compiler.mine
+                    && platform.is_none()
+                    && mall.is_none()
+                    && !bus.modules.is_empty();
+                if can_overflow {
+                    if let Some(overflow_out) =
+                        try_overflow_to_new_district(ctx, store, &surf, &did, goal, spec)?
+                    {
+                        return Ok(overflow_out);
+                    }
+                }
+                return Err(room_err);
+            }
         }
     }
     apply_science_guard(
@@ -1756,10 +1844,19 @@ pub(crate) fn plan(ctx: &LogisticsContext, goal: &str, spec: &Json) -> Result<Js
             "提示：本局没有敌人，不需要陆地防御（若用于太空平台小行星防御或军事科技包请忽略）".into(),
         );
     }
+    if let Some(from_did) = overflow_from {
+        compiler.plan.warnings.insert(
+            0,
+            format!("工业区 {from_did} 东侧空间受阻，已自动新开宽阔干地分部 {did} 并以独立产线完成规划"),
+        );
+    }
     let mut out = match delta {
         Some(delta) => persist_with(&owner, compiler.plan, delta)?,
         None => persist(&owner, compiler.plan)?,
     };
+    if let Some(from_did) = overflow_from {
+        out["overflow_from"] = json!(from_did);
+    }
     if let Some(rates) = pack_rates {
         out["packs"] = json!(rates);
     }
@@ -6534,5 +6631,221 @@ mod research_bottleneck_guard_tests {
                 .any(|s| s.kind == "sa_scrap_recycler" && s.outputs.contains_key("solid-fuel")),
             "fulgora rocket-part must source solid-fuel from scrap recycling"
         );
+    }
+
+    struct OverflowMockBridge {
+        all_lava: bool,
+    }
+
+    impl crate::core::Bridge for OverflowMockBridge {
+        fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+            match cmd {
+                "ping" => Ok(json!({"ok": true, "tick": 3600})),
+                "set_config" | "export_prototypes" => Ok(json!({})),
+                "get_config" => Ok(json!({"human_margin": 2, "build_mode": "instant", "free_materials": false})),
+                "read_map_tags" => Ok(json!({"tags": []})),
+                "agent_status" => Ok(json!([])),
+                "power_budget" => Ok(json!({"use_w": 1e6, "generators": {"solar-panel": 100}, "surface_solar_mult": 4.0})),
+                "research_supply" => Ok(json!({})),
+                "research_status" => Ok(json!({})),
+                "enemy_mode" => Ok(json!({"no_enemies": true})),
+                "terrain_detail" => Ok(json!({"tiles": [], "cliffs": []})),
+                "scan_area" => {
+                    let ((x0, y0), (x1, y1)): ((i64, i64), (i64, i64)) =
+                        serde_json::from_value(args["area"].clone())?;
+                    let mut rows = Vec::with_capacity((y1 - y0) as usize);
+                    for y in y0..y1 {
+                        let mut row = String::with_capacity((x1 - x0) as usize);
+                        for x in x0..x1 {
+                            let ch = if self.all_lava {
+                                'L'
+                            } else if (20..220).contains(&x) && (-40..70).contains(&y) {
+                                // Lava wall directly east of bus-vulcanus-bootstrap at (0, 0).
+                                'L'
+                            } else {
+                                '.'
+                            };
+                            row.push(ch);
+                        }
+                        rows.push(row);
+                    }
+                    Ok(json!({"x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows}))
+                }
+                other => Err(Error::Command(format!("unexpected overflow mock call: {other}"))),
+            }
+        }
+    }
+
+    fn setup_overflow_ctx(all_lava: bool, with_module: bool) -> (LogisticsContext, std::path::PathBuf) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-plan-overflow-{}-{}-{stamp}",
+            std::process::id(),
+            if all_lava { "lava" } else { "dry" }
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Arc::new(std::sync::RwLock::new(crate::core::Settings {
+            surface: "vulcanus".into(),
+            state_file: dir.join("world_state.json"),
+            ..Default::default()
+        }));
+        let data = crate::rules::gamedata::bundled_space_age();
+        let tech = TechState::from_export(
+            &json!({}),
+            &json!({
+                "iron-plate": {"e": true},
+                "copper-plate": {"e": true},
+                "iron-gear-wheel": {"e": true},
+                "assembling-machine-2": {"e": true},
+                "electric-furnace": {"e": true},
+                "stone-furnace": {"e": true},
+                "transport-belt": {"e": true},
+                "fast-transport-belt": {"e": true},
+                "inserter": {"e": true},
+                "fast-inserter": {"e": true},
+                "small-electric-pole": {"e": true},
+                "medium-electric-pole": {"e": true},
+                "solar-panel": {"e": true},
+                "accumulator": {"e": true},
+                "electric-mining-drill": {"e": true}
+            }),
+        );
+        let perception = Arc::new(crate::perception::PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(OverflowMockBridge { all_lava }),
+            Some(data.clone()),
+            Some(tech.clone()),
+        ));
+        perception.ensure_live().unwrap();
+        perception.set_data(data.clone());
+        perception.set_tech(tech);
+        let store = crate::world::WorldStore::new(&dir, "vulcanus");
+        let ctx = LogisticsContext::new(settings, perception, Some(store), None, None);
+
+        let did = "bus-vulcanus-bootstrap";
+        let owner = ctx.with_district(did);
+        let mut bm = crate::geometry::bus_layout::BusManager::create(
+            0,
+            0,
+            &["iron-plate".into()],
+            "transport-belt",
+            6,
+            2,
+            "small-electric-pole",
+            &IndexMap::from([("iron-plate".into(), 2.0)]),
+            data,
+            true,
+        )
+        .unwrap();
+        if with_module {
+            bm.state.modules.push(crate::geometry::bus_layout::ModuleRec {
+                id: "m0-seed".into(),
+                name: "seed".into(),
+                kind: "production".into(),
+                x: 4,
+                y: bm.state.geom().slot_y(),
+                width: 12,
+                height: 8,
+                entities: Vec::new(),
+                ports: Vec::new(),
+                external: Vec::new(),
+                warnings: Vec::new(),
+                info: crate::core::Map::new(),
+            });
+            bm.state.end_x = 16;
+        }
+        let lease = district::lease_in(&owner, did, &bm, None).unwrap();
+        let mut tx = WorldTransaction::new("seed-vulcanus-bootstrap");
+        district::bus_delta(&owner, &bm, lease, &mut tx).unwrap();
+        tx.set_active_district = Some(did.into());
+        district::store(&owner).unwrap().commit(&tx, Some("vulcanus")).unwrap();
+        (ctx, dir)
+    }
+
+    #[test]
+    fn check_room_overflow_creates_branch_district_and_switches_active() {
+        let (ctx, dir) = setup_overflow_ctx(false, true);
+        let spec = json!({
+            "product": "iron-gear-wheel",
+            "district": "bus-vulcanus-bootstrap",
+            "rate": 1.0,
+            "power": "auto",
+            "mine": true,
+            "reuse": true,
+            "measure": false
+        });
+        let out = plan(&ctx, "production", &spec).unwrap();
+        assert_eq!(out["district"], json!("bus-vulcanus-bootstrap-2"));
+        assert_eq!(out["overflow_from"], json!("bus-vulcanus-bootstrap"));
+        assert!(
+            out["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("bus-vulcanus-bootstrap-2")),
+            "expected overflow warning: {:?}",
+            out["warnings"]
+        );
+        assert_eq!(ctx.active_district_id(), "bus-vulcanus-bootstrap-2");
+        let plans = district::store(&ctx).unwrap().plans(Some("vulcanus")).unwrap();
+        let saved = &plans[out["id"].as_str().unwrap()];
+        assert_eq!(saved.plan.district_id, "bus-vulcanus-bootstrap-2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_room_overflow_respects_guards_and_rolls_back_when_no_land() {
+        // 1) mine=false must not overflow.
+        let (ctx_nomine, dir_nomine) = setup_overflow_ctx(false, true);
+        let err_nomine = plan(
+            &ctx_nomine,
+            "production",
+            &json!({"product": "iron-gear-wheel", "district": "bus-vulcanus-bootstrap", "rate": 1.0, "mine": false, "reuse": true, "measure": false}),
+        )
+        .unwrap_err();
+        assert!(err_nomine.to_string().contains("放不下"), "{err_nomine}");
+        assert!(ctx_nomine.bus_state(Some("bus-vulcanus-bootstrap-2")).is_none());
+        let _ = std::fs::remove_dir_all(&dir_nomine);
+
+        // 2) Empty district must not overflow.
+        let (ctx_empty, dir_empty) = setup_overflow_ctx(false, false);
+        let err_empty = plan(
+            &ctx_empty,
+            "production",
+            &json!({"product": "iron-gear-wheel", "district": "bus-vulcanus-bootstrap", "rate": 1.0, "mine": true, "reuse": true, "measure": false}),
+        )
+        .unwrap_err();
+        assert!(err_empty.to_string().contains("放不下"), "{err_empty}");
+        assert!(ctx_empty.bus_state(Some("bus-vulcanus-bootstrap-2")).is_none());
+        let _ = std::fs::remove_dir_all(&dir_empty);
+
+        // 3) allow_partial=true bypasses check_room and stays in original district.
+        let (ctx_partial, dir_partial) = setup_overflow_ctx(false, true);
+        let partial = plan(
+            &ctx_partial,
+            "production",
+            &json!({"product": "iron-gear-wheel", "district": "bus-vulcanus-bootstrap", "rate": 1.0, "mine": true, "reuse": true, "measure": false, "allow_partial": true}),
+        )
+        .unwrap();
+        assert_eq!(partial["district"], json!("bus-vulcanus-bootstrap"));
+        assert!(partial.get("overflow_from").is_none());
+        assert!(ctx_partial.bus_state(Some("bus-vulcanus-bootstrap-2")).is_none());
+        let _ = std::fs::remove_dir_all(&dir_partial);
+
+        // 4) All-lava fallback returns original room_err cleanly with no orphan district or active switch.
+        let (ctx_lava, dir_lava) = setup_overflow_ctx(true, true);
+        let err_lava = plan(
+            &ctx_lava,
+            "production",
+            &json!({"product": "iron-gear-wheel", "district": "bus-vulcanus-bootstrap", "rate": 1.0, "mine": true, "reuse": true, "measure": false}),
+        )
+        .unwrap_err();
+        assert!(err_lava.to_string().contains("放不下"), "{err_lava}");
+        assert_eq!(ctx_lava.active_district_id(), "bus-vulcanus-bootstrap");
+        assert!(ctx_lava.bus_state(Some("bus-vulcanus-bootstrap-2")).is_none());
+        let _ = std::fs::remove_dir_all(&dir_lava);
     }
 }
