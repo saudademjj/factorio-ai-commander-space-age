@@ -1356,6 +1356,73 @@ function P.set_schedule(a)
   }
 end
 
+local function is_stranded_remote(
+  hub_valid,
+  sched_del,
+  loc,
+  in_transit,
+  home_name,
+  paused,
+  entity_ghosts,
+  thrusters,
+  collectors,
+  thruster_fuel,
+  thruster_oxidizer
+)
+  return hub_valid
+    and sched_del == 0
+    and loc ~= nil
+    and not in_transit
+    and loc ~= home_name
+    and not paused
+    and entity_ghosts > 0
+    and (thrusters == 0 or (collectors == 0 and (thruster_fuel < 10 or thruster_oxidizer < 10)))
+end
+
+local function inspect_stranded_vitals(p, home)
+  local home_name = (type(home) == "string" and home ~= "") and home or "nauvis"
+  local loc = p.space_location and p.space_location.name or nil
+  local in_transit = p.space_connection ~= nil
+  local paused = false
+  pcall(function() paused = p.paused == true end)
+  local sched_del = 0
+  pcall(function() sched_del = p.scheduled_for_deletion or 0 end)
+  local hub_valid = (p.hub ~= nil and p.hub.valid) or false
+  local entity_ghosts, collectors, thrusters = 0, 0, 0
+  local thruster_fuel, thruster_oxidizer = 0, 0
+  if hub_valid then
+    local s = p.surface
+    entity_ghosts = s.count_entities_filtered { name = "entity-ghost" }
+    for _, e in pairs(s.find_entities_filtered { force = p.force }) do
+      if e.type == "asteroid-collector" then
+        collectors = collectors + 1
+      elseif e.type == "thruster" or e.type == "storage-tank" then
+        if e.type == "thruster" then thrusters = thrusters + 1 end
+        local ok_f, vf = pcall(function() return e.get_fluid_count("thruster-fuel") end)
+        if ok_f and type(vf) == "number" then thruster_fuel = thruster_fuel + vf end
+        local ok_o, vo = pcall(function() return e.get_fluid_count("thruster-oxidizer") end)
+        if ok_o and type(vo) == "number" then thruster_oxidizer = thruster_oxidizer + vo end
+      end
+    end
+  end
+  return {
+    home = home_name,
+    location = loc,
+    in_transit = in_transit,
+    paused = paused,
+    scheduled_for_deletion = sched_del,
+    entity_ghosts = entity_ghosts,
+    collectors = collectors,
+    thrusters = thrusters,
+    thruster_fuel = thruster_fuel,
+    thruster_oxidizer = thruster_oxidizer,
+    stranded_remote = is_stranded_remote(
+      hub_valid, sched_del, loc, in_transit, home_name, paused,
+      entity_ghosts, thrusters, collectors, thruster_fuel, thruster_oxidizer
+    ),
+  }
+end
+
 --- 平台状态：阶段、位置、航速、航线、地基/虚影/建筑数、炮塔与弹药/推进器/受损统计、枢纽库存、收集器状态、发射井请求目标
 local function platform_status(a, p)
   local force = util.force()
@@ -1374,6 +1441,11 @@ local function platform_status(a, p)
   out.location = p.space_location and p.space_location.name or nil
   pcall(function() out.speed = util.round(p.speed or 0, 2) end)
   pcall(function() out.paused = p.paused end)
+  local sched_del = 0
+  pcall(function() sched_del = p.scheduled_for_deletion or 0 end)
+  if sched_del > 0 then
+    out.scheduled_for_deletion = sched_del
+  end
   pcall(function()
     if p.space_connection then out.connection = p.space_connection.name end
     out.distance = p.distance
@@ -1393,7 +1465,9 @@ local function platform_status(a, p)
       end
     end
   end)
+  local home_name = (a and type(a.home) == "string" and a.home ~= "") and a.home or "nauvis"
   out.hub = (p.hub and p.hub.valid) or false
+  out.stranded_remote = false
   if out.hub then
     local owner = owner_table(force)[p.name]
     out.ai_owned = (owner ~= nil and owner.index == p.index) or false
@@ -1408,7 +1482,8 @@ local function platform_status(a, p)
     local ents, coll = {}, {}
     local ghost_items, ghost_weights = {}, {}
     local tur = { gun = 0, rocket = 0, railgun = 0, laser = 0, tesla = 0, low_ammo = 0, damaged = 0, ammo = 0 }
-    local thrusters, damaged = 0, 0
+    local collector_count, thrusters, damaged = 0, 0, 0
+    local thruster_fuel, thruster_oxidizer = 0, 0
     local st = inv_names(defines.entity_status)
     for _, e in pairs(s.find_entities_filtered { force = p.force }) do
       if e.type ~= "entity-ghost" and e.type ~= "tile-ghost" then
@@ -1428,10 +1503,17 @@ local function platform_status(a, p)
         end
       end
       if e.type == "asteroid-collector" then
+        collector_count = collector_count + 1
         local k = st[e.status] or tostring(e.status)
         coll[k] = (coll[k] or 0) + 1
-      elseif e.type == "thruster" then
-        thrusters = thrusters + 1
+      elseif e.type == "thruster" or e.type == "storage-tank" then
+        if e.type == "thruster" then
+          thrusters = thrusters + 1
+        end
+        local ok_f, vf = pcall(function() return e.get_fluid_count("thruster-fuel") end)
+        if ok_f and type(vf) == "number" then thruster_fuel = thruster_fuel + vf end
+        local ok_o, vo = pcall(function() return e.get_fluid_count("thruster-oxidizer") end)
+        if ok_o and type(vo) == "number" then thruster_oxidizer = thruster_oxidizer + vo end
       elseif e.type == "ammo-turret" or e.type == "electric-turret" then
         if e.name == "gun-turret" then tur.gun = tur.gun + 1
         elseif e.name == "rocket-turret" then tur.rocket = tur.rocket + 1
@@ -1453,10 +1535,26 @@ local function platform_status(a, p)
       out.ghost_items = ghost_items
       out.ghost_weights = ghost_weights
     end
-    out.collectors = coll
+    out.collectors = collector_count
+    out.collector_states = coll
     out.turrets = tur
     out.thrusters = thrusters
+    out.thruster_fuel = util.round(thruster_fuel, 2)
+    out.thruster_oxidizer = util.round(thruster_oxidizer, 2)
     out.damaged = damaged
+    out.stranded_remote = is_stranded_remote(
+      true,
+      sched_del,
+      out.location,
+      out.connection ~= nil,
+      home_name,
+      out.paused == true,
+      out.entity_ghosts,
+      thrusters,
+      collector_count,
+      thruster_fuel,
+      thruster_oxidizer
+    )
     local items = {}
     for _, it in pairs(p.hub.get_inventory(defines.inventory.hub_main).get_contents()) do
       items[it.name] = (items[it.name] or 0) + it.count
@@ -1528,6 +1626,57 @@ function P.status_owned(a)
   if type(a.index) ~= "number" then error("缺少可核对的平台编号") end
   local p = owned_platform(util.force(), a.name, a.index)
   return platform_status(a, p)
+end
+
+--- 纯原版退役外星永久搁浅 AI 平台（服务端严格复验 stranded_remote 与 AI 所有权，直接调用原版 p.destroy 作废整船，零免费返还）
+function P.retire_stranded(a)
+  local force = util.force()
+  local name = a and a.name
+  if type(name) ~= "string" or not name:match("%S") then
+    error("平台名不能为空")
+  end
+  local home = (a and type(a.home) == "string" and a.home ~= "") and a.home or "nauvis"
+  local map = owner_table(force)
+  local owner = map[name]
+  if not owner then
+    error("拒绝退役非 AI 登记平台：" .. tostring(name))
+  end
+  local p = owned_platform(force, name, owner.index)
+  local vitals = inspect_stranded_vitals(p, home)
+  if not vitals.stranded_remote then
+    error(string.format(
+      "拒绝退役非永久搁浅平台 %s（loc=%s, paused=%s, ghosts=%d, thrusters=%d, collectors=%d, fuel=%.2f, ox=%.2f）",
+      name,
+      tostring(vitals.location),
+      tostring(vitals.paused),
+      vitals.entity_ghosts,
+      vitals.thrusters,
+      vitals.collectors,
+      vitals.thruster_fuel,
+      vitals.thruster_oxidizer
+    ))
+  end
+  local prev_index = p.index
+  local ok_d = pcall(function() p.destroy(1) end)
+  local still_unscheduled = false
+  if p.valid then
+    pcall(function() still_unscheduled = (p.scheduled_for_deletion or 0) == 0 end)
+  end
+  if not ok_d or still_unscheduled then
+    p.destroy()
+  end
+  map[name] = nil
+  return {
+    ok = true,
+    retired = name,
+    previous_index = prev_index,
+    location = vitals.location,
+    entity_ghosts = vitals.entity_ghosts,
+    thrusters = vitals.thrusters,
+    collectors = vitals.collectors,
+    thruster_fuel = util.round(vitals.thruster_fuel, 2),
+    thruster_oxidizer = util.round(vitals.thruster_oxidizer, 2),
+  }
 end
 
 --- 补给站的物流网：网里有没有起步包、各物品数、机器人数（看机器人送货是不是卡住）
