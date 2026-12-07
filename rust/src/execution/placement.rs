@@ -544,6 +544,7 @@ pub(crate) fn propose(
                 bm.state.aquilo_heat = true;
                 bm.state.corridor = bm.state.corridor.max(8);
             }
+            let pristine_state = (step.kind == "byproduct_buffer").then(|| bm.state.clone());
             let mut last: Option<(i64, Json)> = None;
             let mut chosen = None;
             let mut repaired = 0;
@@ -900,6 +901,24 @@ pub(crate) fn propose(
                     }
                 }
             }
+            if chosen.is_none() && step.kind == "byproduct_buffer" {
+                if let Some(base_state) = pristine_state {
+                    if let Some(north_diff) = place_byproduct_buffer_north_fallback(
+                        ctx,
+                        plan,
+                        &base_state,
+                        &data,
+                        step,
+                        &mut next,
+                        &mut delta,
+                        &surface,
+                        label,
+                        mode,
+                    )? {
+                        chosen = Some(north_diff);
+                    }
+                }
+            }
             chosen.ok_or_else(|| {
                 if last.is_none() && last_nest.is_none() {
                     if let Some(err) = last_bus_err {
@@ -1248,6 +1267,337 @@ fn preflight(
         .bridge()
         .call("check_placement", request(ctx, diff, surface, label, mode))?;
     Ok((sample["preflight"]["conflict"] != 0).then_some(sample))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_byproduct_buffer_north_fallback(
+    ctx: &LogisticsContext,
+    plan: &Plan,
+    pristine: &crate::geometry::bus_layout::BusState,
+    data: &std::sync::Arc<GameData>,
+    step: &PlanStep,
+    next: &mut PlanStep,
+    delta: &mut WorldTransaction,
+    surface: &str,
+    label: &str,
+    mode: &str,
+) -> Result<Option<Diff>> {
+    use crate::geometry::bus_layout::{ModuleRec, TapRec};
+    use crate::geometry::templates::bus_tap::{GROUP, GROUP_PITCH};
+
+    let mid = format!("{}:{}", plan.id, step.id);
+    if pristine
+        .modules
+        .iter()
+        .chain(&pristine.detached)
+        .any(|m| m.id == mid)
+    {
+        return Ok(None);
+    }
+    let Some(item) = step
+        .params
+        .get("item")
+        .and_then(Json::as_str)
+        .or_else(|| step.inputs.keys().next().map(String::as_str))
+    else {
+        return Ok(None);
+    };
+    let belt = pristine.belt_now();
+    let inserter = step
+        .params
+        .get("inserter")
+        .and_then(Json::as_str)
+        .unwrap_or("fast-inserter");
+    let chest = step
+        .params
+        .get("chest")
+        .and_then(Json::as_str)
+        .unwrap_or("steel-chest");
+    let chests = step
+        .params
+        .get("chests")
+        .and_then(Json::as_i64)
+        .unwrap_or(8)
+        .clamp(2, 12);
+    let pole_name = step
+        .params
+        .get("pole")
+        .and_then(Json::as_str)
+        .filter(|p| data.poles.contains_key(*p))
+        .unwrap_or(&pristine.pole);
+    let rate = step
+        .inputs
+        .get(item)
+        .copied()
+        .or_else(|| step.params.get("rate").and_then(Json::as_f64))
+        .unwrap_or(1.0);
+
+    let mut lane_indices: Vec<usize> = pristine
+        .lanes
+        .iter()
+        .enumerate()
+        .filter(|(_, ln)| {
+            ln.item == item
+                && (ln.supply > ln.demand + 1e-6
+                    || pristine.feeds.iter().any(|f| f.lane == ln.index))
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if lane_indices.is_empty() {
+        return Ok(None);
+    }
+    lane_indices.sort_by(|&a, &b| {
+        let la = &pristine.lanes[a];
+        let lb = &pristine.lanes[b];
+        let sa = la.supply - la.demand;
+        let sb = lb.supply - lb.demand;
+        la.has_key()
+            .cmp(&lb.has_key())
+            .then_with(|| sb.total_cmp(&sa))
+            .then_with(|| la.index.cmp(&lb.index))
+    });
+
+    let before_bm = BusManager::new(pristine.clone(), data.clone());
+    let before = before_bm.full_layout()?;
+    let before_occ: HashSet<Tile> = before.occupancy().keys().copied().collect();
+    let (pw, ph) = data.poles.get(pole_name).map(|p| p.size).unwrap_or((1, 1));
+    let wire_reach = data
+        .poles
+        .get(pole_name)
+        .map(|p| p.wire_distance)
+        .unwrap_or(7.5);
+    let pole_center = |t: Tile| -> (f64, f64) {
+        (t.0 as f64 + pw as f64 / 2.0, t.1 as f64 + ph as f64 / 2.0)
+    };
+    let bus_poles: Vec<((f64, f64), f64)> = before
+        .entities
+        .iter()
+        .filter_map(|e| {
+            let spec = data.poles.get(&e.name)?;
+            Some((e.center(), spec.wire_distance.min(wire_reach)))
+        })
+        .collect();
+    let (_, banned) = ctx.zones()?;
+    let total_groups = (pristine.rows() + GROUP - 1).div_euclid(GROUP).max(1);
+    let north_exit_y = pristine.b - GROUP_PITCH * (total_groups - 1) - 5;
+
+    let mut preflight_checks = 0usize;
+    const MAX_PREFLIGHT_CHECKS: usize = 48;
+
+    for lane_idx in lane_indices {
+        let ln = &pristine.lanes[lane_idx];
+        let max_feed_c = pristine
+            .feeds
+            .iter()
+            .filter(|f| f.lane == ln.index)
+            .map(|f| f.c)
+            .max()
+            .unwrap_or(ln.fc);
+        let x_start = max_feed_c + 1;
+        let x_end = pristine.end_x.max(max_feed_c + 24).min(max_feed_c + 80);
+
+        for tap_x in x_start..=x_end {
+            if preflight_checks >= MAX_PREFLIGHT_CHECKS {
+                return Ok(None);
+            }
+            let col = tap_x + 1;
+            for extra_north in [0i64, 2, 4, 8, 12] {
+                if preflight_checks >= MAX_PREFLIGHT_CHECKS {
+                    return Ok(None);
+                }
+                let by = north_exit_y - chests - extra_north;
+                let mut detached_ents: Vec<Entity> = Vec::new();
+                // Straight north bridge when shifted extra tiles north past north_exit_y.
+                for yy in (by + chests)..north_exit_y {
+                    detached_ents.push(make(data, &belt, col, yy, N)?.role("buffer"));
+                }
+                // North-facing byproduct_buffer: belt on col, inserter on col+1 facing W, chest on col+2, poles on col+3.
+                for yy in by..(by + chests) {
+                    detached_ents.push(make(data, &belt, col, yy, N)?.role("buffer"));
+                    detached_ents.push(make(data, inserter, col + 1, yy, W)?.role("buffer"));
+                    detached_ents.push(make(data, chest, col + 2, yy, N)?.role("buffer"));
+                }
+                let north_pole_y = by + 1;
+                let south_pole_y = if chests > 4 { by + chests - 2 } else { by + 1 };
+                detached_ents.push(make(data, pole_name, col + 3, north_pole_y, N)?.role("power"));
+                if south_pole_y != north_pole_y {
+                    detached_ents.push(make(data, pole_name, col + 3, south_pole_y, N)?.role("power"));
+                }
+
+                // Wire the buffer's south pole down through empty bus gap rows into the bus power grid.
+                let mut local_occ = before_occ.clone();
+                for e in &detached_ents {
+                    for t in e.tiles() {
+                        local_occ.insert(t);
+                    }
+                }
+                // Reserve north tap columns so relay poles never sit on the tap path.
+                for yy in north_exit_y..=pristine.b {
+                    local_occ.insert((tap_x, yy));
+                    local_occ.insert((col, yy));
+                }
+
+                let mut relay_poles: Vec<Entity> = Vec::new();
+                if !bus_poles.is_empty() {
+                    let start_pole = (col + 3, south_pole_y);
+                    let mut target_rows: Vec<i64> = Vec::new();
+                    let step_y = ((wire_reach - 1.0).floor() as i64).clamp(4, 6);
+                    let mut cur_y = south_pole_y + step_y;
+                    while cur_y < north_exit_y {
+                        target_rows.push(cur_y);
+                        cur_y += step_y;
+                    }
+                    target_rows.push(north_exit_y);
+                    for gg in (0..total_groups).rev() {
+                        target_rows.push(pristine.b - GROUP_PITCH * gg);
+                    }
+
+                    let mut chain: Vec<Tile> = vec![start_pole];
+                    let mut ok_chain = true;
+                    for &gy in &target_rows {
+                        let prev = *chain.last().unwrap();
+                        let prev_c = pole_center(prev);
+                        if bus_poles.iter().any(|&(bc, link_reach)| {
+                            (bc.0 - prev_c.0).hypot(bc.1 - prev_c.1) <= link_reach - 0.1
+                        }) {
+                            break;
+                        }
+                        let picked = [0i64, 1, -1, 2, -2, 3, -3]
+                            .into_iter()
+                            .map(|dx| (prev.0 + dx, gy))
+                            .find(|&cand| {
+                                !local_occ.contains(&cand)
+                                    && !crate::logistics::base::is_tile_in_boxes(cand, &banned)
+                                    && ((cand.0 - prev.0) as f64).hypot((cand.1 - prev.1) as f64)
+                                        <= wire_reach - 0.1
+                            });
+                        match picked {
+                            Some(cand) => {
+                                local_occ.insert(cand);
+                                chain.push(cand);
+                            }
+                            None => {
+                                ok_chain = false;
+                                break;
+                            }
+                        }
+                    }
+                    // Horizontal hop along y = B..B+2 if the nearest bus spine pole is further east/west.
+                    if ok_chain {
+                        let mut guard = 0;
+                        while guard < 8 {
+                            guard += 1;
+                            let prev = *chain.last().unwrap();
+                            let prev_c = pole_center(prev);
+                            let &(nearest_c, link_reach) = bus_poles
+                                .iter()
+                                .min_by(|&&(ac, _), &&(bc, _)| {
+                                    let da = (ac.0 - prev_c.0).powi(2) + (ac.1 - prev_c.1).powi(2);
+                                    let db = (bc.0 - prev_c.0).powi(2) + (bc.1 - prev_c.1).powi(2);
+                                    da.total_cmp(&db)
+                                })
+                                .unwrap();
+                            if (nearest_c.0 - prev_c.0).hypot(nearest_c.1 - prev_c.1)
+                                <= link_reach - 0.1
+                            {
+                                break;
+                            }
+                            let dir_x = (nearest_c.0 - prev_c.0).round() as i64;
+                            let dir_x = dir_x.signum();
+                            if dir_x == 0 {
+                                break;
+                            }
+                            let hop_x = prev.0 + dir_x * ((wire_reach - 1.5).floor() as i64).clamp(4, 6);
+                            let picked = [0i64, -dir_x, dir_x, -2 * dir_x]
+                                .into_iter()
+                                .flat_map(|dx| [prev.1, prev.1 + 1, prev.1 + 2].into_iter().map(move |y| (hop_x + dx, y)))
+                                .find(|&cand| {
+                                    !local_occ.contains(&cand)
+                                        && !crate::logistics::base::is_tile_in_boxes(cand, &banned)
+                                        && ((cand.0 - prev.0) as f64).hypot((cand.1 - prev.1) as f64)
+                                            <= wire_reach - 0.1
+                                });
+                            match picked {
+                                Some(cand) => {
+                                    local_occ.insert(cand);
+                                    chain.push(cand);
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                    if ok_chain {
+                        for &pt in chain.iter().skip(1) {
+                            relay_poles.push(make(data, pole_name, pt.0, pt.1, N)?.role("power"));
+                        }
+                    }
+                }
+                detached_ents.extend(relay_poles);
+
+                let mut trial = BusManager::new(pristine.clone(), data.clone());
+                trial.state.end_x = trial.state.end_x.max(tap_x + 2);
+                trial.state.lanes[lane_idx].demand += rate;
+                trial.state.taps.push(TapRec {
+                    lane: ln.index,
+                    x: tap_x,
+                    module: mid.clone(),
+                    port: "in".into(),
+                    rate,
+                    share_output: false,
+                });
+                let mut info = crate::core::Map::new();
+                info.insert("detached".into(), json!(true));
+                info.insert("north_tap_groups".into(), json!(total_groups));
+                let in_port = Port::new("in", "in", vec![item.into()], col, by + chests - 1, N, rate);
+                let rec = ModuleRec {
+                    id: mid.clone(),
+                    name: format!("buffer:{item}"),
+                    kind: "byproduct_buffer".into(),
+                    x: col,
+                    y: by,
+                    width: 4,
+                    height: chests + extra_north,
+                    entities: detached_ents,
+                    ports: vec![in_port.clone()],
+                    external: Vec::new(),
+                    warnings: Vec::new(),
+                    info,
+                };
+                trial.state.detached.push(rec);
+
+                let rep = trial.validate(&trial.state);
+                if !rep.ok() {
+                    continue;
+                }
+                let after = trial.full_layout_of(&trial.state, false)?;
+                let mut diff = layout_diff(&before, &after);
+                if diff
+                    .add
+                    .iter()
+                    .flat_map(Entity::tiles)
+                    .any(|t| crate::logistics::base::is_tile_in_boxes(t, &banned))
+                {
+                    continue;
+                }
+                preflight_checks += 1;
+                if let Some(conflicts) = preflight(ctx, &mut diff, surface, label, mode)? {
+                    let hit_bus_zone = conflicts
+                        .list_of("conflicts")
+                        .iter()
+                        .any(|row| row["y"].as_f64().is_some_and(|cy| cy >= north_exit_y as f64));
+                    if hit_bus_zone {
+                        break;
+                    }
+                    continue;
+                }
+                next.module_id = Some(mid);
+                collect_ports(next, std::slice::from_ref(&in_port), &diff.add, ctx);
+                district::bus_delta(ctx, &trial, district::lease(ctx, &trial, None)?, delta)?;
+                return Ok(Some(diff));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Most wall tiles one placement may open. A belt crossing a wall line needs
@@ -3431,6 +3781,481 @@ mod wall_tests {
         assert_eq!(ents[0]["n"], json!("roboport"));
         assert_eq!(ents[1]["n"], json!("medium-electric-pole"));
         assert!(calls.iter().any(|(c, _)| c == "pole_networks"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn byproduct_buffer_falls_back_north_of_12_lane_bus_when_east_blocked_by_cliffs_and_pipes() {
+        use super::{propose, Error, Json, LogisticsContext, Plan, PlanStep, Result};
+        use crate::core::{Bridge, Settings};
+        use crate::geometry::bus_layout::{BusManager, FeedRec, Lane, ModuleRec};
+        use crate::geometry::templates::base::{Entity, N};
+        use crate::perception::PerceptionEngine;
+        use crate::rules::{gamedata::bundled_space_age, tech::TechState};
+        use crate::world::{WorldStore, WorldTransaction};
+        use indexmap::IndexMap;
+        use std::sync::{Arc, RwLock};
+
+        // Simulates bus-vulcanus-launch: x0=420, B=444, corridor=6, end_x=650, 12 lanes,
+        // stone on lane 1 (y=442) with feeds at c=435 and c=456, east blocked by pipe at x=571..618
+        // and cliffs at x=606..665, while north of the bus (y=410..427) is wide open.
+        struct VulcanusLaunchCliffBridge;
+        impl Bridge for VulcanusLaunchCliffBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 500})),
+                    "set_config" | "export_prototypes" => Ok(json!({})),
+                    "read_map_tags" => Ok(json!({"tags": []})),
+                    "agent_status" => Ok(json!([])),
+                    "scan_area" => {
+                        let ((x0, y0), (x1, y1)): ((i64, i64), (i64, i64)) =
+                            serde_json::from_value(args["area"].clone())?;
+                        let mut rows = Vec::with_capacity((y1 - y0) as usize);
+                        for y in y0..y1 {
+                            let mut row = String::with_capacity((x1 - x0) as usize);
+                            for x in x0..x1 {
+                                let cliff = (606..=680).contains(&x) && (438..=462).contains(&y);
+                                row.push(if cliff { 'X' } else { '.' });
+                            }
+                            rows.push(row);
+                        }
+                        Ok(json!({"x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows}))
+                    }
+                    "check_placement" => {
+                        let mut conflicts = Vec::new();
+                        for e in args["entities"].as_array().into_iter().flatten() {
+                            let ex = e["x"].as_f64().unwrap_or(0.0);
+                            let ey = e["y"].as_f64().unwrap_or(0.0);
+                            // Pipe blocking lane 1 east extension at x=571..618, y=442.5
+                            let hits_pipe = (571.0..=618.0).contains(&ex) && (ey - 442.5).abs() < 1.0;
+                            // Cliff wall blocking east end x >= 606, y in 438..462
+                            let hits_cliff = ex >= 605.0 && (438.0..=462.0).contains(&ey);
+                            if hits_pipe || hits_cliff {
+                                conflicts.push(json!({
+                                    "name": e["n"],
+                                    "x": ex,
+                                    "y": ey,
+                                    "reason": if hits_cliff { "cliff" } else { "entity" }
+                                }));
+                            }
+                        }
+                        Ok(json!({
+                            "preflight": {"conflict": conflicts.len(), "player_block": 0},
+                            "conflicts": conflicts
+                        }))
+                    }
+                    other => Err(Error::Command(format!("unexpected vulcanus launch mock call: {other}"))),
+                }
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-byproduct-north-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "vulcanus");
+        let data = bundled_space_age();
+        let tech = TechState::from_export(
+            &json!({}),
+            &json!({
+                "fast-transport-belt": {"e": true},
+                "fast-underground-belt": {"e": true},
+                "fast-splitter": {"e": true},
+                "fast-inserter": {"e": true},
+                "steel-chest": {"e": true},
+                "medium-electric-pole": {"e": true},
+                "small-electric-pole": {"e": true}
+            }),
+        );
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "vulcanus".into(),
+            state_file: dir.join("world_state.json"),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(VulcanusLaunchCliffBridge),
+            Some(data.clone()),
+            Some(tech.clone()),
+        ));
+        perception.set_data(data.clone());
+        perception.set_tech(tech);
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store.clone()),
+            Some("bus-vulcanus-launch".into()),
+            None,
+        )
+        .with_surface_and_district("vulcanus", "bus-vulcanus-launch");
+
+        let mut bm = BusManager::create(
+            420,
+            444,
+            &[],
+            "fast-transport-belt",
+            6,
+            2,
+            "small-electric-pole",
+            &IndexMap::new(),
+            data.clone(),
+            true,
+        )
+        .unwrap();
+        bm.state.end_x = 650;
+        let lane_items = [
+            "calcite",
+            "stone",
+            "copper-plate",
+            "iron-plate",
+            "coal",
+            "steel-plate",
+            "electronic-circuit",
+            "plastic-bar",
+            "advanced-circuit",
+            "processing-unit",
+            "low-density-structure",
+            "rocket-fuel",
+        ];
+        for (idx, item) in lane_items.iter().enumerate() {
+            let fc = if idx == 1 {
+                435
+            } else if idx == 2 {
+                440
+            } else {
+                475 + (idx as i64) * 4
+            };
+            bm.state.lanes.push(Lane {
+                index: idx as i64,
+                item: (*item).into(),
+                fc,
+                from_west: false,
+                supply: 5.0,
+                demand: 0.0,
+                key: None,
+                to_end: false,
+                quota: false,
+            });
+            bm.state.feeds.push(FeedRec {
+                lane: idx as i64,
+                c: fc,
+                module: format!("s{idx}"),
+                port: "out".into(),
+                rate: 5.0,
+            });
+        }
+        // Second stone producer at c=456 (mirroring s6-molten-iron).
+        bm.state.feeds.push(FeedRec {
+            lane: 1,
+            c: 456,
+            module: "s6-molten-iron".into(),
+            port: "out:stone".into(),
+            rate: 3.0,
+        });
+        bm.state.lanes[1].supply = 8.0;
+        // Anchor module at east end x=637..650 + corridor spine poles.
+        bm.state.modules.push(ModuleRec {
+            id: "s25-silo".into(),
+            name: "silo".into(),
+            kind: "silo".into(),
+            x: 637,
+            y: 450,
+            width: 13,
+            height: 12,
+            entities: Vec::new(),
+            ports: Vec::new(),
+            external: Vec::new(),
+            warnings: Vec::new(),
+            info: crate::core::Map::new(),
+        });
+        for px in (424..=648).step_by(6) {
+            bm.state
+                .poles
+                .push(Entity::new("small-electric-pole", px, 447, 1, 1, N).role("power"));
+        }
+        let lease = crate::execution::district::lease_in(&ctx, "bus-vulcanus-launch", &bm, None).unwrap();
+        let mut seed_tx = WorldTransaction::new("seed-vulcanus-launch");
+        crate::execution::district::bus_delta(&ctx, &bm, lease, &mut seed_tx).unwrap();
+        seed_tx.set_active_district = Some("bus-vulcanus-launch".into());
+        store.commit(&seed_tx, Some("vulcanus")).unwrap();
+
+        let plan = Plan::new("p8", "rocket-part", 0.045);
+        let mut step = PlanStep::new("s33-stone-buffer", "byproduct_buffer", "缓存熔岩冶炼副产石头防堵");
+        step.params.insert("item".into(), json!("stone"));
+        step.params.insert("rate".into(), json!(8.0));
+        step.params.insert("belt".into(), json!("fast-transport-belt"));
+        step.params.insert("pole".into(), json!("small-electric-pole"));
+        step.params.insert("inserter".into(), json!("fast-inserter"));
+        step.params.insert("chest".into(), json!("steel-chest"));
+        step.params.insert("chests".into(), json!(8));
+        step.inputs.insert("stone".into(), 8.0);
+
+        let prop = propose(&ctx, &plan, &step, "p8:s33-stone-buffer", "instant").unwrap();
+        assert_eq!(prop.step.module_id.as_deref(), Some("p8:s33-stone-buffer"));
+
+        // Verify committed BusState passes full geometry, belt flow, and power validation!
+        store.commit(&prop.delta, Some("vulcanus")).unwrap();
+        let after_state = ctx.bus_state(Some("bus-vulcanus-launch")).unwrap();
+        let after_bm = BusManager::new(after_state.clone(), data);
+        let rep = after_bm.validate(&after_state);
+        assert!(
+            rep.ok(),
+            "north-of-bus byproduct_buffer must pass full validation: collisions={} issues={} unpowered={} comps={}",
+            rep.fmt_collisions(5),
+            rep.fmt_issues(5),
+            rep.fmt_unpowered(5),
+            rep.power.components
+        );
+
+        let tap = after_state
+            .taps
+            .iter()
+            .find(|t| t.module == "p8:s33-stone-buffer")
+            .expect("north tap recorded in bm.state.taps");
+        assert_eq!(tap.lane, 1);
+        assert!(
+            (457..571).contains(&tap.x),
+            "tap must stay near s6 feed west of pipe/cliffs, got x={}",
+            tap.x
+        );
+        let det = after_state
+            .detached
+            .iter()
+            .find(|m| m.id == "p8:s33-stone-buffer")
+            .expect("north buffer recorded in bm.state.detached");
+        assert!(
+            det.y + det.height <= 427,
+            "detached buffer must sit strictly north of all 12 lanes (min_lane_y=428): y={} h={}",
+            det.y,
+            det.height
+        );
+        assert!(
+            prop.delta
+                .upsert_assets
+                .iter()
+                .any(|a| a.name == "steel-chest" && a.y < 428),
+            "buffer steel-chests must be recorded in asset ledger north of bus"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn byproduct_buffer_north_fallback_handles_mixed_poles_and_skips_blocked_bus_columns() {
+        use super::{propose, Error, Json, LogisticsContext, Plan, PlanStep, Result};
+        use crate::core::{Bridge, Settings};
+        use crate::geometry::bus_layout::{BusManager, FeedRec, Lane, ModuleRec};
+        use crate::geometry::templates::base::{Entity, N};
+        use crate::perception::PerceptionEngine;
+        use crate::rules::{gamedata::bundled_space_age, tech::TechState};
+        use crate::world::{WorldStore, WorldTransaction};
+        use indexmap::IndexMap;
+        use std::sync::{Arc, RwLock};
+
+        // Tests both red-team blockers simultaneously:
+        // 1) Mixed poles: bus spine uses small-electric-pole (reach 7.5) on y=446 while buffer uses medium-electric-pole (reach 9.0).
+        // 2) Bus-zone pipe blocks x=457..=462 inside y>=427 -> must break out of extra_north immediately and land past x=462!
+        struct MixedPoleBlockedBusBridge;
+        impl Bridge for MixedPoleBlockedBusBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 500})),
+                    "set_config" | "export_prototypes" => Ok(json!({})),
+                    "read_map_tags" => Ok(json!({"tags": []})),
+                    "agent_status" => Ok(json!([])),
+                    "scan_area" => {
+                        let ((x0, y0), (x1, y1)): ((i64, i64), (i64, i64)) =
+                            serde_json::from_value(args["area"].clone())?;
+                        let mut rows = Vec::with_capacity((y1 - y0) as usize);
+                        for y in y0..y1 {
+                            let mut row = String::with_capacity((x1 - x0) as usize);
+                            for x in x0..x1 {
+                                let cliff = (606..=680).contains(&x) && (438..=462).contains(&y);
+                                row.push(if cliff { 'X' } else { '.' });
+                            }
+                            rows.push(row);
+                        }
+                        Ok(json!({"x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows}))
+                    }
+                    "check_placement" => {
+                        let mut conflicts = Vec::new();
+                        for e in args["entities"].as_array().into_iter().flatten() {
+                            let ex = e["x"].as_f64().unwrap_or(0.0);
+                            let ey = e["y"].as_f64().unwrap_or(0.0);
+                            let hits_west_pipe = (457.0..=463.6).contains(&ex) && (435.0..=441.5).contains(&ey);
+                            let hits_east_cliff = ex >= 605.0 && (438.0..=462.0).contains(&ey);
+                            if hits_west_pipe || hits_east_cliff {
+                                conflicts.push(json!({
+                                    "name": e["n"],
+                                    "x": ex,
+                                    "y": ey,
+                                    "reason": if hits_east_cliff { "cliff" } else { "entity" }
+                                }));
+                            }
+                        }
+                        Ok(json!({
+                            "preflight": {"conflict": conflicts.len(), "player_block": 0},
+                            "conflicts": conflicts
+                        }))
+                    }
+                    other => Err(Error::Command(format!("unexpected mixed-pole mock call: {other}"))),
+                }
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-byproduct-mixed-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "vulcanus");
+        let data = bundled_space_age();
+        let tech = TechState::from_export(
+            &json!({}),
+            &json!({
+                "fast-transport-belt": {"e": true},
+                "fast-underground-belt": {"e": true},
+                "fast-splitter": {"e": true},
+                "fast-inserter": {"e": true},
+                "steel-chest": {"e": true},
+                "medium-electric-pole": {"e": true},
+                "small-electric-pole": {"e": true}
+            }),
+        );
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "vulcanus".into(),
+            state_file: dir.join("world_state.json"),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(MixedPoleBlockedBusBridge),
+            Some(data.clone()),
+            Some(tech.clone()),
+        ));
+        perception.set_data(data.clone());
+        perception.set_tech(tech);
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store.clone()),
+            Some("bus-vulcanus-launch".into()),
+            None,
+        )
+        .with_surface_and_district("vulcanus", "bus-vulcanus-launch");
+
+        let mut bm = BusManager::create(
+            420,
+            444,
+            &[],
+            "fast-transport-belt",
+            6,
+            2,
+            "small-electric-pole",
+            &IndexMap::new(),
+            data.clone(),
+            true,
+        )
+        .unwrap();
+        bm.state.end_x = 650;
+        for idx in 0..12 {
+            let fc = if idx == 1 { 435 } else { 475 + idx * 4 };
+            bm.state.lanes.push(Lane {
+                index: idx,
+                item: if idx == 1 { "stone".into() } else { format!("item-{idx}") },
+                fc,
+                from_west: false,
+                supply: 5.0,
+                demand: 0.0,
+                key: None,
+                to_end: false,
+                quota: false,
+            });
+            bm.state.feeds.push(FeedRec {
+                lane: idx,
+                c: fc,
+                module: format!("s{idx}"),
+                port: "out".into(),
+                rate: 5.0,
+            });
+        }
+        bm.state.feeds.push(FeedRec {
+            lane: 1,
+            c: 456,
+            module: "s6-molten-iron".into(),
+            port: "out:stone".into(),
+            rate: 3.0,
+        });
+        bm.state.lanes[1].supply = 8.0;
+        bm.state.modules.push(ModuleRec {
+            id: "s25-silo".into(),
+            name: "silo".into(),
+            kind: "silo".into(),
+            x: 637,
+            y: 450,
+            width: 13,
+            height: 12,
+            entities: Vec::new(),
+            ports: Vec::new(),
+            external: Vec::new(),
+            warnings: Vec::new(),
+            info: crate::core::Map::new(),
+        });
+        // Bus spine uses small-electric-pole at y=446 (distance 8.0 from y=438, > 7.5 small-pole reach!).
+        for px in (424..=648).step_by(6) {
+            bm.state
+                .poles
+                .push(Entity::new("small-electric-pole", px, 446, 1, 1, N).role("power"));
+        }
+        let lease = crate::execution::district::lease_in(&ctx, "bus-vulcanus-launch", &bm, None).unwrap();
+        let mut seed_tx = WorldTransaction::new("seed-vulcanus-mixed");
+        crate::execution::district::bus_delta(&ctx, &bm, lease, &mut seed_tx).unwrap();
+        seed_tx.set_active_district = Some("bus-vulcanus-launch".into());
+        store.commit(&seed_tx, Some("vulcanus")).unwrap();
+
+        let plan = Plan::new("p8", "rocket-part", 0.045);
+        let mut step = PlanStep::new("s33-stone-buffer", "byproduct_buffer", "缓存熔岩冶炼副产石头防堵");
+        step.params.insert("item".into(), json!("stone"));
+        step.params.insert("rate".into(), json!(8.0));
+        step.params.insert("belt".into(), json!("fast-transport-belt"));
+        step.params.insert("pole".into(), json!("medium-electric-pole"));
+        step.params.insert("inserter".into(), json!("fast-inserter"));
+        step.params.insert("chest".into(), json!("steel-chest"));
+        step.params.insert("chests".into(), json!(8));
+        step.inputs.insert("stone".into(), 8.0);
+
+        let prop = propose(&ctx, &plan, &step, "p8:s33-stone-buffer", "instant").unwrap();
+        assert_eq!(prop.step.module_id.as_deref(), Some("p8:s33-stone-buffer"));
+        store.commit(&prop.delta, Some("vulcanus")).unwrap();
+        let after_state = ctx.bus_state(Some("bus-vulcanus-launch")).unwrap();
+        let after_bm = BusManager::new(after_state.clone(), data);
+        let rep = after_bm.validate(&after_state);
+        assert!(
+            rep.ok(),
+            "mixed-pole north fallback must stay single connected grid: collisions={} issues={} unpowered={} comps={}",
+            rep.fmt_collisions(5),
+            rep.fmt_issues(5),
+            rep.fmt_unpowered(5),
+            rep.power.components
+        );
+        let tap = after_state
+            .taps
+            .iter()
+            .find(|t| t.module == "p8:s33-stone-buffer")
+            .unwrap();
+        assert!(
+            (463..571).contains(&tap.x),
+            "must skip blocked bus columns 457..=462 without exhausting preflight budget, got x={}",
+            tap.x
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

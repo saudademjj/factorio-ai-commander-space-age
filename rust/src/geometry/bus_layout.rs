@@ -458,9 +458,25 @@ impl BusManager {
         let g = st.geom();
         let mut out = Vec::new();
         for t in &st.taps {
+            let has_east_tap = st.taps.iter().any(|other| other.lane == t.lane && other.x > t.x);
+            if let Some(groups) = st
+                .detached
+                .iter()
+                .find(|m| m.id == t.module)
+                .and_then(|m| m.info.get("north_tap_groups"))
+                .and_then(Json::as_i64)
+            {
+                let mut structure = north_tap_structure(&g, &self.data, t.lane, t.x, groups)?;
+                if has_east_tap {
+                    structure.entities[0].out_prio = Some("right".into());
+                } else if t.share_output {
+                    structure.entities[0].out_prio = None;
+                }
+                out.push(structure);
+                continue;
+            }
             let mut structure = tap_structure(&g, &self.data, t.lane, t.x)?;
             let is_bio = st.modules.iter().any(|m| m.id == t.module && m.kind == "sa_biochamber");
-            let has_east_tap = st.taps.iter().any(|other| other.lane == t.lane && other.x > t.x);
             if t.share_output || (is_bio && has_east_tap) {
                 structure.entities[0].out_prio = None;
             }

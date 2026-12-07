@@ -1011,6 +1011,7 @@ local function inject_home_stores_wait_conditions(p, owner, recs)
   if owner.fusion_startup then return recs end
   local home = owner.stores_planet or "nauvis"
   local store_conds = {}
+  local ammo_floor = 0
   for _, item in ipairs(util.sorted_keys(owner.hub_stores)) do
     local target = math.floor(tonumber(owner.hub_stores[item]) or 0)
     local iproto = prototypes.item[item]
@@ -1029,10 +1030,20 @@ local function inject_home_stores_wait_conditions(p, owner, recs)
             constant = need,
           },
         }
+        if item == "firearm-magazine" and need > 1 then
+          ammo_floor = math.min(math.max(100, math.floor(target * 0.35)), need - 1)
+        end
       end
     end
   end
   if #store_conds == 0 then return recs end
+  local has_home_stop = false
+  for _, rec in ipairs(recs) do
+    if type(rec) == "table" and rec.station == home and type(rec.wait_conditions) == "table" and #rec.wait_conditions > 0 then
+      has_home_stop = true
+      break
+    end
+  end
   local out = {}
   for idx, rec in ipairs(recs) do
     if type(rec) == "table" and rec.station == home and type(rec.wait_conditions) == "table" and #rec.wait_conditions > 0 then
@@ -1060,6 +1071,36 @@ local function inject_home_stores_wait_conditions(p, owner, recs)
         compare_type = "or",
         ticks = STORES_WAIT_MAX_TICKS,
       }
+      cloned.wait_conditions = merged
+      out[idx] = cloned
+    elseif has_home_stop and ammo_floor > 0 and type(rec) == "table" and rec.station ~= home
+        and type(rec.wait_conditions) == "table" and #rec.wait_conditions > 0 then
+      -- Remote planet orbits spawn continuous asteroids; return home to restock magazines
+      -- before exhausting gun-turret ammo if remote cargo loading stalls.
+      local cloned = {}
+      for k, v in pairs(rec) do cloned[k] = v end
+      local merged = {}
+      local has_low_ammo = false
+      for _, cond in ipairs(rec.wait_conditions) do
+        merged[#merged + 1] = cond
+        if type(cond) == "table" and cond.type == "item_count" and type(cond.condition) == "table"
+            and type(cond.condition.first_signal) == "table"
+            and cond.condition.first_signal.name == "firearm-magazine"
+            and (cond.condition.comparator == "<" or cond.condition.comparator == "<=") then
+          has_low_ammo = true
+        end
+      end
+      if not has_low_ammo then
+        merged[#merged + 1] = {
+          type = "item_count",
+          compare_type = "or",
+          condition = {
+            first_signal = { type = "item", name = "firearm-magazine" },
+            comparator = "<",
+            constant = ammo_floor,
+          },
+        }
+      end
       cloned.wait_conditions = merged
       out[idx] = cloned
     else

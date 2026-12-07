@@ -2298,7 +2298,7 @@ impl Compiler {
         for _ in 0..groups as i64 {
             let count = (flow/per - 1e-9).ceil().max(1.0) as i64;
             let void_recyclers = if item == planetary::SCRAP {
-                count.div_euclid(3).clamp(2, 8)
+                ((count + 1) / 2).clamp(2, 8)
             } else {
                 count.div_euclid(3).clamp(1, 4)
             };
@@ -3282,8 +3282,20 @@ impl Compiler {
             .filter(|s| s.outputs.contains_key("stone"))
             .map(|s| s.id.clone())
             .collect();
+        let insert_pos = self
+            .plan
+            .steps
+            .iter()
+            .rposition(|s| s.outputs.contains_key("stone") || s.inputs.contains_key("stone"))
+            .map(|idx| idx + 1);
         let lay = production::layout("byproduct_buffer", &params, &self.data)?;
         self.add(step, lay, &[]);
+        if let Some(pos) = insert_pos {
+            if pos < self.plan.steps.len().saturating_sub(1) {
+                let buf_step = self.plan.steps.pop().unwrap();
+                self.plan.steps.insert(pos, buf_step);
+            }
+        }
         Ok(())
     }
 
@@ -6130,9 +6142,28 @@ mod research_bottleneck_guard_tests {
                 }
             }
             if expect_stone_buffer {
-                assert!(
-                    vulc.plan.steps.iter().any(|s| s.kind == "byproduct_buffer"),
-                    "vulcanus {prod} must emit stone byproduct_buffer"
+                let buf_idx = vulc
+                    .plan
+                    .steps
+                    .iter()
+                    .position(|s| s.kind == "byproduct_buffer")
+                    .unwrap_or_else(|| panic!("vulcanus {prod} must emit stone byproduct_buffer"));
+                let last_stone_idx = vulc
+                    .plan
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, s)| {
+                        *idx != buf_idx
+                            && (s.outputs.contains_key("stone") || s.inputs.contains_key("stone"))
+                    })
+                    .map(|(idx, _)| idx)
+                    .max()
+                    .expect("stone producer must exist before byproduct_buffer");
+                assert_eq!(
+                    buf_idx,
+                    last_stone_idx + 1,
+                    "vulcanus {prod} stone byproduct_buffer should be placed immediately after last stone step"
                 );
             }
         }
@@ -6630,6 +6661,51 @@ mod research_bottleneck_guard_tests {
                 .iter()
                 .any(|s| s.kind == "sa_scrap_recycler" && s.outputs.contains_key("solid-fuel")),
             "fulgora rocket-part must source solid-fuel from scrap recycling"
+        );
+    }
+
+    #[test]
+    fn fulgora_scrap_recycler_scales_void_capacity_for_electromagnetic_science() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut comp = Compiler {
+            data,
+            tech: Arc::new(TechState::everything()),
+            bus: None,
+            plan: Plan::new("p-fulg-void", "electromagnetic-science-pack", 0.11),
+            tier: Tiers {
+                belt: "fast-transport-belt".into(),
+                ..Tiers::default()
+            },
+            available: IndexMap::new(),
+            mine: true,
+            modules: "none".into(),
+            meters: false,
+            beacons: false,
+            assembler: "assembling-machine-2".into(),
+            furnace: "steel-furnace".into(),
+            surface: "fulgora".into(),
+            recipe_overrides: IndexMap::new(),
+            exclude_recipes: Vec::new(),
+            instant_research: false,
+            has_landing_pad: true,
+        };
+        comp.production("electromagnetic-science-pack", 0.11, true).unwrap();
+        let scrap_step = comp
+            .plan
+            .steps
+            .iter()
+            .find(|s| {
+                s.kind == "sa_scrap_recycler"
+                    && s.params.get("input_item").and_then(Json::as_str) == Some(planetary::SCRAP)
+            })
+            .expect("electromagnetic-science-pack must emit a primary scrap recycler");
+        let recyclers = scrap_step.params["recyclers"].as_i64().unwrap_or(0);
+        let voids = scrap_step.params["void_recyclers"].as_i64().unwrap_or(0);
+        assert!(recyclers >= 4, "expected >= 4 scrap recyclers, got {recyclers}");
+        assert_eq!(
+            voids,
+            ((recyclers + 1) / 2).clamp(2, 8),
+            "void_recyclers must scale to half of scrap recyclers to prevent overflow backpressure"
         );
     }
 

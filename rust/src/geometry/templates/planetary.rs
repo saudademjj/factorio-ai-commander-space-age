@@ -162,8 +162,17 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
         "overflow",
     )?;
     if spec.void_recyclers > 0 {
-        col(&mut lay, turn, 2, main_row - 1, S, "overflow")?;
-        row(&mut lay, main_row, void_start, turn, W, "overflow")?;
+        // Incoming overflow enters the north (right) input of a west-facing priority splitter
+        // while the void-recycler return belt enters the south (left) input with `in_prio=left`.
+        // Giving the self-recycling return loop strict input priority prevents waste from
+        // saturating the return belt and deadlocking the upstream scrap recyclers.
+        col(&mut lay, turn, 2, main_row - 2, S, "overflow")?;
+        row(&mut lay, main_row - 1, void_return + 1, turn, W, "overflow")?;
+        lay.place_with(data, &splitter, void_return, main_row - 1, W, "overflow", |e| {
+            e.in_prio = Some("left".into());
+            e.out_prio = Some("left".into());
+        })?;
+        row(&mut lay, main_row, void_start, void_return - 1, W, "overflow")?;
         for index in 0..spec.void_recyclers {
             let x = void_start + 3 * index;
             lay.place(data, &t.inserter, x, main_row + 1, N, "overflow")?;
@@ -174,11 +183,12 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
             &mut lay,
             main_row + 6,
             void_start,
-            void_return - 1,
+            void_return,
             E,
             "overflow",
         )?;
-        col(&mut lay, void_return, main_row + 1, main_row + 6, N, "overflow")?;
+        col(&mut lay, void_return + 1, main_row + 1, main_row + 6, N, "overflow")?;
+        lay.place(data, &t.belt, void_return + 1, main_row, W, "overflow")?;
     } else {
         lay.place(data, &t.belt, turn, 2, E, "overflow")?;
         lay.ports
@@ -592,5 +602,46 @@ mod tests {
                 assert!(got.contains(out), "{input_item} port {port_name} missing {out}: got {got:?}");
             }
         }
+    }
+
+    #[test]
+    fn scrap_recycler_void_loop_prioritizes_return_belt_without_collisions() {
+        use super::super::base::check_power;
+        let data = crate::rules::gamedata::bundled_space_age();
+        let spec = ScrapSort {
+            recyclers: 8,
+            input_item: SCRAP.into(),
+            in_rate: None,
+            outputs: vec![
+                "holmium-ore".into(),
+                "low-density-structure".into(),
+                "battery".into(),
+                "ice".into(),
+                "stone".into(),
+                "copper-cable".into(),
+                "iron-gear-wheel".into(),
+            ],
+            tiers: Tiers::default(),
+            void_recyclers: 4,
+            modules: vec![],
+            aquilo_heat: false,
+        };
+        let layout = recycler(&spec, &data).unwrap();
+        assert!(layout.collisions().is_empty(), "collisions: {:?}", layout.collisions());
+        let (_, h) = layout.size();
+        assert!(h <= 16, "height {h} > 16");
+        let power = check_power(&layout, &data, &[]);
+        assert_eq!(power.components, 1);
+        assert!(power.unpowered.is_empty(), "unpowered: {:?}", power.unpowered);
+        let void_merger = layout
+            .entities
+            .iter()
+            .find(|e| e.role == "overflow" && e.d == W && e.in_prio.as_deref() == Some("left"))
+            .expect("void loop must merge return belt through a west-facing in_prio=left splitter");
+        assert_eq!(void_merger.out_prio.as_deref(), Some("left"));
+        let mut ext = IndexMap::new();
+        ext.insert("in".into(), vec![SCRAP.into()]);
+        let flow = crate::geometry::templates::base::simulate_flow(&layout, &data, Some(&ext));
+        assert!(flow.issues.is_empty(), "flow issues: {:?}", flow.issues);
     }
 }
