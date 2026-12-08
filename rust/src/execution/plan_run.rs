@@ -928,6 +928,15 @@ pub(crate) fn activate(ctx: &LogisticsContext, mode: Option<&str>) -> Result<Jso
 }
 
 fn gleba_kickstart(ctx: &LogisticsContext, plan: &Plan) -> Result<Json> {
+    let needs_egg = plan.steps.iter().any(|step| {
+        step.status == "done"
+            && step.kind == "sa_biochamber"
+            && step.params.get("recipe") == Some(&json!("pentapod-egg"))
+    });
+    gleba_kickstart_bus(ctx, needs_egg)
+}
+
+pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Result<Json> {
     use super::character::{point, Character};
 
     let surf = ctx.surface();
@@ -945,30 +954,10 @@ fn gleba_kickstart(ctx: &LogisticsContext, plan: &Plan) -> Result<Json> {
     }))?;
     worker.idle()?;
 
-    let needs_egg = plan.steps.iter().any(|step| {
-        step.status == "done"
-            && step.kind == "sa_biochamber"
-            && step.params.get("recipe") == Some(&json!("pentapod-egg"))
-    });
-    let mut egg_seeded = false;
-    let mut egg_note: Option<String> = None;
-
-    // 1) Harvest pentapod-egg seed FIRST while powered agricultural towers already fill harvest belts.
-    if needs_egg {
-        ctx.ensure_chunks(bus.x0 - 448, bus.b - 448, bus.x0 + 448, bus.b + 448);
-        match worker.act("harvest_egg_raft", json!({
-            "position": point(center),
-            "radius": 512,
-            "until_count": 3,
-        })) {
-            Ok(()) => {}
-            Err(err) => egg_note = Some(err.to_string()),
-        }
-    }
-
-    // 2) Walk back near bus, mine Gleba spoilage trees, prime every electric nutrients-from-spoilage
-    // igniter with non-perishable spoilage (so fruit/bioflux biochambers self-ignite on demand even
-    // after long farm-belt transit), and hand-craft a small fresh batch to refuel non-igniter rows.
+    // 1) Mine non-perishable Gleba spoilage trees FIRST, prime every electric
+    // nutrients-from-spoilage igniter west-to-east, hand-craft fresh nutrients, and refuel
+    // biochambers (centered on the fruit/bioflux/egg/science rows) so the bus is already live
+    // before harvesting perishable pentapod eggs.
     let _ = worker.act("goto", json!({"position": point(center), "radius": 8}));
     let bio_count = bus.modules.iter()
         .flat_map(|m| m.entities.iter())
@@ -984,7 +973,7 @@ fn gleba_kickstart(ctx: &LogisticsContext, plan: &Plan) -> Result<Json> {
         .collect();
     igniters.sort_by_key(|e| e.x);
     let igniter_spoilage = (igniters.len() as i64) * 100;
-    let target_nutrients = (bio_count * 4 + 4).min(40);
+    let target_nutrients = (bio_count * 5).min(120);
     let inv = worker.inventory()?;
     let have_nut = inv.get("nutrients").copied().unwrap_or_default();
     let need_nut_spoilage = ((target_nutrients - have_nut).max(0) * 10).max(60);
@@ -1026,8 +1015,8 @@ fn gleba_kickstart(ctx: &LogisticsContext, plan: &Plan) -> Result<Json> {
             "allow_partial": true,
         }));
     }
-    let refuel_center = (((bus.x0 + bus.end_x) / 2) as f64, (bus.b + 12) as f64);
-    let refuel_radius = ((bus.end_x - bus.x0) / 2 + 128).max(256);
+    let refuel_center = ((bus.x0 + 60) as f64, (bus.b + 12) as f64);
+    let refuel_radius = ((bus.end_x - (bus.x0 + 60)).abs().max(60) + 128).max(256);
     let _ = worker.act("refuel", json!({
         "position": point(refuel_center),
         "radius": refuel_radius,
@@ -1038,9 +1027,21 @@ fn gleba_kickstart(ctx: &LogisticsContext, plan: &Plan) -> Result<Json> {
         "ai_only": true,
     }));
 
-    // 3) Put harvested pentapod-eggs directly into the pentapod-egg biochamber input slots
-    // (eastmost first so spawned eggs travel west past every downstream egg-return inserter).
+    // 2) Harvest fresh pentapod-eggs LAST and drop them straight into the already-fueled,
+    // bioflux-fed pentapod-egg biochambers (eastmost first so spawned eggs travel west past
+    // every downstream egg-return inserter).
+    let mut egg_seeded = false;
+    let mut egg_note: Option<String> = None;
     if needs_egg {
+        ctx.ensure_chunks(bus.x0 - 448, bus.b - 448, bus.x0 + 448, bus.b + 448);
+        match worker.act("harvest_egg_raft", json!({
+            "position": point(center),
+            "radius": 512,
+            "until_count": 3,
+        })) {
+            Ok(()) => {}
+            Err(err) => egg_note = Some(err.to_string()),
+        }
         let inv_after = worker.inventory()?;
         let mut have_eggs = inv_after.get("pentapod-egg").copied().unwrap_or_default();
         if have_eggs > 0 {
@@ -1048,7 +1049,7 @@ fn gleba_kickstart(ctx: &LogisticsContext, plan: &Plan) -> Result<Json> {
                 .flat_map(|m| m.entities.iter())
                 .filter(|e| e.name == "biochamber" && e.recipe.as_deref() == Some("pentapod-egg"))
                 .collect();
-            egg_ents.sort_by(|a, b| b.x.cmp(&a.x));
+            egg_ents.sort_by_key(|e| std::cmp::Reverse(e.x));
             let n_egg = egg_ents.len() as i64;
             for (idx, egg_ent) in egg_ents.into_iter().enumerate() {
                 if have_eggs <= 0 {
