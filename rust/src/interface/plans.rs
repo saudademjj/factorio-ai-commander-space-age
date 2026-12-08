@@ -148,7 +148,7 @@ pub(super) fn execute(rt: &Runtime, args: &Parsed) -> Result<Json> {
             let _lease = district::store(ctx)?.lock_game_mutation(Some(&ctx.surface()))?;
             let state = ctx.bridge().call("set_research", json!({"tech":tech,"mode":args.p("mode")}))?;
             if !plan_run::research_queued(&state, tech) && !plan_run::already_researched(&state, tech) {
-                return Err(Error::Command(format!("游戏未将 {tech} 加入研究队列，请核对前置和研究触发条件")));
+                return Err(Error::Command(describe_research_queue_failure(tech, &state, &ctx.tech())));
             }
             Ok(state)
         }
@@ -270,10 +270,101 @@ pub(super) fn context(rt: &Runtime, args: &Parsed) -> Result<Json> {
 }
 
 
+fn describe_research_queue_failure(
+    tech_name: &str,
+    state: &Json,
+    tech_state: &crate::rules::TechState,
+) -> String {
+    const MAX_QUEUE: usize = 7;
+    let queue_len = state
+        .get("queue")
+        .and_then(Json::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let queued: std::collections::HashSet<&str> = state
+        .get("queue")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Json::as_str)
+        .collect();
+    if let Some(tech) = tech_state.techs.get(tech_name) {
+        if let Some(trigger) = tech.trigger.as_deref() {
+            return format!("科技 {tech_name} 需要游戏动作触发（{trigger}），不能直接加入研究队列");
+        }
+        let mut missing_triggers = Vec::new();
+        let mut missing_prereqs = Vec::new();
+        for prereq in &tech.prereqs {
+            if tech_state.researched(prereq) || queued.contains(prereq.as_str()) {
+                continue;
+            }
+            if let Some(pt) = tech_state.techs.get(prereq) {
+                if let Some(tr) = pt.trigger.as_deref() {
+                    missing_triggers.push(format!("{prereq}({tr})"));
+                    continue;
+                }
+            }
+            missing_prereqs.push(prereq.clone());
+        }
+        if !missing_triggers.is_empty() {
+            return format!(
+                "科技 {tech_name} 的前置科技需要先完成游戏动作触发：{}",
+                missing_triggers.join(", ")
+            );
+        }
+        if queue_len >= MAX_QUEUE {
+            return format!(
+                "研究队列已满（{queue_len}/{MAX_QUEUE}），无法加入 {tech_name}；请等待当前研究完成或使用 mode=front / mode=replace"
+            );
+        }
+        if !missing_prereqs.is_empty() {
+            return format!(
+                "科技 {tech_name} 缺少未就绪前置：{}（当前队列 {queue_len}/{MAX_QUEUE}）",
+                missing_prereqs.join(", ")
+            );
+        }
+    }
+    if queue_len >= MAX_QUEUE {
+        return format!(
+            "研究队列已满（{queue_len}/{MAX_QUEUE}），无法加入 {tech_name}；请等待当前研究完成或使用 mode=front / mode=replace"
+        );
+    }
+    format!("游戏未将 {tech_name} 加入研究队列（当前队列 {queue_len}/{MAX_QUEUE}），请核对前置和研究触发条件")
+}
+
 #[cfg(test)]
 mod bootstrap_stage_schema_tests {
-    use super::registry::parse_tool_args;
+    use super::{describe_research_queue_failure, registry::parse_tool_args};
+    use crate::rules::tech::{Tech, TechState};
     use serde_json::json;
+
+    #[test]
+    fn set_research_failure_message_distinguishes_full_queue_and_missing_prereqs() {
+        let mut ts = TechState::default();
+        ts.techs.insert(
+            "landfill".into(),
+            Tech { name: "landfill".into(), researched: false, prereqs: vec!["logistic-science-pack".into()], ..Default::default() },
+        );
+        ts.techs.insert(
+            "logistic-science-pack".into(),
+            Tech { name: "logistic-science-pack".into(), researched: true, ..Default::default() },
+        );
+        ts.techs.insert(
+            "plastics".into(),
+            Tech { name: "plastics".into(), researched: false, ..Default::default() },
+        );
+        ts.techs.insert(
+            "advanced-circuit".into(),
+            Tech { name: "advanced-circuit".into(), researched: false, prereqs: vec!["plastics".into()], ..Default::default() },
+        );
+        let full_q = json!({"queue": ["t1","t2","t3","t4","t5","t6","t7"]});
+        let msg_full = describe_research_queue_failure("landfill", &full_q, &ts);
+        assert!(msg_full.contains("7/7") && msg_full.contains("已满"), "{msg_full}");
+
+        let short_q = json!({"queue": ["t1","t2"]});
+        let msg_prereq = describe_research_queue_failure("advanced-circuit", &short_q, &ts);
+        assert!(msg_prereq.contains("plastics") && !msg_prereq.contains("已满"), "{msg_prereq}");
+    }
 
     #[test]
     fn bootstrap_starter_accepts_all_self_contained_stages_and_rejects_bad_keys() {

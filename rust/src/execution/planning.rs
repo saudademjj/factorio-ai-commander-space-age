@@ -621,6 +621,7 @@ fn evaluate_research_lab_guard(
     planned_labs: i64,
     plan_produces_bottleneck: bool,
     local_bus_has_bottleneck: bool,
+    local_bus_spare: f64,
     force: bool,
 ) -> ScienceGuardDecision {
     if planned_labs <= 0 {
@@ -641,6 +642,13 @@ fn evaluate_research_lab_guard(
     if bp_row.missing_labs == 0 && bp_row.deficit_per_s <= 1e-4 {
         return ScienceGuardDecision::Allow;
     }
+    // If this research plan reuses an unconsumed local/imported lane of the bottleneck pack
+    // whose spare ledger capacity already covers the apparent deficit (e.g. a freshly built
+    // science-pack lane backed up with 0 consumers before labs tap it), allow connecting labs.
+    let effective_deficit = (bp_row.deficit_per_s - local_bus_spare.max(0.0)).max(0.0);
+    if tech_uses_bottleneck && local_bus_spare > 1e-4 && effective_deficit <= 1e-4 {
+        return ScienceGuardDecision::Allow;
+    }
     let research = report.research.as_deref().unwrap_or("当前研究");
     let gap = if bp_row.deficit_per_s > 1e-4 {
         format!(
@@ -657,7 +665,7 @@ fn evaluate_research_lab_guard(
         && (bp_row.missing_labs >= 2
             || (bp_row.missing_labs > 0 && bp_row.missing_labs * 2 >= report.active_labs));
     let worsens_bottleneck =
-        bp_row.deficit_per_s > 1e-4 || !tech_uses_bottleneck || !local_bus_has_bottleneck;
+        effective_deficit > 1e-4 || !tech_uses_bottleneck || !local_bus_has_bottleneck;
 
     if severe && worsens_bottleneck {
         let msg = format!(
@@ -714,17 +722,24 @@ fn apply_science_guard(
                     && step.outputs.get(pack).copied().unwrap_or(0.0) > 1e-6
             })
         });
-        let local_bus_has_bottleneck = bp.is_some_and(|pack| {
-            local_available.get(pack).copied().unwrap_or(0.0) > 1e-6
-                || compiler
+        let local_bus_spare = bp.map_or(0.0, |pack| {
+            let local = local_available.get(pack).copied().unwrap_or(0.0).max(0.0);
+            let imported = compiler
+                .plan
+                .steps
+                .iter()
+                .filter(|step| step.kind == "external_lane")
+                .map(|step| step.outputs.get(pack).copied().unwrap_or(0.0).max(0.0))
+                .sum::<f64>();
+            local + imported
+        });
+        let local_bus_has_bottleneck = local_bus_spare > 1e-6
+            || bp.is_some_and(|pack| {
+                compiler
                     .bus
                     .as_ref()
                     .is_some_and(|b| b.lanes.iter().any(|l| l.item == pack && l.supply > 1e-6))
-                || compiler.plan.steps.iter().any(|step| {
-                    step.kind == "external_lane"
-                        && step.outputs.get(pack).copied().unwrap_or(0.0) > 1e-6
-                })
-        });
+            });
         evaluate_research_lab_guard(
             &report,
             product,
@@ -732,6 +747,7 @@ fn apply_science_guard(
             planned_labs,
             plan_produces_bottleneck,
             local_bus_has_bottleneck,
+            local_bus_spare,
             force,
         )
     };
@@ -5389,7 +5405,7 @@ mod research_bottleneck_guard_tests {
         let report = blue_starved_report();
 
         // Adding 10 more labs without producing blue science during 55-lab blue starvation -> reject.
-        match evaluate_research_lab_guard(&report, "electric-engine", true, 10, false, false, false) {
+        match evaluate_research_lab_guard(&report, "electric-engine", true, 10, false, false, 0.0, false) {
             ScienceGuardDecision::Reject(msg) => {
                 assert!(msg.contains("chemical-science-pack"), "{msg}");
                 assert!(msg.contains("55/55"), "{msg}");
@@ -5401,13 +5417,13 @@ mod research_bottleneck_guard_tests {
         // Building a new blue-science research district (s1-blue-science / s1-nauvis-blue-district)
         // produces the bottleneck pack -> allow!
         assert_eq!(
-            evaluate_research_lab_guard(&report, "advanced-oil-processing", true, 2, true, false, false),
+            evaluate_research_lab_guard(&report, "advanced-oil-processing", true, 2, true, false, 0.0, false),
             ScienceGuardDecision::Allow
         );
 
         // Explicit force=true -> Warn instead of Reject.
         assert!(matches!(
-            evaluate_research_lab_guard(&report, "electric-engine", true, 10, false, false, true),
+            evaluate_research_lab_guard(&report, "electric-engine", true, 10, false, false, 0.0, true),
             ScienceGuardDecision::Warn(_)
         ));
 
@@ -5425,7 +5441,7 @@ mod research_bottleneck_guard_tests {
             "nauvis",
         );
         assert!(matches!(
-            evaluate_research_lab_guard(&early, "automation-2", true, 2, false, false, false),
+            evaluate_research_lab_guard(&early, "automation-2", true, 2, false, false, 0.0, false),
             ScienceGuardDecision::Warn(_)
         ));
 
@@ -5444,9 +5460,33 @@ mod research_bottleneck_guard_tests {
             "nauvis",
         );
         assert_eq!(
-            evaluate_research_lab_guard(&orbital, "space-platform-thruster", true, 8, false, true, false),
+            evaluate_research_lab_guard(&orbital, "space-platform-thruster", true, 8, false, true, 0.0, false),
             ScienceGuardDecision::Allow
         );
+
+        // Freshly built unconsumed green-science lane (0.4/s spare on local bus) backed up so
+        // live made_per_s dropped to 0.17/s -> labs reusing that lane must be allowed, while
+        // a plan without spare bus capacity is still rejected.
+        let idle_green = analyze_research_bottleneck(
+            &json!({
+                "surface": "nauvis", "research": "logistics-2", "progress": 0.0,
+                "labs": 6, "compatible_labs": 6, "unpowered_labs": 0, "missing_pack_labs": 6,
+                "packs": {
+                    "automation-science-pack": {"amount": 1, "made_per_s": 0.5, "used_per_s": 0.0, "need_per_s": 0.4, "shortfall_per_s": 0.0, "missing_labs": 0},
+                    "logistic-science-pack": {"amount": 1, "made_per_s": 0.17, "used_per_s": 0.0, "need_per_s": 0.4, "shortfall_per_s": 0.23, "missing_labs": 6}
+                }
+            }),
+            &TechState::default(),
+            "nauvis",
+        );
+        assert_eq!(
+            evaluate_research_lab_guard(&idle_green, "logistics-2", true, 6, false, true, 0.4, false),
+            ScienceGuardDecision::Allow
+        );
+        assert!(matches!(
+            evaluate_research_lab_guard(&idle_green, "logistics-2", true, 6, false, false, 0.0, false),
+            ScienceGuardDecision::Reject(_)
+        ));
     }
 
     #[test]

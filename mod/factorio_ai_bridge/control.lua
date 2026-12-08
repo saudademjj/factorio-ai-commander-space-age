@@ -117,17 +117,123 @@ local function set_research(args)
     end
     error(message)
   end
+
+  local MAX_QUEUE = 7
+  local cur_q = force.research_queue or {}
+  local in_queue = {}
+  for _, t in ipairs(cur_q) do in_queue[t.name] = true end
+
   local mode = args.mode or "replace"
-  if mode == "replace" then
-    force.research_queue = { name }
-  elseif mode == "front" then
-    local q = { name }
-    for _, t in pairs(force.research_queue or {}) do if t.name ~= name then q[#q + 1] = t.name end end
-    force.research_queue = q
-  else
-    force.add_research(name)
+  if mode == "append" and in_queue[name] then
+    return S.research()
   end
-  return S.research()
+
+  -- 拓扑序收集未完成前置：触发型/禁用前置报错，普通前置可按依赖顺序自动补队
+  local visited, chain, trigger_prereqs, disabled_prereqs = {}, {}, {}, {}
+  local function collect(t)
+    if visited[t.name] or t.researched then return end
+    visited[t.name] = true
+    local pnames = {}
+    for pn, _ in pairs(t.prerequisites or {}) do pnames[#pnames + 1] = pn end
+    table.sort(pnames)
+    for _, pn in ipairs(pnames) do
+      local pt = force.technologies[pn]
+      if pt and not pt.researched then collect(pt) end
+    end
+    if t.name ~= name then
+      if not t.enabled then
+        disabled_prereqs[#disabled_prereqs + 1] = t.name
+      else
+        local ptrig = util.try_get(t.prototype, "research_trigger")
+        if ptrig then
+          trigger_prereqs[#trigger_prereqs + 1] = t.name .. "(" .. tostring(ptrig.type) .. ")"
+        else
+          chain[#chain + 1] = t.name
+        end
+      end
+    end
+  end
+  collect(tech)
+
+  local best_effort = args.best_effort == true
+  if #disabled_prereqs > 0 then
+    if best_effort then return S.research() end
+    error("科技 " .. name .. " 存在不可研究的前置科技：" .. table.concat(disabled_prereqs, ", "))
+  end
+  if #trigger_prereqs > 0 then
+    if best_effort then return S.research() end
+    error("科技 " .. name .. " 的前置科技需要先完成游戏动作触发：" .. table.concat(trigger_prereqs, ", "))
+  end
+
+  local auto_prereqs = {}
+  if mode == "replace" then
+    local q = {}
+    for _, pn in ipairs(chain) do
+      q[#q + 1] = pn
+      auto_prereqs[#auto_prereqs + 1] = pn
+    end
+    q[#q + 1] = name
+    if #q > MAX_QUEUE then
+      error(string.format(
+        "科技 %s 连同 %d 项未完成前置共 %d 项，超过研究队列上限 %d（缺失前置：%s）；请先研究前置科技",
+        name, #auto_prereqs, #q, MAX_QUEUE, table.concat(auto_prereqs, ", ")
+      ))
+    end
+    force.research_queue = q
+  elseif mode == "front" then
+    local front, front_set = {}, {}
+    for _, pn in ipairs(chain) do
+      front[#front + 1] = pn
+      front_set[pn] = true
+      if not in_queue[pn] then auto_prereqs[#auto_prereqs + 1] = pn end
+    end
+    front[#front + 1] = name
+    front_set[name] = true
+    if #front > MAX_QUEUE then
+      error(string.format(
+        "科技 %s 连同 %d 项未完成前置共 %d 项，超过研究队列上限 %d（未完成前置：%s）；请先研究前置科技",
+        name, #chain, #front, MAX_QUEUE, table.concat(chain, ", ")
+      ))
+    end
+    for _, t in ipairs(cur_q) do
+      if not front_set[t.name] and #front < MAX_QUEUE then
+        front[#front + 1] = t.name
+      end
+    end
+    force.research_queue = front
+  else
+    local to_add = {}
+    for _, pn in ipairs(chain) do
+      if not in_queue[pn] then
+        to_add[#to_add + 1] = pn
+        auto_prereqs[#auto_prereqs + 1] = pn
+      end
+    end
+    to_add[#to_add + 1] = name
+    local cur_len = #cur_q
+    if cur_len >= MAX_QUEUE then
+      if best_effort then return S.research() end
+      error(string.format(
+        "研究队列已满（%d/%d），无法追加 %s；请等待当前研究完成，或改用 mode=front / mode=replace",
+        cur_len, MAX_QUEUE, name
+      ))
+    end
+    if cur_len + #to_add > MAX_QUEUE then
+      if best_effort then return S.research() end
+      error(string.format(
+        "研究队列空位不足（当前 %d/%d，仅余 %d 位），无法连同 %d 项缺失前置一并追加 %s（缺失前置：%s）；请等队列腾空或先单独排队前置",
+        cur_len, MAX_QUEUE, MAX_QUEUE - cur_len, #auto_prereqs, name, table.concat(auto_prereqs, ", ")
+      ))
+    end
+    for _, tn in ipairs(to_add) do
+      force.add_research(tn)
+    end
+  end
+  local state = S.research()
+  if #auto_prereqs > 0 then
+    state.auto_queued_prerequisites = auto_prereqs
+  end
+  return state
 end
 
 local function build_opts(a)

@@ -927,7 +927,7 @@ fn research(ctx: &LogisticsContext, techs: &[String], instant: bool) -> Result<V
     let mut waiting = Vec::new();
     for name in names {
         if !research_queued(&state, &name) && tech.techs[&name].trigger.is_none() {
-            state = bridge.call("set_research", json!({"tech":name,"mode":"append"}))?;
+            state = bridge.call("set_research", json!({"tech":name,"mode":"append","best_effort":true}))?;
         }
         if !research_queued(&state, &name) && !already_researched(&state, &name) {
             waiting.push(name);
@@ -2785,5 +2785,80 @@ mod tests {
             "must stop expanding once r=512 satisfies total_spoilage"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn research_closure_uses_best_effort_for_triggers_and_queue_cap() {
+        use std::sync::{Arc, Mutex, RwLock};
+        use crate::core::{Bridge, Settings};
+        use crate::logistics::LogisticsContext;
+        use crate::perception::PerceptionEngine;
+        use crate::rules::tech::{Tech, TechState};
+
+        struct ResearchMockBridge {
+            queue: Mutex<Vec<String>>,
+            seen_best_effort: Mutex<Vec<(String, bool)>>,
+        }
+        impl Bridge for ResearchMockBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "research_status" => {
+                        let q = self.queue.lock().unwrap().clone();
+                        Ok(json!({"queue": q, "current": q.first().cloned()}))
+                    }
+                    "set_research" => {
+                        let tech = args["tech"].as_str().unwrap().to_string();
+                        let best_effort = args["best_effort"] == true;
+                        self.seen_best_effort.lock().unwrap().push((tech.clone(), best_effort));
+                        let mut q = self.queue.lock().unwrap();
+                        if tech != "plastics" && q.len() < 7 && !q.contains(&tech) {
+                            q.push(tech);
+                        }
+                        Ok(json!({"queue": q.clone(), "current": q.first().cloned()}))
+                    }
+                    other => Err(crate::core::Error::Command(format!("unexpected cmd {other}"))),
+                }
+            }
+        }
+
+        let mut ts = TechState::default();
+        ts.techs.insert(
+            "oil-processing".into(),
+            Tech { name: "oil-processing".into(), researched: false, trigger: Some("mine-entity".into()), ..Default::default() },
+        );
+        ts.techs.insert(
+            "plastics".into(),
+            Tech { name: "plastics".into(), researched: false, prereqs: vec!["oil-processing".into()], ..Default::default() },
+        );
+        for i in 1..=8 {
+            ts.techs.insert(
+                format!("t{i}"),
+                Tech {
+                    name: format!("t{i}"),
+                    researched: false,
+                    prereqs: if i == 1 { vec![] } else { vec![format!("t{}", i - 1)] },
+                    ..Default::default()
+                },
+            );
+        }
+        let bridge = Arc::new(ResearchMockBridge {
+            queue: Mutex::new(Vec::new()),
+            seen_best_effort: Mutex::new(Vec::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(ts),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, None, None, None);
+        let waiting = super::research(&ctx, &["plastics".into(), "t8".into()], false).unwrap();
+        assert!(waiting.contains(&"oil-processing".to_string()));
+        assert!(waiting.contains(&"plastics".to_string()));
+        assert!(waiting.contains(&"t8".to_string()), "8th tech exceeds 7-slot cap and must wait: {waiting:?}");
+        let calls = bridge.seen_best_effort.lock().unwrap();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|(_, be)| *be), "all batch set_research calls must set best_effort=true: {calls:?}");
     }
 }

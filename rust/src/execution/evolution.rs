@@ -88,7 +88,7 @@ fn research(ctx: &LogisticsContext, apply: bool) -> Result<Json> {
         for suggestion in &suggestions {
             for name in suggestion.list_of("path").iter().filter_map(Json::as_str) {
                 if tech.techs.get(name).is_some_and(|t| !t.researched && t.trigger.is_none()) && known.insert(name) {
-                    bridge.call("set_research", json!({"tech":name,"mode":"append"}))?;
+                    bridge.call("set_research", json!({"tech":name,"mode":"append","best_effort":true}))?;
                     queued.push(name);
                 }
             }
