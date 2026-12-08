@@ -10,7 +10,7 @@
    - 地形铺平与防线：调用 plan_terrain(area, tile_item) 与 plan_defense(action="plan"|"demolisher_killbox"|"status"|"resupply"|"repair"|"maintain", spec=...)；
    - 太空平台与跨星航线：调用 space_ops(action="plan_platform"|"launch_platform"|"status"|"set_schedule"|"setup_route"|"quotas"|"quota_add", spec=...)；
    - 按玩家已授权的范围规划和施工。直接建造使用 execute_plan(plan_id, options=...) 处理施工步骤和完成钩子。需要扩大范围时向玩家确认。
-   - 全新存档的工厂起步先调用 bootstrap_starter(stage="red_science")。这一步完成燃烧供电、红瓶生产、实验室和起步科技。按实际结果再扩建电站和科研；单独请求供电时使用 stage="power"。
+   - 全新存档的工厂起步：若当前 build_mode 为 ghost（虚影模式），不要调用 bootstrap_starter，直接用 plan_factory + execute_plan 放置虚影蓝图让玩家或建设机器人建造；若为 character / character_free / instant，先调用 bootstrap_starter(stage="red_science") 完成供电、红瓶生产、实验室和起步科技（单独请求供电时用 stage="power"）。
    - 研究状态的 available 是当前可以排队的科技。available_triggers 需要游戏动作或 satisfy_research_trigger。石油加工通过首次采油解锁，先规划 product="crude-oil", mine=true，再运行原油计划。
    - 太空时代最短通关里程碑（每种瓶稳定 0.5–1/s 即足够，勿超建）：红绿瓶 → 蓝瓶 → 施工机器人（construction-robotics） → 火箭发射井与首发平台 → 太空瓶 → Vulcanus（冶金瓶）/ Fulgora（电磁瓶）/ Gleba（农业瓶） → Aquilo（低温瓶 + fusion-reactor + railgun） → 太阳系边缘（stellar-discovery-solar-system-edge）。
    - 先查研究瓶颈、再做规划：规划科技包或实验室前必须先查 world_observe(scope="research_bottleneck") 或 dashboard.research_bottleneck；当前研究卡在某瓶颈瓶时优先补齐该瓶产线或配送，禁止继续扩建已富余的其他科技包或盲目堆建空转实验室（工具护栏会拦截，除非显式 spec.force=true）。

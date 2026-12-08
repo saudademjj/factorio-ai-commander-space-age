@@ -216,6 +216,8 @@ pub struct Settings {
     pub build_mode: BuildMode,
     pub instant_research: bool,
     pub free_materials: bool,
+    pub config_path: Option<PathBuf>,
+    pub build_mode_from_env: bool,
     pub agent_id: String,
     pub surface: String,
     pub state_file: PathBuf,
@@ -239,6 +241,8 @@ impl Default for Settings {
             build_mode: BuildMode::Ghost,
             instant_research: false,
             free_materials: false,
+            config_path: None,
+            build_mode_from_env: false,
             agent_id: "main".into(),
             surface: "nauvis".into(),
             state_file: server_dir().join("base_state.json"),
@@ -359,6 +363,7 @@ pub fn load_settings(path: Option<&Path>, env: Option<&HashMap<String, String>>)
     if !rcon_env.is_empty() {
         top_env.insert("rcon".into(), Value::Object(rcon_env));
     }
+    let build_mode_from_env = get("FAI_BUILD_MODE").is_some();
     if let Some(v) = get("FAI_BUILD_MODE") {
         top_env.insert("build_mode".into(), json!(v));
     }
@@ -448,7 +453,26 @@ pub fn load_settings(path: Option<&Path>, env: Option<&HashMap<String, String>>)
             merged.insert("state_file".into(), json!(base_dir.join(p).to_string_lossy()));
         }
     }
-    settings_from_json(&Value::Object(merged))
+    let mut settings = settings_from_json(&Value::Object(merged))?;
+    settings.config_path = Some(cfg_path);
+    settings.build_mode_from_env = build_mode_from_env;
+    Ok(settings)
+}
+
+/// 从磁盘 TOML 读取最新的 build_mode / free_materials / instant_research，用于运行期热重载。
+/// 若文件不存在、解析失败或未显式声明 build_mode，返回 None。
+pub fn read_build_mode_from_toml(path: &Path) -> Option<(BuildMode, bool, Option<bool>)> {
+    let text = read_text_utf8_sig(path).ok()?;
+    let t: toml::Value = toml::from_str(&text).ok()?;
+    let Value::Object(m) = toml_to_json(t) else { return None; };
+    let raw = m.get("build_mode")?.as_str()?.trim();
+    let instant_research = m.get("instant_research").and_then(Value::as_bool);
+    if raw.eq_ignore_ascii_case("character_free") {
+        return Some((BuildMode::Character, true, instant_research));
+    }
+    let mode = BuildMode::parse(raw)?;
+    let free = m.get("free_materials").and_then(Value::as_bool).unwrap_or(false);
+    Some((mode, free, instant_research))
 }
 
 fn verr(loc: &str, msg: impl Into<String>) -> Error {

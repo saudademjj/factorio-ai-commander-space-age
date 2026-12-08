@@ -29,11 +29,39 @@ pub(super) struct JoinGame {
     pub mods: PathBuf,
     pub directory: PathBuf,
     pub port: u16,
+    pub admin_user: Option<String>,
 }
 
 impl JoinGame {
     pub fn open(&self) -> Result<()> {
-        let config = write_ini(&self.directory.join("client"), &self.data)?;
+        let client_dir = self.directory.join("client");
+        let config = write_ini(&client_dir, &self.data)?;
+        let player_data = client_dir.join("player-data.json");
+        if let Some(ref name) = self.admin_user {
+            if !player_data.is_file() {
+                let _ = atomic_write_text(
+                    &player_data,
+                    &serde_json::to_string_pretty(&json!({ "service-username": name }))?,
+                );
+            } else if let Ok(raw) = fs::read_to_string(&player_data) {
+                if let Ok(mut data) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let empty_name = data
+                        .get("service-username")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .is_none_or(str::is_empty);
+                    if empty_name {
+                        if let Some(obj) = data.as_object_mut() {
+                            obj.insert("service-username".into(), json!(name));
+                            let _ = atomic_write_text(
+                                &player_data,
+                                &serde_json::to_string_pretty(&data)?,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Command::new(&self.executable)
             .arg("--config")
             .arg(config)
@@ -45,7 +73,7 @@ impl JoinGame {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| Error::Io(format!("無法打開 Factorio 用戶端：{e}")))?;
+            .map_err(|e| Error::Io(format!("无法打开 Factorio 客户端：{e}")))?;
         Ok(())
     }
 }
@@ -72,18 +100,18 @@ impl LocalGame {
             .skip(1)
             .map(|dir| dir.join("data"))
             .find(|dir| dir.join("base").join("info.json").is_file())
-            .ok_or_else(|| Error::Value("找不到 Factorio 的遊戲資源目錄 data/base".into()))?;
+            .ok_or_else(|| Error::Value("找不到 Factorio 的游戏资源目录 data/base".into()))?;
         let base = read_mod_info(&data.join("base"))?;
         if !base["version"].as_str().is_some_and(supported_game) {
-            return Err(Error::Value("請選擇 Factorio 2.1 的執行檔".into()));
+            return Err(Error::Value("请选择 Factorio 2.1 的主程序".into()));
         }
         if values.space_age && !data.join("space-age").join("info.json").is_file() {
             return Err(Error::Value(
-                "此 Factorio 安裝未包含 Space Age，請取消勾選或選擇另一套遊戲".into(),
+                "此 Factorio 安装未包含 Space Age，请取消勾选或选择另一套游戏".into(),
             ));
         }
-        let source_save = optional_file(&values.save, "來源存檔")?;
-        let source_mods = optional_file(&values.mod_list, "模組清單")?;
+        let source_save = optional_file(&values.save, "来源存档")?;
+        let source_mods = optional_file(&values.mod_list, "模组列表")?;
         let exe_id = executable.to_string_lossy().to_lowercase();
         let save_id = source_save.as_deref().map_or_else(
             || "new-world".into(),
@@ -92,18 +120,18 @@ impl LocalGame {
         let directory = session_dir(home, Mode::Local, &[&exe_id, &save_id]);
         let lock = lock_session(&directory)?;
         if values.game_port == 0 || values.local_rcon_port == 0 {
-            return Err(Error::Value("連線埠必須介於 1 到 65535".into()));
+            return Err(Error::Value("端口必须介于 1 到 65535".into()));
         }
         UdpSocket::bind((Ipv4Addr::UNSPECIFIED, values.game_port))
-            .map_err(|_| Error::Io(format!("遊戲 UDP 埠 {} 已使用或無法開啟", values.game_port)))?;
+            .map_err(|_| Error::Io(format!("游戏 UDP 端口 {} 已被占用或无法打开", values.game_port)))?;
         TcpListener::bind((Ipv4Addr::LOCALHOST, values.local_rcon_port)).map_err(|_| {
             Error::Io(format!(
-                "RCON TCP 埠 {} 已使用或無法開啟",
+                "RCON TCP 端口 {} 已被占用或无法打开",
                 values.local_rcon_port
             ))
         })?;
 
-        progress("正在準備 Factorio 私有資料目錄和 Mod 0.2.7…");
+        progress("正在准备 Factorio 私有数据目录和 Mod 0.2.7…");
         let mods = prepare_mods(
             &directory,
             mod_source,
@@ -128,8 +156,9 @@ impl LocalGame {
         )?;
         // Whoever starts the server from this Windows account becomes its admin, so
         // they can change map mod settings such as the AI build mode in game.
+        let admins = local_admins_with_client(&executable, Some(&directory.join("client")));
         let adminlist = directory.join("server-adminlist.json");
-        atomic_write_text(&adminlist, &serde_json::to_string(&local_admins(&executable))?)?;
+        atomic_write_text(&adminlist, &serde_json::to_string(&admins)?)?;
         let saves = server_data.join("saves");
         fs::create_dir_all(&saves)?;
         let save = saves.join("world.zip");
@@ -139,20 +168,20 @@ impl LocalGame {
             let staged = saves.join(format!(".world-{:016x}.zip", rand::random::<u64>()));
             let preparation = (|| {
                 if let Some(source) = source_save {
-                    progress("正在複製來源存檔…");
+                    progress("正在复制来源存档…");
                     fs::copy(source, &staged)?;
                 } else {
-                    progress("正在建立新的 Factorio 存檔…");
+                    progress("正在创建新的 Factorio 存档…");
                     let mut create = game_command(&executable, &config, &mods, &log)?;
                     let mut job = create
                         .arg("--create")
                         .arg(&staged)
                         .spawn()
-                        .map_err(|e| Error::Io(format!("無法啟動 Factorio 來建立存檔：{e}")))?;
+                        .map_err(|e| Error::Io(format!("无法启动 Factorio 来创建存档：{e}")))?;
                     wait_for_save(&mut job, stop, &log)?;
                 }
                 if !staged.is_file() {
-                    return Err(Error::Io(format!("無法建立存檔，請查看 {}", log.display())));
+                    return Err(Error::Io(format!("无法创建存档，请查看 {}", log.display())));
                 }
                 check_cancelled(stop)?;
                 fs::rename(&staged, &save)?;
@@ -164,7 +193,7 @@ impl LocalGame {
             preparation?;
         }
         check_cancelled(stop)?;
-        progress("正在啟動 Factorio 專用伺服器…");
+        progress("正在启动 Factorio 专用服务器…");
         let rcon = RconSettings {
             host: "127.0.0.1".into(),
             port: values.local_rcon_port,
@@ -188,13 +217,14 @@ impl LocalGame {
             .arg("--server-adminlist")
             .arg(&adminlist)
             .spawn()
-            .map_err(|e| Error::Io(format!("無法啟動 Factorio 伺服器：{e}")))?;
+            .map_err(|e| Error::Io(format!("无法启动 Factorio 服务器：{e}")))?;
         let join = JoinGame {
             executable,
             data,
             mods,
             directory: directory.clone(),
             port: values.game_port,
+            admin_user: admins.into_iter().next(),
         };
         Ok(Self {
             process,
@@ -224,7 +254,7 @@ impl LocalGame {
                 thread::sleep(Duration::from_millis(250));
             }
             return Err(Error::Command(
-                "伺服器未回應正常關閉指令。遊戲仍在運行，可稍後再試。".into(),
+                "服务器未响应正常关闭指令。游戏仍在运行，可稍后再试。".into(),
             ));
         }
         Ok(())
@@ -261,12 +291,18 @@ fn write_ini(directory: &Path, data: &Path) -> Result<PathBuf> {
 }
 
 /// Factorio usernames signed in on this Windows account (portable install or
-/// %APPDATA%\Factorio). Players joining over the LAN are not included.
+/// %APPDATA%\Factorio). Falls back to Windows %USERNAME% so offline/LAN hosts
+/// still get server admin rights to switch build mode in game.
 pub(super) fn local_admins(executable: &Path) -> Vec<String> {
+    local_admins_with_client(executable, None)
+}
+
+fn local_admins_with_client(executable: &Path, client_dir: Option<&Path>) -> Vec<String> {
     let root = executable.ancestors().nth(3).map(Path::to_path_buf);
-    let mut folders: Vec<PathBuf> = detect_factorio_paths(root.as_deref(), None)
-        .data_dir
+    let mut folders: Vec<PathBuf> = client_dir
+        .map(Path::to_path_buf)
         .into_iter()
+        .chain(detect_factorio_paths(root.as_deref(), None).data_dir)
         .chain(root)
         .collect();
     if let Some(appdata) = std::env::var_os("APPDATA") {
@@ -290,13 +326,21 @@ pub(super) fn local_admins(executable: &Path) -> Vec<String> {
             }
         }
     }
+    if names.is_empty() {
+        if let Ok(user) = std::env::var("USERNAME") {
+            let trimmed = user.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                names.push(trimmed.to_string());
+            }
+        }
+    }
     names
 }
 
 fn ini_path(path: &Path) -> Result<String> {
     let text = path.to_string_lossy();
     if text.contains(['\n', '\r']) {
-        return Err(Error::Value("Factorio 的路徑包含換行符".into()));
+        return Err(Error::Value("Factorio 的路径包含换行符".into()));
     }
     Ok(text.replace('\\', "/"))
 }
@@ -309,7 +353,7 @@ fn factorio_path(value: &str) -> Result<PathBuf> {
         path
     };
     if !candidate.is_file() {
-        return Err(Error::Value("請選擇已安裝的 Factorio 執行檔".into()));
+        return Err(Error::Value("请选择已安装的 Factorio 主程序".into()));
     }
     absolute_existing(&candidate)
 }
@@ -362,7 +406,7 @@ fn wait_for_save(job: &mut Child, stop: &AtomicBool, log: &Path) -> Result<()> {
         if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
             let _ = job.kill();
             let _ = job.wait();
-            break Err(Error::Timeout("建圖已取消或逾時".into()));
+            break Err(Error::Timeout("建图已取消或超时".into()));
         }
         thread::sleep(Duration::from_millis(250));
     };
@@ -370,7 +414,7 @@ fn wait_for_save(job: &mut Child, stop: &AtomicBool, log: &Path) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Command(format!(
-            "Factorio 無法建立存檔，請查看 {}",
+            "Factorio 无法创建存档，请查看 {}",
             log.display()
         )))
     }
@@ -378,7 +422,7 @@ fn wait_for_save(job: &mut Child, stop: &AtomicBool, log: &Path) -> Result<()> {
 
 pub(super) fn check_cancelled(stop: &AtomicBool) -> Result<()> {
     if stop.load(Ordering::Acquire) {
-        Err(Error::Command("已取消啟動".into()))
+        Err(Error::Command("已取消启动".into()))
     } else {
         Ok(())
     }
@@ -394,7 +438,7 @@ fn prepare_mods(
     let info = read_mod_info(bundle)?;
     if info["name"] != MOD_NAME || info["version"] != MOD_VERSION {
         return Err(Error::Value(format!(
-            "啟動器需要隨附的 Factorio AI Bridge {MOD_VERSION}"
+            "启动器需要随附的 Factorio AI Bridge {MOD_VERSION}"
         )));
     }
     let (mut names, mut files) = (HashSet::new(), Vec::new());
@@ -404,22 +448,22 @@ fn prepare_mods(
     if let Some(list) = source_list {
         let raw = fs::read_to_string(list)?;
         configuration = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-            .map_err(|e| Error::Value(format!("無法讀取模組清單：{e}")))?;
+            .map_err(|e| Error::Value(format!("无法读取模组列表：{e}")))?;
         let rows = configuration["mods"]
             .as_array()
-            .ok_or_else(|| Error::Value("模組清單缺少 mods 陣列".into()))?;
+            .ok_or_else(|| Error::Value("模组列表缺少 mods 数组".into()))?;
         for row in rows {
             let name = row["name"]
                 .as_str()
                 .filter(|name| valid_mod_name(name))
-                .ok_or_else(|| Error::Value("模組清單包含無效名稱".into()))?;
+                .ok_or_else(|| Error::Value("模组列表包含无效名称".into()))?;
             if row["enabled"] == true && name != MOD_NAME && !OFFICIAL_MODS.contains(&name) {
                 names.insert(name.to_owned());
             }
         }
         let folder = list
             .parent()
-            .ok_or_else(|| Error::Io("找不到其他模組的目錄".into()))?;
+            .ok_or_else(|| Error::Io("找不到其他模组的目录".into()))?;
         let mut found = HashSet::new();
         for entry in fs::read_dir(folder)? {
             let entry = entry?;
@@ -449,7 +493,7 @@ fn prepare_mods(
         }
         if let Some(missing) = names.difference(&found).min() {
             return Err(Error::Command(format!(
-                "模組清單啟用了 {missing}，請確認其檔案與清單位於同一目錄"
+                "模组列表启用了 {missing}，请确认其文件与列表位于同一目录"
             )));
         }
         let settings = folder.join("mod-settings.dat");
@@ -459,7 +503,7 @@ fn prepare_mods(
     }
     let rows = configuration["mods"]
         .as_array_mut()
-        .ok_or_else(|| Error::Value("模組清單無效".into()))?;
+        .ok_or_else(|| Error::Value("模组列表无效".into()))?;
     rows.retain(|item| {
         item["name"] != MOD_NAME && item["name"] != "base" && item["name"] != "space-age"
     });

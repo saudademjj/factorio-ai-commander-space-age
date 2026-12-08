@@ -46,8 +46,19 @@ script.on_init(function() init_storage(true) end)
 script.on_configuration_changed(function() init_storage(false) end)
 script.on_event(defines.events.on_runtime_mod_setting_changed, function(e)
   if e and e.setting then
+    local prev_mode = (e.setting == "fai-build-mode") and util.effective_build_mode() or nil
     util.apply_mod_settings(e.setting, false)
     if e.setting == "fai-build-mode" then util.on_build_mode_setting_changed() end
+    if e.setting == "fai-build-mode" then
+      local cur_mode = util.effective_build_mode()
+      if cur_mode ~= prev_mode then
+        local cfg = util.cfg() or util.DEFAULT_CONFIG
+        game.print(
+          (cfg.chat_prefix or "[AI 工程师]") .. " 建造模式已切换为 " .. cur_mode .. "（新下发施工立即生效）",
+          { color = cfg.chat_color or { r = 0.35, g = 0.85, b = 1, a = 1 } }
+        )
+      end
+    end
     if A.on_setting_changed then A.on_setting_changed(e.setting) end
   end
 end)
@@ -526,14 +537,41 @@ commands.add_command("fai-status", "查看 Factorio AI Bridge 运行状态、AI 
   end
   print_to_caller(cmd, string.format(
     "Mod %s (%s) | 模式=%s | 安全边距=%d格 | 角色=%s | 施工中=%d 缺料=%d | 待取事件=%d",
-    mod_v, sa_tag, tostring(cfg.build_mode), tonumber(cfg.human_margin) or 2,
+    mod_v, sa_tag, util.effective_build_mode(), tonumber(cfg.human_margin) or 2,
     a_desc, running, blocked, (Q.summary().pending or 0)
   ))
 end)
 
+commands.add_command("fai-mode", "查看或切换 AI 建造模式：/fai-mode [ghost|character|character_free|instant]", function(cmd)
+  local param = cmd.parameter and string.match(cmd.parameter, "^%s*(.-)%s*$") or ""
+  if param == "" then
+    local cfg = util.cfg() or util.DEFAULT_CONFIG
+    local src = cfg.build_mode_from_game and "游戏内设置" or "启动器 / config.toml"
+    print_to_caller(cmd, "当前建造模式=" .. util.effective_build_mode() .. "（来源：" .. src .. "）。切换用法：/fai-mode ghost | character | character_free | instant")
+    return
+  end
+  if cmd.player_index then
+    local pl = game.get_player(cmd.player_index)
+    if pl and not pl.admin then
+      print_to_caller(cmd, "仅服务器管理员可以切换建造模式。")
+      return
+    end
+  end
+  local ok, res = pcall(util.set_build_mode, string.lower(param), true)
+  if not ok then
+    print_to_caller(cmd, tostring(res))
+    return
+  end
+  local cfg = util.cfg() or util.DEFAULT_CONFIG
+  game.print(
+    (cfg.chat_prefix or "[AI 工程师]") .. " 建造模式已切换为 " .. res.effective_build_mode .. "（新下发施工立即生效）",
+    { color = cfg.chat_color or { r = 0.35, g = 0.85, b = 1, a = 1 } }
+  )
+end)
+
 commands.add_command("fai-help", "查看 Factorio AI Bridge 快速上手指引与地图标记用法", function(cmd)
-  print_to_caller(cmd, "快速上手：在电脑终端运行 `fai setup` 一键配置，运行 `fai doctor` 检查连通性。")
-  print_to_caller(cmd, "常用命令：/fai-status 查看运行状态；设置 → Mod 设置 → 地图 可随时调整安全边距/模式/自动重生。")
+  print_to_caller(cmd, "快速上手：Windows 双击 fai-launcher.exe，或在终端运行 `fai setup` / `fai doctor`。")
+  print_to_caller(cmd, "常用命令：/fai-status 查看状态；/fai-mode [ghost|character|character_free|instant] 实时切换建造模式；也可在 设置 → Mod 设置 → 地图 调整。")
   print_to_caller(cmd, "地图标记：[AI_ZONE] 指定 AI 建厂区 | [NO_AI] 划出禁建区 | [TAP:iron-plate] 分享玩家产线给 AI 复用。")
 end)
 
