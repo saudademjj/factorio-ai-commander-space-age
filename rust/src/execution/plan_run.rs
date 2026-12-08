@@ -502,6 +502,13 @@ pub(crate) fn run_locked(
         }
     }
     if result["left"].as_array().is_some_and(Vec::is_empty) {
+        if !plan.steps.is_empty()
+            && plan.steps.iter().all(|step| {
+                step.kind == "standalone" && step.params.get("_skip_follow_up") == Some(&json!(true))
+            })
+        {
+            return Ok(result);
+        }
         if let Some(site) = plan.steps.iter().find(|step| step.kind == "detached_factory") {
             if mode != "ghost" {
                 let anchors = serde_json::from_value::<Vec<crate::core::Tile>>(
