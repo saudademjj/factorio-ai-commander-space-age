@@ -98,14 +98,9 @@ pub(crate) fn red_science(ctx: &LogisticsContext, spec: &Json) -> Result<Json> {
         }))?["id"].as_str().unwrap().into(),
     };
     let owner = ctx.with_district(&super::plan_run::record(ctx, &plan)?.plan.district_id);
-    let options = super::plan_run::Options {
-        mode: Some(starter.mode),
-        max_steps: 1,
-        wait: true,
-        timeout: 600.0,
-    };
     loop {
         starter.worker.check_time()?;
+        starter.refresh_mode();
         // Connect the first settled production module before dispatching more
         // work. Its powered mine and smelter must be able to replenish the
         // character while later assembly and lab jobs are still pending.
@@ -117,6 +112,12 @@ pub(crate) fn red_science(ctx: &LogisticsContext, spec: &Json) -> Result<Json> {
                 }
             }
         }
+        let options = super::plan_run::Options {
+            mode: Some(starter.mode),
+            max_steps: 1,
+            wait: true,
+            timeout: 600.0,
+        };
         let run = super::plan_run::run(ctx, &plan, options)?;
         if run["left"].as_array().is_some_and(Vec::is_empty) { break; }
         if run["ok"] == false || run["results"].as_array().is_some_and(Vec::is_empty) {
@@ -186,7 +187,14 @@ impl<'a> Starter<'a> {
         Ok(())
     }
 
+    fn refresh_mode(&mut self) {
+        let (configured, free) = self.worker.ctx.perception.build_policy();
+        self.mode = if configured == BuildMode::Ghost { BuildMode::Character } else { configured };
+        self.free = free;
+    }
+
     fn step(&mut self, tag: &str, layout: impl FnOnce(&Self) -> Result<Layout>) -> Result<Layout> {
+        self.refresh_mode();
         self.step_with_mode(tag, self.mode, self.free, false, layout)
     }
 

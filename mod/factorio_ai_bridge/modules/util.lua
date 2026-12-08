@@ -319,6 +319,37 @@ function util.on_build_mode_setting_changed()
   storage.config.build_mode_from_game = true
 end
 
+function util.effective_build_mode()
+  local cfg = storage.config or util.DEFAULT_CONFIG
+  if cfg.build_mode == "character" and cfg.free_materials == true then
+    return "character_free"
+  end
+  return tostring(cfg.build_mode or util.DEFAULT_CONFIG.build_mode)
+end
+
+function util.set_build_mode(mode, from_game)
+  local m = tostring(mode or "")
+  if m ~= "ghost" and m ~= "character" and m ~= "character_free" and m ~= "instant" then
+    error("未知建造模式 " .. m .. "（可选 ghost / character / character_free / instant）")
+  end
+  storage.config = storage.config or {}
+  storage.config.build_mode = (m == "character_free") and "character" or m
+  storage.config.free_materials = (m == "character_free")
+  storage.config.build_mode_from_game = (from_game == true)
+  if from_game == true and settings and settings.global and settings.global["fai-build-mode"] then
+    if tostring(settings.global["fai-build-mode"].value) ~= m then
+      pcall(function() settings.global["fai-build-mode"] = { value = m } end)
+      storage.config.build_mode_from_game = true
+    end
+  end
+  return {
+    build_mode = storage.config.build_mode,
+    effective_build_mode = util.effective_build_mode(),
+    free_materials = storage.config.free_materials == true,
+    build_mode_from_game = storage.config.build_mode_from_game == true,
+  }
+end
+
 function util.init_config(is_fresh_init)
   storage.config = storage.config or {}
   mark_build_mode_from_game()
@@ -345,11 +376,23 @@ function util.set_config(args)
     local v = src[k]
     if util.DEFAULT_CONFIG[k] == nil then error("未知配置项 " .. tostring(k)) end
     if type(v) ~= type(util.DEFAULT_CONFIG[k]) then error("配置项类型错误 " .. k) end
+    if k == "build_mode" then
+      if v ~= "ghost" and v ~= "character" and v ~= "character_free" and v ~= "instant" then
+        error("未知建造模式 " .. tostring(v))
+      end
+    end
   end
   local changed = {}
   for _, k in ipairs(keys) do
-    storage.config[k] = src[k]
-    changed[#changed + 1] = k
+    if k == "build_mode" and src[k] == "character_free" then
+      storage.config.build_mode = "character"
+      storage.config.free_materials = true
+      changed[#changed + 1] = "build_mode"
+      if src.free_materials == nil then changed[#changed + 1] = "free_materials" end
+    else
+      storage.config[k] = src[k]
+      changed[#changed + 1] = k
+    end
   end
   return { changed = changed, config = storage.config }
 end

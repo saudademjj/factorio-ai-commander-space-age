@@ -1,7 +1,10 @@
 use super::{
     engine::{Event, Request, Worker},
     game::JoinGame,
-    profile::{app_home, bundled_mod, password, port, remote_host, Mode, Preferences},
+    profile::{
+        app_home, build_mode_index, build_mode_label, bundled_mod, password, port, remote_host,
+        Mode, Preferences, BUILD_MODES,
+    },
 };
 use fai::core::{Error, Result};
 use std::{
@@ -36,13 +39,14 @@ use windows_sys::Win32::{
     },
 };
 
-const TITLE: &str = "Factorio AI Commander";
+const TITLE: &str = "异星工厂 AI 指挥官（Factorio AI Commander）";
 const WIDTH: i32 = 696;
-const HEIGHT: i32 = 538;
+const HEIGHT: i32 = 584;
 const WINDOW_STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 const TIMER: usize = 1;
 
 const MODE: u16 = 100;
+const BUILD_MODE: u16 = 103;
 const KEY: u16 = 101;
 const REMEMBER: u16 = 102;
 const FACTORIO: u16 = 110;
@@ -109,7 +113,7 @@ pub(super) fn run() -> Result<()> {
     let home = app_home()?;
     let bundle = bundled_mod()?;
     let (preferences, message) = match Preferences::load(&home) {
-        Ok(prefs) => (prefs, "填寫 DeepSeek API Key 後即可啟動。".into()),
+        Ok(prefs) => (prefs, "填写 DeepSeek API Key 并选择建造模式后即可启动。".into()),
         Err(error) => (Preferences::default(), error.to_string()),
     };
     let class = wide("FactorioAICommanderLauncher");
@@ -127,7 +131,7 @@ pub(super) fn run() -> Result<()> {
             ..zeroed()
         };
         if RegisterClassW(&registry) == 0 {
-            return Err(win_error("無法註冊啟動器窗口"));
+            return Err(win_error("无法注册启动器窗口"));
         }
         let dpi = GetDpiForSystem().max(96);
         let mut size = RECT {
@@ -153,7 +157,7 @@ pub(super) fn run() -> Result<()> {
         )
     };
     if hwnd == 0 {
-        return Err(win_error("無法建立啟動器窗口"));
+        return Err(win_error("无法创建启动器窗口"));
     }
     let mut window = Window {
         hwnd,
@@ -175,7 +179,7 @@ pub(super) fn run() -> Result<()> {
         let mut event: MSG = zeroed();
         loop {
             match GetMessageW(&mut event, 0, 0, 0) {
-                -1 => return Err(win_error("無法讀取窗口訊息")),
+                -1 => return Err(win_error("无法读取窗口消息")),
                 0 => break,
                 _ => {
                     if IsDialogMessageW(hwnd, &event) == 0 {
@@ -207,75 +211,97 @@ fn scale(value: i32, dpi: u32) -> i32 {
 impl Window {
     fn build(&mut self, initial: &str) -> Result<()> {
         let group = Group::Common;
-        self.control(0, "STATIC", TITLE, 0, 0, [24, 20, 652, 44], group, 1)?;
-        self.label("啟動方式", 72, group)?;
+        self.control(0, "STATIC", TITLE, 0, 0, [24, 18, 652, 40], group, 1)?;
+        self.label("启动方式", 70, group)?;
         self.control(
             MODE,
             "COMBOBOX",
             "",
             CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
             0,
-            [162, 68, 510, 170],
+            [162, 66, 510, 170],
             group,
             0,
         )?;
         for text in [
-            "在此 Windows 開服並啟動 Agent",
-            "連接已有伺服器，只啟動 Agent",
+            "在这台 Windows 开服并启动 Agent",
+            "连接已有服务器，只启动 Agent",
         ] {
             let text = wide(text);
             unsafe {
                 SendMessageW(self.handle(MODE), CB_ADDSTRING, 0, text.as_ptr() as LPARAM);
             }
         }
-        self.label("DeepSeek API Key", 114, group)?;
-        self.edit(KEY, 162, 108, 510, ES_PASSWORD as u32, group)?;
+        self.label("建造模式", 112, group)?;
+        self.control(
+            BUILD_MODE,
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
+            0,
+            [162, 108, 510, 210],
+            group,
+            0,
+        )?;
+        for (_, text) in BUILD_MODES {
+            let text = wide(text);
+            unsafe {
+                SendMessageW(
+                    self.handle(BUILD_MODE),
+                    CB_ADDSTRING,
+                    0,
+                    text.as_ptr() as LPARAM,
+                );
+            }
+        }
+        self.label("DeepSeek API Key", 154, group)?;
+        self.edit(KEY, 162, 148, 510, ES_PASSWORD as u32, group)?;
         self.control(
             REMEMBER,
             "BUTTON",
-            "記住密鑰與 RCON 密碼（此 Windows 帳號）",
+            "记住密钥与 RCON 密码（仅限当前 Windows 账号）",
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
             0,
-            [162, 149, 510, 30],
+            [162, 189, 510, 30],
             group,
             0,
         )?;
 
         let group = Group::Local;
-        self.control(0, "STATIC", "本機開服", 0, 0, [24, 193, 120, 28], group, 0)?;
-        self.path(FACTORIO, BROWSE_FACTORIO, "Factorio 程式", 226)?;
-        self.path(SAVE, BROWSE_SAVE, "來源存檔", 268)?;
-        self.path(MOD_LIST, BROWSE_MODS, "其他模組清單", 310)?;
-        self.label("遊戲 UDP 埠", 358, group)?;
-        self.edit(GAME_PORT, 162, 351, 130, ES_NUMBER as u32, group)?;
+        self.control(0, "STATIC", "本机开服", 0, 0, [24, 231, 120, 28], group, 0)?;
+        self.path(FACTORIO, BROWSE_FACTORIO, "Factorio 主程序", 264)?;
+        self.path(SAVE, BROWSE_SAVE, "来源存档", 306)?;
+        self.path(MOD_LIST, BROWSE_MODS, "其他模组列表", 348)?;
+        self.label("游戏 UDP 端口", 396, group)?;
+        self.edit(GAME_PORT, 162, 389, 130, ES_NUMBER as u32, group)?;
         self.control(
             0,
             "STATIC",
-            "本機 RCON 埠",
+            "本机 RCON 端口",
             0,
             0,
-            [327, 358, 136, 30],
+            [327, 396, 136, 30],
             group,
             0,
         )?;
-        self.edit(LOCAL_PORT, 462, 351, 130, ES_NUMBER as u32, group)?;
+        self.edit(LOCAL_PORT, 462, 389, 130, ES_NUMBER as u32, group)?;
         self.control(
             SPACE_AGE,
             "BUTTON",
-            "啟用 Space Age",
+            "启用 Space Age（太空时代）",
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
             0,
-            [162, 391, 510, 29],
+            [162, 429, 510, 29],
             group,
             0,
         )?;
         self.control(
             0,
             "STATIC",
-            "存檔留空時開新圖。其他模組選填 mod-list.json。",
+            "存档留空会创建新地图；运行中也可直接切换上方建造模式或在游戏内输入 /fai-mode。",
             0,
             0,
-            [162, 424, 510, 25],
+            [162, 460, 510, 26],
             group,
             0,
         )?;
@@ -284,18 +310,18 @@ impl Window {
         self.control(
             0,
             "STATIC",
-            "已有伺服器",
+            "已有服务器",
             0,
             0,
-            [24, 193, 128, 28],
+            [24, 231, 128, 28],
             group,
             0,
         )?;
         for (id, label, y, styles) in [
-            (REMOTE_HOST, "主機名稱／IP", 226, 0),
-            (REMOTE_PORT, "RCON TCP 埠", 268, ES_NUMBER as u32),
-            (REMOTE_PASSWORD, "RCON 密碼", 310, ES_PASSWORD as u32),
-            (REMOTE_SAVE, "存檔代號", 352, 0),
+            (REMOTE_HOST, "主机名 / IP", 264, 0),
+            (REMOTE_PORT, "RCON TCP 端口", 306, ES_NUMBER as u32),
+            (REMOTE_PASSWORD, "RCON 密码", 348, ES_PASSWORD as u32),
+            (REMOTE_SAVE, "存档代号", 390, 0),
         ] {
             self.label(label, y + 6, group)?;
             self.edit(id, 162, y, 510, styles, group)?;
@@ -303,20 +329,20 @@ impl Window {
         self.control(
             0,
             "STATIC",
-            "伺服器需載入 AI Bridge 0.2.7。更換存檔時請使用新代號。",
+            "服务器需加载 AI Bridge 0.2.7；换存档时请填写新代号。运行中也可直接切换上方建造模式。",
             0,
             0,
-            [162, 402, 510, 42],
+            [162, 440, 510, 42],
             group,
             0,
         )?;
 
         let group = Group::Common;
         for (id, label, x, width) in [
-            (START, "啟動", 24, 210),
+            (START, "启动", 24, 210),
             (STOP, "停止", 246, 112),
-            (JOIN, "加入遊戲", 370, 126),
-            (LOGS, "資料與日誌", 508, 164),
+            (JOIN, "加入游戏", 370, 126),
+            (LOGS, "数据与日志", 508, 164),
         ] {
             let style = if id == START {
                 BS_DEFPUSHBUTTON
@@ -329,7 +355,7 @@ impl Window {
                 label,
                 style as u32 | WS_TABSTOP,
                 0,
-                [x, 450, width, 39],
+                [x, 494, width, 39],
                 group,
                 0,
             )?;
@@ -340,7 +366,7 @@ impl Window {
             initial,
             0,
             0,
-            [24, 498, 648, 38],
+            [24, 540, 648, 38],
             group,
             0,
         )?;
@@ -349,6 +375,12 @@ impl Window {
                 self.handle(MODE),
                 CB_SETCURSEL,
                 usize::from(self.preferences.mode == Mode::Remote),
+                0,
+            );
+            SendMessageW(
+                self.handle(BUILD_MODE),
+                CB_SETCURSEL,
+                build_mode_index(&self.preferences.build_mode),
                 0,
             );
             for id in [KEY, REMOTE_PASSWORD] {
@@ -377,7 +409,7 @@ impl Window {
                 self.set_text(KEY, &key);
                 self.set_text(REMOTE_PASSWORD, &rcon);
                 if !key.is_empty() {
-                    self.status("設定已載入。可直接按啟動。");
+                    self.status("配置已加载，可直接点击启动。");
                 }
             }
             Err(error) => self.status(&error.to_string()),
@@ -420,7 +452,7 @@ impl Window {
             )
         };
         if handle == 0 {
-            return Err(win_error("無法建立窗口控制項"));
+            return Err(win_error("无法创建窗口控件"));
         }
         self.controls.push(Control {
             id,
@@ -428,7 +460,8 @@ impl Window {
             rect,
             group,
             font,
-            editable: style & WS_TABSTOP != 0 && !matches!(id, START | STOP | JOIN | LOGS),
+            editable: style & WS_TABSTOP != 0
+                && !matches!(id, START | STOP | JOIN | LOGS | BUILD_MODE),
         });
         Ok(())
     }
@@ -464,7 +497,7 @@ impl Window {
         self.control(
             browse,
             "BUTTON",
-            "瀏覽…",
+            "浏览…",
             BS_PUSHBUTTON as u32 | WS_TABSTOP,
             0,
             [599, y, 73, 31],
@@ -474,8 +507,8 @@ impl Window {
     }
 
     fn position(&mut self, dpi: u32) {
-        let face = wide("Segoe UI");
-        let fonts = [(-17, 400), (-31, 600)].map(|(height, weight)| unsafe {
+        let face = wide("Microsoft YaHei UI");
+        let fonts = [(-16, 400), (-26, 600)].map(|(height, weight)| unsafe {
             CreateFontW(
                 -scale(-height, dpi),
                 0,
@@ -555,6 +588,24 @@ impl Window {
         }
     }
 
+    fn build_mode(&self) -> &'static str {
+        let index = unsafe { SendMessageW(self.handle(BUILD_MODE), CB_GETCURSEL, 0, 0) };
+        BUILD_MODES
+            .get(usize::try_from(index).unwrap_or(0))
+            .map_or("ghost", |(id, _)| *id)
+    }
+
+    fn on_build_mode_changed(&mut self) {
+        let mode = self.build_mode();
+        self.preferences.build_mode = mode.into();
+        if let Some(worker) = &self.worker {
+            worker.set_build_mode(mode.into());
+            self.status(&format!("正在切换建造模式为：{}…", build_mode_label(mode)));
+        } else {
+            self.status(&format!("已选择建造模式：{}", build_mode_label(mode)));
+        }
+    }
+
     fn set_mode(&self) {
         let remote = self.mode() == Mode::Remote;
         for control in &self.controls {
@@ -570,9 +621,9 @@ impl Window {
         self.set_text(
             START,
             if remote {
-                "連接伺服器並啟動 Agent"
+                "连接服务器并启动 Agent"
             } else {
-                "啟動伺服器與 Agent"
+                "启动服务器与 Agent"
             },
         );
     }
@@ -598,6 +649,7 @@ impl Window {
         }
         let mut prefs = self.preferences.clone();
         prefs.mode = self.mode();
+        prefs.build_mode = self.build_mode().into();
         prefs.remember = self.checked(REMEMBER);
         let key = self.text(KEY).trim().to_owned();
         password(&key, "DeepSeek API Key")?;
@@ -607,20 +659,20 @@ impl Window {
                 prefs.factorio = self.text(FACTORIO);
                 prefs.save = self.text(SAVE);
                 prefs.mod_list = self.text(MOD_LIST);
-                prefs.game_port = port(&self.text(GAME_PORT), "遊戲 UDP 埠")?;
-                prefs.local_rcon_port = port(&self.text(LOCAL_PORT), "本機 RCON 埠")?;
+                prefs.game_port = port(&self.text(GAME_PORT), "游戏 UDP 端口")?;
+                prefs.local_rcon_port = port(&self.text(LOCAL_PORT), "本机 RCON 端口")?;
                 prefs.space_age = self.checked(SPACE_AGE);
             }
             Mode::Remote => {
                 prefs.remote_host = remote_host(&self.text(REMOTE_HOST))?;
-                prefs.remote_port = port(&self.text(REMOTE_PORT), "RCON TCP 埠")?;
-                password(&rcon_password, "RCON 密碼")?;
+                prefs.remote_port = port(&self.text(REMOTE_PORT), "RCON TCP 端口")?;
+                password(&rcon_password, "RCON 密码")?;
                 prefs.remote_save = self.text(REMOTE_SAVE).trim().to_owned();
                 if prefs.remote_save.is_empty() {
                     prefs.remote_save = "default".into();
                 }
                 if prefs.remote_save.len() > 120 {
-                    return Err(Error::Value("存檔代號太長".into()));
+                    return Err(Error::Value("存档代号太长".into()));
                 }
             }
         }
@@ -636,7 +688,7 @@ impl Window {
         self.data_folder = self.home.clone();
         self.join = None;
         self.buttons(true);
-        self.status("準備啟動…");
+        self.status("准备启动…");
         Ok(())
     }
 
@@ -665,7 +717,7 @@ impl Window {
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         messages.push(Event::Finished {
-                            message: "啟動工作已意外結束。".into(),
+                            message: "启动线程已意外结束。".into(),
                             failed: true,
                         });
                         break;
@@ -715,7 +767,7 @@ impl Window {
         if !self.close_after_stop
             && dialog(
                 self.hwnd,
-                "要停止 Agent 和由此窗口啟動的本機伺服器，再關閉窗口嗎？",
+                "要停止 Agent 和由本窗口启动的本机服务器，再关闭窗口吗？",
                 MB_OKCANCEL | MB_ICONQUESTION,
             ) == IDOK
         {
@@ -742,14 +794,14 @@ impl Window {
                 let (field, caption, filter) = match id {
                     BROWSE_FACTORIO => (
                         FACTORIO,
-                        "選擇 Factorio 執行檔",
+                        "选择 Factorio 主程序",
                         "Factorio (*.exe)\0*.exe\0",
                     ),
-                    BROWSE_SAVE => (SAVE, "選擇來源存檔", "Factorio 存檔 (*.zip)\0*.zip\0"),
+                    BROWSE_SAVE => (SAVE, "选择来源存档", "Factorio 存档 (*.zip)\0*.zip\0"),
                     _ => (
                         MOD_LIST,
-                        "選擇其他模組清單",
-                        "Factorio 模組清單 (mod-list.json)\0mod-list.json\0",
+                        "选择其他模组列表",
+                        "Factorio 模组列表 (mod-list.json)\0mod-list.json\0",
                     ),
                 };
                 if let Some(path) = pick_file(self.hwnd, caption, filter) {
@@ -790,7 +842,7 @@ fn open_folder(hwnd: HWND, path: &Path) -> Result<()> {
     if status > 32 {
         Ok(())
     } else {
-        Err(Error::Io("無法打開資料夾".into()))
+        Err(Error::Io("无法打开文件夹".into()))
     }
 }
 
@@ -842,6 +894,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let code = (wp >> 16) as u16;
                     if id == MODE && code == CBN_SELCHANGE as u16 {
                         window.set_mode();
+                    } else if id == BUILD_MODE && code == CBN_SELCHANGE as u16 {
+                        window.on_build_mode_changed();
                     } else if code == BN_CLICKED as u16 {
                         if let Err(error) = window.click(id) {
                             let message = error.to_string();

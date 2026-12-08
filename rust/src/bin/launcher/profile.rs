@@ -1,4 +1,7 @@
-use fai::core::{cli::detect_factorio_paths, utils::atomic_write_text, Error, Result};
+use fai::core::{
+    cli::detect_factorio_paths, config::read_build_mode_from_toml, utils::atomic_write_text,
+    BuildMode, Error, Result,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,6 +22,44 @@ use windows_sys::Win32::{
 pub(super) const MOD_VERSION: &str = "0.2.7";
 pub(super) const DEFAULT_GAME_PORT: u16 = 34197;
 pub(super) const DEFAULT_RCON_PORT: u16 = 27015;
+pub(super) const BUILD_MODES: [(&str, &str); 4] = [
+    ("ghost", "虚影（AI 画蓝图，你或建设机器人来建）"),
+    ("character", "角色亲手建（AI 角色采矿、搓建材、走过去建，零作弊）"),
+    ("character_free", "角色亲手建・免材料（AI 角色走过去建，不攒材料）"),
+    ("instant", "直接建造（建筑瞬间生成，不消耗材料）"),
+];
+
+pub(super) fn default_build_mode() -> String {
+    "ghost".into()
+}
+
+pub(super) fn normalize_build_mode(value: &str) -> &'static str {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "character" => "character",
+        "character_free" => "character_free",
+        "instant" => "instant",
+        _ => "ghost",
+    }
+}
+
+pub(super) fn build_mode_index(value: &str) -> usize {
+    let key = normalize_build_mode(value);
+    BUILD_MODES
+        .iter()
+        .position(|(id, _)| *id == key)
+        .unwrap_or(0)
+}
+
+pub(super) fn build_mode_label(value: &str) -> &'static str {
+    BUILD_MODES[build_mode_index(value)].1
+}
+
+pub(super) fn split_build_mode(value: &str) -> (&'static str, bool) {
+    match normalize_build_mode(value) {
+        "character_free" => ("character", true),
+        other => (other, false),
+    }
+}
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +73,8 @@ pub(super) enum Mode {
 #[serde(default)]
 pub(super) struct Preferences {
     pub mode: Mode,
+    #[serde(default = "default_build_mode")]
+    pub build_mode: String,
     pub factorio: String,
     pub save: String,
     pub mod_list: String,
@@ -50,6 +93,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             mode: Mode::Local,
+            build_mode: default_build_mode(),
             factorio: String::new(),
             save: String::new(),
             mod_list: String::new(),
@@ -66,15 +110,38 @@ impl Default for Preferences {
     }
 }
 
+fn default_mode_from_package_config() -> Option<String> {
+    let bundle = bundled_mod().ok()?;
+    let root = bundle.parent()?.parent()?;
+    for candidate in [root.join("server").join("config.toml"), root.join("config.toml")] {
+        if let Some((mode, free, _)) = read_build_mode_from_toml(&candidate) {
+            return Some(match (mode, free) {
+                (BuildMode::Character, true) => "character_free".into(),
+                _ => mode.as_str().into(),
+            });
+        }
+    }
+    None
+}
+
 impl Preferences {
     pub fn load(home: &Path) -> Result<Self> {
         let path = home.join("launcher.json");
-        let mut values: Self = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|_| Error::Value(format!("無法讀取設定檔 {}", path.display())))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
+        let (mut values, fresh) = match fs::read_to_string(&path) {
+            Ok(text) => (
+                serde_json::from_str(&text)
+                    .map_err(|_| Error::Value(format!("无法读取配置文件 {}", path.display())))?,
+                false,
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (Self::default(), true),
             Err(error) => return Err(error.into()),
         };
+        if fresh {
+            if let Some(mode) = default_mode_from_package_config() {
+                values.build_mode = mode;
+            }
+        }
+        values.build_mode = normalize_build_mode(&values.build_mode).into();
         if values.factorio.is_empty() {
             let detected = detect_factorio_paths(None, None);
             if let Some(root) = detected.factorio_dir {
@@ -97,12 +164,13 @@ impl Preferences {
                 return Ok(String::new());
             };
             String::from_utf8(protect(bytes, false)?)
-                .map_err(|_| Error::Value("無法讀取此帳號保存的密鑰".into()))
+                .map_err(|_| Error::Value("无法读取此账号保存的密钥".into()))
         };
         Ok((decode(&self.key)?, decode(&self.remote_password)?))
     }
 
     pub fn save(&mut self, home: &Path, key: &str, password: Option<&str>) -> Result<()> {
+        self.build_mode = normalize_build_mode(&self.build_mode).into();
         if self.remember {
             self.key = Some(protect(key.as_bytes(), true)?);
             if let Some(password) = password {
@@ -120,7 +188,7 @@ impl Preferences {
 }
 
 fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
-    let size = u32::try_from(bytes.len()).map_err(|_| Error::Value("密鑰太長".into()))?;
+    let size = u32::try_from(bytes.len()).map_err(|_| Error::Value("密钥太长".into()))?;
     let input = CRYPT_INTEGER_BLOB {
         cbData: size,
         pbData: bytes.as_ptr().cast_mut(),
@@ -155,7 +223,7 @@ fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     };
     if ok == 0 || output.pbData.is_null() {
         let detail = io::Error::last_os_error();
-        return Err(Error::Io(format!("Windows 無法存取此帳號的密鑰：{detail}")));
+        return Err(Error::Io(format!("Windows 无法访问此账号的密钥：{detail}")));
     }
     let bytes = unsafe {
         let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
@@ -177,12 +245,12 @@ pub(super) fn bundled_mod() -> Result<PathBuf> {
     let executable = std::env::current_exe()?;
     let directory = executable
         .parent()
-        .ok_or_else(|| Error::Io("找不到啟動器目錄".into()))?;
+        .ok_or_else(|| Error::Io("找不到启动器目录".into()))?;
     directory
         .ancestors()
         .map(|path| path.join("mod").join("factorio_ai_bridge"))
         .find(|path| path.join("info.json").is_file())
-        .ok_or_else(|| Error::Io("找不到附帶的 Mod，請先完整解壓縮 Windows ZIP".into()))
+        .ok_or_else(|| Error::Io("找不到附带的 Mod，请先完整解压 Windows ZIP".into()))
 }
 
 pub(super) fn session_dir(home: &Path, mode: Mode, parts: &[&str]) -> PathBuf {
@@ -209,12 +277,12 @@ pub(super) fn lock_session(directory: &Path) -> Result<File> {
         .truncate(false)
         .share_mode(0)
         .open(directory.join("launcher.lock"))
-        .map_err(|e| Error::Io(format!("無法開啟這個伺服器的資料設定檔：{e}")))
+        .map_err(|e| Error::Io(format!("无法打开这个服务器的数据目录：{e}")))
 }
 
 pub(super) fn password(value: &str, label: &str) -> Result<()> {
     if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
-        return Err(Error::Value(format!("請填寫有效的 {label}")));
+        return Err(Error::Value(format!("请填写有效的 {label}")));
     }
     Ok(())
 }
@@ -251,7 +319,7 @@ pub(super) fn remote_host(input: &str) -> Result<String> {
         return Ok(input.to_ascii_lowercase());
     }
     Err(Error::Value(
-        "主機請填 IP 或主機名稱，RCON 埠請另外填寫".into(),
+        "主机请填 IP 或主机名，RCON 端口请另外填写".into(),
     ))
 }
 
@@ -261,5 +329,5 @@ pub(super) fn port(input: &str, label: &str) -> Result<u16> {
         .parse::<u16>()
         .ok()
         .filter(|&value| value > 0)
-        .ok_or_else(|| Error::Value(format!("{label} 請填 1 到 65535")))
+        .ok_or_else(|| Error::Value(format!("{label} 请填 1 到 65535")))
 }

@@ -319,6 +319,7 @@ pub struct PerceptionEngine {
     live: RwLock<bool>,
     margin: Mutex<MarginCache>,
     mode: Mutex<Option<(Instant, BuildMode, bool)>>,
+    config_stamp: Mutex<Option<(std::time::SystemTime, u64)>>,
     margin_ttl_s: f64,
     chunk_size_set: AtomicBool,
     proto_cache: Mutex<Option<StaticProtoCache>>,
@@ -332,6 +333,13 @@ fn mono() -> f64 {
 
 impl PerceptionEngine {
     pub fn new(settings: Arc<RwLock<Settings>>, bridge: Arc<dyn Bridge>, data: Option<Arc<GameData>>, tech: Option<TechState>) -> Self {
+        let initial_stamp = settings
+            .read()
+            .unwrap()
+            .config_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
         PerceptionEngine {
             settings,
             bridge: RwLock::new(bridge),
@@ -341,6 +349,7 @@ impl PerceptionEngine {
             margin: Mutex::new(MarginCache { value: None, ts: 0.0 }),
             margin_ttl_s: MARGIN_CACHE_TTL_S,
             mode: Mutex::new(None),
+            config_stamp: Mutex::new(initial_stamp),
             chunk_size_set: AtomicBool::new(false),
             proto_cache: Mutex::new(None),
             generated_chunks: Mutex::new(HashSet::new()),
@@ -604,6 +613,44 @@ impl PerceptionEngine {
 
     pub fn build_policy(&self) -> (BuildMode, bool) {
         let mut cached = self.mode.lock().unwrap();
+        let (cfg_path, from_env) = {
+            let s = self.settings.read().unwrap();
+            (s.config_path.clone(), s.build_mode_from_env)
+        };
+        if !from_env {
+            if let Some(ref path) = cfg_path {
+                let current_stamp = std::fs::metadata(path)
+                    .ok()
+                    .and_then(|m| Some((m.modified().ok()?, m.len())));
+                let mut last = self.config_stamp.lock().unwrap();
+                if current_stamp.is_some() && current_stamp != *last {
+                    *last = current_stamp;
+                    if let Some((new_mode, new_free, new_ir)) =
+                        crate::core::config::read_build_mode_from_toml(path)
+                    {
+                        {
+                            let mut s = self.settings.write().unwrap();
+                            s.build_mode = new_mode;
+                            s.free_materials = new_free;
+                            if let Some(ir) = new_ir {
+                                s.instant_research = ir;
+                            }
+                        }
+                        let bridge = self.bridge();
+                        let _ = bridge.call(
+                            "set_config",
+                            json!({
+                                "build_mode": new_mode.as_str(),
+                                "free_materials": new_free,
+                                "build_mode_from_game": false
+                            }),
+                        );
+                        *cached = Some((Instant::now(), new_mode, new_free));
+                        return (new_mode, new_free);
+                    }
+                }
+            }
+        }
         if let Some((at, mode, free)) = *cached {
             if at.elapsed().as_secs_f64() < self.margin_ttl_s { return (mode, free); }
         }
@@ -619,9 +666,16 @@ impl PerceptionEngine {
         let (mode, free) = match live_mode {
             Some(mode) if cfg["build_mode_from_game"] == true => (mode, cfg["free_materials"] == true),
             _ => {
+                let mut sync = serde_json::Map::new();
+                if live_mode.is_some() && live_mode != Some(configured.0) {
+                    sync.insert("build_mode".into(), json!(configured.0.as_str()));
+                }
                 if cfg["free_materials"].as_bool().is_some_and(|free| free != configured.1) {
-                    if let Err(e) = bridge.call("set_config", json!({"free_materials":configured.1})) {
-                        crate::log_debug!("fai.perception", "同步免材料设置失败：{}", e);
+                    sync.insert("free_materials".into(), json!(configured.1));
+                }
+                if !sync.is_empty() {
+                    if let Err(e) = bridge.call("set_config", Json::Object(sync)) {
+                        crate::log_debug!("fai.perception", "同步建造模式设置失败：{}", e);
                     }
                 }
                 configured
@@ -1215,5 +1269,58 @@ mod tests {
         let res = engine.refresh_game_data().unwrap();
         assert_eq!(res["recipes"], 1);
         assert_eq!(res["researched"], 1);
+    }
+
+    #[test]
+    fn build_policy_syncs_mode_and_hot_reloads_config_toml() {
+        struct ModeMockBridge {
+            cfg: Mutex<Json>,
+            sets: Mutex<Vec<Json>>,
+        }
+        impl Bridge for ModeMockBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "get_config" => Ok(self.cfg.lock().unwrap().clone()),
+                    "set_config" => {
+                        self.sets.lock().unwrap().push(args.clone());
+                        let mut c = self.cfg.lock().unwrap();
+                        if let (Some(dst), Some(src)) = (c.as_object_mut(), args.as_object()) {
+                            for (k, v) in src {
+                                dst.insert(k.clone(), v.clone());
+                            }
+                        }
+                        Ok(json!({"ok": true}))
+                    }
+                    _ => Ok(json!({})),
+                }
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!("fai-hot-reload-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg_path = tmp.join("config.toml");
+        std::fs::write(&cfg_path, "build_mode = \"instant\"\n").unwrap();
+        let settings = crate::core::config::load_settings(Some(&cfg_path), Some(&std::collections::HashMap::new())).unwrap();
+        let bridge = Arc::new(ModeMockBridge {
+            cfg: Mutex::new(json!({"build_mode": "ghost", "free_materials": false, "build_mode_from_game": false})),
+            sets: Mutex::new(Vec::new()),
+        });
+        let engine = PerceptionEngine::new(Arc::new(RwLock::new(settings)), bridge.clone(), None, None);
+
+        // 1) Startup config (instant) syncs to Lua when build_mode_from_game == false
+        assert_eq!(engine.build_policy(), (BuildMode::Instant, false));
+        assert_eq!(bridge.cfg.lock().unwrap()["build_mode"], "instant");
+
+        // 2) In-game change (build_mode_from_game=true) wins over startup config
+        *bridge.cfg.lock().unwrap() = json!({"build_mode": "character", "free_materials": true, "build_mode_from_game": true});
+        engine.invalidate_margin_cache();
+        assert_eq!(engine.build_policy(), (BuildMode::Character, true));
+
+        // 3) Editing config.toml on disk hot-reloads immediately and clears build_mode_from_game
+        std::fs::write(&cfg_path, "build_mode = \"ghost\" # edited\n").unwrap();
+        assert_eq!(engine.build_policy(), (BuildMode::Ghost, false));
+        assert_eq!(bridge.cfg.lock().unwrap()["build_mode"], "ghost");
+        assert_eq!(bridge.cfg.lock().unwrap()["build_mode_from_game"], false);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

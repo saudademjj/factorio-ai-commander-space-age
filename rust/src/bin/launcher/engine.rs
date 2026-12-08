@@ -1,11 +1,14 @@
 use super::{
     game::{check_cancelled, supported_game, JoinGame, LocalGame},
-    profile::{lock_session, session_dir, Mode, Preferences, MOD_VERSION},
+    profile::{
+        build_mode_label, lock_session, normalize_build_mode, session_dir, split_build_mode, Mode,
+        Preferences, MOD_VERSION,
+    },
 };
 use fai::core::{
     config::{DEEPSEEK_API_URL, DEEPSEEK_DEFAULT_MODEL},
     utils::atomic_write_text,
-    Error, FactorioBridge, RconSettings, Result,
+    Bridge, Error, FactorioBridge, RconSettings, Result,
 };
 use serde_json::{json, Value};
 use std::{
@@ -55,25 +58,33 @@ pub(super) enum Event {
 pub(super) struct Worker {
     pub cancel: Arc<AtomicBool>,
     pub events: Receiver<Event>,
+    mode_tx: Sender<String>,
 }
 
 impl Worker {
     pub fn launch(request: Request) -> Result<Self> {
         let agent_path = std::env::current_exe()?.with_file_name("fai-agent.exe");
         let (tx, events) = mpsc::channel();
+        let (mode_tx, mode_rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let signal = cancel.clone();
         thread::Builder::new()
             .name("fai-launcher".into())
             .spawn(move || {
-                let finished = match supervise(request, &signal, &tx, &agent_path, DEEPSEEK_API_URL)
-                {
+                let finished = match supervise_with_controls(
+                    request,
+                    &signal,
+                    &tx,
+                    &agent_path,
+                    DEEPSEEK_API_URL,
+                    Some(&mode_rx),
+                ) {
                     Ok(()) => Event::Finished {
                         message: "已停止。".into(),
                         failed: false,
                     },
                     Err(_) if signal.load(Ordering::Acquire) => Event::Finished {
-                        message: "已取消啟動。".into(),
+                        message: "已取消启动。".into(),
                         failed: false,
                     },
                     Err(error) => Event::Finished {
@@ -83,7 +94,15 @@ impl Worker {
                 };
                 let _ = tx.send(finished);
             })?;
-        Ok(Self { cancel, events })
+        Ok(Self {
+            cancel,
+            events,
+            mode_tx,
+        })
+    }
+
+    pub fn set_build_mode(&self, mode: String) {
+        let _ = self.mode_tx.send(mode);
     }
 
     pub fn stop(&self) {
@@ -93,7 +112,7 @@ impl Worker {
 
 fn verify_deepseek(api_base: &str, key: &str) -> Result<()> {
     if key.is_empty() || key.len() > 512 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(Error::Value("請填寫 DeepSeek API Key".into()));
+        return Err(Error::Value("请填写 DeepSeek API Key".into()));
     }
     let client = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(10))
@@ -107,7 +126,7 @@ fn verify_deepseek(api_base: &str, key: &str) -> Result<()> {
         Ok(response) if response.status() == 200 => {
             let models: Value =
                 serde_json::from_reader(response.into_reader().take(2 * 1024 * 1024))
-                    .map_err(|_| Error::Command("DeepSeek 回傳的模型清單無法讀取".into()))?;
+                    .map_err(|_| Error::Command("DeepSeek 返回的模型列表无法读取".into()))?;
             if models["data"]
                 .as_array()
                 .is_some_and(|rows| rows.iter().any(|row| row["id"] == DEEPSEEK_DEFAULT_MODEL))
@@ -115,22 +134,22 @@ fn verify_deepseek(api_base: &str, key: &str) -> Result<()> {
                 Ok(())
             } else {
                 Err(Error::Command(format!(
-                    "此 DeepSeek 帳號無法使用 {DEEPSEEK_DEFAULT_MODEL}"
+                    "此 DeepSeek 账号无法使用 {DEEPSEEK_DEFAULT_MODEL}"
                 )))
             }
         }
         Err(ureq::Error::Status(401 | 403, _)) => Err(Error::Command(
-            "DeepSeek 拒絕 API Key，請檢查密鑰或帳號權限。".into(),
+            "DeepSeek 拒绝 API Key，请检查密钥或账号权限。".into(),
         )),
         Err(ureq::Error::Status(code, _)) => {
-            Err(Error::Command(format!("DeepSeek 回傳 HTTP {code}")))
+            Err(Error::Command(format!("DeepSeek 返回 HTTP {code}")))
         }
         Ok(response) => Err(Error::Command(format!(
-            "DeepSeek 回傳 HTTP {}",
+            "DeepSeek 返回 HTTP {}",
             response.status()
         ))),
         Err(ureq::Error::Transport(_)) => Err(Error::Command(
-            "無法連線到 DeepSeek，請檢查此主機的網路。".into(),
+            "无法连接到 DeepSeek，请检查本机网络。".into(),
         )),
     }
 }
@@ -139,23 +158,86 @@ fn notify(events: &Sender<Event>, text: &str) {
     let _ = events.send(Event::Progress(text.into()));
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn supervise(
-    mut request: Request,
+    request: Request,
     cancel: &AtomicBool,
     events: &Sender<Event>,
     agent_path: &Path,
     api_base: &str,
 ) -> Result<()> {
+    supervise_with_controls(request, cancel, events, agent_path, api_base, None)
+}
+
+fn write_agent_config(
+    directory: &Path,
+    rcon: &RconSettings,
+    api_base: &str,
+    build_mode: &str,
+) -> Result<PathBuf> {
+    let config = directory.join("agent.toml");
+    let ledger = directory.join("ledger").join("base_state.json");
+    let normalized = normalize_build_mode(build_mode);
+    let options = toml::to_string_pretty(&json!({
+        "build_mode": normalized,
+        "state_file": ledger,
+        "surface": "nauvis",
+        "rcon": {"host": rcon.host, "port": rcon.port},
+        "agent": {
+            "provider": "openai",
+            "base_url": api_base,
+            "model": DEEPSEEK_DEFAULT_MODEL,
+            "chat_only": true
+        }
+    }))
+    .map_err(|err| Error::Value(format!("无法生成 Agent 配置：{err}")))?;
+    atomic_write_text(&config, &options)?;
+    Ok(config)
+}
+
+fn sync_build_mode_to_game(
+    rcon: &RconSettings,
+    build_mode: &str,
+    from_game: bool,
+) -> Result<()> {
+    let (mode, free) = split_build_mode(build_mode);
+    let bridge = FactorioBridge::new(RconSettings {
+        connect_timeout_s: 2.0,
+        timeout_s: 4.0,
+        empty_retries: 0,
+        ..rcon.clone()
+    });
+    bridge.connect()?;
+    bridge.call(
+        "set_config",
+        json!({
+            "build_mode": mode,
+            "free_materials": free,
+            "build_mode_from_game": from_game
+        }),
+    )?;
+    Ok(())
+}
+
+fn supervise_with_controls(
+    mut request: Request,
+    cancel: &AtomicBool,
+    events: &Sender<Event>,
+    agent_path: &Path,
+    api_base: &str,
+    mode_rx: Option<&Receiver<String>>,
+) -> Result<()> {
     if !agent_path.is_file() {
         return Err(Error::Io(
-            "找不到同一目錄下的 fai-agent.exe，請完整解壓縮 ZIP".into(),
+            "找不到同目录下的 fai-agent.exe，请完整解压 ZIP".into(),
         ));
     }
-    notify(events, "正在驗證 DeepSeek API Key…");
+    notify(events, "正在验证 DeepSeek API Key…");
     verify_deepseek(api_base, &request.key)?;
     check_cancelled(cancel)?;
+    let saved_remote_password = request.remote_password.clone();
     let password =
-        (!request.remote_password.is_empty()).then_some(request.remote_password.as_str());
+        (!saved_remote_password.is_empty()).then_some(saved_remote_password.as_str());
     request
         .preferences
         .save(&request.home, &request.key, password)?;
@@ -195,9 +277,11 @@ fn supervise(
     };
     let _ = events.send(Event::Folder(directory.clone()));
     let startup = (|| {
-        notify(events, "正在確認 RCON 和 Factorio AI Bridge 0.2.7…");
+        notify(events, "正在确认 RCON 和 Factorio AI Bridge 0.2.7…");
         await_bridge(local.as_mut(), &rcon, cancel)?;
-        notify(events, "正在啟動 DeepSeek Agent…");
+        notify(events, "正在同步建造模式到游戏…");
+        sync_build_mode_to_game(&rcon, &request.preferences.build_mode, false)?;
+        notify(events, "正在启动 DeepSeek Agent…");
         let mut agent = Agent::spawn(
             agent_path,
             &directory,
@@ -205,6 +289,7 @@ fn supervise(
             &rcon,
             &request.key,
             api_base,
+            &request.preferences.build_mode,
         )?;
         if let Err(error) = agent.await_ready(cancel) {
             agent.stop();
@@ -221,18 +306,19 @@ fn supervise(
             return Err(error);
         }
     };
+    let mode_text = build_mode_label(&request.preferences.build_mode);
     let (message, join) = match &local {
         Some(game) => (
             format!(
-                "Factorio 與 Agent 已就緒。遊戲連線埠 {}。加入後輸入 @ai 加指令。",
-                game.join.port
+                "已就绪（游戏端口 {}，模式：{}）。加入后聊天输入 @ai 加指令。",
+                game.join.port, mode_text
             ),
             Some(game.join.clone()),
         ),
         None => (
             format!(
-                "Agent 已連到 {}:{}。在遊戲聊天輸入 @ai 加指令。",
-                rcon.host, rcon.port
+                "已连接 {}:{}（模式：{}）。在游戏聊天输入 @ai 加指令。",
+                rcon.host, rcon.port, mode_text
             ),
             None,
         ),
@@ -242,7 +328,7 @@ fn supervise(
     let mut agent_alive = true;
     loop {
         if cancel.load(Ordering::Acquire) {
-            notify(events, "正在停止 Agent，等待本機伺服器儲存並關閉…");
+            notify(events, "正在停止 Agent，等待本机服务器保存并关闭…");
             if agent_alive {
                 agent.stop();
                 agent_alive = false;
@@ -256,25 +342,48 @@ fn supervise(
             }
             return Ok(());
         }
+        if let Some(rx) = mode_rx {
+            let mut latest_mode = None;
+            while let Ok(next_mode) = rx.try_recv() {
+                latest_mode = Some(next_mode);
+            }
+            if let Some(next_mode) = latest_mode {
+                let normalized = normalize_build_mode(&next_mode);
+                request.preferences.build_mode = normalized.into();
+                let pw =
+                    (!saved_remote_password.is_empty()).then_some(saved_remote_password.as_str());
+                let _ = request.preferences.save(&request.home, &request.key, pw);
+                match sync_build_mode_to_game(&rcon, normalized, true) {
+                    Ok(()) => notify(
+                        events,
+                        &format!(
+                            "建造模式已切换为：{}（新下发施工立即生效）",
+                            build_mode_label(normalized)
+                        ),
+                    ),
+                    Err(error) => notify(events, &format!("同步建造模式失败：{error}")),
+                }
+            }
+        }
         if let Some(game) = &mut local {
             if let Some(status) = game.process.try_wait()? {
                 if agent_alive {
                     agent.stop();
                 }
                 return Err(Error::Command(format!(
-                    "Factorio 伺服器已退出（{status}）。可從 {} 檢查記錄。",
+                    "Factorio 服务器已退出（{status}）。可在 {} 查看日志。",
                     game.directory.display()
                 )));
             }
         }
         if agent_alive {
             if let Some(status) = agent.process.try_wait()? {
-                let error = format!("Agent 已退出（{status}）。請查看 agent.log。");
+                let error = format!("Agent 已退出（{status}）。请查看 agent.log。");
                 if local.is_none() {
                     return Err(Error::Command(error));
                 }
                 agent_alive = false;
-                let _ = events.send(Event::ServerOnly(format!("{error} 本機遊戲仍在運行。")));
+                let _ = events.send(Event::ServerOnly(format!("{error} 本机游戏仍在运行。")));
             }
         }
         thread::sleep(Duration::from_millis(250));
@@ -299,7 +408,7 @@ fn await_bridge(
         if let Some(game) = game.as_mut() {
             if let Some(status) = game.process.try_wait()? {
                 return Err(Error::Command(format!(
-                    "Factorio 啟動後退出（{status}）。請查看 {}。",
+                    "Factorio 启动后退出（{status}）。请查看 {}。",
                     game.directory.join("factorio.log").display()
                 )));
             }
@@ -308,24 +417,24 @@ fn await_bridge(
             Ok(()) => {
                 let result = probe.ping().map_err(|_| {
                     Error::Command(format!(
-                        "RCON 已連線，但遊戲內找不到 AI Bridge。請確認已啟用 Mod {MOD_VERSION}。"
+                        "RCON 已连接，但游戏内找不到 AI Bridge。请确认已启用 Mod {MOD_VERSION}。"
                     ))
                 })?;
                 let version = result["mod"].as_str().unwrap_or("未知");
                 if version != MOD_VERSION || result["protocol"] != 1 {
                     return Err(Error::Command(format!(
-                        "伺服器 Mod 版本是 {version}，需要 AI Bridge {MOD_VERSION}。"
+                        "服务器 Mod 版本是 {version}，需要 AI Bridge {MOD_VERSION}。"
                     )));
                 }
                 if !result["base"].as_str().is_some_and(supported_game) {
-                    return Err(Error::Command("此啟動器需要 Factorio 2.1".into()));
+                    return Err(Error::Command("此启动器需要 Factorio 2.1".into()));
                 }
                 return Ok(());
             }
-            Err(Error::RconAuth(_)) => return Err(Error::Command("伺服器拒絕 RCON 密碼。".into())),
+            Err(Error::RconAuth(_)) => return Err(Error::Command("服务器拒绝 RCON 密码。".into())),
             Err(_) if !local || Instant::now() >= deadline => {
                 return Err(Error::Timeout(format!(
-                    "連不上 RCON {}:{}。請檢查伺服器是否啟動和連線埠是否正確。",
+                    "连不上 RCON {}:{}。请检查服务器是否启动以及端口是否正确。",
                     rcon.host, rcon.port
                 )))
             }
@@ -347,22 +456,9 @@ impl Agent {
         rcon: &RconSettings,
         key: &str,
         api_base: &str,
+        build_mode: &str,
     ) -> Result<Self> {
-        let config = directory.join("agent.toml");
-        let ledger = directory.join("ledger").join("base_state.json");
-        let options = toml::to_string_pretty(&json!({
-            "state_file":ledger,
-            "surface":"nauvis",
-            "rcon":{"host":rcon.host,"port":rcon.port},
-            "agent":{
-                "provider":"openai",
-                "base_url":api_base,
-                "model":DEEPSEEK_DEFAULT_MODEL,
-                "chat_only":true
-            }
-        }))
-        .map_err(|err| Error::Value(format!("無法產生 Agent 設定：{err}")))?;
-        atomic_write_text(&config, &options)?;
+        let config = write_agent_config(directory, rcon, api_base, build_mode)?;
         let log = OpenOptions::new()
             .append(true)
             .create(true)
@@ -378,7 +474,7 @@ impl Agent {
         let home = bundle
             .parent()
             .and_then(Path::parent)
-            .ok_or_else(|| Error::Io("找不到程式目錄".into()))?;
+            .ok_or_else(|| Error::Io("找不到程序目录".into()))?;
         let mut process = command
             .arg("--config")
             .arg(config)
@@ -391,7 +487,7 @@ impl Agent {
             .stderr(Stdio::from(log.try_clone()?))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| Error::Io(format!("無法啟動 Agent：{e}")))?;
+            .map_err(|e| Error::Io(format!("无法启动 Agent：{e}")))?;
         let stdout = process.stdout.take().expect("stdout configured as pipe");
         let (tx, ready) = mpsc::sync_channel(1);
         thread::spawn(move || {
@@ -424,7 +520,7 @@ impl Agent {
             check_cancelled(stop)?;
             if let Some(status) = self.process.try_wait()? {
                 return Err(Error::Command(format!(
-                    "Agent 無法啟動（{status}），請查看 agent.log。"
+                    "Agent 无法启动（{status}），请查看 agent.log。"
                 )));
             }
             if self.ready.recv_timeout(Duration::from_millis(250)).is_ok() {
@@ -432,7 +528,7 @@ impl Agent {
             }
             if Instant::now() >= deadline {
                 return Err(Error::Timeout(
-                    "等待 Agent 確認連線逾時，請查看 agent.log。".into(),
+                    "等待 Agent 确认连接超时，请查看 agent.log。".into(),
                 ));
             }
         }

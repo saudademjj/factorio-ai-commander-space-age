@@ -76,7 +76,7 @@ pub fn parser(program: &str) -> Parser {
         .value("--once", "执行一条终端指令")
         .flag("--repl", None, "终端对话")
         .mutex_last(2)
-        .flag("--managed", None, "供啟動器使用，在標準輸入關閉後停止");
+        .flag("--managed", None, "供启动器使用，在标准输入关闭后停止");
     p
 }
 
