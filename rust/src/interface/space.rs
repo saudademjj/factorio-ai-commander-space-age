@@ -2585,7 +2585,7 @@ fn ensure_export_depot_inlet_spoilage_purge(
                     }) {
                         continue;
                     }
-                    let check = ctx.bridge().call(
+                    let mut check = ctx.bridge().call(
                         "check_placement",
                         json!({
                             "surface": src,
@@ -2593,9 +2593,37 @@ fn ensure_export_depot_inlet_spoilage_purge(
                             "entities": ctx.to_specs(&cand),
                         }),
                     )?;
-                    let conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
-                    let pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
-                    let exists = check["preflight"]["exists"].as_u64().unwrap_or(0);
+                    let mut conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
+                    let mut pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
+                    let mut exists = check["preflight"]["exists"].as_u64().unwrap_or(0);
+                    let has_water = check.list_of("conflicts").iter().any(|row| {
+                        matches!(row["reason"].as_str(), Some("water" | "meltable"))
+                    });
+                    if mode == BuildMode::Instant && conflict > 0 && pblock == 0 && has_water {
+                        let mut diff = crate::geometry::bus_layout::Diff {
+                            add: cand.clone(),
+                            remove: vec![],
+                        };
+                        if crate::execution::terrain::fill_blocking_water(
+                            ctx,
+                            &plan_id,
+                            &mut check,
+                            &mut diff,
+                            false,
+                        )? {
+                            check = ctx.bridge().call(
+                                "check_placement",
+                                json!({
+                                    "surface": src,
+                                    "mode": mode.as_str(),
+                                    "entities": ctx.to_specs(&cand),
+                                }),
+                            )?;
+                            conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
+                            pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
+                            exists = check["preflight"]["exists"].as_u64().unwrap_or(0);
+                        }
+                    }
                     if conflict == 0 && pblock == 0 {
                         if exists as usize == cand.len() {
                             already_live = true;
@@ -7227,6 +7255,256 @@ mod tests {
         assert_eq!(sum1["retrofitted_inlet_spoilage"], json!(0));
         assert!(built.is_empty());
         assert_eq!(checks, 0);
+    }
+
+    #[test]
+    fn ensure_route_source_export_fills_wetland_before_retrofitting_legacy_gleba_depot() {
+        use super::ensure_route_source_export;
+        use crate::core::{Bridge, BuildMode, Error, Json, JsonExt, Result, Settings};
+        use crate::geometry::bus_layout::{BusState, ModuleRec};
+        use crate::geometry::templates::base::{Entity, N};
+        use crate::geometry::templates::platform::{build_export_depot, ExportDepotSpec};
+        use crate::logistics::LogisticsContext;
+        use crate::perception::scanner::PerceptionEngine;
+        use crate::rules::TechState;
+        use crate::world::{Plan, PlanStep, WorldStore, WorldTransaction};
+        use indexmap::IndexMap;
+        use std::collections::{BTreeMap, HashSet};
+        use std::sync::{Arc, Mutex, RwLock};
+
+        struct WetlandRetrofitBridge {
+            filled: Mutex<HashSet<(i64, i64)>>,
+            terraform_calls: Mutex<Vec<Json>>,
+            built: Mutex<Vec<Vec<Json>>>,
+            jobs: Mutex<Vec<Json>>,
+        }
+        impl Bridge for WetlandRetrofitBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 100})),
+                    "export_prototypes" => Ok(json!({})),
+                    "set_config" => Ok(json!({"ok": true})),
+                    "get_config" => Ok(json!({
+                        "human_margin": 2,
+                        "build_mode": "instant",
+                        "build_mode_from_game": true,
+                        "free_materials": false,
+                        "auto_craft": false
+                    })),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "enemy_bases" => Ok(json!({"bases": [], "demolishers": []})),
+                    "platform_network" => Ok(json!([])),
+                    "scan_area" => {
+                        let a = args["area"].as_array().unwrap();
+                        let x0 = a[0][0].as_i64().unwrap();
+                        let y0 = a[0][1].as_i64().unwrap();
+                        let x1 = a[1][0].as_i64().unwrap();
+                        let y1 = a[1][1].as_i64().unwrap();
+                        let filled = self.filled.lock().unwrap();
+                        let mut rows = Vec::with_capacity((y1 - y0).max(1) as usize);
+                        for y in y0..y1 {
+                            let mut row = String::with_capacity((x1 - x0).max(1) as usize);
+                            for x in x0..x1 {
+                                row.push(if filled.contains(&(x, y)) { '.' } else { 'W' });
+                            }
+                            rows.push(row);
+                        }
+                        Ok(json!({"x0": x0, "y0": y0, "rows": rows}))
+                    }
+                    "terraform" => {
+                        self.terraform_calls.lock().unwrap().push(args.clone());
+                        let mut filled = self.filled.lock().unwrap();
+                        let mut n = 0u64;
+                        for tile in args.list_of("tiles") {
+                            if let (Some(x), Some(y)) = (tile[0].as_i64(), tile[1].as_i64()) {
+                                filled.insert((x, y));
+                                n += 1;
+                            }
+                        }
+                        Ok(json!({"ok": true, "tiles": n}))
+                    }
+                    "check_placement" => {
+                        let filled = self.filled.lock().unwrap();
+                        let ents = args.list_of("entities");
+                        let mut conflicts = Vec::new();
+                        for (idx, ent) in ents.iter().enumerate() {
+                            let tx = ent["x"].as_f64().unwrap().floor() as i64;
+                            let ty = ent["y"].as_f64().unwrap().floor() as i64;
+                            if !filled.contains(&(tx, ty)) {
+                                conflicts.push(json!({
+                                    "i": idx + 1,
+                                    "reason": "water",
+                                    "what": "wetland-yumako",
+                                    "at": {"x": ent["x"], "y": ent["y"]},
+                                }));
+                            }
+                        }
+                        let c = conflicts.len();
+                        Ok(json!({
+                            "preflight": {
+                                "conflict": c,
+                                "self_block": 0,
+                                "player_block": 0,
+                                "exists": 0,
+                                "ok": ents.len() - c,
+                            },
+                            "conflicts": conflicts,
+                        }))
+                    }
+                    "build" => {
+                        let ents = args.list_of("entities").to_vec();
+                        let n = ents.len();
+                        self.built.lock().unwrap().push(ents);
+                        let mut jobs = self.jobs.lock().unwrap();
+                        let jid = (jobs.len() + 1) as u64;
+                        let label = args["label"].as_str().unwrap_or("").to_string();
+                        jobs.push(json!({
+                            "id": jid,
+                            "state": "done",
+                            "label": label,
+                            "mode": args["mode"].as_str().unwrap_or("instant"),
+                            "placed": n,
+                            "built": n,
+                            "failed": 0,
+                            "counts": {"ok": n, "exists": 0, "conflict": 0},
+                        }));
+                        Ok(json!({"ok": true, "accepted": true, "job": jid, "state": "done", "placed": n, "built": n}))
+                    }
+                    "job_status" => {
+                        let jobs = self.jobs.lock().unwrap();
+                        if let Some(id) = args["id"].as_u64() {
+                            Ok(jobs
+                                .iter()
+                                .find(|j| j["id"].as_u64() == Some(id))
+                                .cloned()
+                                .unwrap_or_else(|| json!({"id": id, "state": "gone"})))
+                        } else {
+                            Ok(json!(jobs.clone()))
+                        }
+                    }
+                    other => Err(Error::Command(format!("unexpected wetland bridge call: {other}"))),
+                }
+            }
+        }
+
+        let data = crate::rules::gamedata::bundled_space_age();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-export-spoilage-wetland-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "gleba");
+        let mut lay = build_export_depot(
+            &ExportDepotSpec {
+                items: vec!["agricultural-science-pack".into()],
+                limits: IndexMap::from([("agricultural-science-pack".into(), 1000)]),
+                belt: "transport-belt".into(),
+                inserter: "fast-inserter".into(),
+                pole: "small-electric-pole".into(),
+                ..Default::default()
+            },
+            &data,
+        )
+        .unwrap();
+        // Strip inlet purge to simulate legacy fixed-v95 Gleba depot at (428, 26).
+        lay.entities.retain(|e| !(e.y == 1 && e.x >= 1) && !(e.x == 12 && e.y == 2));
+        lay.entities.push(Entity::new("small-electric-pole", 12, 2, 1, 1, N).role("power"));
+        let shifted = lay.moved(428, 26);
+
+        let mut bus = BusState::new(0, 0);
+        bus.modules.push(ModuleRec {
+            id: "route-export-gleba:export".into(),
+            name: "export_depot".into(),
+            kind: "export_depot".into(),
+            x: 428,
+            y: 26,
+            width: 17,
+            height: 10,
+            entities: shifted.entities.clone(),
+            ports: shifted.ports.clone(),
+            external: vec![],
+            warnings: vec![],
+            info: crate::world::store::map_from(json!({
+                "kind": "export_depot",
+                "export_items": ["agricultural-science-pack"],
+            })),
+        });
+        bus.modules.push(ModuleRec {
+            id: "p4:s1-silo".into(),
+            name: "silo".into(),
+            kind: "silo".into(),
+            x: 438,
+            y: 38,
+            width: 9,
+            height: 9,
+            entities: vec![Entity::new("rocket-silo", 438, 38, 9, 9, 0)],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        });
+        let mut seed_tx = WorldTransaction::new("seed-legacy-wetland-export");
+        seed_tx.district_data_updates.insert(
+            "bus-gleba-agriculture".into(),
+            json!({"bus_state": serde_json::to_value(&bus).unwrap()}),
+        );
+        store.commit(&seed_tx, Some("gleba")).unwrap();
+        let mut done_plan = Plan::new("route-export-gleba-legacy", "route-export:gleba", 0.0);
+        done_plan.district_id = "bus-gleba-agriculture".into();
+        let mut done_step = PlanStep::new("export", "export_depot", "legacy");
+        done_step.status = "done".into();
+        done_plan.steps.push(done_step);
+        store.save_plan(&done_plan, Some("gleba"), "done").unwrap();
+
+        let bridge = Arc::new(WetlandRetrofitBridge {
+            filled: Mutex::new(HashSet::new()),
+            terraform_calls: Mutex::new(Vec::new()),
+            built: Mutex::new(Vec::new()),
+            jobs: Mutex::new(Vec::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "gleba".into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(data.clone()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store.clone()),
+            Some("bus-gleba-agriculture".into()),
+            None,
+        );
+        let items = BTreeMap::from([("agricultural-science-pack".to_string(), 1000)]);
+        let (_silos, sum1, warns1) =
+            ensure_route_source_export(&ctx, "gleba", &items, BuildMode::Instant).unwrap();
+        assert!(warns1.is_empty(), "unexpected warnings: {warns1:?}");
+        assert_eq!(sum1["retrofitted_inlet_spoilage"], json!(1));
+        assert_eq!(bridge.terraform_calls.lock().unwrap().len(), 1, "must terraform 5 wetland tiles once");
+        assert_eq!(
+            bridge.filled.lock().unwrap().clone(),
+            HashSet::from([(429, 27), (430, 27), (431, 27), (431, 28), (431, 30)]),
+        );
+        assert_eq!(bridge.built.lock().unwrap().len(), 1);
+        assert_eq!(bridge.built.lock().unwrap()[0].len(), 5);
+
+        // Pass 2 must be 100% idempotent (0 extra terraform or build calls).
+        let (_silos2, sum2, warns2) =
+            ensure_route_source_export(&ctx, "gleba", &items, BuildMode::Instant).unwrap();
+        assert!(warns2.is_empty());
+        assert_eq!(sum2["retrofitted_inlet_spoilage"], json!(0));
+        assert_eq!(bridge.terraform_calls.lock().unwrap().len(), 1);
+        assert_eq!(bridge.built.lock().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

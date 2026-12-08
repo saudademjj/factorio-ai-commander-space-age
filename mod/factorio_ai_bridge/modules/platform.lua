@@ -310,7 +310,11 @@ function P.ghosts_owned(a)
   if result.ready and type(a.hub_stores) == "table" and next(a.hub_stores) ~= nil then
     owner.hub_stores = a.hub_stores
     owner.stores_planet = owner.planet or "nauvis"
-    configure_hub_stores(p, owner.stores_planet, owner.hub_stores)
+    -- Deep-space fusion hulls carry >59 hub_stores slots that rely on cargo-bays; defer
+    -- requesting stores until P.set_schedule runs after full hull construction (199 slots).
+    if not owner.fusion_startup then
+      configure_hub_stores(p, owner.stores_planet, owner.hub_stores)
+    end
   end
   return result
 end
@@ -1193,6 +1197,11 @@ local function prepare_fusion_departure(p, startup, throttle)
   if not reactor then return { ready = false, reason = "fusion_reactor_missing" } end
   local pump = throttle and owned("pump", throttle.pump)
   if not pump then return { ready = false, reason = "thruster_pump_missing" } end
+  local eg = s.count_entities_filtered { name = "entity-ghost", force = force }
+  local tg = s.count_entities_filtered { name = "tile-ghost", force = force }
+  if eg > 0 or tg > 0 then
+    return { ready = false, reason = "awaiting_hull_repairs", entity_ghosts = eg, tile_ghosts = tg }
+  end
   configure_fusion_startup(p, startup)
   -- Keep the throttle pump held closed via pure-vanilla circuit signal-P > 0 until departure.
   if throttle and type(throttle.combinators) == "table" then
@@ -1254,18 +1263,33 @@ local function prepare_fusion_departure(p, startup, throttle)
   local inv = p.hub and p.hub.valid and p.hub.get_inventory(defines.inventory.hub_main) or nil
   local rockets = inv and inv.get_item_count("rocket") or 0
   local railgun = inv and inv.get_item_count("railgun-ammo") or 0
+  local uranium = inv and inv.get_item_count("uranium-rounds-magazine") or 0
+  local firearm = inv and inv.get_item_count("firearm-magazine") or 0
+  local repairs = inv and inv.get_item_count("repair-pack") or 0
   state.rockets = rockets
   state.railgun = railgun
+  state.uranium = uranium
+  state.firearm = firearm
+  state.repairs = repairs
   local prop_ok = math.min(state.fuel, state.oxidizer) >= 24500
   local rockets_ok = rockets >= 1100
   local railgun_ok = railgun >= 910
-  state.ready = prop_ok and rockets_ok and railgun_ok
+  local uranium_ok = uranium >= 800
+  local firearm_ok = firearm >= 600
+  local repairs_ok = repairs >= 800
+  state.ready = prop_ok and rockets_ok and railgun_ok and uranium_ok and firearm_ok and repairs_ok
   if not prop_ok then
     state.reason = "awaiting_propellant"
   elseif not rockets_ok then
     state.reason = "awaiting_rockets"
   elseif not railgun_ok then
     state.reason = "awaiting_railgun_ammo"
+  elseif not uranium_ok then
+    state.reason = "awaiting_uranium_ammo"
+  elseif not firearm_ok then
+    state.reason = "awaiting_firearm_ammo"
+  elseif not repairs_ok then
+    state.reason = "awaiting_repair_packs"
   end
   return state
 end

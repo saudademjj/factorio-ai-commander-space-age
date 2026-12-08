@@ -120,7 +120,7 @@ impl PlatformLayout {
             // (added on top of initial turret loads already summed above).
             for (item, hub_reserve) in [
                 ("railgun-ammo", 1000),
-                ("rocket", 1000),
+                ("rocket", 1200),
                 ("uranium-rounds-magazine", 1000),
                 ("firearm-magazine", 1000),
             ] {
@@ -206,7 +206,11 @@ impl PlatformLayout {
                 if self.entities.iter().any(|e| e.role == "fusion-startup") {
                     out.insert(COLD_COOLANT_BARREL.into(), 20);
                     out.insert(FUSION_CELL.into(), 24);
-                    out.insert("repair-pack".into(), 200);
+                    out.insert("repair-pack".into(), 1000);
+                    out.insert("railgun-ammo".into(), 1000);
+                    out.insert("rocket".into(), 1150);
+                    out.insert("uranium-rounds-magazine".into(), 1000);
+                    out.insert("firearm-magazine".into(), 1000);
                 }
             }
             _ => {}
@@ -3999,6 +4003,43 @@ mod ground_supply_tests {
                     *cnt <= billed,
                     "{name}: hub_stores[{item}]={cnt} exceeds bill={billed}"
                 );
+            }
+            if name == "shattered_dreadnought" {
+                let railguns = lay.entities.iter().filter(|e| e.name == "railgun-turret").count();
+                assert_eq!(railguns, 13, "shattered_dreadnought railgun count must stay aligned with campaign import");
+                for (item, expected) in [
+                    ("fluoroketone-cold-barrel", 20),
+                    ("fusion-power-cell", 24),
+                    ("repair-pack", 1000),
+                    ("railgun-ammo", 1000),
+                    ("rocket", 1150),
+                    ("uranium-rounds-magazine", 1000),
+                    ("firearm-magazine", 1000),
+                ] {
+                    assert_eq!(
+                        stores.get(item).copied(),
+                        Some(expected),
+                        "shattered_dreadnought hub_stores[{item}]"
+                    );
+                    let turret_load: i64 = lay
+                        .entities
+                        .iter()
+                        .filter_map(|e| e.ammo.as_ref().filter(|(a, _)| a == item).map(|(_, n)| *n))
+                        .sum();
+                    let billed = bill.get(item).copied().unwrap_or(0);
+                    assert!(
+                        turret_load + expected <= billed,
+                        "shattered_dreadnought {item}: turret({turret_load}) + hub_stores({expected}) > bill({billed})"
+                    );
+                }
+                let used_slots: i64 = stores
+                    .iter()
+                    .map(|(item, &cnt)| {
+                        let s = stack_of(item).max(1);
+                        (cnt + s - 1) / s
+                    })
+                    .sum();
+                assert!(used_slots <= 150, "dreadnought hub_stores uses too many slots ({used_slots}/199)");
             }
         }
     }
