@@ -1139,17 +1139,34 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
     let have_nut = inv.get("nutrients").copied().unwrap_or_default();
     let need_nut_spoilage = ((target_nutrients - have_nut).max(0) * 10).max(60);
     let total_spoilage = igniter_spoilage + need_nut_spoilage;
-    let have_spoilage = inv.get("spoilage").copied().unwrap_or_default();
+    let mut have_spoilage = inv.get("spoilage").copied().unwrap_or_default();
     if have_spoilage < total_spoilage {
-        let _ = worker.act("mine", json!({
-            "entity_type": "tree",
-            "position": point(center),
-            "radius": 256,
-            "until_item": "spoilage",
-            "until_count": total_spoilage,
-            "count": 320,
-            "exclude_areas": ctx.zones()?.1,
-        }));
+        let exclude = ctx.zones()?.1;
+        for &radius in &[256i64, 512, 1024] {
+            if have_spoilage >= total_spoilage {
+                break;
+            }
+            if radius > 256 {
+                ctx.ensure_chunks(bus.x0 - radius, bus.b - radius, bus.x0 + radius, bus.b + radius);
+            }
+            let _ = worker.act("mine", json!({
+                "entity_type": "tree",
+                "position": point(center),
+                "radius": radius,
+                "until_item": "spoilage",
+                "until_count": total_spoilage,
+                "count": 320,
+                "exclude_areas": &exclude,
+            }));
+            have_spoilage = worker
+                .inventory()?
+                .get("spoilage")
+                .copied()
+                .unwrap_or_default();
+            if have_spoilage < total_spoilage {
+                let _ = dump_gleba_clutter(ctx, &surf, &bus, center, &worker);
+            }
+        }
     }
     if !igniters.is_empty() {
         let mut avail_sp = worker.inventory()?.get("spoilage").copied().unwrap_or_default();
@@ -2481,6 +2498,170 @@ mod tests {
                 .iter()
                 .any(|(a, p)| a == "put" && p["entity_name"] == "heating-tower" && p["slot"] == "fuel"),
             "must clear newly mined wood clutter before harvest_egg_raft"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gleba_kickstart_bus_expands_spoilage_tree_mine_radius_when_near_depleted() {
+        use crate::geometry::bus_layout::ModuleRec;
+        use crate::geometry::templates::base::{Entity, N};
+        use std::sync::Mutex;
+
+        struct FarSpoilageBridge {
+            actions: Mutex<Vec<(String, Json)>>,
+            inventory: Mutex<BTreeMap<String, i64>>,
+            chunk_calls: AtomicUsize,
+        }
+        impl Bridge for FarSpoilageBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "generate_chunks" => {
+                        self.chunk_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"ok": true, "requested": 0}))
+                    }
+                    "inspect_entities" => Ok(json!({"entities": [], "total": 0})),
+                    "control_agent" => {
+                        let action = args["action"].as_str().unwrap_or("").to_string();
+                        if action == "status" {
+                            return Ok(json!({
+                                "ok": true,
+                                "alive": true,
+                                "surface": "gleba",
+                                "state": "IDLE",
+                                "queue": 0,
+                                "task": null,
+                            }));
+                        }
+                        if action == "inventory" {
+                            let inv = self.inventory.lock().unwrap().clone();
+                            return Ok(json!({"ok": true, "items": inv}));
+                        }
+                        self.actions
+                            .lock()
+                            .unwrap()
+                            .push((action.clone(), args["params"].clone()));
+                        let mut inv = self.inventory.lock().unwrap();
+                        let clutter_total: i64 = inv
+                            .iter()
+                            .filter(|(k, _)| !GLEBA_KEEP_ITEMS.contains(&k.as_str()))
+                            .map(|(_, &v)| v)
+                            .sum();
+                        match action.as_str() {
+                            "mine" => {
+                                let radius = args["params"]["radius"].as_i64().unwrap_or(256);
+                                if radius <= 256 {
+                                    // Near r=256 spoilage trees are depleted; worker only picks up wood clutter.
+                                    *inv.entry("wood".into()).or_insert(0) += 250;
+                                } else if clutter_total < 200 {
+                                    let want = args["params"]["until_count"].as_i64().unwrap_or(600);
+                                    *inv.entry("spoilage".into()).or_insert(0) += want;
+                                }
+                            }
+                            "craft" => {
+                                let cnt = args["params"]["count"].as_i64().unwrap_or(20);
+                                *inv.entry("nutrients".into()).or_insert(0) += cnt;
+                            }
+                            "harvest_egg_raft" => {
+                                *inv.entry("pentapod-egg".into()).or_insert(0) += 3;
+                            }
+                            "put" => {
+                                if let Some(obj) = args["params"]["items"].as_object() {
+                                    for (k, v) in obj {
+                                        let want = v.as_i64().unwrap_or(0);
+                                        let e = inv.entry(k.clone()).or_insert(0);
+                                        *e = (*e - want).max(0);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        Ok(json!({"ok": true}))
+                    }
+                    other => panic!("unexpected far-spoilage kickstart call: {other}"),
+                }
+            }
+        }
+
+        let bridge = Arc::new(FarSpoilageBridge {
+            actions: Mutex::new(Vec::new()),
+            inventory: Mutex::new(BTreeMap::new()),
+            chunk_calls: AtomicUsize::new(0),
+        });
+        let (ctx, store, dir) = test_ctx(bridge.clone());
+        let gleba_ctx = ctx.with_surface_and_district("gleba", "bus-gleba-agriculture");
+
+        let mut entities = vec![Entity::new("heating-tower", 12, 18, 3, 3, N)];
+        for x in [16, 32, 48, 64] {
+            let mut ig = Entity::new("assembling-machine-2", x, 26, 3, 3, N);
+            ig.recipe = Some("nutrients-from-spoilage".into());
+            entities.push(ig);
+        }
+        for (x, rec) in [
+            (20, "yumako-processing"),
+            (40, "bioflux"),
+            (60, "pentapod-egg"),
+            (90, "agricultural-science-pack"),
+        ] {
+            let mut b = Entity::new("biochamber", x, 26, 3, 3, N);
+            b.recipe = Some(rec.into());
+            entities.push(b);
+        }
+
+        let mut bus = BusState::new(0, 0);
+        bus.end_x = 120;
+        bus.modules.push(ModuleRec {
+            id: "p3:s1-bio".into(),
+            name: "sa_biochamber".into(),
+            kind: "sa_biochamber".into(),
+            x: 12,
+            y: 18,
+            width: 90,
+            height: 12,
+            entities,
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        });
+        let mut tx = WorldTransaction::new("seed-gleba-far-spoilage");
+        tx.district_data_updates.insert(
+            "bus-gleba-agriculture".into(),
+            json!({"bus_state": serde_json::to_value(&bus).unwrap()}),
+        );
+        store.commit(&tx, Some("gleba")).unwrap();
+
+        let res = gleba_kickstart_bus(&gleba_ctx, true).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["egg_seeded"], true);
+        assert!(bridge.chunk_calls.load(Ordering::SeqCst) > 0);
+
+        let acts = bridge.actions.lock().unwrap().clone();
+        let mine_256 = acts
+            .iter()
+            .position(|(a, p)| a == "mine" && p["radius"] == 256)
+            .expect("must try r=256 spoilage mine first");
+        let dump_between = acts
+            .iter()
+            .position(|(a, p)| a == "put" && p["entity_name"] == "heating-tower" && p["slot"] == "fuel")
+            .expect("must dump wood clutter before expanding spoilage mine radius");
+        let mine_512 = acts
+            .iter()
+            .position(|(a, p)| a == "mine" && p["radius"] == 512)
+            .expect("must expand spoilage mine to r=512 when r=256 is depleted");
+        let igniter_puts = acts
+            .iter()
+            .filter(|(a, p)| a == "put" && p["entity_name"] == "assembling-machine-2")
+            .count();
+        let refuel_pos = acts.iter().position(|(a, _)| a == "refuel").expect("must refuel biochambers");
+        let egg_pos = acts.iter().position(|(a, _)| a == "harvest_egg_raft").expect("must harvest fresh eggs");
+        assert!(mine_256 < dump_between && dump_between < mine_512);
+        assert_eq!(igniter_puts, 4, "must prime all 4 core AM2 igniters after r=512 spoilage harvest");
+        assert!(mine_512 < refuel_pos && refuel_pos < egg_pos);
+        assert!(
+            !acts.iter().any(|(a, p)| a == "mine" && p["radius"] == 1024),
+            "must stop expanding once r=512 satisfies total_spoilage"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
