@@ -127,6 +127,18 @@ fn classify_restore_ore(missing_drills: usize, resource_tiles: &BTreeMap<String,
     }
 }
 
+fn recorded_pole_tiles(record: &SupplyRec, data: &crate::rules::gamedata::GameData) -> Vec<Tile> {
+    let mut tiles: Vec<Tile> = record
+        .entities
+        .iter()
+        .filter(|e| data.poles.contains_key(&e.name))
+        .flat_map(|e| e.tiles())
+        .collect();
+    tiles.sort_unstable();
+    tiles.dedup();
+    tiles
+}
+
 /// Repair an established instant-build route whose drill, belt or pole is
 /// missing. Confirm the resource and ownership before submitting work.
 pub(super) fn restore_recorded_supply(
@@ -150,7 +162,31 @@ pub(super) fn restore_recorded_supply(
         return Ok(Some(note("foreign_drill")));
     }
     match owned_layout_presence(ctx, &ctx.to_specs(&record.entities))? {
-        OwnedLayout::Complete if missing == 0 => return Ok(None),
+        OwnedLayout::Complete if missing == 0 => {
+            if power_state(&rows) != "needs_power" {
+                return Ok(None);
+            }
+            let mut resource_tiles = BTreeMap::<String, i64>::new();
+            for (item, drills) in Supplier::legs(record) {
+                let count = supplier.ore_left(&drills, &item)?;
+                *resource_tiles.entry(item).or_default() += count;
+            }
+            if matches!(classify_restore_ore(0, &resource_tiles), OreCheck::SkipDepleted) {
+                return Ok(None);
+            }
+            let data = ctx.data();
+            let pole_tiles = recorded_pole_tiles(record, &data);
+            if pole_tiles.is_empty() {
+                return Ok(None);
+            }
+            let linked = super::power::link_anchors(ctx, "instant", 256.0, &pole_tiles)?;
+            let after = drill_readings(ctx, record)?;
+            let power = power_state(&after);
+            let mut result = note(if power == "ready" { "repaired" } else { "needs_power" });
+            result["power_state"] = json!(power);
+            result["power_link"] = linked;
+            return Ok(Some(result));
+        }
         OwnedLayout::Unowned => return Ok(Some(note("ownership_unverified"))),
         _ => {}
     }
@@ -448,8 +484,29 @@ pub(crate) fn check(ctx: &LogisticsContext, repair: bool, mode: Option<&str>) ->
     let depleted = supplier.depleted()?;
     let low = supplier.running_low()?;
     let mode = mode.unwrap_or_else(|| ctx.perception.build_policy().0.as_str());
-    let damage = inspect_supply_lines(ctx, &supplier, repair, mode)?;
+    let mut damage = inspect_supply_lines(ctx, &supplier, repair, mode)?;
     let mut result = json!({"depleted":depleted, "low":low, "sites":mine_inventory(ctx)?, "damage":damage});
+    if repair && mode != "ghost" {
+        let data = ctx.data();
+        let mut unpowered_poles: Vec<Tile> = Vec::new();
+        for row in &damage {
+            if row["power_state"] == "needs_power" {
+                if let Some(rec) = row["id"].as_str().and_then(|id| supplier.recs.get(id)) {
+                    unpowered_poles.extend(recorded_pole_tiles(rec, &data));
+                }
+            }
+        }
+        unpowered_poles.sort_unstable();
+        unpowered_poles.dedup();
+        if !unpowered_poles.is_empty() {
+            let linked = super::power::link_anchors(ctx, mode, 256.0, &unpowered_poles)?;
+            result["power_repair"] = linked;
+            if result["power_repair"]["ok"] == true {
+                damage = inspect_supply_lines(ctx, &supplier, false, mode)?;
+                result["damage"] = json!(damage);
+            }
+        }
+    }
     if repair && !(depleted.is_empty() && low.is_empty()) {
         let (belt, base_anchors) = belt_and_anchors(ctx)?;
         let pole = ctx.tech().best("pole", &ctx.data(), None);
@@ -568,5 +625,27 @@ mod tests {
             describe_recorded_supply(id, Some(41), &reply)["construction_state"],
             "ghosts_placed"
         );
+    }
+
+    #[test]
+    fn recorded_pole_tiles_extracts_unique_pole_footprints() {
+        use crate::geometry::templates::base::Entity;
+        let data = crate::rules::gamedata::bundled_space_age();
+        let rec: super::SupplyRec = serde_json::from_value(json!({
+            "id": "p14:s30-stone-brick:in_a",
+            "items": ["stone"],
+            "target": [-340, -60],
+            "d": 0,
+            "mines": [],
+            "entities": [
+                Entity::new("electric-mining-drill", -341, -43, 3, 3, 0),
+                Entity::new("small-electric-pole", -341, -18, 1, 1, 0),
+                Entity::new("small-electric-pole", -341, -18, 1, 1, 0),
+                Entity::new("big-electric-pole", -344, -22, 2, 2, 0),
+            ]
+        }))
+        .unwrap();
+        let tiles = super::recorded_pole_tiles(&rec, &data);
+        assert_eq!(tiles, vec![(-344, -22), (-344, -21), (-343, -22), (-343, -21), (-341, -18)]);
     }
 }

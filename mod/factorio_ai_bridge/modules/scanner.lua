@@ -1141,11 +1141,17 @@ function S.pole_networks(args)
     end
     return netrec
   end
+  local copper_id = defines.wire_connector_id and defines.wire_connector_id.pole_copper
   for _, pole in pairs(surf.find_entities_filtered { force = force, type = "electric-pole" }) do
     local nid = pole.electric_network_id
     if nid then
+      local wires = 0
+      if copper_id then
+        local wc = pole.get_wire_connector(copper_id, false)
+        if wc then wires = wc.connection_count or 0 end
+      end
       local plist = net_of(nid).poles
-      plist[#plist + 1] = { util.round(pole.position.x, 1), util.round(pole.position.y, 1) }
+      plist[#plist + 1] = { util.round(pole.position.x, 1), util.round(pole.position.y, 1), wires }
     end
   end
   for _, g in pairs(surf.find_entities_filtered { force = force, type = GEN_TYPES }) do
