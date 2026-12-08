@@ -1087,10 +1087,10 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
     // (and heating towers for remaining wood) so mine(spoilage) never stalls on a full bag.
     let _ = dump_gleba_clutter(ctx, &surf, &bus, center, &worker);
 
-    // 1) Mine non-perishable Gleba spoilage trees FIRST, prime the westmost core
-    // nutrients-from-spoilage AM2 igniters (at most 4, covering fruit/bioflux/nutrients),
-    // hand-craft fresh nutrients sized for the core biochamber chain, and refuel core
-    // biochambers around (bus.x0 + 55, bus.b + 12) radius 100 before harvesting eggs.
+    // 1) Mine non-perishable Gleba spoilage trees FIRST (256 -> 512 -> 1024; spoilage never
+    // spoils). Then harvest fresh pentapod-eggs (if needed) BEFORE priming AM2 igniters or
+    // crafting/refueling 5-minute nutrients, so a long r=1024 egg walk never burns out the bus
+    // before eggs arrive.
     const CORE_GLEBA_RECIPES: &[&str] = &[
         "yumako-processing",
         "jellynut-processing",
@@ -1168,6 +1168,42 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
             }
         }
     }
+
+    // 2) Harvest fresh pentapod-eggs BEFORE igniting the bus (spoilage in bag is non-perishable;
+    // eggs have a 15-min shelf life and return to bus in <4 game-min with >70% freshness).
+    let mut egg_seeded = false;
+    let mut egg_note: Option<String> = None;
+    if needs_egg {
+        let _ = dump_gleba_clutter(ctx, &surf, &bus, center, &worker);
+        ctx.ensure_chunks(bus.x0 - 448, bus.b - 448, bus.x0 + 448, bus.b + 448);
+        let r512 = worker.act("harvest_egg_raft", json!({
+            "position": point(center),
+            "radius": 512,
+            "until_count": 3,
+        }));
+        let have_eggs_512 = worker
+            .inventory()?
+            .get("pentapod-egg")
+            .copied()
+            .unwrap_or_default();
+        if have_eggs_512 == 0 {
+            ctx.ensure_chunks(bus.x0 - 1024, bus.b - 1024, bus.x0 + 1024, bus.b + 1024);
+            if let Err(err) = worker.act("harvest_egg_raft", json!({
+                "position": point(center),
+                "radius": 1024,
+                "until_count": 3,
+            })) {
+                egg_note = Some(err.to_string());
+            }
+        } else if let Err(err) = r512 {
+            egg_note = Some(err.to_string());
+        }
+        let _ = worker.act("goto", json!({"position": point(center), "radius": 8}));
+    }
+
+    // 3) Tight back-at-bus ignition burst (<10s real time, zero round-trip gap):
+    //    prime 4 core AM2 igniters -> hand-craft fresh nutrients -> refuel core biochambers
+    //    -> immediately drop fresh pentapod-eggs into fueled, bioflux-fed egg biochambers.
     if !igniters.is_empty() {
         let mut avail_sp = worker.inventory()?.get("spoilage").copied().unwrap_or_default();
         for ig in igniters {
@@ -1205,42 +1241,12 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
         "ai_only": true,
     }));
 
-    // 2) Harvest fresh pentapod-eggs LAST and drop them straight into the already-fueled,
-    // bioflux-fed pentapod-egg biochambers (eastmost first so spawned eggs travel west past
-    // every downstream egg-return inserter).
-    let mut egg_seeded = false;
-    let mut egg_note: Option<String> = None;
     if needs_egg {
-        let _ = dump_gleba_clutter(ctx, &surf, &bus, center, &worker);
-        ctx.ensure_chunks(bus.x0 - 448, bus.b - 448, bus.x0 + 448, bus.b + 448);
-        let r512 = worker.act("harvest_egg_raft", json!({
-            "position": point(center),
-            "radius": 512,
-            "until_count": 3,
-        }));
         let mut have_eggs = worker
             .inventory()?
             .get("pentapod-egg")
             .copied()
             .unwrap_or_default();
-        if have_eggs == 0 {
-            ctx.ensure_chunks(bus.x0 - 1024, bus.b - 1024, bus.x0 + 1024, bus.b + 1024);
-            match worker.act("harvest_egg_raft", json!({
-                "position": point(center),
-                "radius": 1024,
-                "until_count": 3,
-            })) {
-                Ok(()) => {}
-                Err(err) => egg_note = Some(err.to_string()),
-            }
-            have_eggs = worker
-                .inventory()?
-                .get("pentapod-egg")
-                .copied()
-                .unwrap_or_default();
-        } else if let Err(err) = r512 {
-            egg_note = Some(err.to_string());
-        }
         if have_eggs > 0 {
             let mut egg_ents: Vec<_> = bus.modules.iter()
                 .flat_map(|m| m.entities.iter())
@@ -2480,7 +2486,6 @@ mod tests {
             .position(|(a, p)| a == "put" && p["entity_name"] == "heating-tower" && p["slot"] == "fuel")
             .expect("must burn leftover wood in heating-tower");
         let mine_pos = acts.iter().position(|(a, _)| a == "mine").expect("must mine spoilage");
-        let refuel_pos = acts.iter().position(|(a, _)| a == "refuel").expect("must refuel biochambers");
         let egg_512_pos = acts
             .iter()
             .position(|(a, p)| a == "harvest_egg_raft" && p["radius"] == 512)
@@ -2489,12 +2494,30 @@ mod tests {
             .iter()
             .position(|(a, p)| a == "harvest_egg_raft" && p["radius"] == 1024)
             .expect("must expand to radius 1024 when r=512 yields 0 eggs");
+        let am2_put_pos = acts
+            .iter()
+            .position(|(a, p)| a == "put" && p["entity_name"] == "assembling-machine-2")
+            .expect("must prime AM2 igniter after egg walk");
+        let craft_pos = acts.iter().position(|(a, _)| a == "craft").expect("must craft nutrients");
+        let refuel_pos = acts.iter().position(|(a, _)| a == "refuel").expect("must refuel biochambers");
+        let egg_put_pos = acts
+            .iter()
+            .position(|(a, p)| a == "put" && p["entity_name"] == "biochamber")
+            .expect("must insert pentapod-egg right after refuel");
         assert!(chest_dump_pos < tower_dump_pos && tower_dump_pos < mine_pos);
-        assert!(mine_pos < refuel_pos && refuel_pos < egg_512_pos && egg_512_pos < egg_1024_pos);
+        assert!(
+            mine_pos < egg_512_pos
+                && egg_512_pos < egg_1024_pos
+                && egg_1024_pos < am2_put_pos
+                && am2_put_pos < craft_pos
+                && craft_pos < refuel_pos
+                && refuel_pos < egg_put_pos,
+            "tight ignition order violated: {acts:?}"
+        );
 
         // Pre-egg clutter dump must also have cleared the 250 wood acquired during mine().
         assert!(
-            acts[refuel_pos..egg_512_pos]
+            acts[mine_pos..egg_512_pos]
                 .iter()
                 .any(|(a, p)| a == "put" && p["entity_name"] == "heating-tower" && p["slot"] == "fuel"),
             "must clear newly mined wood clutter before harvest_egg_raft"
@@ -2654,11 +2677,27 @@ mod tests {
             .iter()
             .filter(|(a, p)| a == "put" && p["entity_name"] == "assembling-machine-2")
             .count();
+        let am2_first = acts
+            .iter()
+            .position(|(a, p)| a == "put" && p["entity_name"] == "assembling-machine-2")
+            .expect("must prime AM2 igniter");
+        let craft_pos = acts.iter().position(|(a, _)| a == "craft").expect("must craft nutrients");
         let refuel_pos = acts.iter().position(|(a, _)| a == "refuel").expect("must refuel biochambers");
         let egg_pos = acts.iter().position(|(a, _)| a == "harvest_egg_raft").expect("must harvest fresh eggs");
+        let egg_put_pos = acts
+            .iter()
+            .position(|(a, p)| a == "put" && p["entity_name"] == "biochamber")
+            .expect("must put pentapod-egg into biochamber");
         assert!(mine_256 < dump_between && dump_between < mine_512);
         assert_eq!(igniter_puts, 4, "must prime all 4 core AM2 igniters after r=512 spoilage harvest");
-        assert!(mine_512 < refuel_pos && refuel_pos < egg_pos);
+        assert!(
+            mine_512 < egg_pos
+                && egg_pos < am2_first
+                && am2_first < craft_pos
+                && craft_pos < refuel_pos
+                && refuel_pos < egg_put_pos,
+            "15x tight order violated: {acts:?}"
+        );
         assert!(
             !acts.iter().any(|(a, p)| a == "mine" && p["radius"] == 1024),
             "must stop expanding once r=512 satisfies total_spoilage"

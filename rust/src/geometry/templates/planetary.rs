@@ -364,6 +364,13 @@ pub(crate) fn farm(spec: &Agriculture, data: &GameData) -> Result<Layout> {
             lay.place(data, &t.pole, x + 3, y, N, "power")?;
         }
     }
+    if data.sizes.contains_key("heating-tower") && data.recipes.contains_key("heating-tower") {
+        lay.place(data, &t.belt, last + 2, 1, E, "seed-overflow")?;
+        lay.place_with(data, &t.inserter, last + 3, 1, W, "seed-overflow", |e| {
+            e.filter = Some(seed.into());
+        })?;
+        lay.place(data, "heating-tower", last + 4, 1, N, "seed-overflow")?;
+    }
     let seed_rate = rate * 1.1 / if spec.crop == "wood" { 4.0 } else { 50.0 };
     let mut out_port = Port::new("out", "out", vec![spec.crop.clone()], 0, 0, N, rate);
     out_port.external = spec.detached;
@@ -765,6 +772,62 @@ mod tests {
         let placed = bus.add_module(&layout, Some("p1:s1"), "sa_ag_farm", None).unwrap();
         assert!(placed.module.external.contains(&"in_seed".to_string()));
         assert!(placed.module.external.contains(&"out_spoilage".to_string()));
+    }
+
+    #[test]
+    fn gleba_farm_adds_seed_overflow_heating_tower_only_at_last_tower() {
+        use super::super::base::check_power;
+        let data = crate::rules::gamedata::bundled_space_age();
+        for (crop, expected_seed) in [("yumako", "yumako-seed"), ("jellynut", "jellynut-seed")] {
+            for (towers, compact) in [(1, false), (2, false), (2, true)] {
+                let spec = Agriculture {
+                    crop: crop.into(),
+                    towers,
+                    tiers: Tiers::default(),
+                    compact,
+                    aquilo_heat: false,
+                    detached: true,
+                };
+                let layout = farm(&spec, &data).unwrap();
+                assert!(
+                    layout.collisions().is_empty(),
+                    "{crop} towers={towers} compact={compact} collisions: {:?}",
+                    layout.collisions()
+                );
+                let power = check_power(&layout, &data, &[]);
+                assert_eq!(power.components, 1, "{crop} towers={towers}");
+                assert!(
+                    power.unpowered.is_empty(),
+                    "{crop} towers={towers} unpowered: {:?}",
+                    power.unpowered
+                );
+                let pitch = if compact { 9 } else { 21 };
+                let last = 3 + pitch * (towers - 1);
+                let burners: Vec<_> = layout
+                    .entities
+                    .iter()
+                    .filter(|e| e.name == "heating-tower")
+                    .collect();
+                assert_eq!(burners.len(), 1, "{crop} towers={towers} must have exactly 1 seed burner");
+                assert_eq!((burners[0].x, burners[0].y), (last + 4, 1));
+                let overflow_belt = layout
+                    .entities
+                    .iter()
+                    .find(|e| e.x == last + 2 && e.y == 1 && e.name == spec.tiers.belt)
+                    .expect("seed overflow belt at (last+2, 1)");
+                assert_eq!(overflow_belt.d, E);
+                let overflow_ins = layout
+                    .entities
+                    .iter()
+                    .find(|e| e.x == last + 3 && e.y == 1 && e.name == spec.tiers.inserter)
+                    .expect("seed overflow inserter at (last+3, 1)");
+                assert_eq!(overflow_ins.d, W);
+                assert_eq!(overflow_ins.filter.as_deref(), Some(expected_seed));
+                // Ensure zero overlap with existing steel-chest at (last+4, 4) and pole at (last+3, 2).
+                assert!(layout.entities.iter().any(|e| e.name == "steel-chest" && e.x == last + 4 && e.y == 4));
+                assert!(layout.entities.iter().any(|e| e.name == spec.tiers.pole && e.x == last + 3 && e.y == 2));
+            }
+        }
     }
 
     #[test]
