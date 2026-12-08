@@ -7655,7 +7655,7 @@ mod tests {
 
         struct KickstartBridge {
             audit: Mutex<Json>,
-            actions: Mutex<Vec<String>>,
+            actions: Mutex<Vec<(String, Json)>>,
             inventory: Mutex<BTreeMap<String, i64>>,
         }
         impl Bridge for KickstartBridge {
@@ -7680,14 +7680,16 @@ mod tests {
                             let inv = self.inventory.lock().unwrap().clone();
                             return Ok(json!({"ok": true, "items": inv}));
                         }
-                        self.actions.lock().unwrap().push(action.clone());
+                        self.actions.lock().unwrap().push((action.clone(), args["params"].clone()));
                         let mut inv = self.inventory.lock().unwrap();
                         match action.as_str() {
                             "mine" => {
-                                *inv.entry("spoilage".into()).or_insert(0) += 400;
+                                let want = args["params"]["until_count"].as_i64().unwrap_or(400);
+                                *inv.entry("spoilage".into()).or_insert(0) += want;
                             }
                             "craft" => {
-                                *inv.entry("nutrients".into()).or_insert(0) += 20;
+                                let cnt = args["params"]["count"].as_i64().unwrap_or(20);
+                                *inv.entry("nutrients".into()).or_insert(0) += cnt;
                             }
                             "harvest_egg_raft" => {
                                 *inv.entry("pentapod-egg".into()).or_insert(0) += 3;
@@ -7723,26 +7725,50 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = WorldStore::new(&dir, "gleba");
 
-        let mut bio_yumako = Entity::new("biochamber", 20, 26, 3, 3, N);
-        bio_yumako.recipe = Some("yumako-processing".into());
-        let mut bio_egg = Entity::new("biochamber", 60, 26, 3, 3, N);
-        bio_egg.recipe = Some("pentapod-egg".into());
-        let mut bio_ag = Entity::new("biochamber", 90, 26, 3, 3, N);
-        bio_ag.recipe = Some("agricultural-science-pack".into());
-        let mut igniter = Entity::new("assembling-machine-2", 16, 26, 3, 3, N);
-        igniter.recipe = Some("nutrients-from-spoilage".into());
+        let mut entities = Vec::new();
+        // 6 AM2 igniters across core + east bacteria wing (only westmost 4 must be primed).
+        for x in [16, 32, 48, 64, 240, 300] {
+            let mut ig = Entity::new("assembling-machine-2", x, 26, 3, 3, N);
+            ig.recipe = Some("nutrients-from-spoilage".into());
+            entities.push(ig);
+        }
+        // 12 core chain biochambers (x <= 160) + 6 east bacteria biochambers (x >= 260).
+        for (x, rec) in [
+            (20, "yumako-processing"),
+            (24, "yumako-processing"),
+            (36, "jellynut-processing"),
+            (40, "jellynut-processing"),
+            (52, "bioflux"),
+            (56, "bioflux"),
+            (68, "nutrients-from-bioflux"),
+            (72, "nutrients-from-bioflux"),
+            (84, "pentapod-egg"),
+            (88, "pentapod-egg"),
+            (104, "agricultural-science-pack"),
+            (108, "agricultural-science-pack"),
+            (260, "iron-bacteria-cultivation"),
+            (264, "iron-bacteria-cultivation"),
+            (268, "iron-bacteria-cultivation"),
+            (300, "copper-bacteria-cultivation"),
+            (304, "copper-bacteria-cultivation"),
+            (308, "copper-bacteria-cultivation"),
+        ] {
+            let mut b = Entity::new("biochamber", x, 26, 3, 3, N);
+            b.recipe = Some(rec.into());
+            entities.push(b);
+        }
 
         let mut bus = BusState::new(0, 0);
-        bus.end_x = 120;
+        bus.end_x = 340;
         bus.modules.push(ModuleRec {
             id: "p3:s1-bio".into(),
             name: "sa_biochamber".into(),
             kind: "sa_biochamber".into(),
             x: 16,
             y: 26,
-            width: 80,
+            width: 300,
             height: 6,
-            entities: vec![igniter, bio_yumako, bio_egg, bio_ag],
+            entities,
             ports: vec![],
             external: vec![],
             warnings: vec![],
@@ -7810,8 +7836,26 @@ mod tests {
         assert_eq!(ks1["ok"], true);
         assert_eq!(ks1["egg_seeded"], true);
         let acts = bridge.actions.lock().unwrap().clone();
-        let refuel_pos = acts.iter().position(|a| a == "refuel").expect("must refuel biochambers");
-        let egg_pos = acts.iter().position(|a| a == "harvest_egg_raft").expect("must harvest fresh eggs");
+        let mine_params = acts
+            .iter()
+            .find(|(a, _)| a == "mine")
+            .map(|(_, p)| p)
+            .expect("must mine spoilage trees");
+        assert_eq!(
+            mine_params["until_count"].as_i64(),
+            Some(1000),
+            "core-chain kickstart must cap spoilage demand to 4*100 + 60*10 = 1000"
+        );
+        let igniter_puts: Vec<_> = acts
+            .iter()
+            .filter(|(a, p)| a == "put" && p["entity_name"] == "assembling-machine-2")
+            .collect();
+        assert_eq!(igniter_puts.len(), 4, "must prime only the westmost 4 core AM2 igniters");
+        let refuel_pos = acts.iter().position(|(a, _)| a == "refuel").expect("must refuel biochambers");
+        let refuel_params = &acts[refuel_pos].1;
+        assert_eq!(refuel_params["position"], json!({"x": 55.0, "y": 12.0}));
+        assert_eq!(refuel_params["radius"], json!(100));
+        let egg_pos = acts.iter().position(|(a, _)| a == "harvest_egg_raft").expect("must harvest fresh eggs");
         assert!(
             refuel_pos < egg_pos,
             "15x ordering: refuel must execute BEFORE harvest_egg_raft so eggs never spoil in inventory ({acts:?})"

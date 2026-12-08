@@ -8,6 +8,7 @@ use crate::rules::surface_ctx::canonical_planet;
 use crate::world::DeferredHook;
 use indexmap::IndexMap;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 pub const VALID_PLANETS: [&str; 5] = ["nauvis", "vulcanus", "fulgora", "gleba", "aquilo"];
 
@@ -37,9 +38,26 @@ impl InterplanetaryLogistics {
     }
 
     pub fn set_platform_schedule(&self, name: &str, schedule: &Json, paused: Option<bool>) -> Result<Json> {
+        self.set_platform_schedule_with_stores(name, schedule, paused, None, None)
+    }
+
+    fn set_platform_schedule_with_stores(
+        &self,
+        name: &str,
+        schedule: &Json,
+        paused: Option<bool>,
+        layout: Option<&str>,
+        hub_stores: Option<&BTreeMap<String, i64>>,
+    ) -> Result<Json> {
         let mut args = json!({"name": name, "records": schedule, "schedule": schedule});
         if let Some(p) = paused {
             args["paused"] = json!(p);
+        }
+        if let Some(stores) = hub_stores.filter(|s| !s.is_empty()) {
+            if let Some(lay) = layout.filter(|s| !s.is_empty()) {
+                args["layout"] = json!(lay);
+            }
+            args["hub_stores"] = json!(stores);
         }
         Ok(obj_or_empty(self.c.bridge().call("platform_schedule", args)?))
     }
@@ -279,7 +297,26 @@ impl InterplanetaryLogistics {
             }
         }
         let schedule = json!([{"station": src, "wait_conditions": load}, {"station": dst, "wait_conditions": unload}]);
-        let sres = self.set_platform_schedule(name, &schedule, Some(paused))?;
+        let resolved_layout = st
+            .get("layout")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| layout_hint.map(str::trim).filter(|s| !s.is_empty()));
+        let refreshed_stores = resolved_layout.and_then(|lay_name| {
+            let data = self.c.data();
+            platform_layout(lay_name, &data)
+                .ok()
+                .map(|lay| lay.hub_stores())
+                .filter(|s| !s.is_empty())
+        });
+        let sres = self.set_platform_schedule_with_stores(
+            name,
+            &schedule,
+            Some(paused),
+            resolved_layout,
+            refreshed_stores.as_ref(),
+        )?;
         let ok_of = |v: &Json| v.get("ok").map(truthy).unwrap_or(true);
         let ok = ok_of(&requests) && ok_of(&sres);
         let mut sch = sres.as_object().cloned().unwrap_or_default();
@@ -320,22 +357,33 @@ mod tests {
     use std::sync::{Arc, Mutex, RwLock};
 
     struct RouteScheduleBridge {
+        status_layout: Mutex<Option<String>>,
         schedule_reply: Mutex<Json>,
+        schedule_args: Mutex<Vec<Json>>,
     }
 
     impl Bridge for RouteScheduleBridge {
-        fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+        fn call(&self, cmd: &str, args: Json) -> Result<Json> {
             match cmd {
-                "platform_status" => Ok(json!({
-                    "exists": true,
-                    "hub": true,
-                    "thrusters": 2,
-                    "turrets": {"gun": 6}
-                })),
+                "platform_status" => {
+                    let mut st = json!({
+                        "exists": true,
+                        "hub": true,
+                        "thrusters": 2,
+                        "turrets": {"gun": 6}
+                    });
+                    if let Some(lay) = self.status_layout.lock().unwrap().as_ref() {
+                        st["layout"] = json!(lay);
+                    }
+                    Ok(st)
+                }
                 "platform_requests" => Ok(json!({"ok": true})),
                 "landing_pads" => Ok(json!({"pads": [{"x": 10.0, "y": 20.0, "ai": true}]})),
                 "landing_request" => Ok(json!({"ok": true})),
-                "platform_schedule" => Ok(self.schedule_reply.lock().unwrap().clone()),
+                "platform_schedule" => {
+                    self.schedule_args.lock().unwrap().push(args);
+                    Ok(self.schedule_reply.lock().unwrap().clone())
+                }
                 other => Err(crate::core::Error::Command(format!("unexpected cmd {other}"))),
             }
         }
@@ -344,12 +392,14 @@ mod tests {
     #[test]
     fn setup_route_surfaces_prepare_departure_stage_for_polling() {
         let bridge = Arc::new(RouteScheduleBridge {
+            status_layout: Mutex::new(None),
             schedule_reply: Mutex::new(json!({
                 "ok": true,
                 "stage": "prepare_departure",
                 "platform_index": 2,
                 "departure": {"ready": false, "reason": "awaiting_propellant"}
             })),
+            schedule_args: Mutex::new(Vec::new()),
         });
         let settings = Arc::new(RwLock::new(Settings {
             surface: "vulcanus".into(),
@@ -419,6 +469,30 @@ mod tests {
             }),
             "destination unload stop must enforce a minimum dwell so instant drop-pod unloading does not skip arrival detection: {dst_waits:?}"
         );
+        let sent = bridge.schedule_args.lock().unwrap().clone();
+        assert_eq!(sent.last().unwrap()["layout"], "inner_freighter");
+        assert_eq!(sent.last().unwrap()["hub_stores"]["firearm-magazine"], 1600);
+        assert_eq!(sent.last().unwrap()["hub_stores"]["repair-pack"], 100);
+
+        // Live platform layout from platform_status must take precedence over a stale layout_hint.
+        *bridge.status_layout.lock().unwrap() = Some("aquilo_cruiser".into());
+        let _ = logi
+            .setup_interplanetary_route(
+                "Aquilo cruiser",
+                "nauvis",
+                "aquilo",
+                &json!({"rocket-fuel": 100}),
+                Some("inner_freighter"),
+                1800,
+                false,
+                &[],
+                &[],
+            )
+            .unwrap();
+        let sent_after = bridge.schedule_args.lock().unwrap().clone();
+        assert_eq!(sent_after.last().unwrap()["layout"], "aquilo_cruiser");
+        assert_eq!(sent_after.last().unwrap()["hub_stores"]["uranium-fuel-cell"], 20);
+        assert!(sent_after.last().unwrap()["hub_stores"].get("firearm-magazine").is_none());
         assert!(
             !dst_waits.iter().any(|w| w["type"] == "inactivity" && w["compare_type"] == "or"),
             "destination unload stop must not bypass unload/dwell via OR inactivity: {dst_waits:?}"
@@ -428,11 +502,13 @@ mod tests {
     #[test]
     fn setup_route_multi_item_unload_adds_per_item_partial_branches() {
         let bridge = Arc::new(RouteScheduleBridge {
+            status_layout: Mutex::new(None),
             schedule_reply: Mutex::new(json!({
                 "ok": true,
                 "paused": false,
                 "records_set": 2
             })),
+            schedule_args: Mutex::new(Vec::new()),
         });
         let settings = Arc::new(RwLock::new(Settings {
             surface: "fulgora".into(),
