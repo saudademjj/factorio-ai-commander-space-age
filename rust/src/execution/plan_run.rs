@@ -1100,6 +1100,17 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
         "pentapod-egg",
         "agricultural-science-pack",
     ];
+    let core_rank = |recipe: Option<&str>| -> u8 {
+        match recipe {
+            Some("jellynut-processing") => 0,
+            Some("yumako-processing") => 1,
+            Some("bioflux") => 2,
+            Some("nutrients-from-bioflux" | "nutrients-from-yumako-mash") => 3,
+            Some("pentapod-egg") => 4,
+            Some("agricultural-science-pack") => 5,
+            _ => 6,
+        }
+    };
     let _ = worker.act("goto", json!({"position": point(center), "radius": 8}));
     let bio_count = bus.modules.iter()
         .flat_map(|m| m.entities.iter())
@@ -1107,22 +1118,25 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
         .count()
         .max(1) as i64;
     let core_x_limit = bus.x0 + 160;
-    let core_recipe_bios = bus.modules.iter()
+    let mut core_bios: Vec<_> = bus.modules.iter()
         .flat_map(|m| m.entities.iter())
         .filter(|e| {
             e.name == "biochamber"
                 && e.x <= core_x_limit
                 && e.recipe.as_deref().is_some_and(|r| CORE_GLEBA_RECIPES.contains(&r))
         })
-        .count() as i64;
-    let core_bio_count = if core_recipe_bios > 0 {
-        core_recipe_bios
-    } else {
-        let west_bios = bus.modules.iter()
+        .collect();
+    if core_bios.is_empty() {
+        core_bios = bus.modules.iter()
             .flat_map(|m| m.entities.iter())
             .filter(|e| e.name == "biochamber" && e.x <= core_x_limit)
-            .count() as i64;
-        if west_bios > 0 { west_bios } else { bio_count }
+            .collect();
+    }
+    core_bios.sort_by_key(|e| (core_rank(e.recipe.as_deref()), e.x, e.y));
+    let core_bio_count = if core_bios.is_empty() {
+        bio_count
+    } else {
+        core_bios.len() as i64
     };
     let mut igniters: Vec<_> = bus.modules.iter()
         .flat_map(|m| m.entities.iter())
@@ -1134,7 +1148,7 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
     igniters.sort_by_key(|e| e.x);
     igniters.truncate(4);
     let igniter_spoilage = (igniters.len() as i64) * 100;
-    let target_nutrients = (core_bio_count * 5).clamp(20, 60);
+    let target_nutrients = (core_bio_count * 12).clamp(24, 160);
     let inv = worker.inventory()?;
     let have_nut = inv.get("nutrients").copied().unwrap_or_default();
     let need_nut_spoilage = ((target_nutrients - have_nut).max(0) * 10).max(60);
@@ -1155,7 +1169,7 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
                 "radius": radius,
                 "until_item": "spoilage",
                 "until_count": total_spoilage,
-                "count": 320,
+                "count": 480,
                 "exclude_areas": &exclude,
             }));
             have_spoilage = worker
@@ -1229,17 +1243,32 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
             "allow_partial": true,
         }));
     }
-    let refuel_center = ((bus.x0 + 55) as f64, (bus.b + 12) as f64);
-    let refuel_radius = 100;
-    let _ = worker.act("refuel", json!({
-        "position": point(refuel_center),
-        "radius": refuel_radius,
-        "entity_names": ["biochamber"],
-        "fuel": "nutrients",
-        "min": 3,
-        "amount": 5,
-        "ai_only": true,
-    }));
+    if !core_bios.is_empty() {
+        for bio in &core_bios {
+            if worker.inventory()?.get("nutrients").copied().unwrap_or_default() == 0 {
+                break;
+            }
+            let _ = worker.act("put", json!({
+                "position": point(bio.center()),
+                "entity_name": "biochamber",
+                "slot": "fuel",
+                "fill_to": true,
+                "items": {"nutrients": 12},
+            }));
+        }
+    } else {
+        let refuel_center = ((bus.x0 + 55) as f64, (bus.b + 12) as f64);
+        let refuel_radius = 100;
+        let _ = worker.act("refuel", json!({
+            "position": point(refuel_center),
+            "radius": refuel_radius,
+            "entity_names": ["biochamber"],
+            "fuel": "nutrients",
+            "min": 3,
+            "amount": 12,
+            "ai_only": true,
+        }));
+    }
 
     if needs_egg {
         let mut have_eggs = worker
@@ -2499,19 +2528,34 @@ mod tests {
             .position(|(a, p)| a == "put" && p["entity_name"] == "assembling-machine-2")
             .expect("must prime AM2 igniter after egg walk");
         let craft_pos = acts.iter().position(|(a, _)| a == "craft").expect("must craft nutrients");
-        let refuel_pos = acts.iter().position(|(a, _)| a == "refuel").expect("must refuel biochambers");
+        let fuel_put_first = acts
+            .iter()
+            .position(|(a, p)| {
+                a == "put"
+                    && p["entity_name"] == "biochamber"
+                    && p["slot"] == "fuel"
+                    && p["fill_to"] == true
+                    && p["items"]["nutrients"] == 12
+            })
+            .expect("must directly fuel core biochambers with 12 nutrients");
+        let fuel_put_last = acts
+            .iter()
+            .rposition(|(a, p)| {
+                a == "put" && p["entity_name"] == "biochamber" && p["slot"] == "fuel"
+            })
+            .unwrap();
         let egg_put_pos = acts
             .iter()
-            .position(|(a, p)| a == "put" && p["entity_name"] == "biochamber")
-            .expect("must insert pentapod-egg right after refuel");
+            .position(|(a, p)| a == "put" && p["entity_name"] == "biochamber" && p["slot"] == "input")
+            .expect("must insert pentapod-egg right after fueling core biochambers");
         assert!(chest_dump_pos < tower_dump_pos && tower_dump_pos < mine_pos);
         assert!(
             mine_pos < egg_512_pos
                 && egg_512_pos < egg_1024_pos
                 && egg_1024_pos < am2_put_pos
                 && am2_put_pos < craft_pos
-                && craft_pos < refuel_pos
-                && refuel_pos < egg_put_pos,
+                && craft_pos < fuel_put_first
+                && fuel_put_last < egg_put_pos,
             "tight ignition order violated: {acts:?}"
         );
 
@@ -2623,9 +2667,13 @@ mod tests {
         }
         for (x, rec) in [
             (20, "yumako-processing"),
+            (10, "jellynut-processing"),
             (40, "bioflux"),
+            (50, "nutrients-from-bioflux"),
             (60, "pentapod-egg"),
             (90, "agricultural-science-pack"),
+            (145, "copper-bacteria-cultivation"),
+            (260, "iron-bacteria-cultivation"),
         ] {
             let mut b = Entity::new("biochamber", x, 26, 3, 3, N);
             b.recipe = Some(rec.into());
@@ -2633,14 +2681,14 @@ mod tests {
         }
 
         let mut bus = BusState::new(0, 0);
-        bus.end_x = 120;
+        bus.end_x = 280;
         bus.modules.push(ModuleRec {
             id: "p3:s1-bio".into(),
             name: "sa_biochamber".into(),
             kind: "sa_biochamber".into(),
-            x: 12,
+            x: 10,
             y: 18,
-            width: 90,
+            width: 260,
             height: 12,
             entities,
             ports: vec![],
@@ -2682,11 +2730,30 @@ mod tests {
             .position(|(a, p)| a == "put" && p["entity_name"] == "assembling-machine-2")
             .expect("must prime AM2 igniter");
         let craft_pos = acts.iter().position(|(a, _)| a == "craft").expect("must craft nutrients");
-        let refuel_pos = acts.iter().position(|(a, _)| a == "refuel").expect("must refuel biochambers");
+        let fuel_puts: Vec<(usize, f64)> = acts
+            .iter()
+            .enumerate()
+            .filter(|(_, (a, p))| {
+                a == "put" && p["entity_name"] == "biochamber" && p["slot"] == "fuel"
+            })
+            .map(|(i, (_, p))| {
+                assert_eq!(p["fill_to"], true);
+                assert_eq!(p["items"]["nutrients"], 12);
+                (i, p["position"]["x"].as_f64().unwrap())
+            })
+            .collect();
+        let fuel_xs: Vec<f64> = fuel_puts.iter().map(|(_, x)| *x).collect();
+        assert_eq!(
+            fuel_xs,
+            vec![11.5, 21.5, 41.5, 51.5, 61.5, 91.5],
+            "must fuel core biochambers in strict jellynut -> yumako -> bioflux -> nutrients -> egg -> ag-sci order without leaking to bacteria"
+        );
+        let fuel_first = fuel_puts.first().unwrap().0;
+        let fuel_last = fuel_puts.last().unwrap().0;
         let egg_pos = acts.iter().position(|(a, _)| a == "harvest_egg_raft").expect("must harvest fresh eggs");
         let egg_put_pos = acts
             .iter()
-            .position(|(a, p)| a == "put" && p["entity_name"] == "biochamber")
+            .position(|(a, p)| a == "put" && p["entity_name"] == "biochamber" && p["slot"] == "input")
             .expect("must put pentapod-egg into biochamber");
         assert!(mine_256 < dump_between && dump_between < mine_512);
         assert_eq!(igniter_puts, 4, "must prime all 4 core AM2 igniters after r=512 spoilage harvest");
@@ -2694,8 +2761,8 @@ mod tests {
             mine_512 < egg_pos
                 && egg_pos < am2_first
                 && am2_first < craft_pos
-                && craft_pos < refuel_pos
-                && refuel_pos < egg_put_pos,
+                && craft_pos < fuel_first
+                && fuel_last < egg_put_pos,
             "15x tight order violated: {acts:?}"
         );
         assert!(
