@@ -1417,6 +1417,7 @@ local function hub_stores_departure_state(p, owner)
   end
   local hub_inv = p.hub.get_inventory(defines.inventory.hub_main)
   local missing = {}
+  local total_missing = 0
   for _, item in ipairs(util.sorted_keys(owner.hub_stores)) do
     local target = math.floor(tonumber(owner.hub_stores[item]) or 0)
     local iproto = prototypes.item[item]
@@ -1429,6 +1430,7 @@ local function hub_stores_departure_state(p, owner)
         local min_pack = math.min(target, cap)
         if home_surface_has_supply(p.force, home, item, min_pack) then
           missing[item] = { have = have, need = need, target = target }
+          total_missing = total_missing + (need - have)
         end
       end
     end
@@ -1436,16 +1438,25 @@ local function hub_stores_departure_state(p, owner)
   if next(missing) == nil then
     owner.stores_wait_tick = nil
     owner.stores_wait_last_poll = nil
+    owner.stores_wait_missing = nil
+    owner.stores_wait_rockets = nil
     return { ready = true }
   end
-  if not owner.stores_wait_tick or not owner.stores_wait_last_poll or (game.tick - owner.stores_wait_last_poll) > 36000 then
+  local launched = p.force and p.force.rockets_launched or 0
+  local progressed = (owner.stores_wait_missing ~= nil and total_missing < owner.stores_wait_missing)
+    or (owner.stores_wait_rockets ~= nil and launched > owner.stores_wait_rockets)
+  if progressed or not owner.stores_wait_tick or not owner.stores_wait_last_poll or (game.tick - owner.stores_wait_last_poll) > 36000 then
     owner.stores_wait_tick = game.tick
   end
+  owner.stores_wait_missing = total_missing
+  owner.stores_wait_rockets = launched
   owner.stores_wait_last_poll = game.tick
   local waited = game.tick - owner.stores_wait_tick
   if waited >= STORES_WAIT_MAX_TICKS then
     owner.stores_wait_tick = nil
     owner.stores_wait_last_poll = nil
+    owner.stores_wait_missing = nil
+    owner.stores_wait_rockets = nil
     return { ready = true, reason = "stores_wait_timeout", missing = missing }
   end
   return { ready = false, reason = "awaiting_hub_stores", missing = missing, waited_ticks = waited }
@@ -1623,7 +1634,11 @@ local function source_rocket_departure_state(p, owner, recs)
       end
     end
   end
-  if p.hub and p.hub.valid and next(need_items) ~= nil then
+  if next(need_items) == nil then
+    owner.source_ready_wait_tick = nil
+    return { ready = true }
+  end
+  if p.hub and p.hub.valid then
     local hub_inv = p.hub.get_inventory(defines.inventory.hub_main)
     local hub_loaded = true
     for item, need in pairs(need_items) do
@@ -1736,8 +1751,24 @@ function P.set_schedule(a)
   if owner and owner.index == p.index
       and type(a.hub_stores) == "table" and next(a.hub_stores) ~= nil
       and (a.layout == nil or owner.layout == nil or owner.layout == a.layout) then
+    local stores_changed = type(owner.hub_stores) ~= "table"
+    if not stores_changed then
+      for k, v in pairs(a.hub_stores) do
+        if owner.hub_stores[k] ~= v then stores_changed = true break end
+      end
+      if not stores_changed then
+        for k, v in pairs(owner.hub_stores) do
+          if a.hub_stores[k] ~= v then stores_changed = true break end
+        end
+      end
+    end
     owner.hub_stores = a.hub_stores
     owner.stores_planet = owner.stores_planet or owner.planet or "nauvis"
+    if stores_changed then
+      owner.stores_wait_tick = nil
+      owner.stores_wait_missing = nil
+      owner.stores_wait_rockets = nil
+    end
     if not owner.fusion_startup then
       configure_hub_stores(p, owner.stores_planet, owner.hub_stores)
     end
@@ -1818,8 +1849,8 @@ function P.set_schedule(a)
           copy[k] = r[k]
         end
         -- Factorio 2.1 treats omitted wait_conditions on a multi-stop schedule stop as 0-tick pass-through;
-        -- hold at terminal solar-system-edge via a vanilla time condition instead of immediately reversing.
-        if #recs > 1 and i == #recs and copy.station == "solar-system-edge" and copy.wait_conditions == nil then
+        -- hold at any multi-stop terminal destination (e.g. aquilo, solar-system-edge) via a vanilla time condition.
+        if #recs > 1 and i == #recs and copy.wait_conditions == nil then
           copy.wait_conditions = { { type = "time", compare_type = "and", ticks = 36000 } }
         end
         normalized[#normalized + 1] = copy

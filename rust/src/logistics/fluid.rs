@@ -28,8 +28,12 @@ pub const WELL_RATE: f64 = 10.0;
 pub const PUMP_WATER: f64 = 1200.0;
 pub const MARGIN: f64 = 1.2;
 pub const ROUTE_PAD: [i64; 3] = [24, 64, 160];
-pub const ROUTE_BUDGET: [u64; 3] = [400_000, 800_000, 2_500_000];
+pub const ROUTE_BUDGET: [u64; 3] = [400_000, 800_000, 1_000_000];
 pub const OIL_RING: f64 = 768.0;
+pub const MAX_NATURAL_TEE_DIST: f64 = 480.0;
+pub const MAX_FALLBACK_TEE_DIST: f64 = 768.0;
+pub const TEE_GOAL_WINDOW: f64 = 96.0;
+const MIN_TEE_PIPES: usize = 8;
 pub const GEN_CHUNKS: i64 = 10;
 pub const PUMP_SPAN: i64 = 200;
 pub const FIRST_CRUDE: i64 = 160;
@@ -528,31 +532,50 @@ impl<'a> FluidSupplier<'a> {
 
     // ---- 油田 / 气泉 / 卤水喷口 ----
 
-    /// 流体井簇，按离 near 的直线距离排序。近处没有就在外圈 8 点再扫。
-    pub fn oil_clusters(&self, near: Tile, resource: &str) -> Result<Vec<Json>> {
-        let mut found = self.sup.clusters(resource, near, 512)?;
-        if found.is_empty() {
-            for k in 0..8 {
-                let a = k as f64 * std::f64::consts::PI / 4.0;
-                let p = (py_round0(near.0 as f64 + OIL_RING * a.cos()), py_round0(near.1 as f64 + OIL_RING * a.sin()));
-                found.extend(self.sup.clusters(resource, p, 512)?);
-            }
-        }
+    fn sort_dedup_clusters(found: Vec<Json>, near: Tile, seen: &mut HashSet<Vec<i64>>) -> Vec<Json> {
         let mut out: Vec<(f64, Json)> = Vec::new();
-        let mut seen: HashSet<Vec<i64>> = HashSet::new();
         for cl in found {
-            let key: Vec<i64> = lua_list(cl.get("box").unwrap_or(&Value::Null)).iter().map(|v| as_f64(v).unwrap_or(0.0) as i64).collect();
+            let key: Vec<i64> = lua_list(cl.get("box").unwrap_or(&Value::Null))
+                .iter()
+                .map(|v| as_f64(v).unwrap_or(0.0) as i64)
+                .collect();
             if !seen.insert(key) {
                 continue;
             }
             let c = cl.get("center").cloned().unwrap_or(Value::Null);
-            let d = dist_f((c.get("x").and_then(as_f64).unwrap_or(0.0), c.get("y").and_then(as_f64).unwrap_or(0.0)), (near.0 as f64, near.1 as f64));
+            let d = dist_f(
+                (c.get("x").and_then(as_f64).unwrap_or(0.0), c.get("y").and_then(as_f64).unwrap_or(0.0)),
+                (near.0 as f64, near.1 as f64),
+            );
             let mut m = cl.as_object().cloned().unwrap_or_default();
             m.insert("dist".into(), json!(d));
             out.push((d, Value::Object(m)));
         }
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok(out.into_iter().map(|(_, v)| v).collect())
+        out.into_iter().map(|(_, v)| v).collect()
+    }
+
+    fn outer_oil_clusters(&self, near: Tile, resource: &str) -> Result<Vec<Json>> {
+        let mut found = Vec::new();
+        for k in 0..8 {
+            let a = k as f64 * std::f64::consts::PI / 4.0;
+            let p = (
+                py_round0(near.0 as f64 + OIL_RING * a.cos()),
+                py_round0(near.1 as f64 + OIL_RING * a.sin()),
+            );
+            found.extend(self.sup.clusters(resource, p, 512)?);
+        }
+        Ok(found)
+    }
+
+    /// 流体井簇，按离 near 的直线距离排序。近处没有就在外圈 8 点再扫。
+    pub fn oil_clusters(&self, near: Tile, resource: &str) -> Result<Vec<Json>> {
+        let mut found = self.sup.clusters(resource, near, 512)?;
+        if found.is_empty() {
+            found.extend(self.outer_oil_clusters(near, resource)?);
+        }
+        let mut seen: HashSet<Vec<i64>> = HashSet::new();
+        Ok(Self::sort_dedup_clusters(found, near, &mut seen))
     }
 
     fn well_walls(&self) -> Result<Vec<(i64, i64, i64, i64)>> {
@@ -598,26 +621,47 @@ impl<'a> FluidSupplier<'a> {
         let ok = |x: i64, y: i64| !walls.iter().any(|b| b.0 <= x + 1 && x - 1 < b.2 && b.1 <= y + 1 && y - 1 < b.3);
         let mut out = Vec::new();
         let mut seen: HashSet<Tile> = HashSet::new();
+        let mut seen_keys: HashSet<Vec<i64>> = HashSet::new();
         let mut used = 0;
-        for cl in self.oil_clusters(near, resource)? {
-            if used >= max_clusters {
-                break;
-            }
-            let b: Vec<i64> = lua_list(cl.get("box").unwrap_or(&Value::Null)).iter().map(|v| as_f64(v).unwrap_or(0.0) as i64).collect();
-            let r = self.c.bridge().call("resource_entities", json!({"area": [[b[0] - 4, b[1] - 4], [b[2] + 4, b[3] + 4]], "name": resource, "surface": self.c.surface()}))?;
-            let mut got = 0;
-            for w in lua_list(r.get("entities").unwrap_or(&Value::Null)) {
-                let (x, y) = (w.get("x").and_then(as_f64).unwrap_or(0.0).floor() as i64, w.get("y").and_then(as_f64).unwrap_or(0.0).floor() as i64);
-                if seen.contains(&(x, y)) || !ok(x, y) {
-                    continue;
+        let mut collect = |clusters: Vec<Json>, used: &mut usize, out: &mut Vec<(i64, i64, f64)>| -> Result<()> {
+            for cl in clusters {
+                if *used >= max_clusters {
+                    break;
                 }
-                seen.insert((x, y));
-                out.push((x, y, w.get("amount").and_then(as_f64).unwrap_or(0.0)));
-                got += 1;
+                let b: Vec<i64> = lua_list(cl.get("box").unwrap_or(&Value::Null))
+                    .iter()
+                    .map(|v| as_f64(v).unwrap_or(0.0) as i64)
+                    .collect();
+                let r = self.c.bridge().call(
+                    "resource_entities",
+                    json!({"area": [[b[0] - 4, b[1] - 4], [b[2] + 4, b[3] + 4]], "name": resource, "surface": self.c.surface()}),
+                )?;
+                let mut got = 0;
+                for w in lua_list(r.get("entities").unwrap_or(&Value::Null)) {
+                    let (x, y) = (
+                        w.get("x").and_then(as_f64).unwrap_or(0.0).floor() as i64,
+                        w.get("y").and_then(as_f64).unwrap_or(0.0).floor() as i64,
+                    );
+                    if seen.contains(&(x, y)) || !ok(x, y) {
+                        continue;
+                    }
+                    seen.insert((x, y));
+                    out.push((x, y, w.get("amount").and_then(as_f64).unwrap_or(0.0)));
+                    got += 1;
+                }
+                if got > 0 {
+                    *used += 1;
+                }
             }
-            if got > 0 {
-                used += 1;
-            }
+            Ok(())
+        };
+        let inner = Self::sort_dedup_clusters(self.sup.clusters(resource, near, 512)?, near, &mut seen_keys);
+        collect(inner, &mut used, &mut out)?;
+        // Expand to the outer ring when inner clusters are inside keepout or fewer than
+        // max_clusters usable fields exist nearby.
+        if used < max_clusters {
+            let outer = Self::sort_dedup_clusters(self.outer_oil_clusters(near, resource)?, near, &mut seen_keys);
+            collect(outer, &mut used, &mut out)?;
         }
         Ok(out)
     }
@@ -760,39 +804,44 @@ impl<'a> FluidSupplier<'a> {
                 return Ok(());
             }
             let sub = &batch[..batch.len().min(40)];
-            let xs: Vec<i64> = sub.iter().map(|w| w.0).collect();
-            let ys: Vec<i64> = sub.iter().map(|w| w.1).collect();
-            let bx = (xs.iter().min().unwrap() - 6, ys.iter().min().unwrap() - 6, xs.iter().max().unwrap() + 7, ys.iter().max().unwrap() + 7);
-            let g = self.scan_grid_aquilo(bx.0, bx.1, bx.2, bx.3, false)?;
-            let mut bad = g.blocked_tiles(self.c.s_margin(), None);
-            bad.extend(self.sup.forbidden_tiles(bx, true, false, true)?);
-            bad.extend(avoid.iter().copied());
-            for w in sub {
-                let (cx, cy) = (w.0, w.1);
-                let foot: Vec<Tile> = (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (cx + dx, cy + dy))).collect();
-                if foot.iter().any(|t| taken.contains(t) || outs.contains(t) || bad.contains(t)) {
-                    continue;
-                }
-                let mut best: Option<(f64, i64, Tile)> = None;
-                for d in [0, 4, 8, 12] {
-                    let (ox, oy) = rot((1, -2), d);
-                    let o = (cx + ox, cy + oy);
-                    if bad.contains(&o) || taken.contains(&o) || outs.contains(&o) || foot.contains(&o) {
-                        continue;
-                    }
-                    let score = dist_i(o, target);
-                    if best.map(|b| score < b.0).unwrap_or(true) {
-                        best = Some((score, d, o));
-                    }
-                }
-                let Some((_, d, o)) = best else { continue };
-                let y = 2f64.max(WELL_RATE * w.2 / WELL_FULL);
-                chosen.push((make(&data, "pumpjack", cx - 1, cy - 1, d)?.role(&fluid_role(fluid)), o, y));
-                taken.extend(foot);
-                outs.insert(o);
-                *total += y;
+            for group in group_wells_by_proximity(sub, 64) {
                 if *total >= need - 1e-9 {
                     break;
+                }
+                let xs: Vec<i64> = group.iter().map(|w| w.0).collect();
+                let ys: Vec<i64> = group.iter().map(|w| w.1).collect();
+                let bx = (xs.iter().min().unwrap() - 6, ys.iter().min().unwrap() - 6, xs.iter().max().unwrap() + 7, ys.iter().max().unwrap() + 7);
+                let g = self.scan_grid_aquilo(bx.0, bx.1, bx.2, bx.3, false)?;
+                let mut bad = g.blocked_tiles(self.c.s_margin(), None);
+                bad.extend(self.sup.forbidden_tiles(bx, true, false, true)?);
+                bad.extend(avoid.iter().copied());
+                for w in &group {
+                    let (cx, cy) = (w.0, w.1);
+                    let foot: Vec<Tile> = (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (cx + dx, cy + dy))).collect();
+                    if foot.iter().any(|t| taken.contains(t) || outs.contains(t) || bad.contains(t)) {
+                        continue;
+                    }
+                    let mut best: Option<(f64, i64, Tile)> = None;
+                    for d in [0, 4, 8, 12] {
+                        let (ox, oy) = rot((1, -2), d);
+                        let o = (cx + ox, cy + oy);
+                        if bad.contains(&o) || taken.contains(&o) || outs.contains(&o) || foot.contains(&o) {
+                            continue;
+                        }
+                        let score = dist_i(o, target);
+                        if best.map(|b| score < b.0).unwrap_or(true) {
+                            best = Some((score, d, o));
+                        }
+                    }
+                    let Some((_, d, o)) = best else { continue };
+                    let y = 2f64.max(WELL_RATE * w.2 / WELL_FULL);
+                    chosen.push((make(&data, "pumpjack", cx - 1, cy - 1, d)?.role(&fluid_role(fluid)), o, y));
+                    taken.extend(foot);
+                    outs.insert(o);
+                    *total += y;
+                    if *total >= need - 1e-9 {
+                        break;
+                    }
                 }
             }
             Ok(())
@@ -950,8 +999,10 @@ impl<'a> FluidSupplier<'a> {
 
     /// a、b 是不是在当前固定边界总线领地的南北两侧，或岸线落在总线主干内部。
     fn across_bus(&self, a: Tile, b: (f64, f64)) -> bool {
-        let Some(snap) = self.c.snapshot() else { return false };
-        let Some(lease) = snap.spatial.districts.get(&self.c.active_district_id()) else { return false };
+        let did = self.c.active_district_id();
+        let Some(lease) = self.c.with_snap(|snap| snap.spatial.districts.get(&did).cloned()).flatten() else {
+            return false;
+        };
         if lease.kind != "bus" {
             return false;
         }
@@ -972,18 +1023,28 @@ impl<'a> FluidSupplier<'a> {
 
     // ---- 主流程 ----
 
+    fn family_pipes(&self, root: &SupplyRec, extra: &[Entity]) -> Vec<Tile> {
+        self.sup
+            .recs
+            .values()
+            .filter(|r| r.fluid.as_ref().map(|f| f.root == root.id).unwrap_or(false))
+            .flat_map(|r| r.entities.iter())
+            .chain(extra.iter())
+            .filter(|e| e.name == PIPE)
+            .map(|e| e.tile())
+            .collect()
+    }
+
+    fn net_min_dist(&self, root: &SupplyRec, target: Tile) -> Option<f64> {
+        let pipes = self.family_pipes(root, &[]);
+        let root_tees = root.fluid.as_ref().map(|f| f.tee.as_slice()).unwrap_or(&[]);
+        select_tee_goals(&pipes, root_tees, target).1
+    }
+
     fn tee_goals(&self, root: &SupplyRec, target: Tile, extra: &[Entity]) -> HashSet<Tile> {
-        let ents: Vec<&Entity> = self.sup.recs.values().filter(|r| r.fluid.as_ref().map(|f| f.root == root.id).unwrap_or(false)).flat_map(|r| r.entities.iter()).chain(extra.iter()).collect();
-        let mut pipes: Vec<Tile> = ents.iter().filter(|e| e.name == PIPE).map(|e| e.tile()).collect();
-        pipes.sort_by(|a, b| dist_i(*a, target).total_cmp(&dist_i(*b, target)));
-        let first: HashSet<Tile> = pipes.iter().take(TEE_GOALS).copied().collect();
-        let mut out = neighbours(&first);
-        if let Some(f) = &root.fluid {
-            out.extend(f.tee.iter().copied());
-        }
-        let all: HashSet<Tile> = pipes.into_iter().collect();
-        out.retain(|t| !all.contains(t));
-        out
+        let pipes = self.family_pipes(root, extra);
+        let root_tees = root.fluid.as_ref().map(|f| f.tee.as_slice()).unwrap_or(&[]);
+        select_tee_goals(&pipes, root_tees, target).0
     }
 
     /// 生产方模块建好后登记它的出口管网：cap 是设计产率，消耗方的分接支线从 at 接入。
@@ -1012,84 +1073,131 @@ impl<'a> FluidSupplier<'a> {
         out
     }
 
+    fn try_tee_net(
+        &self,
+        root: &SupplyRec,
+        fluid: &str,
+        target: Tile,
+        rate: f64,
+        reserve: f64,
+        anchors: &[Tile],
+        pole: &str,
+        world: &[Entity],
+        avoid: &TS,
+        allow_expand: bool,
+        vent: Option<&str>,
+        errs: &mut Vec<String>,
+    ) -> Result<Option<(Vec<Entity>, PlanInfo)>> {
+        let net = root.fluid.clone().unwrap();
+        let mut extra: Vec<Entity> = Vec::new();
+        let mut added = 0.0;
+        if allow_expand && net.cap - net.load < rate * (1.0 - CAP_SLACK) - CAP_SLACK {
+            if vent.is_none() || !root.entities.iter().any(|e| e.name == "pumpjack") {
+                errs.push(format!("{} 余量 {:.3}/s 不够（要 {:.3}/s）", root.id, net.cap - net.load, rate));
+                return Ok(None);
+            }
+            let need = (rate + reserve - (net.cap - net.load)) * MARGIN;
+            match self.more_pumpjacks(root, need, world, avoid, pole, fluid, vent.unwrap()) {
+                Ok((e, a)) => {
+                    extra = e;
+                    added = a;
+                }
+                Err(ex) if is_supply_err(&ex) => {
+                    errs.push(format!("{} 余量 {:.1}/s 不够，补抽油机失败：{}", root.id, net.cap - net.load, ex));
+                    return Ok(None);
+                }
+                Err(ex) => return Err(ex),
+            }
+            if net.cap + added - net.load < rate * (1.0 - CAP_SLACK) - CAP_SLACK {
+                errs.push(format!("{} 补了 {:.1}/s 仍不够", root.id, added));
+                return Ok(None);
+            }
+        }
+        for first in TEE_FIRSTS {
+            let goals = self.tee_goals(root, target, &extra);
+            if goals.is_empty() {
+                continue;
+            }
+            // An existing fluid segment can take a passive branch when
+            // the resulting extent fits. Avoid creating an unnecessary
+            // electric pump in a dense or reserved part of the bus.
+            let cand = match self.route_leg(fluid, target, &goals, world, &extra, avoid, first) {
+                Ok(c) => c,
+                Err(ex) if is_supply_err(&ex) => {
+                    errs.push(ex.to_string());
+                    continue;
+                }
+                Err(ex) => return Err(ex),
+            };
+            let mut ec = extra.clone();
+            ec.extend(cand.iter().cloned());
+            let long = self.extent_issues(world, &ec);
+            if let Some(l) = long.first() {
+                errs.push(format!("接 {}：{}", root.id, l));
+                continue;
+            }
+            let mut taken = tiles_of(world);
+            taken.extend(tiles_of(&ec));
+            let pp = match self.pump_poles(&cand, anchors, pole, &mut taken, avoid) {
+                Ok(poles) => poles,
+                Err(error) if is_supply_err(&error) => {
+                    errs.push(format!("接 {}：{}", root.id, error));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let mut info = PlanInfo {
+                source: "tee".into(),
+                root: Some(root.id.clone()),
+                path: cand.clone(),
+                poles: (pp.len() + extra.iter().filter(|e| e.name == pole).count()) as i64,
+                ..Default::default()
+            };
+            if added != 0.0 {
+                info.added_cap = Some(added);
+                info.pumpjacks = Some(extra.iter().filter(|e| e.name == "pumpjack").count() as i64);
+            }
+            extra.extend(cand);
+            extra.extend(pp);
+            return Ok(Some((extra, info)));
+        }
+        Ok(None)
+    }
+
     fn plan(&self, fluid: &str, target: Tile, rate: f64, reserve: f64, anchors: &[Tile], pole: &str, world: &[Entity], avoid: &TS, allow_expand: bool) -> Result<(Vec<Entity>, PlanInfo)> {
         let data = self.data();
         let mut errs: Vec<String> = Vec::new();
         let vent = self.vent_resource(fluid);
-        let mut nets = self.nets(fluid);
-        nets.sort_by(|a, b| dist_i(a.target, target).total_cmp(&dist_i(b.target, target)));
-        for root in &nets {
-            let net = root.fluid.clone().unwrap();
-            let mut extra: Vec<Entity> = Vec::new();
-            let mut added = 0.0;
-            if allow_expand && net.cap - net.load < rate * (1.0 - CAP_SLACK) - CAP_SLACK {
-                if vent.is_none() || !root.entities.iter().any(|e| e.name == "pumpjack") {
-                    errs.push(format!("{} 余量 {:.3}/s 不够（要 {:.3}/s）", root.id, net.cap - net.load, rate));
-                    continue;
-                }
-                let need = (rate + reserve - (net.cap - net.load)) * MARGIN;
-                match self.more_pumpjacks(root, need, world, avoid, pole, fluid, vent.as_deref().unwrap()) {
-                    Ok((e, a)) => {
-                        extra = e;
-                        added = a;
+        let has_natural_source = vent.is_some() || self.is_offshore_fluid(fluid);
+        let mut ranked_nets: Vec<(f64, SupplyRec)> = self
+            .nets(fluid)
+            .into_iter()
+            .map(|r| {
+                let d = self.net_min_dist(&r, target).unwrap_or_else(|| dist_i(r.target, target));
+                (d, r)
+            })
+            .collect();
+        ranked_nets.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut fallback_nets: Vec<SupplyRec> = Vec::new();
+        for (min_d, root) in ranked_nets {
+            match tee_distance_band(min_d, has_natural_source) {
+                TeeBand::Primary => {
+                    if let Some(hit) = self.try_tee_net(
+                        &root, fluid, target, rate, reserve, anchors, pole, world, avoid, allow_expand, vent.as_deref(), &mut errs,
+                    )? {
+                        return Ok(hit);
                     }
-                    Err(ex) if is_supply_err(&ex) => {
-                        errs.push(format!("{} 余量 {:.1}/s 不够，补抽油机失败：{}", root.id, net.cap - net.load, ex));
-                        continue;
-                    }
-                    Err(ex) => return Err(ex),
                 }
-                if net.cap + added - net.load < rate * (1.0 - CAP_SLACK) - CAP_SLACK {
-                    errs.push(format!("{} 补了 {:.1}/s 仍不够", root.id, added));
-                    continue;
+                TeeBand::Fallback => {
+                    errs.push(format!("{} 距目标 {:.0} 格，优先就近新开源点", root.id, min_d));
+                    fallback_nets.push(root);
                 }
-            }
-            for first in TEE_FIRSTS {
-                let goals = self.tee_goals(root, target, &extra);
-                // An existing fluid segment can take a passive branch when
-                // the resulting extent fits. Avoid creating an unnecessary
-                // electric pump in a dense or reserved part of the bus.
-                let cand = match self.route_leg(fluid, target, &goals, world, &extra, avoid, first) {
-                    Ok(c) => c,
-                    Err(ex) if is_supply_err(&ex) => {
-                        errs.push(ex.to_string());
-                        continue;
-                    }
-                    Err(ex) => return Err(ex),
-                };
-                let mut ec = extra.clone();
-                ec.extend(cand.iter().cloned());
-                let long = self.extent_issues(world, &ec);
-                if let Some(l) = long.first() {
-                    errs.push(format!("接 {}：{}", root.id, l));
-                    continue;
+                TeeBand::Skip => {
+                    errs.push(format!("{} 距目标过远（{:.0} 格），跳过跨厂分接", root.id, min_d));
                 }
-                let mut taken = tiles_of(world);
-                taken.extend(tiles_of(&ec));
-                let pp = match self.pump_poles(&cand, anchors, pole, &mut taken, avoid) {
-                    Ok(poles) => poles,
-                    Err(error) if is_supply_err(&error) => {
-                        errs.push(format!("接 {}：{}", root.id, error));
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                let mut info = PlanInfo {
-                    source: "tee".into(),
-                    root: Some(root.id.clone()),
-                    path: cand.clone(),
-                    poles: (pp.len() + extra.iter().filter(|e| e.name == pole).count()) as i64,
-                    ..Default::default()
-                };
-                if added != 0.0 {
-                    info.added_cap = Some(added);
-                    info.pumpjacks = Some(extra.iter().filter(|e| e.name == "pumpjack").count() as i64);
-                }
-                extra.extend(cand);
-                extra.extend(pp);
-                return Ok((extra, info));
             }
         }
+        let mut natural_err: Option<Error> = None;
         if let Some(vr) = &vent {
             let mut skip_wells: Vec<Tile> = Vec::new();
             let mut skip_clusters: Vec<Tile> = Vec::new();
@@ -1107,7 +1215,10 @@ impl<'a> FluidSupplier<'a> {
                     &skip_clusters,
                 ) {
                     Ok(v) => v,
-                    Err(e) if is_supply_err(&e) && last_err.is_some() => break,
+                    Err(e) if is_supply_err(&e) => {
+                        last_err.get_or_insert(e);
+                        break;
+                    }
                     Err(e) => return Err(e),
                 };
                 let planned_pjs: Vec<Entity> = pjs.iter().map(|p| p.0.clone()).collect();
@@ -1131,129 +1242,144 @@ impl<'a> FluidSupplier<'a> {
                     Err(e) => return Err(e),
                 }
             }
-            let (pjs, total, main) = match picked {
-                Some(v) => v,
-                None => return Err(last_err.unwrap()),
-            };
-            let mut planned: Vec<Entity> = pjs.iter().map(|p| p.0.clone()).collect();
-            planned.extend(main.iter().cloned());
-            let mut branches: Vec<Vec<Entity>> = Vec::new();
-            for (_pj, o, _) in pjs.iter().skip(1) {
-                let pipe_tiles: HashSet<Tile> = planned.iter().filter(|e| e.name == PIPE).map(|e| e.tile()).collect();
-                let all_t: HashSet<Tile> = planned.iter().map(|e| e.tile()).collect();
-                let goals: HashSet<Tile> = neighbours(&pipe_tiles).into_iter().filter(|t| !all_t.contains(t)).collect();
-                let br = self.route(fluid, *o, &goals, world, &planned, avoid, None)?;
-                planned.extend(br.iter().cloned());
-                branches.push(br);
-            }
-            let all: Vec<Entity> = world.iter().chain(planned.iter()).cloned().collect();
-            let mut taken = tiles_of(&all);
-            taken.extend(avoid.iter().copied());
-            let mut pj_poles: Vec<Entity> = Vec::new();
-            for (pj, _, _) in &pjs {
-                let Some(spot) = Self::ring(pj).into_iter().find(|t| !taken.contains(t) && !avoid.contains(t)) else {
-                    return Err(supply_err(format!("抽油机 {} 旁边放不下电线杆", tile_repr(pj.tile()))));
+            if let Some((pjs, total, main)) = picked {
+                let mut planned: Vec<Entity> = pjs.iter().map(|p| p.0.clone()).collect();
+                planned.extend(main.iter().cloned());
+                let mut branches: Vec<Vec<Entity>> = Vec::new();
+                for (_pj, o, _) in pjs.iter().skip(1) {
+                    let pipe_tiles: HashSet<Tile> = planned.iter().filter(|e| e.name == PIPE).map(|e| e.tile()).collect();
+                    let all_t: HashSet<Tile> = planned.iter().map(|e| e.tile()).collect();
+                    let goals: HashSet<Tile> = neighbours(&pipe_tiles).into_iter().filter(|t| !all_t.contains(t)).collect();
+                    let br = self.route(fluid, *o, &goals, world, &planned, avoid, None)?;
+                    planned.extend(br.iter().cloned());
+                    branches.push(br);
+                }
+                let all: Vec<Entity> = world.iter().chain(planned.iter()).cloned().collect();
+                let mut taken = tiles_of(&all);
+                taken.extend(avoid.iter().copied());
+                let mut pj_poles: Vec<Entity> = Vec::new();
+                for (pj, _, _) in &pjs {
+                    let Some(spot) = Self::ring(pj).into_iter().find(|t| !taken.contains(t) && !avoid.contains(t)) else {
+                        return Err(supply_err(format!("抽油机 {} 旁边放不下电线杆", tile_repr(pj.tile()))));
+                    };
+                    pj_poles.push(make(&data, pole, spot.0, spot.1, N)?.role("power"));
+                    taken.insert(spot);
+                }
+                planned.extend(pj_poles.iter().cloned());
+                let mut rev = main.clone();
+                rev.reverse();
+                let pole_fill = {
+                    let pts: Vec<Tile> = rev.iter().chain(branches.iter().flatten()).map(Entity::tile)
+                        .chain(pj_poles.iter().map(Entity::tile))
+                        .chain(anchors.iter().copied())
+                        .collect();
+                    if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (
+                        pts.iter().map(|t| t.0).min(),
+                        pts.iter().map(|t| t.0).max(),
+                        pts.iter().map(|t| t.1).min(),
+                        pts.iter().map(|t| t.1).max(),
+                    ) {
+                        self.aquilo_fillable_in_box((x0 - 16, y0 - 16, x1 + 17, y1 + 17), true)?
+                    } else {
+                        None
+                    }
                 };
-                pj_poles.push(make(&data, pole, spot.0, spot.1, N)?.role("power"));
-                taken.insert(spot);
-            }
-            planned.extend(pj_poles.iter().cloned());
-            let mut rev = main.clone();
-            rev.reverse();
-            let pole_fill = {
-                let pts: Vec<Tile> = rev.iter().chain(branches.iter().flatten()).map(Entity::tile)
-                    .chain(pj_poles.iter().map(Entity::tile))
-                    .chain(anchors.iter().copied())
-                    .collect();
-                if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (
-                    pts.iter().map(|t| t.0).min(),
-                    pts.iter().map(|t| t.0).max(),
-                    pts.iter().map(|t| t.1).min(),
-                    pts.iter().map(|t| t.1).max(),
-                ) {
-                    self.aquilo_fillable_in_box((x0 - 16, y0 - 16, x1 + 17, y1 + 17), true)?
+                let keepout = if self.aquilo_overlay_flags().0 {
+                    aquilo_pole_keepout(&all)
                 } else {
-                    None
-                }
-            };
-            let keepout = if self.aquilo_overlay_flags().0 {
-                aquilo_pole_keepout(&all)
-            } else {
-                TS::default()
-            };
-            let mut pole_taken = taken.clone();
-            pole_taken.extend(keepout.iter().copied());
-            let mut poles = match self.sup.poles_along_on_fill(&densify(&rev), &[pj_poles[0].tile()], anchors, pole, &pole_taken, pole_fill.as_ref()) {
-                Ok(ps) => ps,
-                Err(e) if is_supply_err(&e) && !keepout.is_empty() => {
-                    self.sup.poles_along_on_fill(&densify(&rev), &[pj_poles[0].tile()], anchors, pole, &taken, pole_fill.as_ref())?
-                }
-                Err(e) => return Err(e),
-            };
-            taken.extend(poles.iter().map(|e| e.tile()));
-            pole_taken.extend(poles.iter().map(|e| e.tile()));
-            for (k, br) in branches.iter().enumerate() {
-                let mut near: Vec<Tile> = anchors.to_vec();
-                near.extend(poles.iter().chain(pj_poles[..k + 1].iter()).map(|e| e.tile()));
-                let ps = match self.sup.poles_along_on_fill(&densify(br), &[pj_poles[k + 1].tile()], &near, pole, &pole_taken, pole_fill.as_ref()) {
+                    TS::default()
+                };
+                let mut pole_taken = taken.clone();
+                pole_taken.extend(keepout.iter().copied());
+                let mut poles = match self.sup.poles_along_on_fill(&densify(&rev), &[pj_poles[0].tile()], anchors, pole, &pole_taken, pole_fill.as_ref()) {
                     Ok(ps) => ps,
                     Err(e) if is_supply_err(&e) && !keepout.is_empty() => {
-                        self.sup.poles_along_on_fill(&densify(br), &[pj_poles[k + 1].tile()], &near, pole, &taken, pole_fill.as_ref())?
+                        self.sup.poles_along_on_fill(&densify(&rev), &[pj_poles[0].tile()], anchors, pole, &taken, pole_fill.as_ref())?
                     }
                     Err(e) => return Err(e),
                 };
-                taken.extend(ps.iter().map(|e| e.tile()));
-                pole_taken.extend(ps.iter().map(|e| e.tile()));
-                poles.extend(ps);
+                taken.extend(poles.iter().map(|e| e.tile()));
+                pole_taken.extend(poles.iter().map(|e| e.tile()));
+                for (k, br) in branches.iter().enumerate() {
+                    let mut near: Vec<Tile> = anchors.to_vec();
+                    near.extend(poles.iter().chain(pj_poles[..k + 1].iter()).map(|e| e.tile()));
+                    let ps = match self.sup.poles_along_on_fill(&densify(br), &[pj_poles[k + 1].tile()], &near, pole, &pole_taken, pole_fill.as_ref()) {
+                        Ok(ps) => ps,
+                        Err(e) if is_supply_err(&e) && !keepout.is_empty() => {
+                            self.sup.poles_along_on_fill(&densify(br), &[pj_poles[k + 1].tile()], &near, pole, &taken, pole_fill.as_ref())?
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    taken.extend(ps.iter().map(|e| e.tile()));
+                    pole_taken.extend(ps.iter().map(|e| e.tile()));
+                    poles.extend(ps);
+                }
+                let mut anc: Vec<Tile> = anchors.to_vec();
+                anc.extend(poles.iter().chain(pj_poles.iter()).map(|e| e.tile()));
+                let pp = self.pump_poles_on_fill(&main, &anc, pole, &mut taken, avoid, pole_fill.as_ref())?;
+                let n_poles = (poles.len() + pj_poles.len() + pp.len()) as i64;
+                planned.extend(poles);
+                planned.extend(pp);
+                let info = PlanInfo {
+                    source: if fluid == CRUDE { "oil".into() } else { format!("vent:{}", fluid) },
+                    cap: Some(total),
+                    pumpjacks: Some(pjs.len() as i64),
+                    path: main,
+                    poles: n_poles,
+                    ..Default::default()
+                };
+                return Ok((planned, info));
             }
-            let mut anc: Vec<Tile> = anchors.to_vec();
-            anc.extend(poles.iter().chain(pj_poles.iter()).map(|e| e.tile()));
-            let pp = self.pump_poles_on_fill(&main, &anc, pole, &mut taken, avoid, pole_fill.as_ref())?;
-            let n_poles = (poles.len() + pj_poles.len() + pp.len()) as i64;
-            planned.extend(poles);
-            planned.extend(pp);
-            let info = PlanInfo {
-                source: if fluid == CRUDE { "oil".into() } else { format!("vent:{}", fluid) },
-                cap: Some(total),
-                pumpjacks: Some(pjs.len() as i64),
-                path: main,
-                poles: n_poles,
-                ..Default::default()
-            };
-            return Ok((planned, info));
+            natural_err = last_err;
         }
         if self.is_offshore_fluid(fluid) {
             let mut last = String::new();
-            for (pump, o) in self.pump_sites(target, fluid)? {
-                let goals: HashSet<Tile> = [o].into_iter().collect();
-                for first in [None, Some(FIRST_WATER)] {
-                    let res: Result<(Vec<Entity>, Vec<Entity>)> = (|| {
-                        let path = self.route_leg(fluid, target, &goals, world, std::slice::from_ref(&pump), avoid, first)?;
-                        let mut combined = vec![pump.clone()];
-                        combined.extend(path.iter().cloned());
-                        if let Some(issue) = self.extent_issues(world, &combined).into_iter().next() {
-                            return Err(supply_err(issue));
+            match self.pump_sites(target, fluid) {
+                Ok(sites) => {
+                    for (pump, o) in sites {
+                        let goals: HashSet<Tile> = [o].into_iter().collect();
+                        for first in [None, Some(FIRST_WATER)] {
+                            let res: Result<(Vec<Entity>, Vec<Entity>)> = (|| {
+                                let path = self.route_leg(fluid, target, &goals, world, std::slice::from_ref(&pump), avoid, first)?;
+                                let mut combined = vec![pump.clone()];
+                                combined.extend(path.iter().cloned());
+                                if let Some(issue) = self.extent_issues(world, &combined).into_iter().next() {
+                                    return Err(supply_err(issue));
+                                }
+                                let mut taken = tiles_of(world);
+                                taken.extend(tiles_of(&combined));
+                                let pp = self.pump_poles(&path, anchors, pole, &mut taken, avoid)?;
+                                Ok((path, pp))
+                            })();
+                            match res {
+                                Ok((path, pp)) => {
+                                    let mut out = vec![pump];
+                                    out.extend(path.iter().cloned());
+                                    let np = pp.len() as i64;
+                                    out.extend(pp);
+                                    return Ok((out, PlanInfo { source: if fluid == WATER { "water".into() } else { format!("offshore:{}", fluid) }, cap: Some(PUMP_WATER), path, poles: np, ..Default::default() }));
+                                }
+                                Err(ex) if is_supply_err(&ex) => last = ex.to_string(),
+                                Err(ex) => return Err(ex),
+                            }
                         }
-                        let mut taken = tiles_of(world);
-                        taken.extend(tiles_of(&combined));
-                        let pp = self.pump_poles(&path, anchors, pole, &mut taken, avoid)?;
-                        Ok((path, pp))
-                    })();
-                    match res {
-                        Ok((path, pp)) => {
-                            let mut out = vec![pump];
-                            out.extend(path.iter().cloned());
-                            let np = pp.len() as i64;
-                            out.extend(pp);
-                            return Ok((out, PlanInfo { source: if fluid == WATER { "water".into() } else { format!("offshore:{}", fluid) }, cap: Some(PUMP_WATER), path, poles: np, ..Default::default() }));
-                        }
-                        Err(ex) if is_supply_err(&ex) => last = ex.to_string(),
-                        Err(ex) => return Err(ex),
                     }
+                    let tail = if errs.is_empty() { String::new() } else { format!("；{}", errs.join("；")) };
+                    natural_err = Some(supply_err(format!("几处 {} 岸边都铺不过来：{}{}", fluid, last, tail)));
                 }
+                Err(ex) if is_supply_err(&ex) => natural_err = Some(ex),
+                Err(ex) => return Err(ex),
             }
-            let tail = if errs.is_empty() { String::new() } else { format!("；{}", errs.join("；")) };
-            return Err(supply_err(format!("几处 {} 岸边都铺不过来：{}{}", fluid, last, tail)));
+        }
+        for root in &fallback_nets {
+            if let Some(hit) = self.try_tee_net(
+                root, fluid, target, rate, reserve, anchors, pole, world, avoid, allow_expand, vent.as_deref(), &mut errs,
+            )? {
+                return Ok(hit);
+            }
+        }
+        if let Some(err) = natural_err {
+            return Err(err);
         }
         Err(supply_err(format!("{} 没有能分接的管网（{}）：先建对应流体生产模块", fluid, if errs.is_empty() { "还没有建它的生产方".to_string() } else { errs.join("；") })))
     }
@@ -1803,6 +1929,58 @@ fn _unused(_: (f64, &str, &dyn Fn(Error) -> String)) {
     let _ = as_str_lossy;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TeeBand {
+    Primary,
+    Fallback,
+    Skip,
+}
+
+pub(crate) fn tee_distance_band(min_dist: f64, has_natural_source: bool) -> TeeBand {
+    if !has_natural_source || min_dist <= MAX_NATURAL_TEE_DIST {
+        TeeBand::Primary
+    } else if min_dist <= MAX_FALLBACK_TEE_DIST {
+        TeeBand::Fallback
+    } else {
+        TeeBand::Skip
+    }
+}
+
+pub(crate) fn select_tee_goals(pipes: &[Tile], root_tees: &[Tile], target: Tile) -> (HashSet<Tile>, Option<f64>) {
+    let mut sorted_pipes: Vec<(f64, Tile)> = pipes.iter().map(|&t| (dist_i(t, target), t)).collect();
+    sorted_pipes.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let min_pipe = sorted_pipes.first().map(|(d, _)| *d);
+    let min_tee = root_tees
+        .iter()
+        .map(|&t| dist_i(t, target))
+        .min_by(|a, b| a.total_cmp(b));
+    let Some(nearest) = (match (min_pipe, min_tee) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }) else {
+        return (HashSet::new(), None);
+    };
+    let cutoff = nearest + TEE_GOAL_WINDOW;
+    let first: HashSet<Tile> = sorted_pipes
+        .iter()
+        .enumerate()
+        .take(TEE_GOALS)
+        .filter(|(idx, (d, _))| *idx < MIN_TEE_PIPES || *d <= cutoff)
+        .map(|(_, (_, t))| *t)
+        .collect();
+    let mut out = neighbours(&first);
+    for &t in root_tees {
+        if sorted_pipes.is_empty() || dist_i(t, target) <= cutoff {
+            out.insert(t);
+        }
+    }
+    let all: HashSet<Tile> = pipes.iter().copied().collect();
+    out.retain(|t| !all.contains(t));
+    (out, Some(nearest))
+}
+
 fn pole_covers_entity(spot: Tile, pole: &crate::rules::gamedata::Pole, entity: &Entity) -> bool {
     let (pw, ph) = pole.size;
     let cx = spot.0 as f64 + pw as f64 / 2.0;
@@ -1812,6 +1990,21 @@ fn pole_covers_entity(spot: Tile, pole: &crate::rules::gamedata::Pole, entity: &
         && cx + sd > entity.x as f64 + 0.25
         && cy - sd < (entity.y + entity.h) as f64 - 0.25
         && cy + sd > entity.y as f64 + 0.25
+}
+
+fn group_wells_by_proximity(wells: &[(i64, i64, f64)], max_span: i64) -> Vec<Vec<(i64, i64, f64)>> {
+    let mut groups: Vec<Vec<(i64, i64, f64)>> = Vec::new();
+    for &w in wells {
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|g| (w.0 - g[0].0).abs().max((w.1 - g[0].1).abs()) <= max_span)
+        {
+            group.push(w);
+        } else {
+            groups.push(vec![w]);
+        }
+    }
+    groups
 }
 
 #[cfg(test)]
@@ -1959,5 +2152,56 @@ mod tests {
         // Ring-3 tile powers a pump via medium-electric-pole (supply_distance=3.5).
         assert!(pole_covers_entity((2690, -248), medium, &pump));
         assert!(!pole_covers_entity((2689, -248), medium, &pump));
+    }
+
+    #[test]
+    fn select_tee_goals_windows_multi_branch_pipe_net_near_target() {
+        // Multi-branch crude-oil network spanning x=654..2195 (1,541 tiles) with root tee at (654,-231).
+        let mut pipes = Vec::new();
+        for x in (654..=2194).step_by(20) {
+            pipes.push((x, -231));
+        }
+        pipes.push((2195, -231));
+        pipes.push((654, -686));
+        let root_tees = vec![(654, -231)];
+        let target = (2240, -231);
+        let (goals, nearest) = select_tee_goals(&pipes, &root_tees, target);
+        let nearest = nearest.expect("should report closest pipe distance");
+        assert!((nearest - 45.0).abs() < 1e-6, "expected nearest=45, got {nearest}");
+        let min_x = goals.iter().map(|t| t.0).min().unwrap();
+        assert!(
+            min_x >= 2000,
+            "tee goals must stay tightly windowed near the target instead of spanning back to x=654 (min_x={min_x})"
+        );
+        assert!(!goals.contains(&(654, -231)), "distant root tee must not blow up bounding box");
+        assert!(!goals.contains(&(654, -685)), "distant southern oilfield pipes must be excluded");
+        assert!(goals.contains(&(2196, -231)), "nearest pipe neighbor must be included");
+    }
+
+    #[test]
+    fn natural_source_tee_band_prefers_local_wells_over_cross_map_tees() {
+        assert_eq!(tee_distance_band(368.0, true), TeeBand::Primary);
+        assert_eq!(tee_distance_band(480.0, true), TeeBand::Primary);
+        assert_eq!(tee_distance_band(600.0, true), TeeBand::Fallback);
+        assert_eq!(tee_distance_band(1141.0, true), TeeBand::Skip);
+        // Manufactured fluids without a natural source keep Primary regardless of distance.
+        assert_eq!(tee_distance_band(1141.0, false), TeeBand::Primary);
+    }
+
+    #[test]
+    fn group_wells_by_proximity_keeps_distant_oil_fields_in_separate_scan_boxes() {
+        let wells = vec![
+            (3503, -605, 300_000.0),
+            (3515, -612, 280_000.0),
+            (4250, -180, 320_000.0),
+            (3509, -598, 250_000.0),
+            (4262, -172, 310_000.0),
+        ];
+        let groups = group_wells_by_proximity(&wells, 64);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].len(), 3);
+        assert_eq!(groups[1].len(), 2);
+        assert_eq!(groups[0][0].0, 3503);
+        assert_eq!(groups[1][0].0, 4250);
     }
 }

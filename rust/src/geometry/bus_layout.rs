@@ -133,6 +133,15 @@ fn csg() -> i64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LaneDetour {
+    /// Straight bus lane runs up to `x0` (inclusive), detours via `entities`, and resumes
+    /// at `x1` (inclusive). Columns `(x0 + 1)..=(x1 - 1)` are omitted from the straight lane.
+    pub x0: i64,
+    pub x1: i64,
+    pub entities: Vec<Entity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BusState {
     #[serde(default = "d1")]
     pub version: i64,
@@ -171,6 +180,8 @@ pub struct BusState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lane_gaps: BTreeMap<i64, Vec<(i64, i64)>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lane_detours: BTreeMap<i64, Vec<LaneDetour>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lane_caps: BTreeMap<i64, i64>,
     #[serde(default)]
     pub tier_map: indexmap::IndexMap<String, String>,
@@ -206,6 +217,7 @@ impl BusState {
             reserved: vec![],
             gaps: vec![],
             lane_gaps: BTreeMap::new(),
+            lane_detours: BTreeMap::new(),
             lane_caps: BTreeMap::new(),
             tier_map: Default::default(),
             trim_shared: false,
@@ -285,9 +297,15 @@ impl BusState {
     /// Number for a new lane: the lowest free row, so a rebuilt module gets back the row
     /// its demolished predecessor used.
     pub fn next_lane_index(&self) -> i64 {
+        self.next_lane_index_avoiding(&HashSet::new())
+    }
+    /// Number for a new lane, skipping both occupied rows and explicitly blocked row indices
+    /// (for example rows occupied by a horizontal non-bus transport corridor).
+    pub fn next_lane_index_avoiding(&self, avoid_lanes: &HashSet<i64>) -> i64 {
         (0i64..)
             .find(|i| {
                 (!self.aquilo_heat || i.rem_euclid(4) == 0)
+                    && !avoid_lanes.contains(i)
                     && !self.lanes.iter().any(|l| l.index == *i)
             })
             .unwrap()
@@ -467,12 +485,36 @@ impl BusManager {
         lg
     }
 
+    fn end_x_of(st: &BusState) -> i64 {
+        let mut end = st.end_x;
+        for t in &st.taps {
+            end = end.max(t.x + 2);
+        }
+        for f in &st.feeds {
+            end = end.max(f.c + 2);
+        }
+        for cr in &st.crossings {
+            end = end.max(cr.col + 1);
+        }
+        end
+    }
+
     fn structures(&self, st: &BusState) -> Result<Vec<Structure>> {
         self.structures_window(st, None)
     }
 
     fn structures_window(&self, st: &BusState, col_win: Option<(i64, i64)>) -> Result<Vec<Structure>> {
         let g = st.geom();
+        let north_groups: HashMap<&str, i64> = st
+            .detached
+            .iter()
+            .filter_map(|m| {
+                m.info
+                    .get("north_tap_groups")
+                    .and_then(Json::as_i64)
+                    .map(|grp| (m.id.as_str(), grp))
+            })
+            .collect();
         let mut out = Vec::new();
         let has_bio_bus = st.modules.iter().any(|m| {
             matches!(m.kind.as_str(), "sa_biochamber" | "sa_bacteria_ore")
@@ -502,7 +544,7 @@ impl BusManager {
             })
             .collect();
         let in_win = |col: i64| match col_win {
-            Some((c0, c1)) => col >= c0 && col <= c1,
+            Some((c0, c1)) => col + 2 >= c0 && col <= c1 + 2,
             None => true,
         };
         for t in &st.taps {
@@ -512,13 +554,7 @@ impl BusManager {
             let lane_item = lane_items.get(&t.lane).copied().unwrap_or("");
             let lg = self.lane_geom(&g, lane_item);
             let has_east_tap = max_tap_x.get(&t.lane).is_some_and(|&mx| mx > t.x);
-            if let Some(groups) = st
-                .detached
-                .iter()
-                .find(|m| m.id == t.module)
-                .and_then(|m| m.info.get("north_tap_groups"))
-                .and_then(Json::as_i64)
-            {
+            if let Some(&groups) = north_groups.get(t.module.as_str()) {
                 let mut structure = north_tap_structure(&lg, &self.data, t.lane, t.x, groups)?;
                 if has_east_tap {
                     structure.entities[0].out_prio = Some("right".into());
@@ -558,27 +594,10 @@ impl BusManager {
         Ok(out)
     }
 
-    fn end_fast(&self, st: &BusState) -> i64 {
-        let mut end = st.end_x;
-        for t in &st.taps {
-            end = end.max(t.x + 2);
-        }
-        for f in &st.feeds {
-            end = end.max(f.c + 2);
-        }
-        for cr in &st.crossings {
-            end = end.max(cr.col + 1);
-        }
-        end
-    }
-
     fn end(&self, st: &BusState, structs: &[Structure]) -> i64 {
-        let mut end = st.end_x;
+        let mut end = Self::end_x_of(st);
         for s in structs {
             end = end.max(s.col + 2);
-        }
-        for cr in &st.crossings {
-            end = end.max(cr.col + 1);
         }
         end
     }
@@ -588,6 +607,8 @@ impl BusManager {
         self.bus_entities_window(st, full, None)
     }
 
+    /// Like `bus_entities`, validates every lane's windows/splitters/side-feeds/detours,
+    /// while emitting `Entity` structs only within `x_win` when provided.
     fn bus_entities_window(&self, st: &BusState, full: bool, x_win: Option<(i64, i64)>) -> Result<Vec<Entity>> {
         self.bus_entities_window_ex(st, full, x_win, true)
     }
@@ -603,12 +624,51 @@ impl BusManager {
         let d = &self.data;
         let col_win = x_win.and_then(|(wx0, wx1)| (wx0 <= wx1).then_some((wx0 - 16, wx1 + 16)));
         let structs = self.structures_window(st, col_win)?;
-        let end = if col_win.is_some() { self.end_fast(st) } else { self.end(st, &structs) };
+        let end = if col_win.is_some() { Self::end_x_of(st) } else { self.end(st, &structs) };
+        let north_mods: HashSet<&str> = st
+            .detached
+            .iter()
+            .filter(|m| m.info.get("north_tap_groups").and_then(Json::as_i64).is_some())
+            .map(|m| m.id.as_str())
+            .collect();
         let mut wins: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
-        for s in &structs {
-            for w in &s.windows {
-                wins.entry(w.lane).or_default().push((w.a, w.b));
+        let mut taps_by_lane: HashMap<i64, Vec<i64>> = HashMap::new();
+        for t in &st.taps {
+            let (gi, j) = (t.lane.div_euclid(GROUP), t.lane.rem_euclid(GROUP));
+            if north_mods.contains(t.module.as_str()) {
+                let col = t.x + 1;
+                for jj in (j + 1)..GROUP {
+                    let a = if jj == j + 1 { t.x } else { col };
+                    wins.entry(gi * GROUP + jj).or_default().push((a, col));
+                }
+            } else {
+                for jj in 0..j {
+                    wins.entry(gi * GROUP + jj).or_default().push((t.x, t.x + 1));
+                }
             }
+            if let Some((c0, c1)) = col_win {
+                if t.x < c0 || t.x > c1 {
+                    continue;
+                }
+            }
+            taps_by_lane.entry(t.lane).or_default().push(t.x);
+        }
+        let mut feeds_by_lane: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut side_feeds_by_lane: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut fc_feeds: HashSet<(i64, i64)> = HashSet::new();
+        for f in &st.feeds {
+            fc_feeds.insert((f.lane, f.c));
+            feeds_by_lane.entry(f.lane).or_default().push(f.c);
+            let (gi, j) = (f.lane.div_euclid(GROUP), f.lane.rem_euclid(GROUP));
+            for jj in 0..j {
+                wins.entry(gi * GROUP + jj).or_default().push((f.c, f.c));
+            }
+            if let Some((c0, c1)) = col_win {
+                if f.c < c0 || f.c > c1 {
+                    continue;
+                }
+            }
+            side_feeds_by_lane.entry(f.lane).or_default().push(f.c);
         }
         for cr in &st.crossings {
             if let Some((c0, c1)) = col_win {
@@ -622,30 +682,14 @@ impl BusManager {
                 }
             }
         }
-        let mut taps_by_lane: HashMap<i64, Vec<i64>> = HashMap::new();
-        for t in &st.taps {
-            if let Some((c0, c1)) = col_win {
-                if t.x < c0 || t.x > c1 {
-                    continue;
-                }
-            }
-            taps_by_lane.entry(t.lane).or_default().push(t.x);
-        }
-        let mut side_feeds_by_lane: HashMap<i64, Vec<i64>> = HashMap::new();
-        let mut fc_feeds: HashSet<(i64, i64)> = HashSet::new();
-        for f in &st.feeds {
-            fc_feeds.insert((f.lane, f.c));
-            if let Some((c0, c1)) = col_win {
-                if f.c < c0 || f.c > c1 {
-                    continue;
-                }
-            }
-            side_feeds_by_lane.entry(f.lane).or_default().push(f.c);
-        }
         let lane_x_win = if emit { x_win } else { Some((1, 0)) };
         let mut ents = Vec::new();
         for ln in &st.lanes {
             let spl: &[i64] = taps_by_lane.get(&ln.index).map(Vec::as_slice).unwrap_or(&[]);
+            if !ln.from_west && !fc_feeds.contains(&(ln.index, ln.fc)) {
+                return Err(geom_err(format!("车道 {} 没有起点汇入口", ln.index)));
+            }
+            let lane_feeds = feeds_by_lane.get(&ln.index).map(Vec::as_slice).unwrap_or(&[]);
             let mut lend = end;
             let mut lwins: Vec<(i64, i64)> = wins.get(&ln.index).cloned().unwrap_or_default();
             let own_gaps = st.lane_gaps.get(&ln.index).into_iter().flatten();
@@ -680,12 +724,7 @@ impl BusManager {
                 // On Aquilo, open aligned 1-tile underground crossing gates at x % 24 == 0
                 // along bus lanes (matching PipeRouter and belt_link gates) so heat-pipes can
                 // traverse north-south through east-west bus belts without detouring 100+ tiles.
-                let feed_cols: HashSet<i64> = st
-                    .feeds
-                    .iter()
-                    .filter(|f| f.lane == ln.index)
-                    .map(|f| f.c)
-                    .collect();
+                let feed_cols: HashSet<i64> = lane_feeds.iter().copied().collect();
                 let lo = if ln.from_west { ln.fc + 1 } else { ln.fc + 2 };
                 let gx_lo = col_win.map(|(c0, _)| lo.max(c0)).unwrap_or(lo);
                 let gx_hi = col_win.map(|(_, c1)| lend.min(c1)).unwrap_or(lend);
@@ -704,12 +743,45 @@ impl BusManager {
                 .get(&ln.index)
                 .map(|cols| cols.iter().copied().filter(|&c| c != ln.fc).collect())
                 .unwrap_or_default();
+            let active_detours: Vec<&LaneDetour> = st
+                .lane_detours
+                .get(&ln.index)
+                .into_iter()
+                .flatten()
+                .filter(|dt| dt.x0 >= ln.fc && dt.x1 <= lend && dt.x0 + 1 < dt.x1)
+                .collect();
+            let detour_skips: Vec<(i64, i64)> = active_detours
+                .iter()
+                .map(|dt| (dt.x0 + 1, dt.x1 - 1))
+                .collect();
             let lg = self.lane_geom(&g, &ln.item);
-            let lane_ents = lane_entities_window(&lg, d, ln.index, ln.fc, lend, &lwins, spl, &side_feeds, ln.from_west, lane_x_win)?;
-            if !ln.from_west && !fc_feeds.contains(&(ln.index, ln.fc)) {
-                return Err(geom_err(format!("车道 {} 没有起点汇入口", ln.index)));
-            }
+            let lane_ents = lane_entities_window(
+                &lg,
+                d,
+                ln.index,
+                ln.fc,
+                lend,
+                &lwins,
+                spl,
+                &side_feeds,
+                &detour_skips,
+                ln.from_west,
+                lane_x_win,
+            )?;
             ents.extend(lane_ents);
+            if emit {
+                for dt in active_detours {
+                    for e in &dt.entities {
+                        let in_win = match x_win {
+                            Some((lo, hi)) => e.x + e.w > lo - 12 && e.x <= hi + 12,
+                            None => true,
+                        };
+                        if in_win {
+                            ents.push(e.clone());
+                        }
+                    }
+                }
+            }
         }
         if emit {
             for s in structs {
@@ -724,28 +796,23 @@ impl BusManager {
         Ok(ents)
     }
 
-    fn full_layout_window(&self, st: &BusState, full: bool, x_win: (i64, i64)) -> Result<Layout> {
-        let (wx0, wx1) = x_win;
+    pub(crate) fn full_layout_window(&self, st: &BusState, full: bool, x_lo: i64, x_hi: i64) -> Result<Layout> {
         let mut lay = Layout { name: "base".into(), ..Default::default() };
-        lay.entities = self.bus_entities_window(st, full, Some(x_win))?;
+        lay.entities = self.bus_entities_window(st, full, Some((x_lo, x_hi)))?;
+        let pad_lo = x_lo - 12;
+        let pad_hi = x_hi + 12;
+        let overlaps = |e: &Entity| e.x + e.w > pad_lo && e.x <= pad_hi;
         for m in st.modules.iter().chain(st.detached.iter()) {
-            if m.x + m.width < wx0 - 4 || m.x > wx1 + 4 {
-                continue;
+            if m.x + m.width > pad_lo && m.x <= pad_hi {
+                lay.entities.extend(m.entities.iter().filter(|e| overlaps(e)).cloned());
             }
-            lay.entities.extend(m.entities.iter().cloned());
         }
         for r in &st.routes {
-            if r.entities.iter().any(|e| e.x + e.w >= wx0 - 4 && e.x <= wx1 + 4) {
-                lay.entities.extend(r.entities.iter().cloned());
-            }
+            lay.entities.extend(r.entities.iter().filter(|e| overlaps(e)).cloned());
         }
-        for p in &st.poles {
-            if p.x + p.w >= wx0 - 4 && p.x <= wx1 + 4 {
-                lay.entities.push(p.clone());
-            }
-        }
+        lay.entities.extend(st.poles.iter().filter(|e| overlaps(e)).cloned());
         for cr in &st.crossings {
-            if cr.col >= wx0 - 8 && cr.col <= wx1 + 8 {
+            if cr.col >= pad_lo && cr.col <= pad_hi {
                 lay.entities.extend(cr.entities.iter().cloned());
             }
         }
@@ -1820,32 +1887,26 @@ impl BusManager {
         (a.min(b) - span, r0, a.max(b) + span, r1)
     }
 
-    fn conflicts(&self, base: &Layout, res: &RouteResult) -> Vec<Tile> {
+    fn conflicts_with_old(
+        &self,
+        base: &Layout,
+        old: &HashSet<(String, Option<Tile>)>,
+        res: &RouteResult,
+    ) -> Vec<Tile> {
         if res.entities.is_empty() {
             return vec![];
         }
-        let (mut rx0, mut ry0, mut rx1, mut ry1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
-        for e in &res.entities {
-            rx0 = rx0.min(e.x);
-            ry0 = ry0.min(e.y);
-            rx1 = rx1.max(e.x + e.w - 1);
-            ry1 = ry1.max(e.y + e.h - 1);
-        }
-        let local_base_ents: Vec<Entity> = base
-            .entities
-            .iter()
-            .filter(|e| e.x + e.w > rx0 - 16 && e.x <= rx1 + 16 && e.y + e.h > ry0 - 16 && e.y <= ry1 + 16)
-            .cloned()
-            .collect();
-        let n0 = local_base_ents.len();
-        let local_base = Layout::with_entities(local_base_ents);
-        let mut ents = local_base.entities.clone();
+        let mut ents = base.entities.clone();
         ents.extend(res.entities.iter().cloned());
         let lay = Layout::with_entities(ents);
-        let mut bad: Vec<Tile> = lay.collisions().into_iter().filter(|(_, a, b)| *a >= n0 || *b >= n0).map(|(t, _, _)| t).collect();
-        let (_, before) = underground_pairs(&local_base, &self.data);
+        let n0 = base.entities.len();
+        let mut bad: Vec<Tile> = lay
+            .collisions()
+            .into_iter()
+            .filter(|(_, a, b)| *a >= n0 || *b >= n0)
+            .map(|(t, _, _)| t)
+            .collect();
         let (_, issues) = underground_pairs(&lay, &self.data);
-        let old: HashSet<(String, Option<Tile>)> = before.iter().map(|i| (i.kind.clone(), i.at)).collect();
         let route_tiles: HashSet<Tile> = res.entities.iter().map(|e| e.tile()).collect();
         for i in issues {
             if old.contains(&(i.kind.clone(), i.at)) || i.at.is_none() {
@@ -1855,7 +1916,12 @@ impl BusManager {
             if route_tiles.contains(&at) {
                 bad.push(at);
             } else {
-                bad.extend(res.entities.iter().filter(|e| is_ug(&e.name) && (e.x == at.0 || e.y == at.1)).map(|e| e.tile()));
+                bad.extend(
+                    res.entities
+                        .iter()
+                        .filter(|e| is_ug(&e.name) && (e.x == at.0 || e.y == at.1))
+                        .map(|e| e.tile()),
+                );
             }
         }
         bad
@@ -1863,19 +1929,27 @@ impl BusManager {
 
     pub(crate) fn try_structure_near(&self, st: &BusState, focus_x0: i64, focus_x1: i64) -> Option<Layout> {
         let pad = 32;
-        let (wx0, wx1) = (focus_x0 - pad, focus_x1 + pad);
-        let lay = self.full_layout_window(st, true, (wx0, wx1)).ok()?;
-        if st.trim_shared && self.bus_entities_window_ex(st, false, Some((wx0, wx1)), false).is_err() {
+        self.try_structure_window(st, focus_x0 - pad, focus_x1 + pad)
+    }
+
+    pub(crate) fn try_structure_window(&self, st: &BusState, x_lo: i64, x_hi: i64) -> Option<Layout> {
+        let lay = self.full_layout_window(st, true, x_lo, x_hi).ok()?;
+        if st.trim_shared && self.bus_entities_window_ex(st, false, Some((x_lo, x_hi)), false).is_err() {
             return None;
         }
         if !lay.collisions().is_empty() {
             return None;
         }
         let (_, issues) = underground_pairs(&lay, &self.data);
-        let has_local_issue = issues
-            .into_iter()
-            .any(|i| i.at.is_none_or(|t| t.0 >= wx0 + 12 && t.0 <= wx1 - 12));
-        if has_local_issue {
+        // Underground belts sliced at the window edges [x_lo, x_lo+12) or (x_hi-12, x_hi]
+        // may have their existing valid mate outside the slice; any issue within the inner
+        // band has its entire max-underground-reach neighborhood inside [x_lo, x_hi].
+        let inner_lo = x_lo + 12;
+        let inner_hi = x_hi - 12;
+        if issues
+            .iter()
+            .any(|i| i.at.is_none_or(|(tx, _)| tx >= inner_lo && tx <= inner_hi))
+        {
             None
         } else {
             Some(lay)
@@ -1902,19 +1976,26 @@ impl BusManager {
                 blocked.insert((tx, ty));
             }
         }
-        let local_obs: Vec<Entity> = base
-            .entities
-            .iter()
-            .filter(|e| {
-                e.x + e.w > bounds.0 - 4
-                    && e.x <= bounds.2 + 4
-                    && e.y + e.h > bounds.1 - 4
-                    && e.y <= bounds.3 + 4
-            })
-            .cloned()
-            .collect();
-        let v = |r: &RouteResult| self.conflicts(base, r);
-        route_with_retry(&self.data, &st.belt, &local_obs, bounds, start, d_in, goal, goal_dir, &blocked, Some(&v), 8, true).ok()
+        // Only entities within max underground reach of `bounds` can collide or form
+        // underground pairs with a corridor route inside `bounds`.
+        const LOCAL_PAD: i64 = 16;
+        let local_base = Layout::with_entities(
+            base.entities
+                .iter()
+                .filter(|e| {
+                    e.x + e.w > bounds.0 - LOCAL_PAD
+                        && e.x <= bounds.2 + LOCAL_PAD
+                        && e.y + e.h > bounds.1 - LOCAL_PAD
+                        && e.y <= bounds.3 + LOCAL_PAD
+                })
+                .cloned()
+                .collect(),
+        );
+        let (_, before) = underground_pairs(&local_base, &self.data);
+        let old: HashSet<(String, Option<Tile>)> =
+            before.into_iter().map(|i| (i.kind, i.at)).collect();
+        let v = |r: &RouteResult| self.conflicts_with_old(&local_base, &old, r);
+        route_with_retry(&self.data, &st.belt, &local_base.entities, bounds, start, d_in, goal, goal_dir, &blocked, Some(&v), 8, true).ok()
     }
 
     fn route(&self, st: &BusState, base: &Layout, start: Tile, d_in: i64, goal: Tile, goal_dir: i64, reserved: &[Tile]) -> Option<RouteResult> {
@@ -2005,10 +2086,39 @@ impl BusManager {
         let mut cands: Vec<i64> = ((px - 1 - span)..=(px - 1 + span)).filter(|x| *x >= lo).collect();
         cands.sort_by_key(|x| ((x + 1 - px).abs(), x + 1 > px));
         let rid = st.modules[ri].id.clone();
+        let north_mods: HashSet<&str> = st
+            .detached
+            .iter()
+            .filter(|m| m.info.get("north_tap_groups").and_then(Json::as_i64).is_some())
+            .map(|m| m.id.as_str())
+            .collect();
+        let mut used_b_cols: HashSet<i64> = st
+            .taps
+            .iter()
+            .filter(|t| !north_mods.contains(t.module.as_str()))
+            .map(|t| t.x + 1)
+            .collect();
+        used_b_cols.extend(st.feeds.iter().map(|f| f.c));
+        used_b_cols.extend(st.crossings.iter().map(|cr| cr.col));
+        let mut used_corridor: HashSet<Tile> = reserved.iter().copied().collect();
+        used_corridor.extend(blocked_tiles.iter().copied());
+        for r in &st.routes {
+            for e in &r.entities {
+                used_corridor.insert(e.tile());
+            }
+        }
+        for e in &st.poles {
+            used_corridor.insert(e.tile());
+        }
+        let b_row = st.b;
         for x in cands {
-            if st.gaps.iter()
-                .chain(st.lane_gaps.get(&lane.index).into_iter().flatten())
-                .any(|&(a, b)| a - 1 <= x && x <= b + 1)
+            if used_b_cols.contains(&(x + 1))
+                || used_corridor.contains(&(x + 1, b_row + 1))
+                || st
+                    .gaps
+                    .iter()
+                    .chain(st.lane_gaps.get(&lane.index).into_iter().flatten())
+                    .any(|&(a, b)| a - 1 <= x && x <= b + 1)
             {
                 continue;
             }
@@ -2025,7 +2135,9 @@ impl BusManager {
                 lane: lane.index, x, module: rid.clone(), port: p.name.clone(),
                 rate: p.rate, share_output: share_output || (!lane.has_key() && lane.supply > 0.0 && lane.supply < p.rate - 1e-9),
             });
-            if let Some(base) = self.try_structure_near(st, x.min(px) - span, x.max(px) + span) {
+            let win_lo = x.min(px) - span - 24;
+            let win_hi = x.max(px) + span + 24;
+            if let Some(base) = self.try_structure_window(st, win_lo, win_hi) {
                 if let Some(res) = self.route_with_blocked(st, &base, s.corridor_tile, S, p.outside(), S, reserved, blocked_tiles) {
                     st.routes.push(RouteRec { module: rid.clone(), port: p.name.clone(), entities: res.entities });
                     return Ok(());
@@ -2090,6 +2202,30 @@ impl BusManager {
         }
         attempts.extend(cands.iter().filter(|c| **c >= st.x0 + 2).map(|c| (None, *c)));
         let rid = st.modules[ri].id.clone();
+        let north_mods: HashSet<&str> = st
+            .detached
+            .iter()
+            .filter(|m| m.info.get("north_tap_groups").and_then(Json::as_i64).is_some())
+            .map(|m| m.id.as_str())
+            .collect();
+        let mut used_b_cols: HashSet<i64> = st
+            .taps
+            .iter()
+            .filter(|t| !north_mods.contains(t.module.as_str()))
+            .map(|t| t.x + 1)
+            .collect();
+        used_b_cols.extend(st.feeds.iter().map(|f| f.c));
+        used_b_cols.extend(st.crossings.iter().map(|cr| cr.col));
+        let mut used_corridor: HashSet<Tile> = reserved.iter().copied().collect();
+        for r in &st.routes {
+            for e in &r.entities {
+                used_corridor.insert(e.tile());
+            }
+        }
+        for e in &st.poles {
+            used_corridor.insert(e.tile());
+        }
+        let b_row = st.b;
         for (li, c) in attempts {
             let gap_hit = match li {
                 Some(i) => {
@@ -2100,19 +2236,21 @@ impl BusManager {
                 }
                 None => st.gaps.iter().any(|&(a, b)| a - 1 <= c && c <= b + 1),
             };
-            if gap_hit {
+            if gap_hit || used_b_cols.contains(&c) || used_corridor.contains(&(c, b_row + 1)) {
                 continue;
             }
             let target = match li {
                 Some(i) => i,
                 None => {
-                    st.lanes.push(Lane { index: st.next_lane_index(), item: item.clone(), fc: c, from_west: false, supply: p.rate, demand: 0.0, key: key.map(|k| k.to_string()), to_end: false, quota: false });
+                    st.lanes.push(Lane { index: st.next_lane_index_avoiding(avoid_lanes), item: item.clone(), fc: c, from_west: false, supply: p.rate, demand: 0.0, key: key.map(|k| k.to_string()), to_end: false, quota: false });
                     st.lanes.len() - 1
                 }
             };
             let tindex = st.lanes[target].index;
             st.feeds.push(FeedRec { lane: tindex, c, module: rid.clone(), port: p.name.clone(), rate: p.rate });
-            if let Some(base) = self.try_structure_near(st, c.min(px) - SEARCH_SPAN, c.max(px) + SEARCH_SPAN) {
+            let win_lo = c.min(px) - SEARCH_SPAN - 24;
+            let win_hi = c.max(px) + SEARCH_SPAN + 24;
+            if let Some(base) = self.try_structure_window(st, win_lo, win_hi) {
                 let lg = self.lane_geom(&st.geom(), &item);
                 let s = feed_structure(&lg, &self.data, tindex, c)?;
                 if let Some(res) = self.route(st, &base, p.outside(), N, s.corridor_tile, N, reserved) {
@@ -2295,7 +2433,7 @@ impl BusManager {
             Err(e) if is_geom_err(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let Ok(lay) = self.full_layout_window(&st, true, (c - 12, c + 12)) else { return Ok(None) };
+        let Ok(lay) = self.full_layout_window(&st, true, c - 12, c + 12) else { return Ok(None) };
         let mut occ: HashSet<Tile> = lay.occupancy().keys().copied().collect();
         occ.extend(body.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()));
         let reach = self.data.poles.get(&st.pole).map(|p| p.wire_distance).unwrap_or(7.5) - 1e-9;
@@ -3442,5 +3580,180 @@ mod demolish_tests {
             bus_ents.iter().any(|e| e.name == "transport-belt"),
             "non-perishable iron-plate lane must stay transport-belt"
         );
+    }
+
+    #[test]
+    fn connect_feed_skips_avoided_unallocated_lane_index() {
+        let data = crate::rules::gamedata::bundled();
+        let items = ["iron-plate".into()];
+        let supply = indexmap::IndexMap::from([("iron-plate".into(), 15.0)]);
+        let mut mgr = BusManager::create(
+            0, 0, &items, "transport-belt", 6, 4, "small-electric-pole", &supply, data.clone(), true,
+        )
+        .unwrap();
+        let mut prod = Layout::default();
+        prod.place(&data, "transport-belt", 0, 0, N, "").unwrap();
+        prod.ports.push(Port {
+            name: "out".into(),
+            kind: "out".into(),
+            items: vec!["battery".into()],
+            x: 0,
+            y: 0,
+            d: N,
+            rate: 1.0,
+            external: false,
+            split: Default::default(),
+        });
+        let avoid = HashSet::from([1i64]);
+        let res = mgr
+            .add_module_avoiding(&prod, Some("producer"), "module", None, &avoid)
+            .unwrap();
+        assert_eq!(res.new_lanes.len(), 1);
+        assert_eq!(
+            res.new_lanes[0].index, 2,
+            "blocked unallocated lane 1 must be skipped in favor of lane 2"
+        );
+        assert!(res.report.ok(), "{:?}", res.report);
+
+        let mut cons = Layout::default();
+        cons.place(&data, "transport-belt", 0, 0, S, "").unwrap();
+        cons.ports.push(Port {
+            name: "in".into(),
+            kind: "in".into(),
+            items: vec!["battery".into()],
+            x: 0,
+            y: 0,
+            d: S,
+            rate: 0.5,
+            external: false,
+            split: Default::default(),
+        });
+        let res2 = mgr
+            .add_module_avoiding(&cons, Some("consumer"), "module", None, &avoid)
+            .unwrap();
+        assert_eq!(res2.taps.len(), 1);
+        assert_eq!(res2.taps[0].lane, 2);
+        assert!(res2.report.ok(), "{:?}", res2.report);
+    }
+
+    #[test]
+    fn landing_pad_filtered_export_satisfies_downstream_assembler_flow_validation() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let items: Vec<String> = [
+            "steel-plate",
+            "iron-gear-wheel",
+            "processing-unit",
+            "rocket-launcher",
+        ]
+        .iter()
+        .map(|s| (*s).into())
+        .collect();
+        let supply: indexmap::IndexMap<String, f64> =
+            items.iter().map(|s| (s.clone(), 5.0)).collect();
+        let mut mgr = BusManager::create(
+            0, 0, &items, "transport-belt", 6, 4, "small-electric-pole", &supply, data.clone(), true,
+        )
+        .unwrap();
+        let pad_lay = crate::geometry::templates::production::layout(
+            "landing",
+            &serde_json::json!({
+                "item": "space-science-pack",
+                "rate": 0.25,
+                "belt": "transport-belt",
+                "inserter": "fast-inserter",
+                "pole": "small-electric-pole",
+            }),
+            &data,
+        )
+        .unwrap();
+        mgr.add_module(&pad_lay, Some("p10:landing"), "landing", None).unwrap();
+        mgr.add_landing_export("p10:landing", "carbon-fiber", 0.5, "fast-inserter", "small-electric-pole")
+            .unwrap();
+        let turret_lay = crate::geometry::templates::production::layout(
+            "module",
+            &serde_json::json!({
+                "product": "rocket-turret",
+                "rate": 0.01,
+                "stages": [{"west": "rocket-turret", "east": null, "n_west": 1, "n_east": 0}],
+                "x_items": ["steel-plate", "iron-gear-wheel"],
+                "y_items": ["processing-unit", "carbon-fiber"],
+                "z_items": ["rocket-launcher"],
+                "x_rates": {"steel-plate": 0.2, "iron-gear-wheel": 0.2},
+                "y_rates": {"processing-unit": 0.04, "carbon-fiber": 0.2},
+                "z_rates": {"rocket-launcher": 0.04},
+                "assembler": "assembling-machine-2",
+                "long_inserter": "long-handed-inserter",
+                "out_inserter": "fast-inserter",
+                "modules": {"rocket-turret": []},
+                "beacons": false,
+                "beacon_modules": [],
+                "belt": "transport-belt",
+                "inserter": "fast-inserter",
+                "pole": "small-electric-pole",
+            }),
+            &data,
+        )
+        .unwrap();
+        let res = mgr.add_module(&turret_lay, Some("p21:rocket-turret"), "module", None).unwrap();
+        assert!(
+            res.report.ok(),
+            "rocket-turret consuming carbon-fiber from cargo-landing-pad must validate cleanly: issues={}",
+            res.report.fmt_issues(5)
+        );
+    }
+
+    #[test]
+    fn windowed_structure_ignores_boundary_split_undergrounds_and_connects_wide_depot() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let items: Vec<String> = (0..16)
+            .map(|i| match i {
+                0 => "iron-plate",
+                1 => "copper-plate",
+                2 => "steel-plate",
+                3 => "electronic-circuit",
+                4 => "advanced-circuit",
+                5 => "processing-unit",
+                6 => "pipe",
+                7 => "pipe-to-ground",
+                8 => "pump",
+                9 => "solar-panel",
+                10 => "gun-turret",
+                11 => "rocket-turret",
+                12 => "rocket",
+                13 => "piercing-rounds-magazine",
+                14 => "repair-pack",
+                _ => "uranium-fuel-cell",
+            })
+            .map(String::from)
+            .collect();
+        let supply: indexmap::IndexMap<String, f64> =
+            items.iter().map(|s| (s.clone(), 5.0)).collect();
+        let mut mgr = BusManager::create(
+            0, 0, &items, "transport-belt", 6, 4, "small-electric-pole", &supply, data.clone(), true,
+        )
+        .unwrap();
+        // Add an existing gap right across the boundary of the windowed check so a valid
+        // underground pair is split by x_lo.
+        mgr.state.gaps.push((120, 121));
+        mgr.state.end_x = 180;
+        assert!(
+            mgr.try_structure_window(&mgr.state, 121, 220).is_some(),
+            "boundary-split existing underground pair must not cause a false rejection"
+        );
+        let depot_lay = crate::geometry::templates::production::layout(
+            "depot",
+            &serde_json::json!({
+                "items": items,
+                "robots": 0,
+                "belt": "transport-belt",
+                "inserter": "fast-inserter",
+                "pole": "small-electric-pole",
+            }),
+            &data,
+        )
+        .unwrap();
+        let res = mgr.add_module(&depot_lay, Some("p21:s96-depot"), "depot", Some(184)).unwrap();
+        assert_eq!(res.taps.len(), items.len());
+        assert!(res.report.ok(), "wide depot failed validation: {:?}", res.report);
     }
 }

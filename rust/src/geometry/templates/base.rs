@@ -1077,6 +1077,16 @@ pub fn simulate_flow(lay: &Layout, data: &GameData, external: Option<&IndexMap<S
             let pi = occ[&pick];
             let mut avail: BTreeSet<String> = if is_belt_like(&pe.name) || is_chest(&pe.name) {
                 items.get(&pick).cloned().unwrap_or_default()
+            } else if pe.name == "cargo-landing-pad" {
+                // Filtered inserters unloading a cargo-landing-pad source the orbital items
+                // they are configured to extract onto bus export lanes (e.g. carbon-fiber).
+                if let Some(fs) = &ins.filters {
+                    fs.iter().cloned().collect()
+                } else if let Some(f) = ins.filter.as_ref().filter(|f| !f.is_empty()) {
+                    BTreeSet::from([f.clone()])
+                } else {
+                    BTreeSet::new()
+                }
             } else if machines.contains_key(&pi) && (pe.name == "lab" || pe.name == "biolab") {
                 mach_in.get(&pi).cloned().unwrap_or_default()
             } else if machines.contains_key(&pi) {

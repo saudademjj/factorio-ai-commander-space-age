@@ -223,7 +223,7 @@ pub(super) fn context(rt: &Runtime, args: &Parsed) -> Result<Json> {
             }
             let mut tx = WorldTransaction::new(format!("switch:{id}"));
             tx.set_active_district = Some(id.clone());
-            store.commit(&tx, Some(&active))?;
+            store.commit_tx(&tx, Some(&active))?;
             Ok(json!({"surface":active,"district":id,"state_file":store.path_for(Some(&active))}))
         }
         "create_district" | "init_bus" => {

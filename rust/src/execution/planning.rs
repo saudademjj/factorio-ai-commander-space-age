@@ -1927,7 +1927,7 @@ fn persist_with(ctx: &LogisticsContext, mut plan: Plan, mut tx: WorldTransaction
         pending_hooks: plan.pending_hooks.clone(),
         plan: plan.clone(),
     });
-    district::store(ctx)?.commit(&tx, Some(&ctx.surface()))?;
+    district::store(ctx)?.commit_tx(&tx, Some(&ctx.surface()))?;
     Ok(plan.brief())
 }
 
@@ -2910,6 +2910,7 @@ impl Compiler {
     fn local_platform_silo_inputs(
         &self,
         platform: &PlatformSupply,
+        local_items: usize,
     ) -> Option<(IndexMap<String, f64>, IndexMap<String, f64>)> {
         if platform.bill.is_empty()
             || platform.rockets < 10
@@ -2918,6 +2919,7 @@ impl Compiler {
             return None;
         }
         let bus = self.bus.as_ref()?;
+        let projected_end_x = bus.end_x + (local_items as i64) * 35;
         let nearest_silo_dist = bus
             .modules
             .iter()
@@ -2925,7 +2927,7 @@ impl Compiler {
             .filter(|m| m.kind == "silo")
             .flat_map(|m| m.entities.iter())
             .filter(|e| e.name == "rocket-silo")
-            .map(|e| (bus.end_x - e.x).abs())
+            .map(|e| (projected_end_x - e.x).abs())
             .min()?;
         const MAX_EXISTING_SILO_DIST: i64 = 800;
         if nearest_silo_dist <= MAX_EXISTING_SILO_DIST {
@@ -2942,7 +2944,7 @@ impl Compiler {
         let mut rates = IndexMap::new();
         let mut extra_bus_rates = IndexMap::new();
         let mut min_rate = f64::INFINITY;
-        const LOCAL_SILO_MIN_SPARE: f64 = 0.15;
+        const LOCAL_SILO_MIN_SPARE: f64 = 0.25;
         for ing in &recipe.ingredients {
             let mut lane_supply: f64 = bus
                 .lanes
@@ -2980,7 +2982,7 @@ impl Compiler {
         if !min_rate.is_finite() || min_rate <= 1e-6 {
             return None;
         }
-        let per_silo = min_rate.clamp(0.1, 0.15);
+        let per_silo = min_rate.clamp(0.1, 0.25);
         for amount in rates.values_mut() {
             *amount *= per_silo;
         }
@@ -2998,11 +3000,13 @@ impl Compiler {
         let recipe = "rocket-part";
         let per_silo = rates.values().copied().fold(f64::INFINITY, f64::min).max(0.1);
         let is_aquilo = crate::rules::surface_ctx::canonical_planet(&self.surface) == "aquilo";
+        let with_roboport = !is_aquilo && self.tech.entity_enabled("roboport", &self.data);
         let spec = production::Silo {
             items,
             rates: rates.clone(),
             recipe: recipe.into(),
             auto_launch: false,
+            roboport: with_roboport,
             modules: vec![],
             tiers: self.tier.clone(),
         };
@@ -3133,7 +3137,7 @@ impl Compiler {
                 *rate = cap;
             }
         }
-        let local_silo = self.local_platform_silo_inputs(platform);
+        let local_silo = self.local_platform_silo_inputs(platform, local_depot.items.len());
         let extra_bus_rates = local_silo
             .as_ref()
             .map(|(_, extra)| extra.clone())
@@ -3361,6 +3365,7 @@ impl Compiler {
                 rates: rates.clone(),
                 recipe: s.recipe.clone(),
                 auto_launch: false,
+                roboport: false,
                 modules: s.modules.clone(),
                 tiers: self.tier.clone(),
             };
@@ -4436,9 +4441,15 @@ impl Compiler {
             self.exclude_recipes
                 .extend(["advanced-oil-processing".into(), "coal-liquefaction".into()]);
         }
+        let before_steps = self.plan.steps.len();
         let res = self.production(&fluid, acid_rate, false);
         self.exclude_recipes = saved_excl;
         res?;
+        for step in &mut self.plan.steps[before_steps..] {
+            if step.kind == "chemical_cell" && step.outputs.contains_key(&fluid) {
+                step.params.insert("_uranium_acid_source".into(), json!(true));
+            }
+        }
         Ok(mines.into_iter().map(|(id, _)| id).collect())
     }
 
@@ -4448,9 +4459,16 @@ impl Compiler {
         networks: &std::collections::BTreeMap<String, super::chemical_network::Manifold>,
         dependencies: &[String],
     ) -> Result<()> {
-        let acid = networks
-            .get("sulfuric-acid")
-            .ok_or_else(|| Error::Command("没有硫酸产线出口".into()))?;
+        let dedicated = super::chemical_network::uranium_acid_sources(&self.plan.steps, &self.data)?;
+        let sources = if !dedicated.is_empty() {
+            dedicated
+        } else {
+            networks
+                .get("sulfuric-acid")
+                .ok_or_else(|| Error::Command("没有硫酸产线出口".into()))?
+                .sources
+                .clone()
+        };
         for mine in mines {
             let needs_power = self
                 .plan
@@ -4458,8 +4476,8 @@ impl Compiler {
                 .is_some_and(|s| s.params.get("_power_for_research") == Some(&json!(true)));
             let mut supply = fluid_step_for(mine, &["fluid"]);
             supply.needs.extend(dependencies.iter().cloned());
-            supply.needs.extend(acid.sources.iter().map(|end| end.step.clone()));
-            supply.params.insert("from".into(), json!(acid.sources));
+            supply.needs.extend(sources.iter().map(|end| end.step.clone()));
+            supply.params.insert("from".into(), json!(sources));
             if needs_power {
                 supply.params.insert("_power_for_research".into(), json!(true));
             }
@@ -5100,6 +5118,84 @@ mod rocket_silo_planning_tests {
         );
         crate::execution::chemical_network::check_platform_networks(&compiler.plan, &data)
             .expect("distant platform depot with local silos must close all chemical networks");
+    }
+
+    #[test]
+    fn aquilo_cruiser_adds_local_silo_even_when_prior_silo_is_at_bus_tail() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let supply = prepare_ground_supply("aquilo_cruiser", 1800.0, 20, "nauvis", &data).unwrap();
+        let mut bus = BusState::new(0, 0);
+        bus.end_x = 3280;
+        for (index, item, supply_rate) in [
+            (8, "rocket-fuel", 0.15),
+            (10, "low-density-structure", 0.30),
+            (12, "processing-unit", 0.20),
+        ] {
+            bus.lanes.push(crate::geometry::bus_layout::Lane {
+                index,
+                item: item.into(),
+                fc: 150,
+                from_west: false,
+                supply: supply_rate,
+                demand: supply_rate,
+                key: None,
+                to_end: false,
+                quota: false,
+            });
+        }
+        bus.modules.push(crate::geometry::bus_layout::ModuleRec {
+            id: "p18:s87-silo".into(),
+            name: "silo".into(),
+            kind: "silo".into(),
+            x: 3267,
+            y: 0,
+            width: 13,
+            height: 12,
+            entities: vec![crate::geometry::templates::base::Entity::new("rocket-silo", 3269, 2, 9, 9, 0)],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        });
+        let mut compiler = Compiler {
+            data: data.clone(),
+            tech: Arc::new(TechState::everything()),
+            bus: Some(bus),
+            plan: Plan::new("p21", "platform:aquilo_cruiser", 0.0),
+            tier: Tiers {
+                inserter: "fast-inserter".into(),
+                ..Tiers::default()
+            },
+            available: IndexMap::from([("carbon-fiber".into(), 1.0)]),
+            mine: true,
+            modules: "none".into(),
+            meters: true,
+            beacons: false,
+            assembler: "assembling-machine-2".into(),
+            furnace: "electric-furnace".into(),
+            surface: "nauvis".into(),
+            recipe_overrides: IndexMap::new(),
+            exclude_recipes: Vec::new(),
+            instant_research: false,
+            has_landing_pad: true,
+        };
+        compiler.platform_depot(&supply, false).unwrap();
+        let depot_pos = compiler.plan.steps.iter().position(|s| s.kind == "depot").unwrap();
+        let depot_id = compiler.plan.steps[depot_pos].id.clone();
+        let silos: Vec<(usize, &PlanStep)> = compiler
+            .plan
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == "silo")
+            .collect();
+        assert_eq!(silos.len(), 1, "aquilo_cruiser depot must append 1 local silo when projected >800 tiles east");
+        assert!(silos[0].0 > depot_pos);
+        assert!(silos[0].1.needs.contains(&depot_id));
+        assert_eq!(silos[0].1.params.get("roboport"), Some(&json!(true)));
+        assert!(silos[0].1.rate >= 0.25 - 1e-6, "local cruiser silo should run >= 0.25/s (got {})", silos[0].1.rate);
+        crate::execution::chemical_network::check_platform_networks(&compiler.plan, &data)
+            .expect("aquilo_cruiser depot with local silo must close all chemical networks");
     }
 
     #[test]
@@ -6624,6 +6720,38 @@ mod research_bottleneck_guard_tests {
                 .any(|s| s.kind == "fluid" && s.params.get("for").and_then(Json::as_str) == Some(c_mine.id.as_str())),
             "aquilo_cruiser uranium mine must be piped with sulfuric-acid"
         );
+        // Dedicated uranium-acid source must keep internal battery/processing-unit sulfuric-acid
+        // manifold balanced so check_platform_networks passes at execute_plan dispatch.
+        crate::execution::chemical_network::check_platform_networks(&cruiser.plan, &data)
+            .expect("aquilo_cruiser must pass check_platform_networks with balanced sulfuric-acid manifold");
+        assert!(
+            cruiser.plan.steps.iter().any(|s| {
+                s.kind == "chemical_manifold"
+                    && s.params.get("fluid").and_then(Json::as_str) == Some("sulfuric-acid")
+            }),
+            "aquilo_cruiser must emit a balanced sulfuric-acid chemical_manifold for battery/processing-unit"
+        );
+        let c_feed = cruiser
+            .plan
+            .steps
+            .iter()
+            .find(|s| s.kind == "fluid" && s.params.get("for").and_then(Json::as_str) == Some(c_mine.id.as_str()))
+            .unwrap();
+        let from_steps: Vec<&str> = c_feed.params["from"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["step"].as_str())
+            .collect();
+        assert!(!from_steps.is_empty());
+        for sid in &from_steps {
+            let src = cruiser.plan.step(sid).unwrap();
+            assert_eq!(
+                src.params.get("_uranium_acid_source"),
+                Some(&json!(true)),
+                "uranium mine fluid feed must connect only to dedicated _uranium_acid_source cell"
+            );
+        }
     }
 
     #[test]

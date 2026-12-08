@@ -49,6 +49,44 @@ fn has_bus_trunk_water_conflict(pending: &Diff, conflicts: &Json) -> bool {
     })
 }
 
+/// Unallocated bus lane indices whose row is occupied at or east of `slot_x` by a horizontal
+/// non-bus transport corridor wider than a single underground span (>= 5 tiles). Skipping these
+/// rows prevents a newly created output lane from colliding with (or silently merging onto) an
+/// existing mining belt or pipe trunk running longitudinally along that row.
+fn corridor_blocked_new_lanes(
+    st: &crate::geometry::bus_layout::BusState,
+    corridors: &[BoxI],
+    slot_x: i64,
+) -> HashSet<i64> {
+    if corridors.is_empty() {
+        return HashSet::new();
+    }
+    let geom = st.geom();
+    let min_x1 = slot_x.saturating_sub(crate::geometry::bus_layout::SEARCH_SPAN + 8);
+    let existing: HashSet<i64> = st.lanes.iter().map(|l| l.index).collect();
+    let limit = st.rows() + 64;
+    let group = crate::geometry::templates::bus_tap::GROUP;
+    let mut blocked = HashSet::new();
+    for k in 0..limit {
+        let y = geom.lane_row(k);
+        if corridors
+            .iter()
+            .any(|b| b.width() >= 5 && b.x1 > min_x1 && b.y0 - 1 <= y && y < b.y1 + 1)
+        {
+            // Both `feed_structure` and `tap_structure` run surface belts across lower rows
+            // within the same 4-lane group, while higher groups jump underground across the
+            // entire blocked group. Skip the remaining unallocated lanes in this group.
+            let group_end = (k.div_euclid(group) + 1) * group;
+            for rem in k..group_end {
+                if !existing.contains(&rem) {
+                    blocked.insert(rem);
+                }
+            }
+        }
+    }
+    blocked
+}
+
 fn scan_locked_cliff_tiles(
     ctx: &LogisticsContext,
     st: &crate::geometry::bus_layout::BusState,
@@ -118,6 +156,121 @@ fn record_cliff_conflict_tiles(conflicts: &Json, blocked: &mut HashSet<Tile>) ->
         }
     }
     blocked.len() > before
+}
+
+/// Partition exact Factorio-reported locked cliff tiles into `bus-lane`/`bus-lane-detour` tiles
+/// (handled by `repair_bus_lane_terrain`) and non-lane tiles (`bus-tap`, `bus-feed`, corridor
+/// routes), interpolating the 1-tile odd gap between adjacent even tap hits on the same cliff row.
+/// Returns true iff at least one new non-lane cliff tile above `slot_y` was recorded.
+fn collect_locked_cliff_tiles(
+    pending: &Diff,
+    conflicts: &Json,
+    slot_y: i64,
+    lane_cliffs: &mut HashSet<Tile>,
+    slot_cliffs: &mut HashSet<Tile>,
+) -> bool {
+    let mut raw: Vec<Tile> = Vec::new();
+    if let Some(arr) = conflicts.get("cliff_tiles").and_then(Json::as_array) {
+        for pt in arr {
+            if let (Some(x), Some(y)) = (
+                pt.get(0).and_then(Json::as_i64),
+                pt.get(1).and_then(Json::as_i64),
+            ) {
+                raw.push((x, y));
+            }
+        }
+    }
+    for row in conflicts.list_of("conflicts") {
+        if row["reason"].as_str() == Some("cliff") {
+            if let (Some(rx), Some(ry)) = (row["x"].as_f64(), row["y"].as_f64()) {
+                raw.push((rx.floor() as i64, ry.floor() as i64));
+            }
+        }
+    }
+    if raw.is_empty() {
+        return false;
+    }
+    let lane_tiles: HashSet<Tile> = pending
+        .add
+        .iter()
+        .filter(|e| matches!(e.role.as_str(), "bus-lane" | "bus-lane-detour"))
+        .flat_map(Entity::tiles)
+        .collect();
+    let mut non_lane_batch: HashSet<Tile> = HashSet::new();
+    let mut added_above_slot = false;
+    for tile in raw {
+        if lane_tiles.contains(&tile) {
+            lane_cliffs.insert(tile);
+        } else {
+            non_lane_batch.insert(tile);
+            if slot_cliffs.insert(tile) && tile.1 < slot_y {
+                added_above_slot = true;
+            }
+        }
+    }
+    for &(tx, ty) in &non_lane_batch {
+        if non_lane_batch.contains(&(tx + 2, ty)) {
+            if slot_cliffs.insert((tx + 1, ty)) && ty < slot_y {
+                added_above_slot = true;
+            }
+        }
+    }
+    added_above_slot
+}
+
+fn next_corridor_clear_x(
+    standing_corridors: &[BoxI],
+    min_x: i64,
+    mod_width: i64,
+) -> i64 {
+    const CORRIDOR_PAD: i64 = 4;
+    let mut x = min_x;
+    loop {
+        let hit_x1 = standing_corridors
+            .iter()
+            .filter(|b| x < b.x1 + CORRIDOR_PAD && b.x0 - CORRIDOR_PAD < x + mod_width)
+            .map(|b| b.x1 + CORRIDOR_PAD)
+            .max();
+        match hit_x1 {
+            Some(nx) if nx > x => x = nx,
+            _ => return x,
+        }
+    }
+}
+
+fn extend_slot_cliff_scan(
+    ctx: &LogisticsContext,
+    st: &crate::geometry::bus_layout::BusState,
+    slot_x: i64,
+    mod_width: i64,
+    scanned_x1: &mut i64,
+    blocked: &mut HashSet<Tile>,
+) {
+    let need_x1 = slot_x + mod_width + crate::geometry::bus_layout::SEARCH_SPAN + 8;
+    if need_x1 <= *scanned_x1 || ctx.tech().recipe_enabled("cliff-explosives") {
+        return;
+    }
+    let x0 = (slot_x - crate::geometry::bus_layout::SEARCH_SPAN - 8).max(*scanned_x1);
+    let x1 = (slot_x + mod_width + 256).max(need_x1);
+    if x1 <= x0 || x1 - x0 > 512 {
+        return;
+    }
+    let geom = st.geom();
+    let y0 = geom.north_edge(st.rows().max(1)) - 2;
+    let y1 = geom.slot_y();
+    if y1 <= y0 {
+        return;
+    }
+    if let Ok(grid) = ctx.scan_grid(x0, y0, x1, y1) {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if grid.at_char((x, y)) == 'X' {
+                    blocked.insert((x, y));
+                }
+            }
+        }
+        *scanned_x1 = x1;
+    }
 }
 
 fn has_unbridgeable_west_bus_cliff(pending: &Diff, conflicts: &Json, module_x: i64) -> bool {
@@ -312,20 +465,58 @@ pub(crate) fn propose(
             return Err(Error::Command("化工总管需要实体施工，不能用虚影确认管网".into()));
         }
         let surface = ctx.surface();
-        let mut staged = step.clone();
-        let mut placement = Diff { add: super::chemical_manifold::prepare(ctx, plan, &mut staged, mode)?, remove: vec![] };
-        let mut spec = request(ctx, &placement, &surface, label, mode);
-        let mut preflight = ctx.bridge().call("check_placement", spec.clone())?;
-        if mode == "instant" && preflight["preflight"]["exists"] == 0
-            && preflight.list_of("conflicts").iter().all(|row| row["name"] != "offshore-pump")
-            && super::terrain::fill_blocking_water(ctx, label, &mut preflight, &mut placement, false)?
-        {
-            spec = request(ctx, &placement, &surface, label, mode);
-            preflight = ctx.bridge().call("check_placement", spec.clone())?;
+        let mut extra_blocked = crate::geometry::routers::belt_router::FxSet::default();
+        let mut chosen = None;
+        let mut last_preflight = None;
+        for _attempt in 0..5 {
+            let mut staged = step.clone();
+            let mut placement = Diff {
+                add: super::chemical_manifold::prepare_avoiding(ctx, plan, &mut staged, mode, &extra_blocked)?,
+                remove: vec![],
+            };
+            let mut spec = request(ctx, &placement, &surface, label, mode);
+            let mut preflight = ctx.bridge().call("check_placement", spec.clone())?;
+            if mode == "instant" && preflight["preflight"]["exists"] == 0
+                && preflight.list_of("conflicts").iter().all(|row| row["name"] != "offshore-pump")
+                && super::terrain::fill_blocking_water(ctx, label, &mut preflight, &mut placement, false)?
+            {
+                spec = request(ctx, &placement, &surface, label, mode);
+                preflight = ctx.bridge().call("check_placement", spec.clone())?;
+            }
+            if preflight["preflight"]["conflict"] == 0 && preflight["preflight"]["exists"] == 0 {
+                chosen = Some((staged, placement, spec));
+                break;
+            }
+            let before = extra_blocked.len();
+            if let Some(arr) = preflight.get("cliff_tiles").and_then(Json::as_array) {
+                for pt in arr {
+                    if let (Some(x), Some(y)) = (
+                        pt.get(0).and_then(Json::as_i64),
+                        pt.get(1).and_then(Json::as_i64),
+                    ) {
+                        extra_blocked.insert((x, y));
+                    }
+                }
+            }
+            for row in preflight.list_of("conflicts") {
+                if row["reason"].as_str() == Some("cliff") {
+                    if let Some((x, y)) = row["x"].as_f64().zip(row["y"].as_f64()) {
+                        extra_blocked.insert((x.floor() as i64, y.floor() as i64));
+                    }
+                }
+            }
+            last_preflight = Some(preflight);
+            if extra_blocked.len() == before {
+                break;
+            }
         }
-        if preflight["preflight"]["conflict"] != 0 || preflight["preflight"]["exists"] != 0 {
-            return Err(Error::Command(format!("无法建造独立化工总管：{preflight}")));
-        }
+        let (staged, placement, spec) = match chosen {
+            Some(found) => found,
+            None => {
+                let preflight = last_preflight.unwrap_or_else(|| json!({}));
+                return Err(Error::Command(format!("无法建造独立化工总管：{preflight}")));
+            }
+        };
         let mut delta = WorldTransaction::new(label);
         delta.upsert_assets = entities_to_asset_records(
             &entlikes(&placement.add), "ai", &ctx.active_district_id(), label, label, false);
@@ -549,6 +740,27 @@ pub(crate) fn propose(
             let mut chosen = None;
             let mut repaired = 0;
             let mut blocked_lanes: HashSet<i64> = HashSet::new();
+            let (mod_width, mod_depth) = layout.size();
+            let slot_y = bm.state.geom().slot_y();
+            let (horizontal_corridors, standing_corridors): (Vec<BoxI>, Vec<BoxI>) =
+                district::store(ctx)?.with_snapshot(Some(&surface), |snap| {
+                    let mut horiz = Vec::new();
+                    let mut standing = Vec::new();
+                    for c in snap.spatial.corridors.values() {
+                        let is_standing = super::district::is_managed_belt(c)
+                            || super::district::is_managed_pipe(c, &id);
+                        for &b in &c.boxes {
+                            if b.width() >= 5 && b.y0 < bm.state.b {
+                                horiz.push(b);
+                            }
+                            if is_standing && b.y0 < slot_y + mod_depth && slot_y < b.y1 {
+                                standing.push(b);
+                            }
+                        }
+                    }
+                    (horiz, standing)
+                })?;
+            let mut max_corridor_skip_x1: Option<i64> = None;
             let mut lane_avoid_retries: usize = 0;
             let mut original_bus = None;
             let mut cliff_clearances_left = 4;
@@ -598,6 +810,10 @@ pub(crate) fn propose(
             } else {
                 HashSet::new()
             };
+            let mut slot_blocked_cliff_tiles: HashSet<Tile> = HashSet::new();
+            let mut bus_lane_cliff_tiles: HashSet<Tile> = HashSet::new();
+            let mut scanned_cliff_x1: i64 = i64::MIN;
+            let mut slot_cliff_retries = 0usize;
             let mut hole_cliff_retries = 0usize;
             holes.reverse();
             loop {
@@ -629,7 +845,44 @@ pub(crate) fn propose(
                             }
                             continue;
                         }
-                        (first + offset - 1, false)
+                        let cand_x = first + offset - 1;
+                        if !standing_corridors.is_empty() {
+                            const CORRIDOR_PAD: i64 = 4;
+                            let hit_x1 = standing_corridors
+                                .iter()
+                                .filter(|b| {
+                                    b.x1 > first
+                                        && cand_x < b.x1 + CORRIDOR_PAD
+                                        && b.x0 - CORRIDOR_PAD < cand_x + mod_width
+                                })
+                                .map(|b| b.x1 + CORRIDOR_PAD)
+                                .max();
+                            if let Some(bx1) = hit_x1 {
+                                max_corridor_skip_x1 =
+                                    Some(max_corridor_skip_x1.map_or(bx1, |m| m.max(bx1)));
+                                if offset > MAX_SLOT_OFFSET
+                                    && trunk_retries < 4
+                                    && beyond_trunks.is_none()
+                                {
+                                    if let Some((lx, conflicts)) = &last {
+                                        beyond_trunks = super::terrain::slot_after_belt_trunks(
+                                            ctx, *lx, conflicts,
+                                        );
+                                    }
+                                    if beyond_trunks.is_none() {
+                                        if let Some(nx) = max_corridor_skip_x1.filter(|&nx| {
+                                            nx > first + MAX_SLOT_OFFSET
+                                                && nx - first
+                                                    <= crate::geometry::terrain_math::LOOK_MAX
+                                        }) {
+                                            beyond_trunks = Some(nx);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        (cand_x, false)
                     }
                     None => match beyond_trunks.take() {
                         Some(x) => {
@@ -646,19 +899,66 @@ pub(crate) fn propose(
                 };
                 let mut trial = BusManager::new(bm.state.clone(), data.clone());
                 let key = format!("{}:{}", plan.id, step.id);
-                let empty_tiles = HashSet::new();
-                let tile_block = if hole.is_some() { &blocked_cliff_tiles } else { &empty_tiles };
+                if hole.is_none() && !slot_blocked_cliff_tiles.is_empty() {
+                    extend_slot_cliff_scan(
+                        ctx,
+                        &bm.state,
+                        x,
+                        mod_width,
+                        &mut scanned_cliff_x1,
+                        &mut slot_blocked_cliff_tiles,
+                    );
+                }
+                let tile_block = if hole.is_some() {
+                    &blocked_cliff_tiles
+                } else {
+                    &slot_blocked_cliff_tiles
+                };
+                let corridor_lanes = corridor_blocked_new_lanes(&bm.state, &horizontal_corridors, x);
+                let combined_blocked;
+                let avoid_lanes = if corridor_lanes.is_empty() {
+                    &blocked_lanes
+                } else {
+                    combined_blocked = blocked_lanes.union(&corridor_lanes).copied().collect();
+                    &combined_blocked
+                };
                 let result = match trial.add_module_avoiding_terrain(
                     &layout,
                     Some(&key),
                     &step.kind,
                     Some(x),
-                    &blocked_lanes,
+                    avoid_lanes,
                     tile_block,
                 ) {
-                    Err(_) if hole.is_some() || beyond_trunk => continue,
-                    Err(err) if offset <= MAX_SLOT_OFFSET && matches!(&err, Error::Named(k, _) if k == "BusError") => {
+                    Err(_) if hole.is_some() => continue,
+                    Err(_) if beyond_trunk => {
+                        if trunk_retries < 24 && !slot_blocked_cliff_tiles.is_empty() {
+                            let base_first = bm.next_slot_x(&bm.state, mod_width);
+                            let nx = next_corridor_clear_x(&standing_corridors, x + 16, mod_width);
+                            if nx - base_first <= crate::geometry::terrain_math::LOOK_MAX {
+                                beyond_trunks = Some(nx);
+                                slot_cliff_retries = 0;
+                                surveyed_depot_water = false;
+                                early_water_tries = 0;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(err) if offset <= MAX_SLOT_OFFSET + 1 && matches!(&err, Error::Named(k, _) if k == "BusError") => {
                         last_bus_err = Some(err);
+                        if !slot_blocked_cliff_tiles.is_empty() {
+                            offset = (offset + 15).min(MAX_SLOT_OFFSET + 1);
+                            if offset > MAX_SLOT_OFFSET && trunk_retries < 24 && beyond_trunks.is_none() {
+                                let base_first = bm.next_slot_x(&bm.state, mod_width);
+                                let nx = next_corridor_clear_x(&standing_corridors, x + 16, mod_width);
+                                if nx - base_first <= crate::geometry::terrain_math::LOOK_MAX {
+                                    beyond_trunks = Some(nx);
+                                    slot_cliff_retries = 0;
+                                    surveyed_depot_water = false;
+                                    early_water_tries = 0;
+                                }
+                            }
+                        }
                         continue;
                     }
                     other => other?,
@@ -761,6 +1061,11 @@ pub(crate) fn propose(
                                         early_water_filled = true;
                                     }
                                     checked = preflight(ctx, &mut placement, &surface, label, mode)?;
+                                } else if early_water
+                                    && !final_fill
+                                    && conflicts["water_fill_reject"].as_str() == Some("pole_relocation_failed")
+                                {
+                                    early_water_tries = 2;
                                 }
                             }
                         }
@@ -819,7 +1124,17 @@ pub(crate) fn propose(
                             conflicts["stage"].as_str(),
                             Some("fluid_port_approach" | "mining_port_approach")
                         );
-                        if repaired < 6 && !is_port_approach {
+                        let added_slot_cliffs = hole.is_none()
+                            && !is_port_approach
+                            && !ctx.tech().recipe_enabled("cliff-explosives")
+                            && collect_locked_cliff_tiles(
+                                &placement,
+                                &conflicts,
+                                slot_y,
+                                &mut bus_lane_cliff_tiles,
+                                &mut slot_blocked_cliff_tiles,
+                            );
+                        if repaired < 10 && !is_port_approach {
                             let gaps = super::terrain::narrow_gaps(ctx, &bm.state, &trial.state, &conflicts)?;
                             let mut lane_gaps: std::collections::BTreeMap<i64, Vec<(i64, i64)>> =
                                 Default::default();
@@ -846,6 +1161,21 @@ pub(crate) fn propose(
                             )? {
                                 lane_gaps.entry(lane).or_default().extend(gs);
                             }
+                            let lane_repair = if gaps.is_empty() && lane_gaps.is_empty() {
+                                super::terrain::repair_bus_lane_terrain(
+                                    ctx,
+                                    &bm.state,
+                                    &trial,
+                                    &placement,
+                                    &conflicts,
+                                    &bus_lane_cliff_tiles,
+                                )?
+                            } else {
+                                Default::default()
+                            };
+                            for (lane, gs) in lane_repair.gaps {
+                                lane_gaps.entry(lane).or_default().extend(gs);
+                            }
                             if !gaps.is_empty() {
                                 for gs in lane_gaps.values_mut() {
                                     gs.retain(|&(a, b)| {
@@ -854,19 +1184,31 @@ pub(crate) fn propose(
                                 }
                                 lane_gaps.retain(|_, gs| !gs.is_empty());
                             }
-                            if !gaps.is_empty() || !lane_gaps.is_empty() {
+                            if !gaps.is_empty() || !lane_gaps.is_empty() || !lane_repair.detours.is_empty() {
                                 if original_bus.is_none() {
                                     original_bus = Some(bm.full_layout()?);
                                 }
-                                let mut applied_any = !gaps.is_empty();
-                                for (a,b) in gaps {
-                                    bm.reserve(a-1,b+2)?;
-                                    bm.state.gaps.retain(|&(c,d)| d < a || b < c);
-                                    bm.state.gaps.push((a,b));
-                                }
-                                bm.state.gaps.sort_unstable();
+                                let mut applied_any = false;
                                 let mut check_trial = trial.state.clone();
-                                check_trial.gaps = bm.state.gaps.clone();
+                                for (a, b) in gaps {
+                                    let mut next_bm = bm.state.clone();
+                                    next_bm.gaps.retain(|&(c, d)| d < a || b < c);
+                                    next_bm.gaps.push((a, b));
+                                    next_bm.gaps.sort_unstable();
+                                    let mut next_trial = check_trial.clone();
+                                    next_trial.end_x = next_trial.end_x.max(b + 2);
+                                    next_trial.gaps.retain(|&(c, d)| d < a || b < c);
+                                    next_trial.gaps.push((a, b));
+                                    next_trial.gaps.sort_unstable();
+                                    if bm.try_structure_near(&next_bm, a - 4, b + 4).is_some()
+                                        && trial.try_structure_near(&next_trial, a - 4, b + 4).is_some()
+                                    {
+                                        bm.reserve(a - 1, b + 2)?;
+                                        bm.state.gaps = next_bm.gaps;
+                                        check_trial = next_trial;
+                                        applied_any = true;
+                                    }
+                                }
                                 for (lane, gaps) in lane_gaps {
                                     for (a, b) in gaps {
                                         let mut next_bm = bm.state.clone();
@@ -890,14 +1232,38 @@ pub(crate) fn propose(
                                         }
                                     }
                                 }
+                                for (lane, detours) in lane_repair.detours {
+                                    let entry = bm.state.lane_detours.entry(lane).or_default();
+                                    for dt in detours {
+                                        entry.retain(|cur| cur.x1 < dt.x0 || dt.x1 < cur.x0);
+                                        entry.push(dt);
+                                        applied_any = true;
+                                    }
+                                    entry.sort_by_key(|d| d.x0);
+                                }
                                 if applied_any {
                                     repaired += 1;
                                     early_water_tries = 0;
                                     early_water_filled = false;
+                                    surveyed_depot_water = false;
                                     offset = 0;
+                                    trunk_retries = 0;
+                                    max_corridor_skip_x1 = None;
                                     retried_gap = true;
                                 }
                             }
+                        }
+                        if !retried_gap && added_slot_cliffs && slot_cliff_retries < 4 {
+                            slot_cliff_retries += 1;
+                            surveyed_depot_water = false;
+                            early_water_tries = 0;
+                            if beyond_trunk {
+                                beyond_trunks = Some(x);
+                            } else if offset > 0 {
+                                offset -= 1;
+                            }
+                            last = Some((x, conflicts));
+                            continue;
                         }
                         // Wait for early_water (offset >= 2) to fill water under trimmed bus
                         // lanes before banning high-supply lanes over fillable lakes.
@@ -952,6 +1318,22 @@ pub(crate) fn propose(
                             && (has_unbridgeable_west_bus_cliff(&placement, &conflicts, x)
                                 || conflicts["water_fill_reject"].as_str() == Some("cliff_clear_failed"));
                         if hole.is_none() && !retried_gap && offset >= 2 && unbridgeable_cliff {
+                            if conflicts["water_fill_reject"].as_str() == Some("cliff_clear_failed")
+                                && !slot_blocked_cliff_tiles.is_empty()
+                                && trunk_retries < 24
+                            {
+                                let base_first = bm.next_slot_x(&bm.state, mod_width);
+                                let nx = next_corridor_clear_x(&standing_corridors, x + 16, mod_width);
+                                if nx - base_first <= crate::geometry::terrain_math::LOOK_MAX {
+                                    offset = MAX_SLOT_OFFSET + 1;
+                                    beyond_trunks = Some(nx);
+                                    slot_cliff_retries = 0;
+                                    surveyed_depot_water = false;
+                                    early_water_tries = 0;
+                                    last = Some((x, conflicts));
+                                    continue;
+                                }
+                            }
                             last = Some((x, conflicts));
                             break;
                         }
@@ -2850,7 +3232,7 @@ pub(crate) fn expand_rock_harvest_roboport(
             &label,
             false,
         );
-        store.commit(&tx, Some(surface))?;
+        store.commit_tx(&tx, Some(surface))?;
         extra_ports.push((cx, cy));
 
         let mut link_ok = Json::Null;
@@ -4448,5 +4830,95 @@ mod wall_tests {
             tap.x
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corridor_blocked_new_lanes_skips_horizontal_belt_row_only_for_unallocated_lanes() {
+        let mut st = crate::geometry::bus_layout::BusState::new(-61, -244);
+        for idx in 0..197 {
+            st.lanes.push(crate::geometry::bus_layout::Lane {
+                index: idx,
+                item: format!("item-{idx}"),
+                fc: 0,
+                from_west: true,
+                supply: 15.0,
+                demand: 0.0,
+                key: None,
+                to_end: false,
+                quota: false,
+            });
+        }
+        // Row of unallocated lane 197 is y = -540.
+        assert_eq!(st.geom().lane_row(197), -540);
+        assert_eq!(st.geom().lane_row(196), -539);
+        let corridors = vec![
+            // Wide horizontal mining belt on lane 197 row (group 49: lanes 196..199).
+            super::BoxI::new(4313, -540, 4610, -539),
+            // Narrow vertical crossing across lanes 195..204 (must NOT block new lanes).
+            super::BoxI::new(4673, -560, 4674, -520),
+            // Wide horizontal belt on already-allocated lane 196 (must NOT block existing lane 196).
+            super::BoxI::new(4313, -539, 4610, -538),
+        ];
+        let blocked = super::corridor_blocked_new_lanes(&st, &corridors, 4324);
+        assert!(blocked.contains(&197), "unallocated lane 197 must be blocked: {blocked:?}");
+        assert!(
+            blocked.contains(&198) && blocked.contains(&199),
+            "remaining lanes in group 49 must be skipped so feed/tap jump underground over y=-540: {blocked:?}"
+        );
+        assert!(!blocked.contains(&196), "existing lane 196 must not be blocked: {blocked:?}");
+        assert!(!blocked.contains(&200), "next clean group lane 200 must not be blocked: {blocked:?}");
+        assert_eq!(st.next_lane_index_avoiding(&blocked), 200);
+
+        // Safely east of the horizontal corridor, group 49 becomes usable again.
+        let blocked_east = super::corridor_blocked_new_lanes(&st, &corridors, 4650);
+        assert!(!blocked_east.contains(&197), "lane 197 east of corridor should be free: {blocked_east:?}");
+    }
+
+    #[test]
+    fn collect_locked_cliff_tiles_separates_lane_and_tap_cliffs_and_bridges_even_tap_gaps() {
+        let pending = super::Diff {
+            add: vec![
+                super::Entity::new("transport-belt", 4565, -553, 1, 1, 4).role("bus-lane"),
+                super::Entity::new("transport-belt", 4571, -558, 1, 1, 4).role("bus-lane-detour"),
+                super::Entity::new("underground-belt", 4714, -322, 1, 1, 8).role("bus-tap"),
+                super::Entity::new("underground-belt", 4716, -322, 1, 1, 8).role("bus-tap"),
+                super::Entity::new("passive-provider-chest", 4714, -236, 1, 1, 0).role("module"),
+            ],
+            remove: vec![],
+        };
+        let conflicts = json!({
+            "cliff_tiles": [
+                [4565, -553],
+                [4571, -558],
+                [4714, -322],
+                [4716, -322],
+                [4714, -236]
+            ]
+        });
+        let mut lane_cliffs = std::collections::HashSet::new();
+        let mut slot_cliffs = std::collections::HashSet::new();
+        let added = super::collect_locked_cliff_tiles(
+            &pending,
+            &conflicts,
+            -238,
+            &mut lane_cliffs,
+            &mut slot_cliffs,
+        );
+        assert!(added);
+        assert!(lane_cliffs.contains(&(4565, -553)));
+        assert!(lane_cliffs.contains(&(4571, -558)));
+        assert!(!slot_cliffs.contains(&(4565, -553)));
+        assert!(slot_cliffs.contains(&(4714, -322)));
+        assert!(slot_cliffs.contains(&(4715, -322)));
+        assert!(slot_cliffs.contains(&(4716, -322)));
+        // Module-body cliff at y=-236 (>= slot_y=-238) alone should NOT trigger a same-slot retry.
+        let body_only = json!({"cliff_tiles": [[4718, -235]]});
+        assert!(!super::collect_locked_cliff_tiles(
+            &pending,
+            &body_only,
+            -238,
+            &mut lane_cliffs,
+            &mut slot_cliffs,
+        ));
     }
 }

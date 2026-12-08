@@ -358,7 +358,7 @@ impl LogisticsContext {
         let mut tx = WorldTransaction::new(format!("observe_human_tiles:{}", fresh.len()));
         tx.add_human_tiles = fresh.clone();
         tx.record_player_tiles = fresh;
-        store.commit(&tx, Some(&surf))?;
+        store.commit_tx(&tx, Some(&surf))?;
         Ok(())
     }
 
@@ -385,7 +385,7 @@ impl LogisticsContext {
         let mut all = existing;
         all.extend(added);
         tx.set_no_ai_boxes = Some(all);
-        store.commit(&tx, Some(&surf))?;
+        store.commit_tx(&tx, Some(&surf))?;
         Ok(())
     }
 
@@ -447,11 +447,20 @@ impl LogisticsContext {
 
     /// 固定边界领地与走廊禁区（零 slot_reserve / lane_reserve 猜测）。
     pub fn district_keepout_boxes(&self, include_active_interior_subzones: bool) -> Vec<(i64, i64, i64, i64)> {
-        let Some(snap) = self.snapshot() else { return vec![] };
         let did = self.active_district_id();
-        let reg = snap.spatial_registry();
-        let other: Vec<(i64, i64, i64, i64)> = reg.query_obstacles(None, &[did.clone()], &[], false, true).iter().map(|b| b.as_tuple()).collect();
-        let Some(lease) = snap.spatial.districts.get(&did) else { return other };
+        let Some((other, lease)) = self.with_snap(|snap| {
+            let reg = snap.spatial_registry();
+            let other: Vec<(i64, i64, i64, i64)> = reg
+                .query_obstacles(None, &[did.clone()], &[], false, true)
+                .iter()
+                .map(|b| b.as_tuple())
+                .collect();
+            let lease = snap.spatial.districts.get(&did).cloned();
+            (other, lease)
+        }) else {
+            return vec![];
+        };
+        let Some(lease) = lease else { return other };
         if !include_active_interior_subzones || lease.kind != "bus" {
             let mut v = vec![lease.bounds.as_tuple()];
             v.extend(other);
@@ -578,10 +587,27 @@ impl LogisticsContext {
         let (mut y0, mut y1) = (a.1.min(b.1) - margin, a.1.max(b.1) + margin + ph);
         let mut keep: Vec<(i64, i64, i64, i64)> = Vec::new();
         let st = self.bus_state(None);
-        let snap = self.snapshot();
+        let active_did = self.active_district_id();
+        let (lease, obstacles) = self
+            .with_snap(|snap| {
+                let lease = snap.spatial.districts.get(&active_did).cloned();
+                let mut ex_d = vec![active_did.clone()];
+                for (did, dlease) in &snap.spatial.districts {
+                    if (dlease.bounds.contains_tile(a) || dlease.bounds.contains_tile(b)) && !ex_d.contains(did) {
+                        ex_d.push(did.clone());
+                    }
+                }
+                let obs: Vec<(i64, i64, i64, i64)> = snap
+                    .spatial_registry()
+                    .query_obstacles(None, &ex_d, &[], false, true)
+                    .into_iter()
+                    .map(|ob| ob.as_tuple())
+                    .collect();
+                (lease, obs)
+            })
+            .unwrap_or((None, Vec::new()));
         if let Some(st) = &st {
             let g0 = st.geom();
-            let lease = snap.as_ref().and_then(|s| s.spatial.districts.get(&self.active_district_id()).cloned());
             let b_x0 = lease.as_ref().map(|l| l.bounds.x0).unwrap_or(st.x0 - 12);
             let b_y0 = pole_bus_keepout_y0(st, lease.as_ref().map(|l| l.bounds.y0));
             let b_x1 = lease.as_ref().map(|l| l.bounds.x1).unwrap_or(st.x0 + 228);
@@ -597,17 +623,7 @@ impl LogisticsContext {
                 y0 = (b_y0 - 8).max(a.1.min(b.1) - 256).min(y0);
             }
         }
-        if let Some(snap) = &snap {
-            let mut ex_d = vec![self.active_district_id()];
-            for (did, lease) in &snap.spatial.districts {
-                if (lease.bounds.contains_tile(a) || lease.bounds.contains_tile(b)) && !ex_d.contains(did) {
-                    ex_d.push(did.clone());
-                }
-            }
-            for ob in snap.spatial_registry().query_obstacles(None, &ex_d, &[], false, true) {
-                keep.push(ob.as_tuple());
-            }
-        }
+        keep.extend(obstacles);
         x1 = x1.max(x0 + pw);
         y1 = y1.max(y0 + ph);
         let mut g = self.scan_grid(x0, y0, x1, y1)?;
@@ -645,10 +661,22 @@ impl LogisticsContext {
         for e in self.bus_entities(None) {
             blocked.extend(e.tiles());
         }
-        if let Some(snap) = &snap {
-            blocked.extend(snap.assets.assets.values()
-                .filter(|asset| asset.owner == "ai" && matches!(asset.name.as_str(), "pipe" | "pipe-to-ground"))
-                .flat_map(|asset| asset.tiles()));
+        if let Some(pipes) = self.with_snap(|snap| {
+            snap.assets
+                .assets
+                .values()
+                .filter(|asset| {
+                    asset.owner == "ai"
+                        && matches!(asset.name.as_str(), "pipe" | "pipe-to-ground")
+                        && asset.x < x1
+                        && asset.x + asset.w > x0
+                        && asset.y < y1
+                        && asset.y + asset.h > y0
+                })
+                .flat_map(|asset| asset.tiles())
+                .collect::<Vec<_>>()
+        }) {
+            blocked.extend(pipes);
         }
         // Keep existing endpoint pole footprints blocked so relay poles never collide with endpoints.
         for ep in [from, to] {
@@ -764,10 +792,10 @@ impl LogisticsContext {
         };
         let data = self.data();
         let g0 = st.geom();
-        let snap = self.snapshot();
-        let lease = snap
-            .as_ref()
-            .and_then(|s| s.spatial.districts.get(&self.active_district_id()).cloned());
+        let active_did = self.active_district_id();
+        let lease = self
+            .with_snap(|s| s.spatial.districts.get(&active_did).cloned())
+            .flatten();
         let b_x0 = lease.as_ref().map(|l| l.bounds.x0).unwrap_or(st.x0 - 12);
         let b_y0 = pole_bus_keepout_y0(&st, lease.as_ref().map(|l| l.bounds.y0));
         let b_x1 = lease.as_ref().map(|l| l.bounds.x1).unwrap_or(st.x0 + 228);
@@ -807,21 +835,23 @@ impl LogisticsContext {
     pub fn commit_logistics_artifacts(&self, a: CommitArgs) -> Result<Json> {
         let Some(store) = &self.store else { return Ok(json!({"corridor": null, "connected_ports": [], "assets": 0})) };
         let surf = self.surface();
-        let snap = store.snapshot(Some(&surf))?;
         let did = a.district_id.clone().unwrap_or_else(|| self.active_district_id());
-        let mut corridors = Vec::new();
-        if let (Some(cid), Some(kind)) = (&a.corridor_id, &a.corridor_kind) {
-            let md = crate::world::store::map_from(json!({"district_id": did, "connector_id": if a.connector_id.is_empty() { cid.clone() } else { a.connector_id.clone() }}));
-            if let Some(c) = build_corridor_lease(cid, kind, &a.corridor_entities, Some(&snap), md) {
-                corridors.push(c);
+        let (corridors, connect) = store.with_snapshot(Some(&surf), |snap| {
+            let mut corridors = Vec::new();
+            if let (Some(cid), Some(kind)) = (&a.corridor_id, &a.corridor_kind) {
+                let md = crate::world::store::map_from(json!({"district_id": did, "connector_id": if a.connector_id.is_empty() { cid.clone() } else { a.connector_id.clone() }}));
+                if let Some(c) = build_corridor_lease(cid, kind, &a.corridor_entities, Some(snap), md) {
+                    corridors.push(c);
+                }
             }
-        }
-        let mut connect: IndexMap<String, String> = IndexMap::new();
-        if let (Some(pk), false) = (&a.port_kind, a.connector_id.is_empty()) {
-            for p in match_district_ports(Some(&snap), Some(&did), pk, "in", &a.port_resources, a.port_target) {
-                connect.insert(p.port_id.clone(), a.connector_id.clone());
+            let mut connect: IndexMap<String, String> = IndexMap::new();
+            if let (Some(pk), false) = (&a.port_kind, a.connector_id.is_empty()) {
+                for p in match_district_ports(Some(snap), Some(&did), pk, "in", &a.port_resources, a.port_target) {
+                    connect.insert(p.port_id.clone(), a.connector_id.clone());
+                }
             }
-        }
+            (corridors, connect)
+        })?;
         let assets = entities_to_asset_records(&entlikes(&a.built_entities), "ai", &did, if a.module_id.is_empty() { &a.connector_id } else { &a.module_id }, "ai", false);
         if corridors.is_empty() && connect.is_empty() && assets.is_empty() && a.hooks.is_empty() && a.district_data_updates.is_empty() {
             return Ok(json!({"corridor": null, "connected_ports": [], "assets": 0}));
@@ -832,7 +862,7 @@ impl LogisticsContext {
         tx.upsert_assets = assets.clone();
         tx.upsert_hooks = a.hooks.clone();
         tx.district_data_updates = a.district_data_updates.clone();
-        store.commit(&tx, Some(&surf))?;
+        store.commit_tx(&tx, Some(&surf))?;
         let mut cp: Vec<String> = connect.keys().cloned().collect();
         cp.sort();
         Ok(json!({"corridor": corridors.first().map(|c| c.corridor_id.clone()), "connected_ports": cp, "assets": assets.len()}))
@@ -878,7 +908,7 @@ pub fn write_store_blob(store: Option<&Arc<WorldStore>>, surface: &str, key: &st
     let Some(store) = store else { return Ok(()) };
     let mut tx = WorldTransaction::new(if description.is_empty() { format!("logistics:{}", key) } else { description.into() });
     tx.district_data_updates.insert(key.into(), payload);
-    store.commit(&tx, Some(surface))?;
+    store.commit_tx(&tx, Some(surface))?;
     Ok(())
 }
 
@@ -887,7 +917,7 @@ pub fn register_deferred_hook(store: Option<&Arc<WorldStore>>, surface: &str, ho
     let Some(store) = store else { return Ok(()) };
     let mut tx = WorldTransaction::new(format!("hook:{}", hook.hook_id));
     tx.upsert_hooks.push(hook);
-    store.commit(&tx, Some(surface))?;
+    store.commit_tx(&tx, Some(surface))?;
     Ok(())
 }
 

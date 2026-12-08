@@ -188,7 +188,7 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
             let all_ports: Vec<_> = modules
                 .iter()
                 .filter(|m| {
-                    matches!(m.kind.as_str(), "depot" | "export_depot")
+                    matches!(m.kind.as_str(), "depot" | "export_depot" | "silo")
                         && m.info.get("mall") != Some(&Json::Bool(true))
                 })
                 .flat_map(|m| m.entities.iter())
@@ -289,10 +289,51 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                     entry
                 })
                 .collect();
-            let mut result = logistics.set_platform_schedule(
+            let live_layout = logistics
+                .platform_status(name, &[], &[])
+                .ok()
+                .and_then(|st| {
+                    st.get("layout")
+                        .and_then(Json::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            let refreshed_layout = live_layout.as_deref().and_then(|lay_name| {
+                let data = ctx.data();
+                crate::geometry::templates::platform::platform_layout(lay_name, &data).ok()
+            });
+            let refreshed_stores = refreshed_layout
+                .as_ref()
+                .map(|lay| lay.hub_stores())
+                .filter(|s| !s.is_empty());
+            let refreshed_throttle = refreshed_layout
+                .as_ref()
+                .and_then(|lay| lay.throttle_spec())
+                .and_then(|th| {
+                    let limit = th.get("limit_km_s")?.as_i64()?;
+                    let mut out = json!({"limit_km_s": limit});
+                    if let Some(combs) = th.get("combinators").and_then(Json::as_object) {
+                        let mut c = crate::core::utils::Map::new();
+                        if let Some(cp) = combs.get("cruise_period").and_then(Json::as_i64) {
+                            c.insert("cruise_period".into(), json!(cp));
+                        }
+                        if let Some(dp) = combs.get("dock_period").and_then(Json::as_i64) {
+                            c.insert("dock_period".into(), json!(dp));
+                        }
+                        if !c.is_empty() {
+                            out["combinators"] = Json::Object(c);
+                        }
+                    }
+                    Some(out)
+                });
+            let mut result = logistics.set_platform_schedule_with_stores(
                 name,
                 &json!(cleaned),
                 args.p("paused").as_bool(),
+                live_layout.as_deref(),
+                refreshed_stores.as_ref(),
+                refreshed_throttle.as_ref(),
             )?;
             sync_prepare_departure_hull_repair(ctx, name, None, &mut result);
             Ok(result)
@@ -975,6 +1016,33 @@ fn live_depot_silos(
         .collect())
 }
 
+fn depot_link_conflict_tiles(
+    cand: &[Entity],
+    probe: &Json,
+    fill_route: bool,
+) -> HashSet<crate::core::Tile> {
+    let mut out = HashSet::new();
+    for row in probe.list_of("conflicts") {
+        if fill_route && matches!(row["reason"].as_str(), Some("water" | "meltable")) {
+            continue;
+        }
+        if let Some(idx) = row["i"].as_u64().and_then(|v| v.checked_sub(1)) {
+            if let Some(ent) = cand.get(idx as usize) {
+                out.extend(ent.tiles());
+            }
+        }
+        if let Some((ax, ay)) = row["at"]["x"].as_f64().zip(row["at"]["y"].as_f64()) {
+            let (tx, ty) = (ax.floor() as i64, ay.floor() as i64);
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    out.insert((tx + dx, ty + dy));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn connect_depot(
     ctx: &LogisticsContext,
     depot: &str,
@@ -1088,22 +1156,82 @@ fn connect_depot(
         };
         let mut chain = find(&blocked, 24)?;
         let mut fill_route = false;
-        if chain.is_none() && mode == BuildMode::Instant && ctx.tech().recipe_enabled("landfill")
-            && matches!(crate::rules::surface_ctx::canonical_planet(&surface).as_str(), "nauvis" | "gleba")
-        {
-            let lease = store.with_snapshot(Some(&surface), |snapshot| {
-                snapshot.spatial.districts.get(&district_id).map(|row| row.bounds)
-            })?;
-            if let Some(lease) = lease {
+        let allow_water_fill = mode == BuildMode::Instant
+            && ctx.tech().recipe_enabled("landfill")
+            && matches!(
+                crate::rules::surface_ctx::canonical_planet(&surface).as_str(),
+                "nauvis" | "gleba"
+            );
+        let fill_zone = if allow_water_fill {
+            store
+                .with_snapshot(Some(&surface), |snapshot| {
+                    snapshot.spatial.districts.get(&district_id).map(|row| row.bounds)
+                })?
+                .map(|lease| lease.expanded(PAD))
+        } else {
+            None
+        };
+        let mut water_unblocked = false;
+        let mut hard_blocked: HashSet<crate::core::Tile> = HashSet::new();
+        let unblock_water = |blocked: &mut HashSet<crate::core::Tile>,
+                             hard: &HashSet<crate::core::Tile>,
+                             unblocked: &mut bool| {
+            if *unblocked {
+                return false;
+            }
+            if let Some(zone) = fill_zone {
                 let margin = ctx.s_margin().max(2);
-                let fill_zone = lease.expanded(PAD);
-                blocked.retain(|&tile| !fill_zone.contains_tile(tile) || !is_liquid_char(grid.at_char(tile))
-                    || crate::execution::terrain::protected_tile(&grid, &banned, tile, margin));
+                blocked.retain(|&tile| {
+                    hard.contains(&tile)
+                        || !zone.contains_tile(tile)
+                        || !is_liquid_char(grid.at_char(tile))
+                        || crate::execution::terrain::protected_tile(&grid, &banned, tile, margin)
+                });
+                *unblocked = true;
+                true
+            } else {
+                false
+            }
+        };
+        if chain.is_none() && unblock_water(&mut blocked, &hard_blocked, &mut water_unblocked) {
+            chain = find(&blocked, 24)?;
+            fill_route = chain.is_some();
+        }
+        // Verify candidate roboport chain against Factorio's physical check_placement
+        // (rotated cliffs or uncached obstacles) before persisting the depot-link plan.
+        let mut verified = None;
+        for _attempt in 0..4 {
+            let Some(cand) = chain.take() else {
+                break;
+            };
+            let probe = ctx.bridge().call(
+                "check_placement",
+                json!({
+                    "surface": surface,
+                    "mode": mode.as_str(),
+                    "entities": ctx.to_specs(&cand),
+                    "atomic": true,
+                }),
+            )?;
+            let bad_tiles = depot_link_conflict_tiles(&cand, &probe, fill_route);
+            if bad_tiles.is_empty() && probe["preflight"]["exists"].as_u64().unwrap_or(0) == 0 {
+                verified = Some(cand);
+                break;
+            }
+            let before = blocked.len();
+            hard_blocked.extend(bad_tiles.iter().copied());
+            blocked.extend(bad_tiles);
+            if blocked.len() == before {
+                verified = Some(cand);
+                break;
+            }
+            chain = find(&blocked, 24)?;
+            if chain.is_none() && unblock_water(&mut blocked, &hard_blocked, &mut water_unblocked) {
                 chain = find(&blocked, 24)?;
                 fill_route = chain.is_some();
             }
         }
-        let Some(chain) = chain else {
+        let Some(chain) = verified else {
             return Ok(
                 json!({"ok":false,"stage":"connect_depot","reason":"扫描范围内没找到可供电且能施工的指令平台链"}),
             );
@@ -8568,6 +8696,29 @@ mod tests {
         assert_eq!(bridge.built.lock().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn depot_link_conflict_tiles_blocks_cliff_entity_and_ignores_fillable_water() {
+        let cand = vec![
+            Entity::new(ROBOPORT, 4343, -229, 4, 4, 0).role("robonet"),
+            Entity::new(ROBOPORT, 4151, -209, 4, 4, 0).role("robonet"),
+        ];
+        let probe = json!({
+            "preflight": {"ok": 0, "exists": 0, "conflict": 2},
+            "conflicts": [
+                {"i": 1, "name": "roboport", "x": 4345, "y": -227, "reason": "cliff", "at": {"x": 4342.0, "y": -225.5}},
+                {"i": 2, "name": "roboport", "x": 4153, "y": -207, "reason": "water"}
+            ]
+        });
+        let with_fill = super::depot_link_conflict_tiles(&cand, &probe, true);
+        assert!(with_fill.contains(&(4343, -229)));
+        assert!(with_fill.contains(&(4342, -226)));
+        assert!(!with_fill.contains(&(4151, -209)));
+
+        let dry = super::depot_link_conflict_tiles(&cand, &probe, false);
+        assert!(dry.contains(&(4343, -229)));
+        assert!(dry.contains(&(4151, -209)));
     }
 }
 

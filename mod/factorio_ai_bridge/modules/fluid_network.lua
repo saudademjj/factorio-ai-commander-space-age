@@ -47,8 +47,8 @@ end
 
 function F.segments(args)
   local positions = args.positions
-  if type(positions) ~= "table" or #positions == 0 or #positions > 256 then
-    error("fluid_segments requires 1 to 256 pipe tiles")
+  if type(positions) ~= "table" or #positions == 0 or #positions > 1024 then
+    error("fluid_segments requires 1 to 1024 pipe tiles")
   end
   local surface = util.surface(args.surface)
   local force = util.force()

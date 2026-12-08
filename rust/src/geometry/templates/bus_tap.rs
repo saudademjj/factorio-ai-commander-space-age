@@ -174,10 +174,22 @@ pub fn merge_windows(windows: &[(i64, i64)], max_between: i64) -> Result<Vec<(i6
     Ok(out)
 }
 
-pub fn lane_entities(g: &BusGeom, data: &GameData, k: i64, fc: i64, end: i64, windows: &[(i64, i64)], splitter_cols: &[i64], from_west: bool) -> Result<Vec<Entity>> {
-    lane_entities_window(g, data, k, fc, end, windows, splitter_cols, &[], from_west, None)
+pub fn lane_entities(
+    g: &BusGeom,
+    data: &GameData,
+    k: i64,
+    fc: i64,
+    end: i64,
+    windows: &[(i64, i64)],
+    splitter_cols: &[i64],
+    from_west: bool,
+) -> Result<Vec<Entity>> {
+    lane_entities_window(g, data, k, fc, end, windows, splitter_cols, &[], &[], from_west, None)
 }
 
+/// Validates full-lane geometry (windows, splitters, side-feed belt columns, and detour
+/// skip spans) across `[fc, end]`, while emitting `Entity` structs only within `x_range`
+/// when bounded (expanding to include any straddling underground-belt pair).
 #[allow(clippy::too_many_arguments)]
 pub fn lane_entities_window(
     g: &BusGeom,
@@ -188,13 +200,19 @@ pub fn lane_entities_window(
     windows: &[(i64, i64)],
     splitter_cols: &[i64],
     side_feed_cols: &[i64],
+    detour_skips: &[(i64, i64)],
     from_west: bool,
-    x_win: Option<(i64, i64)>,
+    x_range: Option<(i64, i64)>,
 ) -> Result<Vec<Entity>> {
     let y = g.lane_row(k);
     let ug = data.underground_for(&g.belt)?;
     let max_between = data.undergrounds.get(&ug).map(|u| u.max_distance).unwrap_or(5) - 1;
-    let live: Vec<(i64, i64)> = windows.iter().copied().filter(|(_, b)| *b >= fc).collect();
+    let in_detour = |x: i64| detour_skips.iter().any(|&(s0, s1)| s0 <= x && x <= s1);
+    let live: Vec<(i64, i64)> = windows
+        .iter()
+        .copied()
+        .filter(|&(a, b)| b >= fc && !detour_skips.iter().any(|&(s0, s1)| s0 <= a && b <= s1))
+        .collect();
     let merged = merge_windows(&live, max_between)?;
     for (a, b) in &merged {
         let lo = if from_west { fc } else { fc + 1 };
@@ -204,10 +222,16 @@ pub fn lane_entities_window(
         if b + 1 > end {
             return Err(geom_err(format!("车道 {} 的窗口 [{},{}] 超出总线末端 {}", k, a, b, end)));
         }
+        if detour_skips.iter().any(|&(s0, s1)| a - 1 <= s1 && s0 <= b + 1) {
+            return Err(geom_err(format!("车道 {} 的窗口 [{},{}] 与绕障段重叠", k, a, b)));
+        }
     }
     for &x in splitter_cols {
         if x - 1 < fc {
             return Err(geom_err(format!("车道 {} 的分流器在第 {} 列，车道从第 {} 列才开始", k, x, fc)));
+        }
+        if in_detour(x) {
+            return Err(geom_err(format!("车道 {} 的分流器第 {} 列落在绕障段里", k, x)));
         }
         for (a, b) in &merged {
             if a - 1 <= x && x <= b + 1 {
@@ -216,34 +240,49 @@ pub fn lane_entities_window(
         }
     }
     let skip: HashSet<i64> = splitter_cols.iter().copied().collect();
-    let ent_in: HashSet<i64> = merged.iter().map(|(a, _)| a - 1).collect();
-    let ent_out: HashSet<i64> = merged.iter().map(|(_, b)| b + 1).collect();
-    let hole: HashSet<i64> = merged.iter().flat_map(|(a, b)| *a..=*b).collect();
     for &c in side_feed_cols {
-        if c < fc || c > end || skip.contains(&c) || hole.contains(&c) || ent_in.contains(&c) || ent_out.contains(&c) {
+        let is_plain_belt = c >= fc
+            && c <= end
+            && !skip.contains(&c)
+            && !in_detour(c)
+            && !merged.iter().any(|&(a, b)| a - 1 <= c && c <= b + 1);
+        if !is_plain_belt {
             return Err(geom_err(format!("车道 {} 第 {} 列不是普通传送带，不能从侧面汇入", k, c)));
         }
     }
-    let (mut lo_x, mut hi_x) = match x_win {
-        Some((wx0, wx1)) if wx0 > wx1 => return Ok(Vec::new()),
-        Some((wx0, wx1)) => (fc.max(wx0), end.min(wx1)),
+    let (mut x_lo, mut x_hi) = match x_range {
+        Some((lo, hi)) if lo > hi => return Ok(Vec::new()),
+        Some((lo, hi)) => (fc.max(lo), end.min(hi)),
         None => (fc, end),
     };
-    if lo_x > hi_x {
+    if x_lo > x_hi {
         return Ok(Vec::new());
     }
-    if x_win.is_some() {
+    if x_range.is_some() {
         for &(a, b) in &merged {
-            if a - 1 <= lo_x && lo_x <= b + 1 {
-                lo_x = lo_x.min(a - 1);
+            if a - 1 <= x_lo && x_lo <= b + 1 {
+                x_lo = x_lo.min(a - 1);
             }
-            if a - 1 <= hi_x && hi_x <= b + 1 {
-                hi_x = hi_x.max(b + 1);
+            if a - 1 <= x_hi && x_hi <= b + 1 {
+                x_hi = x_hi.max(b + 1);
             }
         }
     }
-    let mut out = Vec::with_capacity((hi_x - lo_x + 1).max(0) as usize);
-    for x in lo_x..=hi_x {
+    let ent_in: HashSet<i64> = merged.iter().map(|(a, _)| a - 1).filter(|&x| x >= x_lo && x <= x_hi).collect();
+    let ent_out: HashSet<i64> = merged.iter().map(|(_, b)| b + 1).filter(|&x| x >= x_lo && x <= x_hi).collect();
+    let mut hole: HashSet<i64> = merged
+        .iter()
+        .flat_map(|&(a, b)| a.max(x_lo)..=b.min(x_hi))
+        .collect();
+    for &(s0, s1) in detour_skips {
+        let lo = s0.max(x_lo);
+        let hi = s1.min(x_hi);
+        if lo <= hi {
+            hole.extend(lo..=hi);
+        }
+    }
+    let mut out = Vec::with_capacity((x_hi - x_lo + 1).max(0) as usize);
+    for x in x_lo..=x_hi {
         if skip.contains(&x) || hole.contains(&x) {
             continue;
         }

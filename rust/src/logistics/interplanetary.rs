@@ -41,7 +41,7 @@ impl InterplanetaryLogistics {
         self.set_platform_schedule_with_stores(name, schedule, paused, None, None, None)
     }
 
-    fn set_platform_schedule_with_stores(
+    pub fn set_platform_schedule_with_stores(
         &self,
         name: &str,
         schedule: &Json,
@@ -530,8 +530,8 @@ mod tests {
         assert_eq!(sent_after.last().unwrap()["layout"], "aquilo_cruiser");
         assert_eq!(sent_after.last().unwrap()["hub_stores"]["uranium-fuel-cell"], 20);
         assert!(sent_after.last().unwrap()["hub_stores"].get("firearm-magazine").is_none());
-        assert_eq!(sent_after.last().unwrap()["throttle"]["limit_km_s"], 16);
-        assert_eq!(sent_after.last().unwrap()["throttle"]["combinators"]["cruise_period"], 56);
+        assert_eq!(sent_after.last().unwrap()["throttle"]["limit_km_s"], 24);
+        assert_eq!(sent_after.last().unwrap()["throttle"]["combinators"]["cruise_period"], 37);
         assert_eq!(sent_after.last().unwrap()["throttle"]["combinators"]["dock_period"], 300);
         assert!(
             !dst_waits.iter().any(|w| w["type"] == "inactivity" && w["compare_type"] == "or"),

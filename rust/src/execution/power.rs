@@ -153,7 +153,7 @@ pub(super) fn commit_grid_link_assets(
         name,
         false,
     );
-    super::district::store(ctx)?.commit(&tx, Some(&surface))?;
+    super::district::store(ctx)?.commit_tx(&tx, Some(&surface))?;
     Ok(())
 }
 
@@ -908,6 +908,9 @@ fn kickstart_heating_tower(ctx: &LogisticsContext, power: &PlanStep) -> Result<J
     let layout = installed_layout(&power.kind, &json!(power.params), &ctx.data())?;
     let (x0, y0, x1, y1) = layout.bbox();
     let center = ((x0 + x1) as f64 / 2.0, (y0 + y1) as f64 / 2.0);
+    let power_chest = layout.entities.iter().find(|e| e.name == "wooden-chest").map(|e| e.center());
+    let (tower_cnt, mut bus_chests, outpost_chests) = aquilo_booster_chests(ctx, power_chest);
+    let has_boosters = !bus_chests.is_empty() || !outpost_chests.is_empty();
     let agent_id = surface_agent_id(ctx);
     let worker = Character::new(ctx, agent_id.clone(), 120.0);
     worker.command("spawn", json!({
@@ -924,9 +927,14 @@ fn kickstart_heating_tower(ctx: &LogisticsContext, power: &PlanStep) -> Result<J
         .find(|&&item| inv.get(item).copied().unwrap_or(0) > 0)
         .copied();
     if chosen_fuel.is_none() {
+        // Standalone pre-production power plant: leave reserve rocket-fuel in cargo-landing-pad
+        // so later bus/outpost booster heating towers can be lit without a second resupply trip.
         let wanted: std::collections::BTreeMap<String, i64> = fuel_candidates
             .iter()
-            .map(|&f| (f.to_string(), 960))
+            .map(|&f| {
+                let cap = if !has_boosters && f == "rocket-fuel" { 170 } else { 960 };
+                (f.to_string(), cap)
+            })
             .collect();
         // Exclude wooden-chest so we collect from landing-drop steel/iron/logistic chests or
         // cargo-landing-pad without stealing back from our own power-plant wooden-chest buffer.
@@ -952,38 +960,6 @@ fn kickstart_heating_tower(ctx: &LogisticsContext, power: &PlanStep) -> Result<J
         }));
     };
     let initial = inv.get(fuel).copied().unwrap_or(0);
-    let power_chest = layout.entities.iter().find(|e| e.name == "wooden-chest").map(|e| e.center());
-    let (tower_cnt, all_chests): (i64, Vec<((f64, f64), bool)>) = ctx
-        .with_snap(|snap| {
-            let tc = snap
-                .assets
-                .assets
-                .values()
-                .filter(|a| a.owner == "ai" && a.name == "heating-tower")
-                .count() as i64;
-            let ch = snap
-                .assets
-                .assets
-                .values()
-                .filter(|a| a.owner == "ai" && a.name == "wooden-chest")
-                .map(|a| ((a.x as f64 + 0.5, a.y as f64 + 0.5), a.module_id.ends_with(":outpost")))
-                .collect::<Vec<_>>();
-            (tc, ch)
-        })
-        .unwrap_or((0, Vec::new()));
-    let mut bus_chests: Vec<(f64, f64)> = Vec::new();
-    let mut outpost_chests: Vec<(f64, f64)> = Vec::new();
-    for (pos, is_outpost) in all_chests {
-        if power_chest.is_some_and(|pc| (pos.0 - pc.0).abs() + (pos.1 - pc.1).abs() <= 2.0) {
-            continue;
-        }
-        if is_outpost {
-            outpost_chests.push(pos);
-        } else {
-            bus_chests.push(pos);
-        }
-    }
-    let has_boosters = !bus_chests.is_empty() || !outpost_chests.is_empty();
     let mut buffered = 0i64;
     // Ignite the local power-plant heating-towers directly (radius=16 around power center) so
     // their internal fuel belt thaws and pulls the remaining reserve from `power_chest`.
@@ -1015,7 +991,7 @@ fn kickstart_heating_tower(ctx: &LogisticsContext, power: &PlanStep) -> Result<J
     let _ = tower_cnt;
     if let Some(pc) = power_chest {
         let for_power = if !has_boosters {
-            rem
+            if fuel == "rocket-fuel" { rem.min(160) } else { rem }
         } else if fuel == "rocket-fuel" {
             // Isolated power loop (~74 MJ/°C) needs ~156 RF to reach 540°C + steam reserve
             // (20 RF already placed directly into the 2 towers above).
@@ -1035,6 +1011,62 @@ fn kickstart_heating_tower(ctx: &LogisticsContext, power: &PlanStep) -> Result<J
             rem -= for_power;
         }
     }
+    buffered += distribute_aquilo_booster_fuel(&worker, fuel, rem, &mut bus_chests, &outpost_chests);
+    Ok(json!({
+        "ok": true,
+        "agent": agent_id,
+        "fuel_source": "engineer_inventory",
+        "fuel": fuel,
+        "count": initial,
+        "buffered": buffered,
+    }))
+}
+
+fn aquilo_booster_chests(
+    ctx: &LogisticsContext,
+    power_chest: Option<(f64, f64)>,
+) -> (i64, Vec<(f64, f64)>, Vec<(f64, f64)>) {
+    let (tower_cnt, all_chests): (i64, Vec<((f64, f64), bool)>) = ctx
+        .with_snap(|snap| {
+            let tc = snap
+                .assets
+                .assets
+                .values()
+                .filter(|a| a.owner == "ai" && a.name == "heating-tower")
+                .count() as i64;
+            let ch = snap
+                .assets
+                .assets
+                .values()
+                .filter(|a| a.owner == "ai" && a.name == "wooden-chest")
+                .map(|a| ((a.x as f64 + 0.5, a.y as f64 + 0.5), a.module_id.ends_with(":outpost")))
+                .collect::<Vec<_>>();
+            (tc, ch)
+        })
+        .unwrap_or((0, Vec::new()));
+    let mut bus_chests: Vec<(f64, f64)> = Vec::new();
+    let mut outpost_chests: Vec<(f64, f64)> = Vec::new();
+    for (pos, is_outpost) in all_chests {
+        if power_chest.is_some_and(|pc| (pos.0 - pc.0).abs() + (pos.1 - pc.1).abs() <= 2.0) {
+            continue;
+        }
+        if is_outpost {
+            outpost_chests.push(pos);
+        } else {
+            bus_chests.push(pos);
+        }
+    }
+    (tower_cnt, bus_chests, outpost_chests)
+}
+
+fn distribute_aquilo_booster_fuel(
+    worker: &Character,
+    fuel: &str,
+    mut rem: i64,
+    bus_chests: &mut [(f64, f64)],
+    outpost_chests: &[(f64, f64)],
+) -> i64 {
+    let mut buffered = 0i64;
     // Reserve ~24 RF per remote pumpjack/relay outpost (enough to hold >120°C for 25+ min),
     // keeping maximum fuel in the main bus / cryo-gap boosters so the whole production chain
     // stays well above 30°C during cold-start.
@@ -1091,12 +1123,73 @@ fn kickstart_heating_tower(ctx: &LogisticsContext, power: &PlanStep) -> Result<J
             rem -= share;
         }
     }
+    buffered
+}
+
+/// Fuel Aquilo bus and remote outpost booster heating towers when a production plan reuses an
+/// earlier standalone `heating_tower_power` plant (so `kickstart_heating_tower` did not re-run).
+pub(crate) fn fuel_aquilo_boosters(ctx: &LogisticsContext, district_id: &str) -> Result<Json> {
+    let ht_step = super::district::store(ctx)
+        .ok()
+        .and_then(|st| st.plans(Some(&ctx.surface())).ok())
+        .and_then(|plans| {
+            plans
+                .values()
+                .filter(|rec| rec.plan.district_id == district_id)
+                .flat_map(|rec| rec.plan.steps.iter())
+                .find(|s| s.kind == "heating_tower_power" && s.status == "done")
+                .cloned()
+        });
+    let power_chest = ht_step
+        .and_then(|s| installed_layout(&s.kind, &json!(s.params), &ctx.data()).ok())
+        .and_then(|lay| lay.entities.iter().find(|e| e.name == "wooden-chest").map(|e| e.center()));
+    let (_, mut bus_chests, outpost_chests) = aquilo_booster_chests(ctx, power_chest);
+    let boosters = bus_chests.len() + outpost_chests.len();
+    if boosters == 0 {
+        return Ok(json!({"ok": true, "boosters": 0, "buffered": 0}));
+    }
+    let center = bus_chests
+        .first()
+        .or_else(|| outpost_chests.first())
+        .copied()
+        .unwrap_or((0.0, 0.0));
+    let agent_id = surface_agent_id(ctx);
+    let worker = Character::new(ctx, agent_id.clone(), 120.0);
+    worker.command("spawn", json!({
+        "surface": ctx.surface(),
+        "position": character::point(center),
+        "name": "Aquilo Kickstart Engineer",
+        "no_starter_kit": true,
+    }))?;
+    worker.idle()?;
+    let fuel_candidates = ["rocket-fuel", "solid-fuel", "nuclear-fuel", "coal", "carbon"];
+    let wanted: std::collections::BTreeMap<String, i64> = fuel_candidates
+        .iter()
+        .map(|&f| (f.to_string(), 960))
+        .collect();
+    let _ = worker.act("collect", json!({
+        "position": character::point((0.0, 0.0)),
+        "radius": 256.0,
+        "entity_names": ["steel-chest", "iron-chest", "cargo-landing-pad", "passive-provider-chest", "storage-chest"],
+        "slot": "chest",
+        "items": wanted,
+        "ai_only": false,
+    }));
+    let inv = worker.inventory()?;
+    let Some(fuel) = fuel_candidates
+        .iter()
+        .find(|&&item| inv.get(item).copied().unwrap_or(0) > 0)
+        .copied()
+    else {
+        return Ok(json!({"ok": false, "boosters": boosters, "fuel_source": "none"}));
+    };
+    let rem = inv.get(fuel).copied().unwrap_or(0);
+    let buffered = distribute_aquilo_booster_fuel(&worker, fuel, rem, &mut bus_chests, &outpost_chests);
     Ok(json!({
-        "ok": true,
+        "ok": buffered > 0,
         "agent": agent_id,
-        "fuel_source": "engineer_inventory",
+        "boosters": boosters,
         "fuel": fuel,
-        "count": initial,
         "buffered": buffered,
     }))
 }
@@ -1132,15 +1225,16 @@ pub(crate) fn deliver_aquilo_starter_lithium(ctx: &LogisticsContext, plan: &crat
     let holmium = inv.get("holmium-plate").copied().unwrap_or(0);
     if holmium > 0 {
         let lithium_mod = plan.steps.iter().find(|s| {
-            s.kind == "sa_cryo" && s.params.get("recipe").and_then(Json::as_str) == Some("lithium")
+            matches!(s.kind.as_str(), "sa_cryo" | "sa_chem_fluid" | "chemical_cell")
+                && s.params.get("recipe").and_then(Json::as_str) == Some("lithium")
         }).and_then(|s| s.module_id.as_deref()).and_then(|id| bus.module(id));
         if let Some(m) = lithium_mod {
-            if let Some(plant) = m.entities.iter().find(|e| e.name == "cryogenic-plant") {
+            if let Some(plant) = m.entities.iter().find(|e| matches!(e.name.as_str(), "cryogenic-plant" | "chemical-plant")) {
                 let n = holmium.min(50);
                 worker.act("put", json!({
                     "position": character::point(plant.center()),
                     "search_radius": 3.0,
-                    "entity_name": "cryogenic-plant",
+                    "entity_name": plant.name,
                     "slot": "input",
                     "items": {"holmium-plate": n},
                 }))?;
@@ -1252,10 +1346,15 @@ pub(crate) fn deliver_aquilo_starter_lithium(ctx: &LogisticsContext, plan: &crat
         let furnace_mod = plan.steps.iter().find(|s| {
             s.kind == "smelting" && s.params.get("product").and_then(Json::as_str) == Some("lithium-plate")
         }).and_then(|s| s.module_id.as_deref()).and_then(|id| bus.module(id));
-        let for_fk = (lithium / 4).clamp(2, 6).min(lithium);
+        let fk_plant = fk_mod.and_then(|m| m.entities.iter().find(|e| e.name == "cryogenic-plant"));
+        let for_fk = if fk_plant.is_some() {
+            (lithium / 4).clamp(2, 6).min(lithium)
+        } else {
+            0
+        };
         let for_furnace = (lithium - for_fk).max(0);
         if for_fk > 0 {
-            if let Some(plant) = fk_mod.and_then(|m| m.entities.iter().find(|e| e.name == "cryogenic-plant")) {
+            if let Some(plant) = fk_plant {
                 let _ = worker.act("put", json!({
                     "position": character::point(plant.center()),
                     "search_radius": 3.0,
@@ -1354,7 +1453,7 @@ fn build_verified_rods(
                     label,
                     false,
                 );
-                super::district::store(ctx)?.commit(&tx, Some(&surface))?;
+                super::district::store(ctx)?.commit_tx(&tx, Some(&surface))?;
             }
         }
     }
@@ -2326,5 +2425,242 @@ mod tests {
         assert_eq!(res["links"][0]["to"], json!([-339.5, -9.5]));
         assert_eq!(res["links"][0]["state"], "done");
         assert!(!bridge.built.lock().unwrap().is_empty(), "must place at least one relay pole");
+    }
+
+    #[test]
+    fn aquilo_standalone_power_preserves_booster_reserve_and_pre_cryo_lithium_feeds_furnace() {
+        struct AquiloBoosterBridge {
+            pad: Mutex<HashMap<String, i64>>,
+            inv: Mutex<HashMap<String, i64>>,
+            puts: Mutex<Vec<(String, String, i64)>>,
+        }
+        impl Bridge for AquiloBoosterBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "control_agent" => {
+                        let action = args["action"].as_str().unwrap_or("");
+                        let params = &args["params"];
+                        match action {
+                            "spawn" => Ok(json!({"ok": true, "surface": "aquilo", "starter_kit_given": false})),
+                            "status" => Ok(json!({"alive": true, "surface": "aquilo", "state": "IDLE", "queue": 0, "task": null})),
+                            "inventory" => {
+                                let items: serde_json::Map<String, Json> = self
+                                    .inv
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .filter(|(_, &n)| n > 0)
+                                    .map(|(k, &v)| (k.clone(), json!(v)))
+                                    .collect();
+                                Ok(json!({"items": items}))
+                            }
+                            "collect" => {
+                                if let Some(wanted) = params["items"].as_object() {
+                                    let mut pad = self.pad.lock().unwrap();
+                                    let mut inv = self.inv.lock().unwrap();
+                                    for (item, req) in wanted {
+                                        let want = req.as_i64().unwrap_or(0);
+                                        let avail = pad.get(item).copied().unwrap_or(0);
+                                        let take = want.min(avail);
+                                        if take > 0 {
+                                            *pad.entry(item.clone()).or_default() -= take;
+                                            *inv.entry(item.clone()).or_default() += take;
+                                        }
+                                    }
+                                }
+                                Ok(json!({"ok": true}))
+                            }
+                            "mine" => {
+                                if let Some(item) = params["until_item"].as_str() {
+                                    let count = params["until_count"].as_i64().unwrap_or(1);
+                                    *self.inv.lock().unwrap().entry(item.into()).or_default() += count;
+                                }
+                                Ok(json!({"ok": true}))
+                            }
+                            "refuel" => {
+                                if let Some(fuel) = params["fuel"].as_str() {
+                                    let amt = params["amount"].as_i64().unwrap_or(0);
+                                    let mut inv = self.inv.lock().unwrap();
+                                    let cur = inv.entry(fuel.into()).or_default();
+                                    *cur = (*cur - amt).max(0);
+                                }
+                                Ok(json!({"ok": true}))
+                            }
+                            "put" => {
+                                let ename = params["entity_name"].as_str().unwrap_or("").to_string();
+                                if let Some(obj) = params["items"].as_object() {
+                                    let mut inv = self.inv.lock().unwrap();
+                                    let mut puts = self.puts.lock().unwrap();
+                                    for (k, v) in obj {
+                                        let n = v.as_i64().unwrap_or(0);
+                                        let cur = inv.entry(k.clone()).or_default();
+                                        *cur = (*cur - n).max(0);
+                                        puts.push((ename.clone(), k.clone(), n));
+                                    }
+                                }
+                                Ok(json!({"ok": true}))
+                            }
+                            other => Err(Error::Command(format!("unexpected control_agent action: {other}"))),
+                        }
+                    }
+                    other => Err(Error::Command(format!("unexpected mock call: {other}"))),
+                }
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "fai-aquilo-booster-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = crate::world::WorldStore::new(&tmp, "aquilo");
+        let data = crate::rules::gamedata::bundled_space_age();
+
+        let mut ht_step = PlanStep::new("s1-ht", "heating_tower_power", "Aquilo HT");
+        ht_step.status = "done".into();
+        ht_step.params = crate::execution::district::map(json!({
+            "target_mw": 9.6,
+            "aquilo_heat": true,
+            "use_collector": false,
+            "fuel_item": "solid-fuel",
+            "long_inserter": null,
+            "acid_steam_engine": false,
+            "acid_startup_solar": false,
+            "tiers": {"belt": "fast-transport-belt", "inserter": "inserter", "pole": "small-electric-pole"},
+            "_at": [-40, 10]
+        }));
+        let ht_layout = installed_layout(&ht_step.kind, &json!(ht_step.params), &data).unwrap();
+        let ht_chest = ht_layout.entities.iter().find(|e| e.name == "wooden-chest").unwrap().clone();
+
+        let mut bus_state = crate::geometry::bus_layout::BusState::new(0, 0);
+        let chem_li = crate::geometry::templates::base::make(&data, "chemical-plant", 16, 10, 0).unwrap();
+        let mut fur_ent = crate::geometry::templates::base::make(&data, "electric-furnace", 30, 10, 0).unwrap();
+        fur_ent.recipe = Some("lithium-plate".into());
+        bus_state.modules.push(crate::geometry::bus_layout::ModuleRec {
+            id: "m-li".into(),
+            name: "li".into(),
+            kind: "sa_chem_fluid".into(),
+            x: 16,
+            y: 10,
+            width: 3,
+            height: 3,
+            entities: vec![chem_li],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        });
+        bus_state.modules.push(crate::geometry::bus_layout::ModuleRec {
+            id: "m-fur".into(),
+            name: "fur".into(),
+            kind: "smelting".into(),
+            x: 30,
+            y: 10,
+            width: 3,
+            height: 3,
+            entities: vec![fur_ent],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        });
+
+        let mut power_plan = crate::world::Plan::new("p-power", "power", 10.0);
+        power_plan.district_id = "bus-aquilo".into();
+        power_plan.steps = vec![ht_step.clone()];
+        let mut init_tx = crate::world::WorldTransaction::new("init");
+        init_tx.district_data_updates.insert(
+            "bus-aquilo".into(),
+            json!({"bus_state": serde_json::to_value(&bus_state).unwrap()}),
+        );
+        init_tx.upsert_assets = crate::world::entities_to_asset_records(
+            &crate::logistics::base::entlikes(&[ht_chest]),
+            "ai",
+            "bus-aquilo",
+            "p-power:s1-ht",
+            "power",
+            false,
+        );
+        init_tx.upsert_plans.push(crate::world::PlanRecord {
+            plan_id: power_plan.id.clone(),
+            product: power_plan.product.clone(),
+            rate: power_plan.rate,
+            status: "done".into(),
+            plan: power_plan,
+            pending_hooks: Vec::new(),
+        });
+        store.commit(&init_tx, Some("aquilo")).unwrap();
+
+        let bridge = Arc::new(AquiloBoosterBridge {
+            pad: Mutex::new(HashMap::from([
+                ("rocket-fuel".into(), 300),
+                ("holmium-plate".into(), 50),
+            ])),
+            inv: Mutex::new(HashMap::new()),
+            puts: Mutex::new(Vec::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "aquilo".into(),
+            agent_id: "main".into(),
+            ..Settings::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(data.clone()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store.clone()), Some("bus-aquilo".into()), None);
+
+        // 1) Standalone heating_tower_power kickstart must cap rocket-fuel draw at 170,
+        // leaving 130 RF in cargo-landing-pad for subsequent bus/outpost boosters.
+        let ks = kickstart(&ctx, &ht_step, "instant").unwrap();
+        assert_eq!(ks["ok"], true);
+        let pad_left = bridge.pad.lock().unwrap().get("rocket-fuel").copied().unwrap_or(0);
+        assert_eq!(pad_left, 130, "standalone power kickstart must leave 130 RF reserve in landing pad");
+
+        // 2) Later production plan adds a bus booster wooden-chest; fuel_aquilo_boosters ignites it
+        // using the preserved landing-pad reserve without touching power_chest.
+        let booster_chest = crate::geometry::templates::base::make(&data, "wooden-chest", 24, 16, 0).unwrap();
+        let mut boost_tx = crate::world::WorldTransaction::new("add-booster");
+        boost_tx.upsert_assets = crate::world::entities_to_asset_records(
+            &crate::logistics::base::entlikes(&[booster_chest]),
+            "ai",
+            "bus-aquilo",
+            "p-cryo:heat-booster",
+            "heat",
+            false,
+        );
+        store.commit(&boost_tx, Some("aquilo")).unwrap();
+        let bf = fuel_aquilo_boosters(&ctx, "bus-aquilo").unwrap();
+        assert_eq!(bf["ok"], true, "booster fueling failed: {bf}");
+        assert_eq!(bf["boosters"], 1);
+        assert_eq!(bf["buffered"], 130);
+
+        // 3) Pre-cryogenic-plant waiting_research: lithium is in chemical-plant (not cryogenic-plant)
+        // and fluoroketone is not yet built; starter lithium must feed both chemical-plant (holmium)
+        // and electric-furnace (all 18 mined lithium) to unlock cryogenic-plant tech.
+        let mut li_step = PlanStep::new("s3-lithium", "sa_chem_fluid", "li");
+        li_step.status = "done".into();
+        li_step.module_id = Some("m-li".into());
+        li_step.params = crate::execution::district::map(json!({"recipe": "lithium"}));
+        let mut fur_step = PlanStep::new("s4-lithium-plate", "smelting", "lp");
+        fur_step.status = "done".into();
+        fur_step.module_id = Some("m-fur".into());
+        fur_step.params = crate::execution::district::map(json!({"product": "lithium-plate"}));
+        let mut cryo_plan = crate::world::Plan::new("p-cryo", "cryogenic-science-pack", 0.5);
+        cryo_plan.district_id = "bus-aquilo".into();
+        cryo_plan.steps = vec![li_step, fur_step];
+
+        let li = deliver_aquilo_starter_lithium(&ctx, &cryo_plan).unwrap();
+        assert_eq!(li["ok"], true, "pre-cryo starter lithium failed: {li}");
+        assert_eq!(li["holmium_plate"], 50);
+        assert_eq!(li["lithium"], 18);
+        let puts = bridge.puts.lock().unwrap();
+        assert!(puts.iter().any(|(e, i, n)| e == "chemical-plant" && i == "holmium-plate" && *n == 50));
+        assert!(puts.iter().any(|(e, i, n)| e == "electric-furnace" && i == "lithium" && *n == 18));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

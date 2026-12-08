@@ -9,16 +9,50 @@ use super::ledgers::*;
 use super::migration::{collect_legacy_surface, discover_legacy_surfaces, LegacyMigrationBundle};
 use super::plans::{DeferredHook, Plan, PlanRecord};
 use super::spatial::*;
-use crate::core::utils::{atomic_write_text, dumps_indent, BoxI, Error, Json, Map, Result, Tile};
+use crate::core::utils::{dumps_indent, BoxI, Error, Json, Map, Result, Tile};
 use crate::rules::surface_ctx::{canonical_planet, sanitize_surface_name, world_snapshot_path, DEFAULT_SURFACE};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
+
+struct Sha256Writer<W: Write> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> Sha256Writer<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, hasher: Sha256::new() }
+    }
+    fn finish(mut self) -> std::io::Result<[u8; 32]> {
+        self.inner.flush()?;
+        Ok(self.hasher.finalize().into())
+    }
+}
+
+impl<W: Write> Write for Sha256Writer<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct TrialMeta {
+    spatial: SpatialRegistryState,
+    flow: FlowLedgerState,
+    power: PowerLedgerState,
+    swarm: SwarmLedgerState,
+}
 
 pub fn world_invariant(invariant: &str, msg: &str) -> Error {
     Error::Command(format!("[{}] {}", invariant, msg))
@@ -283,13 +317,23 @@ impl WorldStore {
     ) -> Result<Option<Cached>> {
         let _timer = crate::core::timing::stage("state_read");
         let t0 = std::time::Instant::now();
-        let bytes = std::fs::read(p)?;
-        let digest = Some(Sha256::digest(&bytes).into());
+        let mut file = std::fs::File::open(p)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest = Some(hasher.finalize().into());
         if digest == previous {
             return Ok(None);
         }
-        let snap: WorldSnapshot =
-            serde_json::from_slice(&bytes).map_err(|e| Error::Value(format!("世界账本 {} 解析失败：{}", p.display(), e)))?;
+        file.seek(SeekFrom::Start(0))?;
+        let snap: WorldSnapshot = serde_json::from_reader(BufReader::with_capacity(64 * 1024, file))
+            .map_err(|e| Error::Value(format!("世界账本 {} 解析失败：{}", p.display(), e)))?;
         let mut st = self.stats.lock().unwrap();
         st.loads += 1;
         st.load_s += t0.elapsed().as_secs_f64();
@@ -298,9 +342,40 @@ impl WorldStore {
 
     fn write_snapshot(&self, p: &Path, snap: &WorldSnapshot) -> Result<[u8; 32]> {
         let _timer = crate::core::timing::stage("state_write");
-        let text = serde_json::to_string(snap)?;
-        atomic_write_text(p, &text)?;
-        Ok(Sha256::digest(text.as_bytes()).into())
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let tid = format!("{:?}", std::thread::current().id())
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "");
+        let tmp = p.with_file_name(format!("{}.{}.{}.tmp", name, std::process::id(), tid));
+        let digest = (|| -> Result<[u8; 32]> {
+            let file = std::fs::File::create(&tmp)?;
+            let mut writer = Sha256Writer::new(BufWriter::with_capacity(64 * 1024, file));
+            serde_json::to_writer(&mut writer, snap)?;
+            Ok(writer.finish()?)
+        })();
+        let digest = match digest {
+            Ok(d) => d,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+        };
+        let mut last = None;
+        for _ in 0..20 {
+            match std::fs::rename(&tmp, p) {
+                Ok(()) => return Ok(digest),
+                Err(e) => {
+                    last = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        Err(last.map(Error::from).unwrap_or_else(|| Error::Io("rename failed".into())))
     }
 
     /// 加载（含外部修改检测）；返回缓存条目的可变引用。
@@ -436,8 +511,14 @@ impl WorldStore {
         })
     }
 
-    /// 在串行锁（进程内 + 跨进程文件锁）保护下应用事务、校验全部不变式，通过后原子落盘并返回最新快照。
-    pub fn commit(&self, tx: &WorldTransaction, surface: Option<&str>) -> Result<WorldSnapshot> {
+    /// 在串行锁（进程内 + 跨进程文件锁）保护下原地应用事务、校验全部不变式，
+    /// 失败时无损回滚，通过后流式原子落盘并按需投影返回结果（避免深拷贝整本大账本）。
+    pub fn commit_with<R>(
+        &self,
+        tx: &WorldTransaction,
+        surface: Option<&str>,
+        project: impl FnOnce(&WorldSnapshot) -> R,
+    ) -> Result<R> {
         let _tg = crate::core::timing::stage("state_io");
         let t0 = std::time::Instant::now();
         let surf = self.surf(surface);
@@ -456,40 +537,117 @@ impl WorldStore {
                 return Err(Error::Command(format!("工业区 {key} 状态已变化，施工账本需要核对")));
             }
         }
-        let mut trial = cur.snap.clone();
-        Self::apply_tx(&mut trial, tx);
-        Self::validate_invariants(&trial, tx, Some(&cur.snap))?;
-        Self::finish_removals(&mut trial, tx);
-        cur.digest = Some(self.write_snapshot(&p, &trial)?);
-        cur.snap = trial.clone();
-        cur.stamp = file_stamp(&p);
+        for r in &tx.upsert_assets {
+            if let Some(pr) = cur.snap.assets.assets.get(&r.asset_id) {
+                if pr.owner == "player"
+                    && (r.owner != "player"
+                        || (r.name.as_str(), r.x, r.y, r.w, r.h)
+                            != (pr.name.as_str(), pr.x, pr.y, pr.w, pr.h))
+                {
+                    return Err(world_invariant(
+                        "assets",
+                        &format!(
+                            "禁止覆盖、缩小或修改既有玩家资产 {}（{} @ ({},{}) {}×{}）",
+                            r.asset_id, pr.name, pr.x, pr.y, pr.w, pr.h
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut trial_meta = TrialMeta {
+            spatial: cur.snap.spatial.clone(),
+            flow: cur.snap.flow.clone(),
+            power: cur.snap.power.clone(),
+            swarm: cur.snap.swarm.clone(),
+        };
+        Self::apply_tx_meta(&mut trial_meta, tx);
+        let prev_player_tiles_len = cur.snap.assets.player_tiles.len();
+        let mut undo_assets: Vec<(String, Option<AssetRecord>)> = Vec::with_capacity(tx.upsert_assets.len());
+        if !tx.record_player_tiles.is_empty() {
+            let mut ex: HashSet<Tile> = cur.snap.assets.player_tiles.iter().copied().collect();
+            for t in &tx.record_player_tiles {
+                if ex.insert(*t) {
+                    cur.snap.assets.player_tiles.push(*t);
+                }
+            }
+        }
+        for r in &tx.upsert_assets {
+            if let Some(prev) = cur.snap.assets.assets.get(&r.asset_id) {
+                if prev.owner == "player" {
+                    continue;
+                }
+            }
+            let prev = cur.snap.assets.assets.insert(r.asset_id.clone(), r.clone());
+            undo_assets.push((r.asset_id.clone(), prev));
+        }
+        if let Err(err) = Self::validate_invariants_parts(&trial_meta, &cur.snap.assets, tx, Some(&cur.snap.spatial)) {
+            cur.snap.assets.player_tiles.truncate(prev_player_tiles_len);
+            for (aid, prev) in undo_assets.into_iter().rev() {
+                match prev {
+                    Some(rec) => {
+                        cur.snap.assets.assets.insert(aid, rec);
+                    }
+                    None => {
+                        cur.snap.assets.assets.shift_remove(&aid);
+                    }
+                }
+            }
+            return Err(err);
+        }
+        cur.snap.spatial = trial_meta.spatial;
+        cur.snap.flow = trial_meta.flow;
+        cur.snap.power = trial_meta.power;
+        cur.snap.swarm = trial_meta.swarm;
+        Self::apply_tx_tail(&mut cur.snap, tx);
+        Self::finish_removals(&mut cur.snap, tx);
+        match self.write_snapshot(&p, &cur.snap) {
+            Ok(digest) => {
+                cur.digest = Some(digest);
+                cur.stamp = file_stamp(&p);
+            }
+            Err(err) => {
+                cur.digest = None;
+                cur.stamp = None;
+                return Err(err);
+            }
+        }
         let mut st = self.stats.lock().unwrap();
         st.commits += 1;
         st.commit_s += t0.elapsed().as_secs_f64();
-        Ok(trial)
+        Ok(project(&cur.snap))
     }
 
-    fn apply_tx(snap: &mut WorldSnapshot, tx: &WorldTransaction) {
-        if let Some(d) = &tx.set_active_district {
-            snap.active_district = d.clone();
-        }
-        if let Some(b) = tx.set_starter_handoff_done {
-            snap.starter_handoff_done = b;
-        }
+    /// 原子提交事务且不拷贝整本快照（热路径零 1 GB 克隆）。
+    pub fn commit_tx(&self, tx: &WorldTransaction, surface: Option<&str>) -> Result<()> {
+        self.commit_with(tx, surface, |_| ())
+    }
+
+    /// 原子提交事务并仅返回单个计划记录。
+    pub fn commit_plan(&self, tx: &WorldTransaction, plan_id: &str, surface: Option<&str>) -> Result<PlanRecord> {
+        self.commit_with(tx, surface, |snap| snap.plans.get(plan_id).cloned())?
+            .ok_or_else(|| Error::Command(format!("提交后找不到计划 {plan_id}")))
+    }
+
+    /// 在串行锁（进程内 + 跨进程文件锁）保护下应用事务、校验全部不变式，通过后原子落盘并返回最新快照。
+    pub fn commit(&self, tx: &WorldTransaction, surface: Option<&str>) -> Result<WorldSnapshot> {
+        self.commit_with(tx, surface, Clone::clone)
+    }
+
+    fn apply_tx_meta(meta: &mut TrialMeta, tx: &WorldTransaction) {
         for did in &tx.release_districts {
-            snap.spatial.districts.shift_remove(did);
+            meta.spatial.districts.shift_remove(did);
         }
         for l in &tx.lease_districts {
-            snap.spatial.districts.insert(l.district_id.clone(), l.clone());
+            meta.spatial.districts.insert(l.district_id.clone(), l.clone());
         }
         for port in &tx.add_ports {
-            if let Some(d) = snap.spatial.districts.get_mut(&port.district_id) {
+            if let Some(d) = meta.spatial.districts.get_mut(&port.district_id) {
                 d.ports.retain(|p| p.port_id != port.port_id);
                 d.ports.push(port.clone());
             }
         }
         for (pid, conn) in &tx.connect_ports {
-            for d in snap.spatial.districts.values_mut() {
+            for d in meta.spatial.districts.values_mut() {
                 for p in d.ports.iter_mut() {
                     if &p.port_id == pid {
                         p.connected_by = Some(conn.clone());
@@ -498,38 +656,38 @@ impl WorldStore {
             }
         }
         for cid in &tx.release_corridors {
-            snap.spatial.corridors.shift_remove(cid);
+            meta.spatial.corridors.shift_remove(cid);
         }
         for c in &tx.lease_corridors {
-            snap.spatial.corridors.insert(c.corridor_id.clone(), c.clone());
+            meta.spatial.corridors.insert(c.corridor_id.clone(), c.clone());
         }
-        snap.spatial.hard_occupancy.extend(tx.add_hard_occupancy.iter().copied());
+        meta.spatial.hard_occupancy.extend(tx.add_hard_occupancy.iter().copied());
         if let Some(b) = &tx.set_no_ai_boxes {
-            snap.spatial.no_ai_boxes = b.clone();
+            meta.spatial.no_ai_boxes = b.clone();
         }
         if !tx.add_human_tiles.is_empty() {
-            let mut ex: HashSet<Tile> = snap.spatial.human_tiles.iter().copied().collect();
+            let mut ex: HashSet<Tile> = meta.spatial.human_tiles.iter().copied().collect();
             for t in &tx.add_human_tiles {
                 if ex.insert(*t) {
-                    snap.spatial.human_tiles.push(*t);
+                    meta.spatial.human_tiles.push(*t);
                 }
             }
         }
         if let Some(m) = tx.human_margin {
-            snap.spatial.human_margin = m.max(2);
+            meta.spatial.human_margin = m.max(2);
         }
         if let Some(c) = tx.can_use_circuit_meters {
-            snap.flow.can_use_circuit_meters = c;
+            meta.flow.can_use_circuit_meters = c;
         }
         for cid in &tx.remove_contracts {
-            snap.flow.contracts.shift_remove(cid);
+            meta.flow.contracts.shift_remove(cid);
         }
         for c in &tx.upsert_contracts {
-            snap.flow.contracts.insert(c.contract_id.clone(), c.clone());
+            meta.flow.contracts.insert(c.contract_id.clone(), c.clone());
         }
         if tx.power_touched() {
             let nid = if tx.power_network_id.is_empty() { "main".to_string() } else { tx.power_network_id.clone() };
-            let net = snap.power.networks.entry(nid.clone()).or_insert_with(|| PowerNetworkRecord::new(&nid));
+            let net = meta.power.networks.entry(nid.clone()).or_insert_with(|| PowerNetworkRecord::new(&nid));
             for g in &tx.remove_generators {
                 net.generators.shift_remove(g);
             }
@@ -553,21 +711,29 @@ impl WorldStore {
                 net.peak_demand_mw = v;
             }
         }
-        if !tx.record_player_tiles.is_empty() {
-            let mut ex: HashSet<Tile> = snap.assets.player_tiles.iter().copied().collect();
-            for t in &tx.record_player_tiles {
-                if ex.insert(*t) {
-                    snap.assets.player_tiles.push(*t);
-                }
-            }
+        if let Some(a) = tx.set_swarm_authorized {
+            meta.swarm.player_authorized = a;
         }
-        for r in &tx.upsert_assets {
-            if let Some(prev) = snap.assets.assets.get(&r.asset_id) {
-                if prev.owner == "player" {
-                    continue;
-                }
-            }
-            snap.assets.assets.insert(r.asset_id.clone(), r.clone());
+        for e in &tx.remove_engineers {
+            meta.swarm.engineers.shift_remove(e);
+        }
+        for s in &tx.upsert_engineers {
+            meta.swarm.engineers.insert(s.id.clone(), s.clone());
+        }
+        for l in &tx.release_locks {
+            meta.swarm.locks.shift_remove(l);
+        }
+        for l in &tx.upsert_locks {
+            meta.swarm.locks.insert(l.task_key.clone(), l.clone());
+        }
+    }
+
+    fn apply_tx_tail(snap: &mut WorldSnapshot, tx: &WorldTransaction) {
+        if let Some(d) = &tx.set_active_district {
+            snap.active_district = d.clone();
+        }
+        if let Some(b) = tx.set_starter_handoff_done {
+            snap.starter_handoff_done = b;
         }
         for pid in &tx.remove_plans {
             snap.plans.shift_remove(pid);
@@ -605,21 +771,6 @@ impl WorldStore {
                 }
             }
         }
-        if let Some(a) = tx.set_swarm_authorized {
-            snap.swarm.player_authorized = a;
-        }
-        for e in &tx.remove_engineers {
-            snap.swarm.engineers.shift_remove(e);
-        }
-        for s in &tx.upsert_engineers {
-            snap.swarm.engineers.insert(s.id.clone(), s.clone());
-        }
-        for l in &tx.release_locks {
-            snap.swarm.locks.shift_remove(l);
-        }
-        for l in &tx.upsert_locks {
-            snap.swarm.locks.insert(l.task_key.clone(), l.clone());
-        }
         for k in &tx.remove_district_data {
             snap.district_data.shift_remove(k);
         }
@@ -628,52 +779,45 @@ impl WorldStore {
         }
     }
 
-    fn validate_invariants(trial: &WorldSnapshot, tx: &WorldTransaction, previous: Option<&WorldSnapshot>) -> Result<()> {
+    fn validate_invariants_parts(
+        meta: &TrialMeta,
+        assets: &AssetLedgerState,
+        tx: &WorldTransaction,
+        previous_spatial: Option<&SpatialRegistryState>,
+    ) -> Result<()> {
         let mut new_d: HashSet<String> = HashSet::new();
         for l in &tx.lease_districts {
-            let prev = previous.and_then(|p| p.spatial.districts.get(&l.district_id));
+            let prev = previous_spatial.and_then(|p| p.districts.get(&l.district_id));
             if prev.map(|p| p.bounds != l.bounds).unwrap_or(true) {
                 new_d.insert(l.district_id.clone());
             }
         }
         let previous_bounds: HashMap<String, BoxI> = new_d
             .iter()
-            .filter_map(|id| Some((id.clone(), previous?.spatial.districts.get(id)?.bounds)))
+            .filter_map(|id| Some((id.clone(), previous_spatial?.districts.get(id)?.bounds)))
             .collect();
         let mut new_c: HashSet<String> = HashSet::new();
         for c in &tx.lease_corridors {
-            let prev = previous.and_then(|p| p.spatial.corridors.get(&c.corridor_id));
+            let prev = previous_spatial.and_then(|p| p.corridors.get(&c.corridor_id));
             if prev.map(|p| p.boxes != c.boxes).unwrap_or(true) {
                 new_c.insert(c.corridor_id.clone());
             }
         }
         for port in &tx.add_ports {
-            if !trial.spatial.districts.contains_key(&port.district_id) {
+            if !meta.spatial.districts.contains_key(&port.district_id) {
                 return Err(world_invariant("spatial", &format!("无法为不存在的领地 {} 注册外部端口 {}", port.district_id, port.port_id)));
             }
         }
-        SpatialRegistry::new(&trial.spatial, AssetLedger::new(&trial.assets).player_tile_set())
-            .assert_no_overlap(&[], &[], Some(trial.spatial.human_margin), Some(&new_d), Some(&new_c), &previous_bounds)
+        SpatialRegistry::new(&meta.spatial, AssetLedger::new(assets).player_tile_set())
+            .assert_no_overlap(&[], &[], Some(meta.spatial.human_margin), Some(&new_d), Some(&new_c), &previous_bounds)
             .map_err(|e| world_invariant("spatial", &e.to_string()))?;
-        FlowLedger::new(&trial.flow)
-            .assert_contracts_balanced(Some(trial.flow.can_use_circuit_meters), 1e-3)
+        FlowLedger::new(&meta.flow)
+            .assert_contracts_balanced(Some(meta.flow.can_use_circuit_meters), 1e-3)
             .map_err(|e| world_invariant("flow", &e.to_string()))?;
         if tx.power_touched() {
-            PowerLedger::new(&trial.power)
+            PowerLedger::new(&meta.power)
                 .assert_margin_ok(tx.has_prerequisite_power_step, tx.allow_cold_start, 1e-6)
                 .map_err(|e| world_invariant("power", &e.to_string()))?;
-        }
-        let empty = IndexMap::new();
-        let prev_assets = previous.map(|p| &p.assets.assets).unwrap_or(&empty);
-        for r in &tx.upsert_assets {
-            if let Some(pr) = prev_assets.get(&r.asset_id) {
-                if pr.owner == "player" && (r.owner != "player" || (r.name.as_str(), r.x, r.y, r.w, r.h) != (pr.name.as_str(), pr.x, pr.y, pr.w, pr.h)) {
-                    return Err(world_invariant(
-                        "assets",
-                        &format!("禁止覆盖、缩小或修改既有玩家资产 {}（{} @ ({},{}) {}×{}）", r.asset_id, pr.name, pr.x, pr.y, pr.w, pr.h),
-                    ));
-                }
-            }
         }
         let mut target_ids: Vec<String> = tx.mutate_asset_ids.clone();
         target_ids.extend(tx.remove_assets.iter().cloned());
@@ -689,13 +833,23 @@ impl WorldStore {
                 target_tiles.extend(ts);
             }
         }
-        AssetLedger::new(&trial.assets)
-            .assert_ai_ownership_only(&target_ids, &target_tiles, &trial.spatial.human_tiles, &trial.spatial.no_ai_boxes, trial.spatial.human_margin, &tap)
+        AssetLedger::new(assets)
+            .assert_ai_ownership_only(&target_ids, &target_tiles, &meta.spatial.human_tiles, &meta.spatial.no_ai_boxes, meta.spatial.human_margin, &tap)
             .map_err(|e| world_invariant("assets", &e.to_string()))?;
-        if !tx.upsert_engineers.is_empty() && !trial.swarm.player_authorized {
+        if !tx.upsert_engineers.is_empty() && !meta.swarm.player_authorized {
             return Err(world_invariant("swarm", "违反 C5 玩家主权约束：未获玩家显式授权（player_authorized=False），严禁创建或静默自增虚拟工程师"));
         }
         Ok(())
+    }
+
+    fn validate_invariants(trial: &WorldSnapshot, tx: &WorldTransaction, previous: Option<&WorldSnapshot>) -> Result<()> {
+        let meta = TrialMeta {
+            spatial: trial.spatial.clone(),
+            flow: trial.flow.clone(),
+            power: trial.power.clone(),
+            swarm: trial.swarm.clone(),
+        };
+        Self::validate_invariants_parts(&meta, &trial.assets, tx, previous.map(|p| &p.spatial))
     }
 
     fn finish_removals(trial: &mut WorldSnapshot, tx: &WorldTransaction) {
@@ -902,6 +1056,78 @@ mod tests {
         let acquired = b.try_lock_game_mutation(Some("nauvis")).unwrap();
         assert!(acquired.is_some(), "released surface lock must be acquirable");
         drop(acquired);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_invariant_commit_rolls_back_assets_and_player_tiles_in_place() {
+        let dir = std::env::temp_dir().join(format!("fai-ws-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = WorldStore::new(&dir, "nauvis");
+
+        let mut seed = WorldTransaction::new("seed");
+        seed.set_no_ai_boxes = Some(vec![BoxI::new(100, 100, 110, 110)]);
+        seed.upsert_assets.push(AssetRecord {
+            asset_id: "ai:belt:1:1".into(),
+            name: "transport-belt".into(),
+            x: 1,
+            y: 1,
+            w: 1,
+            h: 1,
+            owner: "ai".into(),
+            district_id: "bus-main".into(),
+            module_id: "m1".into(),
+            tier: "transport-belt".into(),
+            modules: vec![],
+            meter_config: None,
+            tap_authorized: false,
+        });
+        store.commit_tx(&seed, None).unwrap();
+
+        // Violate NO_AI box while also mutating an existing asset, adding a new asset, and adding player tiles.
+        let mut bad = WorldTransaction::new("bad");
+        bad.record_player_tiles.push((50, 50));
+        bad.upsert_assets.push(AssetRecord {
+            asset_id: "ai:belt:1:1".into(),
+            name: "fast-transport-belt".into(),
+            x: 1,
+            y: 1,
+            w: 1,
+            h: 1,
+            owner: "ai".into(),
+            district_id: "bus-main".into(),
+            module_id: "m1".into(),
+            tier: "fast-transport-belt".into(),
+            modules: vec![],
+            meter_config: None,
+            tap_authorized: false,
+        });
+        bad.upsert_assets.push(AssetRecord {
+            asset_id: "ai:belt:105:105".into(),
+            name: "transport-belt".into(),
+            x: 105,
+            y: 105,
+            w: 1,
+            h: 1,
+            owner: "ai".into(),
+            district_id: "bus-main".into(),
+            module_id: "m2".into(),
+            tier: "transport-belt".into(),
+            modules: vec![],
+            meter_config: None,
+            tap_authorized: false,
+        });
+        assert!(store.commit_tx(&bad, None).is_err());
+
+        // In-place validation rollback must leave cached state byte-for-byte untouched.
+        store
+            .with_snapshot(None, |snap| {
+                assert!(snap.assets.player_tiles.is_empty());
+                assert_eq!(snap.assets.assets.len(), 1);
+                assert_eq!(snap.assets.assets["ai:belt:1:1"].name, "transport-belt");
+                assert!(!snap.assets.assets.contains_key("ai:belt:105:105"));
+            })
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
