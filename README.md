@@ -14,7 +14,7 @@
 [![MCP](https://img.shields.io/badge/MCP-0F172A?style=flat-square)](https://modelcontextprotocol.io)
 [![MIT](https://img.shields.io/badge/MIT-0F172A?style=flat-square)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-0D6B4E?style=flat-square&labelColor=0F172A)](CONTRIBUTING.md)
-[![M8ven Score](https://m8ven.ai/badge/mcp/saudademjj/factorio-ai-commander-space-age)](https://m8ven.ai/mcp/saudademjj/factorio-ai-commander-space-age?s=readme)
+[![M8ven Score](https://m8ven.ai/badge/mcp/saudademjj-factorio-ai-commander-space-age-w6k4x3?v=b9f7a5c5823f040d1f7cc9ecefd9b8fd)](https://m8ven.ai/mcp/saudademjj-factorio-ai-commander-space-age-w6k4x3?s=readme)
 
 **[Download](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)** · **[Wiki](https://github.com/saudademjj/factorio-ai-commander-space-age/wiki)** · **[Discussions](https://github.com/saudademjj/factorio-ai-commander-space-age/discussions)** · [MCP Clients](docs/MCP_CLIENTS.md) · [Examples](docs/EXAMPLES.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Tools Reference](docs/TOOLS.md) · [Building](docs/BUILDING.md) · [Contributing](CONTRIBUTING.md)
 
