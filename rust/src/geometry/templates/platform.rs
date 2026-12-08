@@ -71,7 +71,7 @@ const AQUILO_GUN_TARGETS: [&str; 6] = [
     "small-metallic-asteroid", "small-carbonic-asteroid", "small-oxide-asteroid",
     "medium-metallic-asteroid", "medium-carbonic-asteroid", "medium-oxide-asteroid",
 ];
-const INNER_SPEED_KM_S: i64 = 16;
+const INNER_SPEED_KM_S: i64 = 36;
 const AQUILO_SPEED_KM_S: i64 = 16;
 const DEEP_SPACE_SPEED_KM_S: i64 = 12;
 
@@ -218,6 +218,46 @@ impl PlatformLayout {
         out
     }
 
+    pub fn throttle_spec(&self) -> Option<Json> {
+        let pump = self.entities.iter().find(|e| e.role == "thruster-throttle")?;
+        let relays: Vec<_> = self
+            .entities
+            .iter()
+            .filter(|e| e.role == "throttle-relay")
+            .map(Entity::center)
+            .collect();
+        let relay = relays.first()?;
+        let speed_limit = match self.route_tier.as_str() {
+            "deep_space" => DEEP_SPACE_SPEED_KM_S,
+            "aquilo" => AQUILO_SPEED_KM_S,
+            "inner" => INNER_SPEED_KM_S,
+            _ => 30,
+        };
+        let mut throttle = json!({
+            "pump": pump.center(),
+            "relay": relay,
+            "relays": relays,
+            "limit_km_s": speed_limit,
+        });
+        if let (Some(transit), Some(gate), Some(clock), Some(modulo)) = (
+            self.entities.iter().find(|e| e.role == "throttle-transit"),
+            self.entities.iter().find(|e| e.role == "throttle-gate"),
+            self.entities.iter().find(|e| e.role == "throttle-clock"),
+            self.entities.iter().find(|e| e.role == "throttle-mod"),
+        ) {
+            let cruise_period = (900 / speed_limit.max(1)).clamp(12, 90);
+            throttle["combinators"] = json!({
+                "transit": transit.center(),
+                "gate": gate.center(),
+                "clock": clock.center(),
+                "modulo": modulo.center(),
+                "cruise_period": cruise_period,
+                "dock_period": 300,
+            });
+        }
+        Some(throttle)
+    }
+
     pub fn ghost_spec(&self) -> Json {
         let ents: Vec<Json> = self
             .entities
@@ -236,37 +276,7 @@ impl PlatformLayout {
             })
             .collect();
         let mut spec = json!({"tiles":self.tiles,"entities":ents});
-        let pump = self.entities.iter().find(|e| e.role == "thruster-throttle");
-        let relays: Vec<_> = self.entities.iter().filter(|e| e.role == "throttle-relay").map(Entity::center).collect();
-        if let (Some(pump), Some(relay)) = (pump, relays.first()) {
-            let speed_limit = match self.route_tier.as_str() {
-                "deep_space" => DEEP_SPACE_SPEED_KM_S,
-                "aquilo" => AQUILO_SPEED_KM_S,
-                "inner" => INNER_SPEED_KM_S,
-                _ => 30,
-            };
-            let mut throttle = json!({
-                "pump": pump.center(),
-                "relay": relay,
-                "relays": relays,
-                "limit_km_s": speed_limit,
-            });
-            if let (Some(transit), Some(gate), Some(clock), Some(modulo)) = (
-                self.entities.iter().find(|e| e.role == "throttle-transit"),
-                self.entities.iter().find(|e| e.role == "throttle-gate"),
-                self.entities.iter().find(|e| e.role == "throttle-clock"),
-                self.entities.iter().find(|e| e.role == "throttle-mod"),
-            ) {
-                let cruise_period = (900 / speed_limit.max(1)).clamp(12, 90);
-                throttle["combinators"] = json!({
-                    "transit": transit.center(),
-                    "gate": gate.center(),
-                    "clock": clock.center(),
-                    "modulo": modulo.center(),
-                    "cruise_period": cruise_period,
-                    "dock_period": 300,
-                });
-            }
+        if let Some(throttle) = self.throttle_spec() {
             spec["throttle"] = throttle;
         }
         if let Some(reactor) = self.entities.iter().find(|e| e.role == "fusion-startup") {

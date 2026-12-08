@@ -1742,6 +1742,24 @@ function P.set_schedule(a)
       configure_hub_stores(p, owner.stores_planet, owner.hub_stores)
     end
   end
+  if owner and owner.index == p.index
+      and type(a.throttle) == "table" and type(owner.throttle) == "table"
+      and (a.layout == nil or owner.layout == nil or owner.layout == a.layout) then
+    if type(a.throttle.limit_km_s) == "number" and a.throttle.limit_km_s >= 1 then
+      owner.throttle.limit_km_s = a.throttle.limit_km_s
+    end
+    if type(a.throttle.combinators) == "table" and type(owner.throttle.combinators) == "table" then
+      if type(a.throttle.combinators.cruise_period) == "number" and a.throttle.combinators.cruise_period >= 12 then
+        owner.throttle.combinators.cruise_period = a.throttle.combinators.cruise_period
+      end
+      if type(a.throttle.combinators.dock_period) == "number" and a.throttle.combinators.dock_period >= 12 then
+        owner.throttle.combinators.dock_period = a.throttle.combinators.dock_period
+      end
+    end
+    if not (owner.fusion_startup and not owner.fusion_startup.departed) then
+      configure_thruster_throttle(p, owner.throttle)
+    end
+  end
   local recs = (type(a.records) == "table" and a.records) or (type(a.schedule) == "table" and a.schedule) or nil
   local speed_limit
   local departure

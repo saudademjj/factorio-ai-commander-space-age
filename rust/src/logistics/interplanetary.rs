@@ -38,7 +38,7 @@ impl InterplanetaryLogistics {
     }
 
     pub fn set_platform_schedule(&self, name: &str, schedule: &Json, paused: Option<bool>) -> Result<Json> {
-        self.set_platform_schedule_with_stores(name, schedule, paused, None, None)
+        self.set_platform_schedule_with_stores(name, schedule, paused, None, None, None)
     }
 
     fn set_platform_schedule_with_stores(
@@ -48,16 +48,24 @@ impl InterplanetaryLogistics {
         paused: Option<bool>,
         layout: Option<&str>,
         hub_stores: Option<&BTreeMap<String, i64>>,
+        throttle: Option<&Json>,
     ) -> Result<Json> {
         let mut args = json!({"name": name, "records": schedule, "schedule": schedule});
         if let Some(p) = paused {
             args["paused"] = json!(p);
         }
-        if let Some(stores) = hub_stores.filter(|s| !s.is_empty()) {
+        let has_stores = hub_stores.is_some_and(|s| !s.is_empty());
+        let has_throttle = throttle.is_some_and(Json::is_object);
+        if has_stores || has_throttle {
             if let Some(lay) = layout.filter(|s| !s.is_empty()) {
                 args["layout"] = json!(lay);
             }
-            args["hub_stores"] = json!(stores);
+            if let Some(stores) = hub_stores.filter(|s| !s.is_empty()) {
+                args["hub_stores"] = json!(stores);
+            }
+            if let Some(th) = throttle.filter(|t| t.is_object()) {
+                args["throttle"] = th.clone();
+            }
         }
         Ok(obj_or_empty(self.c.bridge().call("platform_schedule", args)?))
     }
@@ -303,19 +311,41 @@ impl InterplanetaryLogistics {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| layout_hint.map(str::trim).filter(|s| !s.is_empty()));
-        let refreshed_stores = resolved_layout.and_then(|lay_name| {
+        let refreshed_layout = resolved_layout.and_then(|lay_name| {
             let data = self.c.data();
-            platform_layout(lay_name, &data)
-                .ok()
-                .map(|lay| lay.hub_stores())
-                .filter(|s| !s.is_empty())
+            platform_layout(lay_name, &data).ok()
         });
+        let refreshed_stores = refreshed_layout
+            .as_ref()
+            .map(|lay| lay.hub_stores())
+            .filter(|s| !s.is_empty());
+        let refreshed_throttle = refreshed_layout
+            .as_ref()
+            .and_then(|lay| lay.throttle_spec())
+            .and_then(|th| {
+                let limit = th.get("limit_km_s")?.as_i64()?;
+                let mut out = json!({"limit_km_s": limit});
+                if let Some(combs) = th.get("combinators").and_then(Value::as_object) {
+                    let mut c = Map::new();
+                    if let Some(cp) = combs.get("cruise_period").and_then(Value::as_i64) {
+                        c.insert("cruise_period".into(), json!(cp));
+                    }
+                    if let Some(dp) = combs.get("dock_period").and_then(Value::as_i64) {
+                        c.insert("dock_period".into(), json!(dp));
+                    }
+                    if !c.is_empty() {
+                        out["combinators"] = Value::Object(c);
+                    }
+                }
+                Some(out)
+            });
         let sres = self.set_platform_schedule_with_stores(
             name,
             &schedule,
             Some(paused),
             resolved_layout,
             refreshed_stores.as_ref(),
+            refreshed_throttle.as_ref(),
         )?;
         let ok_of = |v: &Json| v.get("ok").map(truthy).unwrap_or(true);
         let ok = ok_of(&requests) && ok_of(&sres);
@@ -473,6 +503,13 @@ mod tests {
         assert_eq!(sent.last().unwrap()["layout"], "inner_freighter");
         assert_eq!(sent.last().unwrap()["hub_stores"]["firearm-magazine"], 1600);
         assert_eq!(sent.last().unwrap()["hub_stores"]["repair-pack"], 100);
+        assert_eq!(sent.last().unwrap()["throttle"]["limit_km_s"], 36);
+        assert_eq!(sent.last().unwrap()["throttle"]["combinators"]["cruise_period"], 25);
+        assert_eq!(sent.last().unwrap()["throttle"]["combinators"]["dock_period"], 300);
+        assert!(
+            sent.last().unwrap()["throttle"].get("pump").is_none(),
+            "schedule throttle refresh must send tuning fields only without overwriting legacy entity coords"
+        );
 
         // Live platform layout from platform_status must take precedence over a stale layout_hint.
         *bridge.status_layout.lock().unwrap() = Some("aquilo_cruiser".into());
@@ -493,6 +530,9 @@ mod tests {
         assert_eq!(sent_after.last().unwrap()["layout"], "aquilo_cruiser");
         assert_eq!(sent_after.last().unwrap()["hub_stores"]["uranium-fuel-cell"], 20);
         assert!(sent_after.last().unwrap()["hub_stores"].get("firearm-magazine").is_none());
+        assert_eq!(sent_after.last().unwrap()["throttle"]["limit_km_s"], 16);
+        assert_eq!(sent_after.last().unwrap()["throttle"]["combinators"]["cruise_period"], 56);
+        assert_eq!(sent_after.last().unwrap()["throttle"]["combinators"]["dock_period"], 300);
         assert!(
             !dst_waits.iter().any(|w| w["type"] == "inactivity" && w["compare_type"] == "or"),
             "destination unload stop must not bypass unload/dwell via OR inactivity: {dst_waits:?}"
