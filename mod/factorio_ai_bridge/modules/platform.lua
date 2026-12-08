@@ -1733,6 +1733,15 @@ function P.set_schedule(a)
   local p = find(a.name)
   if not p then error("没有平台 " .. tostring(a.name)) end
   local owner = owner_table(p.force)[a.name]
+  if owner and owner.index == p.index
+      and type(a.hub_stores) == "table" and next(a.hub_stores) ~= nil
+      and (a.layout == nil or owner.layout == nil or owner.layout == a.layout) then
+    owner.hub_stores = a.hub_stores
+    owner.stores_planet = owner.stores_planet or owner.planet or "nauvis"
+    if not owner.fusion_startup then
+      configure_hub_stores(p, owner.stores_planet, owner.hub_stores)
+    end
+  end
   local recs = (type(a.records) == "table" and a.records) or (type(a.schedule) == "table" and a.schedule) or nil
   local speed_limit
   local departure
@@ -1947,6 +1956,9 @@ local function platform_status(a, p)
   if out.hub then
     local owner = owner_table(force)[p.name]
     out.ai_owned = (owner ~= nil and owner.index == p.index) or false
+    if out.ai_owned and owner.layout then
+      out.layout = owner.layout
+    end
     if out.ai_owned and owner.stores_planet then
       out.stores_planet = owner.stores_planet
     end

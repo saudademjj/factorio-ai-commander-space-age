@@ -954,16 +954,43 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
     }))?;
     worker.idle()?;
 
-    // 1) Mine non-perishable Gleba spoilage trees FIRST, prime every electric
-    // nutrients-from-spoilage igniter west-to-east, hand-craft fresh nutrients, and refuel
-    // biochambers (centered on the fruit/bioflux/egg/science rows) so the bus is already live
-    // before harvesting perishable pentapod eggs.
+    // 1) Mine non-perishable Gleba spoilage trees FIRST, prime the westmost core
+    // nutrients-from-spoilage AM2 igniters (at most 4, covering fruit/bioflux/nutrients),
+    // hand-craft fresh nutrients sized for the core biochamber chain, and refuel core
+    // biochambers around (bus.x0 + 55, bus.b + 12) radius 100 before harvesting eggs.
+    const CORE_GLEBA_RECIPES: &[&str] = &[
+        "yumako-processing",
+        "jellynut-processing",
+        "bioflux",
+        "nutrients-from-bioflux",
+        "nutrients-from-yumako-mash",
+        "pentapod-egg",
+        "agricultural-science-pack",
+    ];
     let _ = worker.act("goto", json!({"position": point(center), "radius": 8}));
     let bio_count = bus.modules.iter()
         .flat_map(|m| m.entities.iter())
         .filter(|e| e.name == "biochamber")
         .count()
         .max(1) as i64;
+    let core_x_limit = bus.x0 + 160;
+    let core_recipe_bios = bus.modules.iter()
+        .flat_map(|m| m.entities.iter())
+        .filter(|e| {
+            e.name == "biochamber"
+                && e.x <= core_x_limit
+                && e.recipe.as_deref().is_some_and(|r| CORE_GLEBA_RECIPES.contains(&r))
+        })
+        .count() as i64;
+    let core_bio_count = if core_recipe_bios > 0 {
+        core_recipe_bios
+    } else {
+        let west_bios = bus.modules.iter()
+            .flat_map(|m| m.entities.iter())
+            .filter(|e| e.name == "biochamber" && e.x <= core_x_limit)
+            .count() as i64;
+        if west_bios > 0 { west_bios } else { bio_count }
+    };
     let mut igniters: Vec<_> = bus.modules.iter()
         .flat_map(|m| m.entities.iter())
         .filter(|e| {
@@ -972,8 +999,9 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
         })
         .collect();
     igniters.sort_by_key(|e| e.x);
+    igniters.truncate(4);
     let igniter_spoilage = (igniters.len() as i64) * 100;
-    let target_nutrients = (bio_count * 5).min(120);
+    let target_nutrients = (core_bio_count * 5).clamp(20, 60);
     let inv = worker.inventory()?;
     let have_nut = inv.get("nutrients").copied().unwrap_or_default();
     let need_nut_spoilage = ((target_nutrients - have_nut).max(0) * 10).max(60);
@@ -1015,8 +1043,8 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
             "allow_partial": true,
         }));
     }
-    let refuel_center = ((bus.x0 + 60) as f64, (bus.b + 12) as f64);
-    let refuel_radius = ((bus.end_x - (bus.x0 + 60)).abs().max(60) + 128).max(256);
+    let refuel_center = ((bus.x0 + 55) as f64, (bus.b + 12) as f64);
+    let refuel_radius = 100;
     let _ = worker.act("refuel", json!({
         "position": point(refuel_center),
         "radius": refuel_radius,

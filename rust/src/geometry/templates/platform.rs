@@ -132,8 +132,8 @@ impl PlatformLayout {
         }
         if self.route_tier == "inner" {
             let mags = out.entry("firearm-magazine".into()).or_insert(0);
-            if *mags < 3800 {
-                *mags = 3800;
+            if *mags < 2200 {
+                *mags = 2200;
             }
             let repairs = out.entry("repair-pack".into()).or_insert(0);
             if *repairs < 100 {
@@ -171,7 +171,7 @@ impl PlatformLayout {
         }
         match self.route_tier.as_str() {
             "inner" => {
-                out.insert("firearm-magazine".into(), 3200);
+                out.insert("firearm-magazine".into(), 1600);
                 out.insert("repair-pack".into(), 100);
             }
             "aquilo" => {
@@ -3965,14 +3965,14 @@ mod ground_supply_tests {
         assert!(!fbill.contains_key("assembling-machine-3"));
         assert_eq!(fbill.get("assembling-machine-2"), Some(&1));
         assert!(fbill.get("stone-wall").copied().unwrap_or(0) >= 24);
-        assert!(fbill.get("firearm-magazine").copied().unwrap_or(0) >= 3800);
+        assert!(fbill.get("firearm-magazine").copied().unwrap_or(0) >= 2200);
         assert!(fbill.get("repair-pack").copied().unwrap_or(0) >= 100);
         assert_eq!(fbill.get("fast-inserter"), Some(&8));
         let fstores = freighter.hub_stores();
-        assert_eq!(fstores.get("firearm-magazine").copied(), Some(3200));
+        assert_eq!(fstores.get("firearm-magazine").copied(), Some(1600));
         assert_eq!(fstores.get("repair-pack").copied(), Some(100));
         let fspec = freighter.ghost_spec();
-        assert_eq!(fspec["hub_stores"]["firearm-magazine"], 3200);
+        assert_eq!(fspec["hub_stores"]["firearm-magazine"], 1600);
         assert_eq!(fspec["hub_stores"]["repair-pack"], 100);
         let turret_mags: i64 = freighter
             .entities
