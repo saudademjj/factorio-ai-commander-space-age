@@ -1107,7 +1107,14 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
     let ug = data.underground_for(belt)?;
     let n = spec.machines;
     let aq = spec.aquilo_heat;
-    let direct = n == 1 && !aq;
+    let fruit_multi = n >= 2
+        && !aq
+        && !spec.no_seed_return
+        && !spec.egg_burner
+        && super::planetary::fruit_processing_seed(&spec.recipe).is_some();
+    let ag_multi = n >= 2 && !aq && !spec.egg_burner && spec.recipe == "agricultural-science-pack";
+    let bioflux_multi = n >= 2 && !aq && !spec.egg_burner && spec.recipe == "bioflux";
+    let direct = (n == 1 || fruit_multi || ag_multi || bioflux_multi) && !aq;
     let seed_return = super::planetary::fruit_processing_seed(&spec.recipe)
         .filter(|seed| !spec.no_seed_return && direct && main_so.as_ref().is_some_and(|main| main.0 != *seed))
         .and_then(|seed| so_out.iter().find(|(name, _)| name == seed));
@@ -1118,12 +1125,48 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
     let has_main = main_so.is_some();
     let has_fo = !fl_out.is_empty();
     let pitch = if aq || has_fo { 6 } else { 5 };
+    let has_igniter_recipe = matches!(
+        spec.recipe.as_str(),
+        "jellynut-processing"
+            | "yumako-processing"
+            | "bioflux"
+            | "nutrients-from-bioflux"
+            | "rocket-fuel-from-jelly"
+    );
+    let has_igniter = direct
+        && has_igniter_recipe
+        && fl_out.is_empty()
+        && !spec.egg_burner
+        && data.recipes.contains_key("nutrients-from-spoilage")
+        && data.sizes.contains_key("assembling-machine-2");
+    let nutrients_high_out = has_igniter && spec.recipe == "nutrients-from-bioflux" && has_main && so_in.len() == 1;
+    let bioflux_3in = has_igniter && n == 1 && spec.recipe == "bioflux" && has_main && so_in.len() == 2;
+    let ag_egg_burner = direct
+        && spec.recipe == "agricultural-science-pack"
+        && fl_out.is_empty()
+        && !spec.egg_burner
+        && data.sizes.contains_key(HEATING_TOWER);
+    let fast_in_2 = !aq
+        && fl_out.is_empty()
+        && has_main
+        && so_in.len() == 2
+        && matches!(spec.recipe.as_str(), "bioflux" | "pentapod-egg");
     let (x_entry, mx0) = if aq {
         (if has_main { 3 } else { 2 }, 4)
     } else if so_in.len() == 2 {
-        (if has_main { 2 } else { 1 }, if has_main { if has_fo { 3 } else { 2 } } else if has_fo { 2 } else { 1 })
+        if fast_in_2 && spec.recipe == "pentapod-egg" {
+            // Keep mx0 >= 4 so egg-return at (mx0, 4) reads the open output belt at (4, 2)
+            // instead of the underground gate jumping x_entry = 2 at (3, 2)..(1, 2).
+            (2, 4)
+        } else {
+            (if has_main { 2 } else { 1 }, if has_main { if has_fo { 3 } else { 2 } } else if has_fo { 2 } else { 1 })
+        }
     } else if so_in.len() == 1 {
-        (if has_main { 1 } else { 0 }, if has_main { if has_fo { 2 } else { 1 } } else if has_fo { 1 } else { 0 })
+        if nutrients_high_out || (seed_return.is_some() && n >= 2) {
+            (1, 2)
+        } else {
+            (if has_main { 1 } else { 0 }, if has_main { if has_fo { 2 } else { 1 } } else if has_fo { 1 } else { 0 })
+        }
     } else {
         (0, if has_main { if has_fo { 2 } else { 1 } } else if has_fo { 1 } else { 0 })
     };
@@ -1148,6 +1191,8 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
         my = y_in_ins + 1;
     } else if so_in.len() == 1 {
         (y_in_belt, y_out_belt, y_in_ins, in_long, y_out_ins, out_long, my) = (1, 2, 3, true, 3, false, 4);
+    } else if fast_in_2 {
+        (y_out_belt, y_in_belt, y_in_ins, in_long, y_out_ins, out_long, my) = (2, 3, 4, false, 4, true, 5);
     } else {
         (y_in_belt, y_out_belt, y_in_ins, in_long, y_out_ins, out_long, my) = (2, 3, 4, true, 4, false, 5);
     }
@@ -1157,77 +1202,33 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
     let main_amt = main_so.as_ref().map(|m| m.1).unwrap_or_else(|| fl_out[0].1);
     let craft_s = (spec.rate / (main_amt * ef.out_mult()).max(1e-9)).min(n as f64 * cpm);
     let nutrients_rate = n as f64 * 0.25 * ef.power_mult();
-    if let Some(ms) = &main_so {
-        place_north_out_belt(&mut lay, data, belt, &ug, last + 2, y_out_belt, aq && !so_in.is_empty() && x_entry >= 3)?;
-        lay.ports.push(port("out", "out", &ms.0, 0, 0, N, craft_s * ms.1 * ef.out_mult(), false));
-    }
-    if !so_in.is_empty() {
-        place_two_lane_entry(&mut lay, data, belt, &so_in, x_entry, y_in_belt, craft_s, "in")?;
-        lay.belt_line(data, belt, &row(x_entry, last + 2, y_in_belt), E, "in")?;
-        if direct && fl_out.is_empty() && !spec.egg_burner {
-            lay.place_with(data, &spec.inserter, last + 2, y_in_belt, W, "spoilage", |e| {
-                e.filter = Some("spoilage".into());
-                e.spoil_priority = Some("spoiled-first".into());
-            })?;
-            lay.place(data, "steel-chest", last + 3, y_in_belt, N, "spoilage")?;
-            if y_out_belt >= 0 {
-                lay.place(data, &spec.pole, last + 3, y_out_belt, N, "power")?;
-            }
-        }
-    }
-    let y_out_row = my - 1;
-    let y_in_row = my + 3;
-    let (y_spoil, y_nut, x_nut);
-    if direct {
-        y_spoil = -1;
-        y_nut = my + 4;
-        if spec.egg_burner {
-            lay.place(data, HEATING_TOWER, last + 4, my, N, "spoilage")?;
-            x_nut = last + 7;
-        } else {
-            lay.place(data, "steel-chest", last + 4, my + 1, N, "spoilage")?;
-            x_nut = last + 5;
-        }
+    let req_out_rate = craft_s * main_amt * ef.out_mult();
+    let belt_cap = data.belts.get(belt).map(|b| b.items_per_s).unwrap_or(15.0);
+    // Core Gleba intermediates run on single-biochamber lines with high innate capacity; report
+    // installed single-half-belt capacity so follow-up reuse plans share the existing seed-return
+    // fruit processors, bioflux line, and nutrients loop instead of building dead-end duplicates.
+    let cap_out_rate = if spec.recipe == "nutrients-from-bioflux" {
+        // Reserve 3.0/s on the south half-lane so nutrients-from-bioflux merges directly into
+        // the existing raw:nutrients head lane (supply <= 3.0/s) instead of splitting a 2nd lane.
+        (n as f64 * cpm * main_amt * ef.out_mult()).min((belt_cap * 0.5 - 3.0).max(req_out_rate))
+    } else if matches!(
+        spec.recipe.as_str(),
+        "yumako-processing" | "jellynut-processing" | "bioflux"
+    ) {
+        (n as f64 * cpm * main_amt * ef.out_mult()).min((belt_cap * 0.5).max(req_out_rate))
     } else {
-        y_spoil = if aq { my + 8 } else { my + 4 };
-        y_nut = my + 5;
-        let xse = last + 4;
-        lay.belt_line(data, belt, &(mxs[0] + 4..=xse).map(|x| (x, y_spoil)).collect::<Vec<_>>(), E, "spoilage")?;
-        lay.place(data, &spec.inserter, xse + 1, y_spoil, W, "spoilage")?;
-        if spec.egg_burner {
-            lay.place(data, HEATING_TOWER, xse + 2, y_spoil - if aq { 1 } else { 2 }, N, "spoilage")?;
-            x_nut = xse + if aq { 6 } else { 5 };
+        req_out_rate
+    };
+    if let Some(ms) = &main_so {
+        if bioflux_3in {
+            let west_out: Vec<Tile> = (0..=(my + 1)).rev().map(|y| (0, y)).collect();
+            lay.belt_line(data, belt, &west_out, N, "out")?;
         } else {
-            lay.place(data, "steel-chest", xse + 2, y_spoil, N, "spoilage")?;
-            x_nut = xse + if aq { 4 } else { 3 };
+            let out_gate = fast_in_2 || (aq && !so_in.is_empty() && x_entry >= 3);
+            place_north_out_belt(&mut lay, data, belt, &ug, last + 2, y_out_belt, out_gate)?;
         }
+        lay.ports.push(port("out", "out", &ms.0, 0, 0, N, cap_out_rate, false));
     }
-    lay.belt_line(data, belt, &col(x_nut, 0, y_nut), S, "fuel")?;
-    lay.belt_line(data, belt, &((mxs[0] + 1..=x_nut).rev()).map(|x| (x, y_nut)).collect::<Vec<_>>(), W, "fuel")?;
-    if direct && mx0 >= 1 && fl_out.is_empty() && !spec.egg_burner {
-        lay.place_with(data, &spec.inserter, mx0, y_nut, E, "spoilage", |e| {
-            e.filter = Some("spoilage".into());
-            e.spoil_priority = Some("spoiled-first".into());
-        })?;
-        lay.place(data, "steel-chest", mx0 - 1, y_nut, N, "spoilage")?;
-        lay.place(data, &spec.pole, mx0 - 1, y_in_row, N, "power")?;
-    }
-    lay.ports.push(port("in", "in_nutrients", "nutrients", x_nut, 0, S, nutrients_rate, false));
-    if let Some((seed, amount)) = seed_return {
-        let seed_row = y_nut + 1;
-        lay.place_with(data, &spec.long_inserter, mx0, my + 3, N, "seed-return", |e| e.filter = Some(seed.clone()))?;
-        lay.place(data, belt, mx0, seed_row, S, "seed-return")?;
-        lay.ports.push(port("out", "out_seed", seed, mx0, seed_row, S, craft_s * amount * ef.out_mult(), true));
-    } else if spec.loop_return && direct {
-        if let Some(ms) = &main_so {
-            let loop_row = y_nut + 1;
-            lay.place_with(data, &spec.long_inserter, mx0, my + 3, N, "loop-return", |e| e.filter = Some(ms.0.clone()))?;
-            lay.place(data, belt, mx0, loop_row, S, "loop-return")?;
-            lay.ports.push(port("out", "out_loop", &ms.0, mx0, loop_row, S, craft_s * ms.1 * ef.out_mult(), true));
-        }
-    }
-    let (mut conns, rates) = fluid_conns(&fl_in, &fl_out, craft_s, ef.out_mult());
-    let mut top_xs: Vec<i64> = Vec::new();
     let mut purge: Vec<String> = Vec::new();
     if main_so.as_ref().is_none_or(|m| m.0 != "spoilage") {
         purge.push("spoilage".into());
@@ -1236,7 +1237,339 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
         if !purge.contains(b) {
             purge.push(b.clone());
         }
+        // Space Age bacteria byproducts spoil into ore inside the biochamber output slot.
+        let spoiled_ore = match b.as_str() {
+            "iron-bacteria" => Some("iron-ore"),
+            "copper-bacteria" => Some("copper-ore"),
+            _ => None,
+        };
+        if let Some(ore) = spoiled_ore {
+            if main_so.as_ref().is_none_or(|m| m.0 != ore) && !purge.iter().any(|p| p == ore) {
+                purge.push(ore.into());
+            }
+        }
     }
+    let burn_spoilage = !aq && fl_out.is_empty() && !spec.egg_burner && data.sizes.contains_key(HEATING_TOWER);
+    let purge_burnable = purge.len() == 1 && purge[0] == "spoilage";
+    let mut top_ht_right: Option<i64> = None;
+    if !so_in.is_empty() {
+        place_two_lane_entry(&mut lay, data, belt, &so_in, x_entry, y_in_belt, craft_s, "in")?;
+        if nutrients_high_out {
+            // Buffer 1 stack (100) of 2-hour-shelf-life bioflux directly ahead of
+            // nutrients-from-bioflux so Gleba's nutrient bus rides smoothly through any
+            // fruit harvest wave gap (1,200 nutrients = 5+ min reserve) while letting
+            // surplus bioflux overflow immediately to downstream agricultural-science-pack.
+            lay.place(data, belt, x_entry, y_in_belt, E, "in")?;
+            lay.place(data, &spec.inserter, x_entry + 1, y_in_belt, W, "in")?;
+            lay.place_with(data, "steel-chest", x_entry + 2, y_in_belt, N, "in", |e| {
+                e.bar = Some(1);
+            })?;
+            lay.place(data, &spec.pole, x_entry + 1, 0, N, "power")?;
+        } else if bioflux_3in {
+            lay.belt_line(data, belt, &row(x_entry, last + 3, y_in_belt), E, "in")?;
+        } else if ag_egg_burner && y_in_belt >= 2 {
+            // Extend input belt 1 tile past last + 1 so the east-end egg/spoilage burner
+            // picks from (last + 2, y_in_belt) instead of racing the biochamber's
+            // long-handed-inserter at (last + 1, y_in_ins) for the same belt tile.
+            lay.belt_line(data, belt, &row(x_entry, last + 3, y_in_belt), E, "in")?;
+        } else {
+            lay.belt_line(data, belt, &row(x_entry, last + 2, y_in_belt), E, "in")?;
+        }
+        if !aq && fl_out.is_empty() && !spec.egg_burner {
+            let sp_x = if bioflux_3in || (ag_egg_burner && y_in_belt >= 2) {
+                last + 3
+            } else {
+                last + 2
+            };
+            if ag_egg_burner && y_in_belt >= 2 {
+                // Burn excess pentapod-eggs and spoilage off the east end of the
+                // agricultural-science-pack input belt so the upstream egg belt never backs up
+                // and packs are always crafted from ~97%-fresh eggs instead of stale 14% eggs.
+                lay.place_with(data, &spec.inserter, sp_x, y_in_belt, W, "spoilage", |e| {
+                    e.filters = Some(vec!["spoilage".into(), "pentapod-egg".into()]);
+                    e.spoil_priority = Some("spoiled-first".into());
+                })?;
+                lay.place(data, HEATING_TOWER, sp_x + 1, y_in_belt - 2, N, "spoilage")?;
+                top_ht_right = Some(sp_x + 3);
+            } else if burn_spoilage && y_in_belt >= 1 {
+                // Incinerate input-belt spoilage in a heating-tower so finite chests never cap at 9,600.
+                lay.place_with(data, &spec.inserter, sp_x, y_in_belt, W, "spoilage", |e| {
+                    e.filter = Some("spoilage".into());
+                    e.spoil_priority = Some("spoiled-first".into());
+                })?;
+                let ht_y = (y_in_belt - 2).max(0);
+                lay.place(data, HEATING_TOWER, sp_x + 1, ht_y, N, "spoilage")?;
+                top_ht_right = Some(sp_x + 3);
+            } else {
+                lay.place_with(data, &spec.inserter, sp_x, y_in_belt, W, "spoilage", |e| {
+                    e.filter = Some("spoilage".into());
+                    e.spoil_priority = Some("spoiled-first".into());
+                })?;
+                lay.place(data, "steel-chest", sp_x + 1, y_in_belt, N, "spoilage")?;
+            }
+            if y_out_belt >= 0 {
+                let px = if bioflux_3in {
+                    last + 3
+                } else if has_igniter {
+                    last + 4
+                } else {
+                    last + 3
+                };
+                if !lay.occupied((px, y_out_belt)) {
+                    lay.place(data, &spec.pole, px, y_out_belt, N, "power")?;
+                }
+            }
+        }
+    }
+    let y_out_row = my - 1;
+    let y_in_row = my + 3;
+    let (y_spoil, y_nut, x_nut);
+    let use_bot_ht = burn_spoilage && direct && mx0 >= 1 && fl_in.len() <= 1;
+    let y_spoil_bot = if seed_return.is_some() && n >= 2 { my + 7 } else { my + 6 };
+    if direct {
+        y_spoil = -1;
+        y_nut = my + 4;
+        if spec.egg_burner {
+            lay.place(data, HEATING_TOWER, last + 4, my, N, "spoilage")?;
+            x_nut = last + 7;
+        } else if use_bot_ht && purge_burnable {
+            // Route every biochamber's burnt/spoilage purge under y_nut onto the bottom collector -> heating-tower.
+            for &mx in &mxs {
+                lay.place(data, belt, mx + 4, my + 1, S, "spoilage")?;
+                lay.place(data, belt, mx + 4, my + 2, S, "spoilage")?;
+                lay.place_with(data, &ug, mx + 4, my + 3, S, "spoilage", |e| {
+                    e.ug = Some("input".into());
+                })?;
+                lay.place_with(data, &ug, mx + 4, y_spoil_bot - 1, S, "spoilage", |e| {
+                    e.ug = Some("output".into());
+                })?;
+            }
+            x_nut = top_ht_right.map_or(last + 5, |r| (r + 1).max(last + 5));
+        } else {
+            for &mx in &mxs {
+                lay.place(data, "steel-chest", mx + 4, my + 1, N, "spoilage")?;
+            }
+            x_nut = top_ht_right.map_or(last + 5, |r| (r + 1).max(last + 5));
+        }
+    } else {
+        y_spoil = if aq { my + 8 } else { my + 4 };
+        y_nut = my + 5;
+        let xse = last + 4;
+        let spoil_start = if burn_spoilage && mx0 >= 1 && fl_in.len() <= 1 {
+            mx0 - 1
+        } else {
+            mxs[0] + 4
+        };
+        lay.belt_line(data, belt, &(spoil_start..=xse).map(|x| (x, y_spoil)).collect::<Vec<_>>(), E, "spoilage")?;
+        lay.place(data, &spec.inserter, xse + 1, y_spoil, W, "spoilage")?;
+        if spec.egg_burner || burn_spoilage {
+            lay.place(data, HEATING_TOWER, xse + 2, y_spoil - if aq { 1 } else { 2 }, N, "spoilage")?;
+            x_nut = (xse + if aq { 6 } else { 5 }).max(top_ht_right.map_or(0, |r| r + 1));
+        } else {
+            lay.place(data, "steel-chest", xse + 2, y_spoil, N, "spoilage")?;
+            x_nut = (xse + if aq { 4 } else { 3 }).max(top_ht_right.map_or(0, |r| r + 1));
+        }
+    }
+    lay.belt_line(data, belt, &col(x_nut, 0, y_nut), S, "fuel")?;
+    lay.belt_line(data, belt, &((mxs[0] + 1..=x_nut).rev()).map(|x| (x, y_nut)).collect::<Vec<_>>(), W, "fuel")?;
+    if !aq && mx0 >= 1 && fl_out.is_empty() && fl_in.len() <= 1 && !spec.egg_burner {
+        if use_bot_ht && has_igniter {
+            // Collect fuel-belt + biochamber spoilage onto y_spoil_bot: keep a 1-stack reserve
+            // for the electric cold-start igniter and burn all overflow in a heating-tower.
+            lay.place_with(data, &spec.inserter, mx0 + 1, y_nut + 1, N, "spoilage", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            if y_spoil_bot == y_nut + 3 {
+                lay.place(data, belt, mx0 + 1, y_nut + 2, S, "spoilage")?;
+            }
+            lay.belt_line(data, belt, &row(mx0 + 1, x_nut + 4, y_spoil_bot), E, "nutrients-igniter")?;
+            if y_spoil_bot == y_nut + 3 {
+                lay.place_with(data, &spec.inserter, x_nut + 2, y_nut + 2, S, "nutrients-igniter", |e| {
+                    e.filter = Some("spoilage".into());
+                    e.spoil_priority = Some("spoiled-first".into());
+                })?;
+                lay.place_with(data, "steel-chest", x_nut + 2, y_nut + 1, N, "spoilage", |e| {
+                    e.bar = Some(1);
+                })?;
+                lay.place_with(data, &spec.long_inserter, x_nut + 2, my + 3, S, "nutrients-igniter", |e| {
+                    e.filter = Some("spoilage".into());
+                    e.spoil_priority = Some("spoiled-first".into());
+                })?;
+            } else {
+                lay.place_with(data, &spec.inserter, x_nut + 2, y_nut + 1, S, "nutrients-igniter", |e| {
+                    e.filter = Some("spoilage".into());
+                    e.spoil_priority = Some("spoiled-first".into());
+                })?;
+                lay.place_with(data, "steel-chest", x_nut + 2, y_nut, N, "spoilage", |e| {
+                    e.bar = Some(1);
+                })?;
+                lay.place_with(data, &spec.inserter, x_nut + 2, my + 3, S, "nutrients-igniter", |e| {
+                    e.filter = Some("spoilage".into());
+                    e.spoil_priority = Some("spoiled-first".into());
+                })?;
+            }
+            lay.place_with(data, &spec.inserter, x_nut + 4, y_spoil_bot, W, "spoilage", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            lay.place(data, HEATING_TOWER, x_nut + 5, y_spoil_bot - 2, N, "spoilage")?;
+            if !lay.occupied((mx0 - 1, y_nut - 1)) {
+                lay.place(data, &spec.pole, mx0 - 1, y_nut - 1, N, "power")?;
+            }
+        } else if use_bot_ht {
+            // Non-igniter direct biochambers: merge fuel-belt + per-machine spoilage into a bottom heating-tower.
+            lay.place_with(data, &spec.inserter, mx0 + 1, y_nut + 1, N, "spoilage", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            if y_spoil_bot == y_nut + 3 {
+                lay.place(data, belt, mx0 + 1, y_nut + 2, S, "spoilage")?;
+            }
+            lay.belt_line(data, belt, &row(mx0 + 1, x_nut + 2, y_spoil_bot), E, "spoilage")?;
+            lay.place_with(data, &spec.inserter, x_nut + 2, y_spoil_bot, W, "spoilage", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            lay.place(data, HEATING_TOWER, x_nut + 3, y_spoil_bot - 2, N, "spoilage")?;
+            if !lay.occupied((mx0 - 1, y_nut - 1)) {
+                lay.place(data, &spec.pole, mx0 - 1, y_nut - 1, N, "power")?;
+            }
+        } else if !direct && burn_spoilage {
+            // Non-direct biochambers: feed fuel-belt west-end spoilage north into the shared y_spoil belt -> heating-tower.
+            lay.place_with(data, &spec.inserter, mx0, y_nut, E, "spoilage", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            lay.place(data, belt, mx0 - 1, y_nut, N, "spoilage")?;
+        } else if has_igniter {
+            // Route fuel-belt west-end spoilage back into a 48-stack buffer chest that feeds the
+            // electric igniter directly, so spoiled nutrients on the fuel belt never get stranded.
+            lay.place_with(data, &spec.inserter, mx0 + 1, y_nut + 1, N, "spoilage", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            lay.belt_line(data, belt, &row(mx0 + 1, x_nut + 3, y_nut + 2), E, "nutrients-igniter")?;
+            lay.place_with(data, &spec.inserter, x_nut + 2, y_nut + 1, S, "nutrients-igniter", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            lay.place(data, "steel-chest", x_nut + 2, y_nut, N, "spoilage")?;
+            lay.place_with(data, &spec.inserter, x_nut + 2, my + 3, S, "nutrients-igniter", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            lay.place(data, &spec.pole, mx0 - 1, y_nut - 1, N, "power")?;
+        } else {
+            lay.place_with(data, &spec.inserter, mx0, y_nut, E, "spoilage", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            lay.place(data, "steel-chest", mx0 - 1, y_nut, N, "spoilage")?;
+            lay.place(data, &spec.pole, mx0 - 1, y_nut - 1, N, "power")?;
+        }
+    }
+    if has_igniter {
+        // Electric cold-start igniter: converts input-belt chest, purge-chest, or fuel-belt
+        // spoilage into fresh nutrients directly onto the fuel belt so core Gleba biochambers
+        // self-recover from any harvest wave gap or cold start.
+        lay.place_with(data, "assembling-machine-2", x_nut + 2, my, N, "nutrients-igniter", |e| {
+            e.recipe = Some("nutrients-from-spoilage".into());
+        })?;
+        lay.place_with(data, &spec.inserter, x_nut + 1, my, W, "nutrients-igniter", |e| {
+            e.filter = Some("spoilage".into());
+            e.spoil_priority = Some("spoiled-first".into());
+        })?;
+        if !use_bot_ht {
+            lay.place_with(data, &spec.long_inserter, x_nut + 1, my + 1, W, "nutrients-igniter", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+        }
+        // Unfiltered output inserter: if nutrients spoil inside the igniter's output slot while
+        // the fuel belt is backed up, eject spoilage back onto the fuel-belt return loop instead
+        // of deadlocking the igniter in full_output.
+        lay.place(data, &spec.inserter, x_nut + 1, my + 2, E, "nutrients-igniter")?;
+        if !burn_spoilage && !so_in.is_empty() && y_in_belt == my - 3 {
+            // Pull spoiled fruit/mash/jelly/bioflux out of the input-belt spoilage chest across
+            // the fuel column directly into the electric igniter.
+            lay.place_with(data, &spec.inserter, x_nut - 2, my - 2, N, "nutrients-igniter", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            lay.place(data, belt, x_nut - 2, my - 1, E, "nutrients-igniter")?;
+            lay.place_with(data, &ug, x_nut - 1, my - 1, E, "nutrients-igniter", |e| {
+                e.ug = Some("input".into());
+            })?;
+            lay.place_with(data, &ug, x_nut + 1, my - 1, E, "nutrients-igniter", |e| {
+                e.ug = Some("output".into());
+            })?;
+            lay.place(data, belt, x_nut + 2, my - 1, N, "nutrients-igniter")?;
+            lay.place(data, belt, x_nut + 2, my - 2, E, "nutrients-igniter")?;
+            lay.place(data, belt, x_nut + 3, my - 2, S, "nutrients-igniter")?;
+            lay.place_with(data, &spec.inserter, x_nut + 3, my - 1, N, "nutrients-igniter", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+        } else if !burn_spoilage && !so_in.is_empty() && y_in_belt == my - 2 && my >= 5 {
+            // Swapped-belt bioflux layout: pull spoilage north across y = my - 4 over the fuel
+            // column directly into the electric igniter.
+            let chest_x = if bioflux_3in { x_nut - 1 } else { x_nut - 2 };
+            lay.place_with(data, &spec.inserter, chest_x, my - 3, S, "nutrients-igniter", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            if !bioflux_3in {
+                lay.place(data, belt, x_nut - 2, my - 4, E, "nutrients-igniter")?;
+            }
+            lay.place_with(data, &ug, x_nut - 1, my - 4, E, "nutrients-igniter", |e| {
+                e.ug = Some("input".into());
+            })?;
+            lay.place_with(data, &ug, x_nut + 1, my - 4, E, "nutrients-igniter", |e| {
+                e.ug = Some("output".into());
+            })?;
+            lay.place(data, belt, x_nut + 2, my - 4, E, "nutrients-igniter")?;
+            lay.belt_line(data, belt, &col(x_nut + 3, my - 4, my - 1), S, "nutrients-igniter")?;
+            lay.place_with(data, &spec.inserter, x_nut + 3, my - 1, N, "nutrients-igniter", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+        }
+        lay.place(data, &spec.pole, x_nut + 1, my - 2, N, "power")?;
+        lay.place(data, &spec.pole, x_nut + 1, my + 3, N, "power")?;
+    }
+    lay.ports.push(port("in", "in_nutrients", "nutrients", x_nut, 0, S, nutrients_rate, false));
+    if let Some((seed, amount)) = seed_return {
+        let seed_row = if has_igniter || n >= 2 { y_nut + 2 } else { y_nut + 1 };
+        lay.place_with(data, &spec.long_inserter, mx0, my + 3, N, "seed-return", |e| e.filter = Some(seed.clone()))?;
+        lay.belt_line(data, belt, &col(mx0, y_nut + 1, seed_row + 1), S, "seed-return")?;
+        if n >= 2 && mx0 >= 2 {
+            for &mx in &mxs[1..] {
+                lay.place_with(data, &spec.long_inserter, mx, my + 3, N, "seed-return", |e| e.filter = Some(seed.clone()))?;
+                if !lay.occupied((mx - 1, y_nut - 1)) {
+                    lay.place(data, &spec.pole, mx - 1, y_nut - 1, N, "power")?;
+                }
+            }
+            let run: Vec<Tile> = ((mx0 + 3)..=last).rev().map(|x| (x, y_nut + 1)).collect();
+            if !run.is_empty() {
+                lay.belt_line(data, belt, &run, W, "seed-return")?;
+            }
+            lay.place_with(data, &ug, mx0 + 2, y_nut + 1, W, "seed-return", |e| e.ug = Some("input".into()))?;
+            lay.place_with(data, &ug, mx0 - 1, y_nut + 1, W, "seed-return", |e| e.ug = Some("output".into()))?;
+            lay.place(data, belt, 0, y_nut + 1, S, "seed-return")?;
+            lay.belt_line(data, belt, &row(0, mx0, seed_row), E, "seed-return")?;
+        }
+        lay.ports.push(port("out", "out_seed", seed, mx0, seed_row, S, craft_s * amount * ef.out_mult(), true));
+    } else if spec.loop_return && direct {
+        if let Some(ms) = &main_so {
+            let loop_row = if has_igniter { y_nut + 2 } else { y_nut + 1 };
+            lay.place_with(data, &spec.long_inserter, mx0, my + 3, N, "loop-return", |e| e.filter = Some(ms.0.clone()))?;
+            lay.belt_line(data, belt, &col(mx0, y_nut + 1, loop_row + 1), S, "loop-return")?;
+            lay.ports.push(port("out", "out_loop", &ms.0, mx0, loop_row, S, craft_s * ms.1 * ef.out_mult(), true));
+        }
+    }
+    let (mut conns, rates) = fluid_conns(&fl_in, &fl_out, craft_s, ef.out_mult());
+    let mut top_xs: Vec<i64> = Vec::new();
     for &mx in &mxs {
         lay.place_with(data, BIOCHAMBER, mx, my, S, "sa-biochamber", |e| {
             e.recipe = Some(spec.recipe.clone());
@@ -1244,24 +1577,84 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
         })?;
         if !so_in.is_empty() {
             let ii = if in_long { &spec.long_inserter } else { &spec.inserter };
-            lay.place(data, ii, mx + 1, y_in_ins, N, "in")?;
+            let fresh_in = spec.recipe == "agricultural-science-pack";
+            lay.place_with(data, ii, mx + 1, y_in_ins, N, "in", |e| {
+                if fresh_in {
+                    e.spoil_priority = Some("fresh-first".into());
+                }
+            })?;
+            if so_in.len() >= 2
+                && !aq
+                && fl_out.is_empty()
+                && spec.recipe != "pentapod-egg"
+                && !(spec.loop_return && direct)
+            {
+                // Double input inserter bandwidth for 2-solid Gleba recipes (bioflux, bioplastic,
+                // agricultural-science-pack, rocket-fuel-from-jelly, biosulfur).
+                lay.place_with(data, ii, mx, y_in_ins, N, "in", |e| {
+                    if fresh_in {
+                        e.spoil_priority = Some("fresh-first".into());
+                    }
+                })?;
+                if mx == mx0 && mx >= 1 {
+                    lay.place(data, &spec.pole, mx - 1, my, N, "power")?;
+                }
+            }
+            if bioflux_3in {
+                lay.place(data, ii, mx + 2, y_in_ins, N, "in")?;
+            }
         }
         if let Some(ms) = &main_so {
             let io = if out_long { &spec.long_inserter } else { &spec.inserter };
-            lay.place_with(data, io, mx + 2, y_out_ins, S, "out", |e| e.filter = Some(ms.0.clone()))?;
-            if spec.recipe == "pentapod-egg" && direct && y_out_ins >= 0 {
-                lay.place_with(data, &spec.inserter, mx, y_out_ins, N, "egg-return", |e| {
+            if bioflux_3in {
+                lay.place_with(data, &spec.inserter, mx - 1, my + 1, E, "out", |e| {
+                    e.filter = Some(ms.0.clone());
+                })?;
+            } else {
+                lay.place_with(data, io, mx + 2, y_out_ins, S, "out", |e| {
+                    e.filter = Some(ms.0.clone());
+                    if spec.recipe == "pentapod-egg" {
+                        e.spoil_priority = Some("fresh-first".into());
+                    }
+                })?;
+            }
+            if spec.recipe == "pentapod-egg" && !aq && y_out_ins >= 0 {
+                let er = if out_long { &spec.long_inserter } else { &spec.inserter };
+                lay.place_with(data, er, mx, y_out_ins, N, "egg-return", |e| {
                     e.filter = Some("pentapod-egg".into());
                     e.spoil_priority = Some("spoiled-first".into());
                 })?;
-                if mx >= 1 && fl_out.is_empty() {
+                if mx == mx0 && mx >= 1 && fl_out.is_empty() {
                     lay.place(data, &spec.pole, mx - 1, my, N, "power")?;
                 }
-            } else if spec.loop_return && direct && y_out_ins >= 0 && fl_out.is_empty() {
+            } else if (spec.loop_return || matches!(spec.recipe.as_str(), "yumako-processing" | "jellynut-processing"))
+                && direct
+                && y_out_ins >= 0
+                && fl_out.is_empty()
+            {
                 lay.place_with(data, io, mx, y_out_ins, S, "out", |e| e.filter = Some(ms.0.clone()))?;
                 if mx >= 1 {
                     lay.place(data, &spec.pole, mx - 1, my, N, "power")?;
                 }
+            }
+            if nutrients_high_out && mx == mx0 {
+                // Feed the west half-lane of the north export belt (3 fast-inserters = 6.93/s east)
+                // AND route a matching-speed west fast-inserter into out_loop (2.31 + 1.20 = 3.51/s
+                // west to fruit processors & bioflux) plus a 1-tile direct self-fueling inserter so
+                // 3x pentapod-egg + all downstream rocket-part biochambers stay fully fueled without
+                // over-draining bioflux ahead of agricultural-science-pack.
+                lay.place_with(data, &spec.inserter, mx - 1, my + 1, E, "out", |e| e.filter = Some(ms.0.clone()))?;
+                let west_north: Vec<Tile> = ((y_out_belt + 1)..=(my + 1)).rev().map(|y| (0, y)).collect();
+                lay.belt_line(data, belt, &west_north, N, "out")?;
+                if spec.loop_return {
+                    let loop_row = y_nut + 2;
+                    lay.place_with(data, &spec.inserter, mx - 1, my + 2, E, "loop-return", |e| {
+                        e.filter = Some(ms.0.clone());
+                    })?;
+                    lay.belt_line(data, belt, &col(0, my + 2, loop_row), S, "loop-return")?;
+                    lay.belt_line(data, belt, &row(0, mx, loop_row), E, "loop-return")?;
+                }
+                lay.place_with(data, &spec.inserter, mx + 2, y_in_row, N, "fuel", |e| e.filter = Some("nutrients".into()))?;
             }
         }
         let fi = if direct { &spec.inserter } else { &spec.long_inserter };
@@ -1321,8 +1714,26 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
             south.push(f.clone());
         }
     }
-    let h0 = if aq { my + 10 } else { y_nut + 2 };
-    let x_f_end = x_nut + if aq { 2 } else { 1 };
+    let h0 = if aq {
+        my + 10
+    } else if use_bot_ht {
+        y_spoil_bot + 2
+    } else if has_igniter {
+        y_nut + 4
+    } else {
+        y_nut + 2
+    };
+    let x_f_end = if aq {
+        x_nut + 2
+    } else if use_bot_ht && has_igniter {
+        x_nut + 8
+    } else if use_bot_ht {
+        x_nut + 6
+    } else if has_igniter {
+        x_nut + 5
+    } else {
+        x_nut + 1
+    };
     let outs: HashSet<String> = fl_out.iter().map(|x| x.0.clone()).collect();
     let y_bot = route_south_headers(&mut lay, data, &south, &conns, h0, x_f_end, &rates, &outs, spec.aquilo_heat)?;
     if let Some(tn) = &top_name {
@@ -1787,5 +2198,261 @@ mod tests {
             entity_heating_kw("offshore-pump", &data) >= 50.0,
             "offshore-pump must stay in heating_kw_table so Aquilo heat-pipes anchor to shoreline outlet pipes"
         );
+    }
+
+    #[test]
+    fn gleba_nutrients_biochamber_has_electric_spoilage_igniter_and_full_cap() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        for pole in ["small-electric-pole", "medium-electric-pole"] {
+            let mut spec = SaSpec::new("nutrients-from-bioflux");
+            spec.machines = 1;
+            spec.rate = 6.667;
+            spec.belt = "fast-transport-belt".into();
+            spec.pole = pole.into();
+            spec.loop_return = true;
+            let layout = build_biochamber_row(&spec, &data).unwrap();
+            assert!(layout.collisions().is_empty(), "{pole} collisions: {:?}", layout.collisions());
+            let power = check_power(&layout, &data, &[]);
+            assert_eq!(power.components, 1, "{pole} power components");
+            assert!(power.unpowered.is_empty(), "{pole} unpowered: {:?}", power.unpowered);
+            let flow = simulate_flow(&layout, &data, None);
+            assert!(flow.issues.is_empty(), "{pole} flow issues: {:?}", flow.issues);
+            assert!(
+                layout.entities.iter().any(|e| {
+                    e.name == "assembling-machine-2"
+                        && e.recipe.as_deref() == Some("nutrients-from-spoilage")
+                }),
+                "{pole} missing electric nutrients-from-spoilage igniter"
+            );
+            let out_port = layout.ports.iter().find(|p| p.name == "out").unwrap();
+            assert!((out_port.rate - 12.0).abs() < 1e-6, "expected unified-lane cap 12.0, got {}", out_port.rate);
+            let nut_outs = layout.entities.iter().filter(|e| e.role == "out" && e.name == "fast-inserter").count();
+            assert_eq!(nut_outs, 3, "{pole} expected 3 fast-inserter east outputs on nutrients-from-bioflux");
+            let loop_fast = layout
+                .entities
+                .iter()
+                .filter(|e| e.role == "loop-return" && e.name == "fast-inserter")
+                .count();
+            assert_eq!(loop_fast, 1, "{pole} expected 1 fast-inserter feeding out_loop");
+            assert!(
+                layout
+                    .entities
+                    .iter()
+                    .any(|e| e.name == "steel-chest" && e.role == "in" && e.bar == Some(1)),
+                "{pole} expected 1-stack bioflux buffer chest on nutrients-from-bioflux input"
+            );
+            let self_fuel = layout
+                .entities
+                .iter()
+                .filter(|e| e.role == "fuel" && e.name == "fast-inserter")
+                .count();
+            assert_eq!(self_fuel, 2, "{pole} expected fuel intake + direct self-fuel inserter");
+            assert!(
+                layout
+                    .entities
+                    .iter()
+                    .any(|e| e.role == "nutrients-igniter" && e.name == "fast-inserter" && e.filter.is_none()),
+                "{pole} igniter output inserter must be unfiltered so spoiled output self-clears"
+            );
+        }
+        for pole in ["small-electric-pole", "medium-electric-pole"] {
+            for (recipe, target, expected) in [
+                ("jellynut-processing", "jelly", 12.0),
+                ("yumako-processing", "yumako-mash", 6.0),
+                ("bioflux", "bioflux", 2.0),
+            ] {
+                let mut spec = SaSpec::new(recipe);
+                spec.machines = 1;
+                spec.rate = 0.5;
+                spec.target = Some(target.into());
+                spec.belt = "fast-transport-belt".into();
+                spec.pole = pole.into();
+                let layout = build_biochamber_row(&spec, &data).unwrap();
+                assert!(layout.collisions().is_empty(), "{recipe}/{pole} collisions: {:?}", layout.collisions());
+                let pow = check_power(&layout, &data, &[]);
+                assert!(pow.ok(), "{recipe}/{pole} power: {pow:?}");
+                let (_, ug_issues) = underground_pairs(&layout, &data);
+                assert!(ug_issues.is_empty(), "{recipe}/{pole} ug issues: {ug_issues:?}");
+                let flow = simulate_flow(&layout, &data, None);
+                assert!(flow.issues.is_empty(), "{recipe}/{pole} flow issues: {:?}", flow.issues);
+                assert!(
+                    layout.entities.iter().any(|e| {
+                        e.name == "assembling-machine-2"
+                            && e.recipe.as_deref() == Some("nutrients-from-spoilage")
+                    }),
+                    "{recipe}/{pole} missing electric nutrients-from-spoilage igniter"
+                );
+                let out_port = layout.ports.iter().find(|p| p.name == "out").unwrap();
+                assert!(
+                    (out_port.rate - expected).abs() < 1e-6,
+                    "{recipe}/{pole} expected full installed cap {expected}, got {}",
+                    out_port.rate
+                );
+                if recipe == "bioflux" {
+                    let fast_ins = layout.entities.iter().filter(|e| e.role == "in" && e.name == "fast-inserter").count();
+                    assert_eq!(fast_ins, 3, "{pole} bioflux must have 3 fast-inserter inputs");
+                } else {
+                    let fast_outs = layout.entities.iter().filter(|e| e.role == "out" && e.name == "fast-inserter").count();
+                    assert_eq!(fast_outs, 2, "{recipe}/{pole} fruit processor must have 2 fast-inserter outputs");
+                }
+            }
+        }
+        // 2-input biochambers (agricultural-science-pack, bioplastic, rocket-fuel-from-jelly) get 2 input inserters.
+        for (recipe, target) in [
+            ("agricultural-science-pack", "agricultural-science-pack"),
+            ("bioplastic", "plastic-bar"),
+            ("rocket-fuel-from-jelly", "rocket-fuel"),
+        ] {
+            let mut spec = SaSpec::new(recipe);
+            spec.machines = 1;
+            spec.rate = 0.5;
+            spec.target = Some(target.into());
+            spec.belt = "fast-transport-belt".into();
+            let layout = build_biochamber_row(&spec, &data).unwrap();
+            assert!(layout.collisions().is_empty(), "{recipe} collisions: {:?}", layout.collisions());
+            let pow = check_power(&layout, &data, &[]);
+            assert!(pow.ok(), "{recipe} power: {pow:?}");
+            let flow = simulate_flow(&layout, &data, None);
+            assert!(flow.issues.is_empty(), "{recipe} flow issues: {:?}", flow.issues);
+            let ins_in = layout.entities.iter().filter(|e| e.role == "in" && e.name == "long-handed-inserter").count();
+            assert_eq!(ins_in, 2, "{recipe} expected 2 long-handed-inserter inputs");
+            if recipe == "agricultural-science-pack" {
+                for machines in [1, 2] {
+                    let mut mspec = spec.clone();
+                    mspec.machines = machines;
+                    mspec.rate = 0.75 * machines as f64;
+                    let mlay = build_biochamber_row(&mspec, &data).unwrap();
+                    assert!(mlay.collisions().is_empty(), "ag({machines}) collisions: {:?}", mlay.collisions());
+                    let mpow = check_power(&mlay, &data, &[]);
+                    assert!(mpow.ok(), "ag({machines}) power: {mpow:?}");
+                    let mflow = simulate_flow(&mlay, &data, None);
+                    assert!(mflow.issues.is_empty(), "ag({machines}) flow issues: {:?}", mflow.issues);
+                    assert!(mlay.entities.iter().any(|e| e.name == HEATING_TOWER && e.role == "spoilage"),
+                        "agricultural-science-pack({machines}) must include a heating-tower egg burner");
+                    let in_xs: Vec<i64> = mlay.entities.iter()
+                        .filter(|e| e.role == "in" && e.name == "long-handed-inserter")
+                        .map(|e| e.x)
+                        .collect();
+                    assert_eq!(in_xs.len(), (2 * machines) as usize);
+                    assert!(mlay.entities.iter().filter(|e| e.role == "in" && e.name == "long-handed-inserter")
+                        .all(|e| e.spoil_priority.as_deref() == Some("fresh-first")),
+                        "agricultural-science-pack({machines}) input inserters must prefer fresh-first");
+                    let burner = mlay.entities.iter()
+                        .find(|e| e.role == "spoilage" && e.filters.as_ref().is_some_and(|f| f.iter().any(|x| x == "pentapod-egg")))
+                        .expect("ag egg burner inserter");
+                    // Burner faces W so it picks from (burner.x - 1); ensure it never shares a pickup tile with inputs.
+                    assert!(!in_xs.contains(&(burner.x - 1)),
+                        "ag({machines}) egg burner pickup x={} collides with input inserters {in_xs:?}", burner.x - 1);
+                }
+            }
+        }
+        // Multi-biochamber bioflux row keeps direct spoilage chests and electric igniter.
+        let mut bf2 = SaSpec::new("bioflux");
+        bf2.machines = 2;
+        bf2.rate = 4.0;
+        bf2.target = Some("bioflux".into());
+        bf2.belt = "fast-transport-belt".into();
+        let bf2_lay = build_biochamber_row(&bf2, &data).unwrap();
+        assert!(bf2_lay.collisions().is_empty(), "bioflux(2) collisions: {:?}", bf2_lay.collisions());
+        let bf2_pow = check_power(&bf2_lay, &data, &[]);
+        assert!(bf2_pow.ok(), "bioflux(2) power: {bf2_pow:?}");
+        let bf2_flow = simulate_flow(&bf2_lay, &data, None);
+        assert!(bf2_flow.issues.is_empty(), "bioflux(2) flow issues: {:?}", bf2_flow.issues);
+        assert!(bf2_lay.entities.iter().any(|e| e.name == "assembling-machine-2" && e.recipe.as_deref() == Some("nutrients-from-spoilage")),
+            "bioflux(2) must include electric cold-start igniter");
+        // Multi-biochamber pentapod-egg row must have fast-inserter nutrient feed, per-machine
+        // egg-return, AND input/fuel belt spoilage purges.
+        let mut egg_spec = SaSpec::new("pentapod-egg");
+        egg_spec.machines = 2;
+        egg_spec.rate = 0.556;
+        egg_spec.target = Some("pentapod-egg".into());
+        egg_spec.belt = "fast-transport-belt".into();
+        let egg_lay = build_biochamber_row(&egg_spec, &data).unwrap();
+        assert!(egg_lay.collisions().is_empty(), "pentapod-egg collisions: {:?}", egg_lay.collisions());
+        let egg_pow = check_power(&egg_lay, &data, &[]);
+        assert!(egg_pow.ok(), "pentapod-egg power: {egg_pow:?}");
+        let egg_fl = check_sa_fluids(&egg_lay.entities, &data, false);
+        assert!(egg_fl.ok(), "pentapod-egg fluids: {egg_fl:?}");
+        let (_, egg_ug) = underground_pairs(&egg_lay, &data);
+        assert!(egg_ug.is_empty(), "pentapod-egg ug issues: {egg_ug:?}");
+        let egg_flow = simulate_flow(&egg_lay, &data, None);
+        assert!(egg_flow.issues.is_empty(), "pentapod-egg flow: {:?}", egg_flow.issues);
+        let egg_in_fast = egg_lay.entities.iter().filter(|e| e.role == "in" && e.name == "fast-inserter").count();
+        assert_eq!(egg_in_fast, 2, "expected 2 fast-inserter nutrient inputs on 2-machine pentapod-egg row");
+        let egg_returns = egg_lay.entities.iter().filter(|e| e.role == "egg-return").count();
+        assert_eq!(egg_returns, 2, "expected 2 egg-return inserters on 2-machine pentapod-egg row");
+        let spoil_chests = egg_lay
+            .entities
+            .iter()
+            .filter(|e| e.name == "steel-chest" && e.role == "spoilage")
+            .count();
+        assert_eq!(spoil_chests, 0, "pentapod-egg row must incinerate spoilage in heating-towers (0 spoilage chests)");
+        let spoil_hts = egg_lay
+            .entities
+            .iter()
+            .filter(|e| e.name == HEATING_TOWER && e.role == "spoilage")
+            .count();
+        assert_eq!(spoil_hts, 2, "expected 2 heating-tower spoilage incinerators (input belt + shared machine/fuel belt)");
+        // Spoilage-targeted iron-bacteria must also purge iron-ore so spoiled bacteria byproduct never jams output.
+        let mut sp_spec = SaSpec::new("iron-bacteria");
+        sp_spec.machines = 1;
+        sp_spec.rate = 0.06;
+        sp_spec.target = Some("spoilage".into());
+        sp_spec.belt = "fast-transport-belt".into();
+        let sp_lay = build_biochamber_row(&sp_spec, &data).unwrap();
+        assert!(sp_lay.collisions().is_empty());
+        assert!(
+            sp_lay.entities.iter().any(|e| {
+                e.role == "spoilage"
+                    && e.filters
+                        .as_ref()
+                        .is_some_and(|fs| fs.iter().any(|f| f == "iron-bacteria") && fs.iter().any(|f| f == "iron-ore"))
+            }),
+            "spoilage-targeted iron-bacteria must purge both iron-bacteria and iron-ore"
+        );
+        // rocket-fuel-from-jelly (with water fluid input) must also support electric igniter cleanly.
+        let mut rf_spec = SaSpec::new("rocket-fuel-from-jelly");
+        rf_spec.machines = 1;
+        rf_spec.rate = 0.1;
+        rf_spec.target = Some("rocket-fuel".into());
+        rf_spec.belt = "fast-transport-belt".into();
+        let rf_lay = build_biochamber_row(&rf_spec, &data).unwrap();
+        assert!(rf_lay.collisions().is_empty(), "rocket-fuel collisions: {:?}", rf_lay.collisions());
+        assert!(check_power(&rf_lay, &data, &[]).ok(), "rocket-fuel power");
+        assert!(check_sa_fluids(&rf_lay.entities, &data, false).ok(), "rocket-fuel fluids");
+        assert!(simulate_flow(&rf_lay, &data, None).issues.is_empty(), "rocket-fuel flow");
+        assert!(rf_lay.entities.iter().any(|e| e.recipe.as_deref() == Some("nutrients-from-spoilage")));
+        // 2-biochamber yumako-processing must return seeds from BOTH machines to out_seed and expose 12.0/s cap.
+        for pole in ["small-electric-pole", "medium-electric-pole"] {
+            let mut y2_spec = SaSpec::new("yumako-processing");
+            y2_spec.machines = 2;
+            y2_spec.rate = 3.333;
+            y2_spec.target = Some("yumako-mash".into());
+            y2_spec.belt = "fast-transport-belt".into();
+            y2_spec.pole = pole.into();
+            let y2_lay = build_biochamber_row(&y2_spec, &data).unwrap();
+            assert!(y2_lay.collisions().is_empty(), "yumako-2/{pole} collisions: {:?}", y2_lay.collisions());
+            let y2_pow = check_power(&y2_lay, &data, &[]);
+            assert!(y2_pow.ok(), "yumako-2/{pole} power: {y2_pow:?}");
+            let (_, y2_ug) = underground_pairs(&y2_lay, &data);
+            assert!(y2_ug.is_empty(), "yumako-2/{pole} ug issues: {y2_ug:?}");
+            let y2_flow = simulate_flow(&y2_lay, &data, None);
+            assert!(y2_flow.issues.is_empty(), "yumako-2/{pole} flow: {:?}", y2_flow.issues);
+            let out_port = y2_lay.ports.iter().find(|p| p.name == "out").unwrap();
+            assert!((out_port.rate - 12.0).abs() < 1e-6, "yumako-2/{pole} expected cap 12.0, got {}", out_port.rate);
+            let seed_arms = y2_lay.entities.iter().filter(|e| e.role == "seed-return" && e.name == "long-handed-inserter").count();
+            assert_eq!(seed_arms, 2, "yumako-2/{pole} must have 2 seed-return inserters");
+            let seed_out = y2_flow.port_items.get("out_seed").cloned().unwrap_or_default();
+            assert!(seed_out.contains(&"yumako-seed".to_string()), "yumako-2/{pole} out_seed missing yumako-seed: {seed_out:?}");
+            assert!(
+                !y2_lay.entities.iter().any(|e| e.name == "steel-chest" && e.role == "spoilage" && e.bar.is_none()),
+                "yumako-2/{pole} must not have unbounded spoilage chests"
+            );
+            assert_eq!(
+                y2_lay.entities.iter().filter(|e| e.name == HEATING_TOWER && e.role == "spoilage").count(),
+                2,
+                "yumako-2/{pole} expected 2 heating-tower spoilage incinerators"
+            );
+        }
     }
 }

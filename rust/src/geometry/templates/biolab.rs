@@ -260,7 +260,12 @@ fn build_dual_lane_standard(spec: &Biolabs, data: &GameData) -> Result<Layout> {
                 "in",
             )?;
         }
-        lay.place(data, arm, x0 - 1, row, W, "in")?;
+        let entry_arm = if is_agri_channel && spec.chain_inserter == "bulk-inserter" {
+            &spec.chain_inserter
+        } else {
+            arm
+        };
+        lay.place(data, entry_arm, x0 - 1, row, W, "in")?;
     }
 
     let stride = lab_width + 1;

@@ -721,6 +721,9 @@ local raised_built_filters = {
 if script.active_mods["space-age"] then
   raised_built_filters[#raised_built_filters + 1] = { filter = "type", type = "fusion-generator", mode = "or" }
   raised_built_filters[#raised_built_filters + 1] = { filter = "type", type = "lightning-attractor", mode = "or" }
+  if defines.events.on_space_platform_changed_state then
+    script.on_event(defines.events.on_space_platform_changed_state, PF.on_platform_state_changed)
+  end
 end
 script.on_event(defines.events.script_raised_built, function(e)
   invalidate_power_entity(e.entity, true)

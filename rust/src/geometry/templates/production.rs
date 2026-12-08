@@ -855,6 +855,7 @@ pub fn layout(kind: &str, spec: &Json, data: &GameData) -> Result<Layout> {
         "sa_biolab" => super::biolab::build(&serde_json::from_value(spec.clone())?, data),
         "sa_scrap_recycler" => super::planetary::recycler(&serde_json::from_value(spec.clone())?, data),
         "sa_ag_farm" => super::planetary::farm(&serde_json::from_value(spec.clone())?, data),
+        "sa_bacteria_ore" => super::planetary::bacteria_ore(&serde_json::from_value(spec.clone())?, data),
         "sa_captive_spawner" => super::planetary::captive(&serde_json::from_value(spec.clone())?, data),
         "power" => steam(serde_json::from_value(spec.clone())?, data),
         "steam_source" => steam_source(serde_json::from_value(spec.clone())?, data),

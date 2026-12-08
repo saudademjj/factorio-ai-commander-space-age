@@ -146,6 +146,7 @@ fn greedy_pole_bridge(
     };
     let goal_pt = anchor.center();
     let hop_wire = wire(data, hop_pole);
+    let (pw, ph) = data.size_of(hop_pole)?;
     let mut chain = vec![start];
     let mut used: HashSet<Tile> = chain[0].tiles().collect();
     for _ in 0..20 {
@@ -173,6 +174,11 @@ fn greedy_pole_bridge(
         };
         for x in rx0..=rx1 {
             for y in ry0..=ry1 {
+                if let Some((bx0, by0, bx1, by1)) = bounds {
+                    if x < bx0 || x + pw > bx1 || y < by0 || y + ph > by1 {
+                        continue;
+                    }
+                }
                 if blocked.contains(&(x, y)) || used.contains(&(x, y)) {
                     continue;
                 }
@@ -277,16 +283,41 @@ fn astar_pole_bridge(
         heap.push(HeapEntry { f, g: 1, idx });
     }
 
-    let dirs_count: usize = if hop_wire >= 20.0 { 16 } else { 12 };
+    let dirs_count: usize = 12;
     let radii_fracs: &[f64] = if hop_wire >= 20.0 {
-        &[0.95, 0.70, 0.44]
+        &[0.95, 0.58]
     } else {
         &[0.94, 0.62]
     };
 
+    let (ex0, ey0, ex1, ey1) = eff_bounds;
+    let (bx0, by0, bx1, by1) = (b.0 as i64, b.1 as i64, b.2 as i64, b.3 as i64);
+    let half_w = pw as f64 / 2.0;
+    let half_h = ph as f64 / 2.0;
+    let footprint_ok = |tx: i64, ty: i64| -> bool {
+        if tx < ex0 || tx + pw > ex1 || ty < ey0 || ty + ph > ey1 {
+            return false;
+        }
+        if tx < bx1 && tx + pw > bx0 && ty < by1 && ty + ph > by0 {
+            return false;
+        }
+        for ix in 0..pw {
+            for iy in 0..ph {
+                if blocked.contains(&(tx + ix, ty + iy)) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    let target_reach: Vec<((f64, f64), f64)> = targets
+        .iter()
+        .map(|q| (q.center(), hop_wire.min(wire(data, &q.name)) - 1e-6))
+        .collect();
+
     let mut expansions = 0usize;
-    const MAX_EXPANSIONS: usize = 450;
-    const MAX_DEPTH: usize = 22;
+    const MAX_EXPANSIONS: usize = 160;
+    const MAX_DEPTH: usize = 20;
 
     while let Some(cur_entry) = heap.pop() {
         let u_idx = cur_entry.idx;
@@ -305,15 +336,21 @@ fn astar_pole_bridge(
         if expansions > MAX_EXPANSIONS {
             break;
         }
-        let u_ent = nodes[u_idx].ent.clone();
-        let uc = u_ent.center();
-        let uw = wire(data, &u_ent.name);
+        let uc = nodes[u_idx].ent.center();
+        let uw = wire(data, &nodes[u_idx].ent.name);
         let edge_reach = uw.min(hop_wire);
+        let next_g = u_g + 1;
 
-        let overlaps_ancestor = |cand: &Entity, nodes: &[PoleNode]| -> bool {
+        let overlaps_any_target = |tx: i64, ty: i64| -> bool {
+            targets
+                .iter()
+                .any(|t| tx < t.x + t.w && tx + pw > t.x && ty < t.y + t.h && ty + ph > t.y)
+        };
+        let overlaps_ancestor = |tx: i64, ty: i64, nodes: &[PoleNode]| -> bool {
             let mut a = Some(u_idx);
             while let Some(ai) = a {
-                if entities_overlap(cand, &nodes[ai].ent) {
+                let ae = &nodes[ai].ent;
+                if tx < ae.x + ae.w && tx + pw > ae.x && ty < ae.y + ae.h && ty + ph > ae.y {
                     return true;
                 }
                 a = nodes[ai].parent;
@@ -322,10 +359,9 @@ fn astar_pole_bridge(
         };
 
         // Direct step-down check toward any live pole reachable in 1 more hop.
-        for &q in targets {
-            let qw = wire(data, &q.name).min(hop_wire);
-            let dq = dist(uc, q.center());
-            if dq > edge_reach + qw {
+        for &(qc, qw) in &target_reach {
+            let dq = dist(uc, qc);
+            if dq > edge_reach + qw + 1e-6 {
                 continue;
             }
             let frac = if dq > 1e-6 {
@@ -333,26 +369,25 @@ fn astar_pole_bridge(
             } else {
                 0.0
             };
-            let ideal_x = (uc.0 + (q.center().0 - uc.0) * frac - pw as f64 / 2.0).round() as i64;
-            let ideal_y = (uc.1 + (q.center().1 - uc.1) * frac - ph as f64 / 2.0).round() as i64;
+            let ideal_x = (uc.0 + (qc.0 - uc.0) * frac - half_w).round() as i64;
+            let ideal_y = (uc.1 + (qc.1 - uc.1) * frac - half_h).round() as i64;
             let scan_r = (qw.ceil() as i64).min(6);
             for dx in -scan_r..=scan_r {
                 for dy in -scan_r..=scan_r {
                     let tx = ideal_x + dx;
                     let ty = ideal_y + dy;
-                    if blocked.contains(&(tx, ty)) {
+                    if !footprint_ok(tx, ty) {
                         continue;
                     }
-                    let nxt = make(data, hop_pole, tx, ty, N)?.role("robonet");
-                    if !entity_in_bounds(&nxt, Some(eff_bounds))
-                        || !poles_wire_linked(data, &u_ent, &nxt)
-                        || !poles_wire_linked(data, &nxt, q)
-                        || !pole_footprint_clear(&nxt, b, blocked)
-                        || targets.iter().any(|t| entities_overlap(&nxt, t))
-                        || overlaps_ancestor(&nxt, &nodes)
+                    let nc = (tx as f64 + half_w, ty as f64 + half_h);
+                    if dist(uc, nc) > edge_reach - 1e-6
+                        || dist(nc, qc) > qw
+                        || overlaps_any_target(tx, ty)
+                        || overlaps_ancestor(tx, ty, &nodes)
                     {
                         continue;
                     }
+                    let nxt = make(data, hop_pole, tx, ty, N)?.role("robonet");
                     let mut chain = vec![nxt];
                     let mut a = Some(u_idx);
                     while let Some(ai) = a {
@@ -365,47 +400,48 @@ fn astar_pole_bridge(
             }
         }
 
-        let nearest_target = targets
+        let nearest_target = target_reach
             .iter()
-            .min_by(|a, c| dist(uc, a.center()).total_cmp(&dist(uc, c.center())))
+            .min_by(|a, c| dist(uc, a.0).total_cmp(&dist(uc, c.0)))
             .unwrap()
-            .center();
+            .0;
         let base_ang = (nearest_target.1 - uc.1).atan2(nearest_target.0 - uc.0);
 
         for &rf in radii_fracs {
             let r = (edge_reach - 0.5).max(1.0) * rf;
             for k in 0..dirs_count {
                 let ang = base_ang + (k as f64) * std::f64::consts::TAU / (dirs_count as f64);
-                let px = (uc.0 + r * ang.cos() - pw as f64 / 2.0).round() as i64;
-                let py = (uc.1 + r * ang.sin() - ph as f64 / 2.0).round() as i64;
-                let mut placed: Option<Entity> = None;
-                'jitter: for rad in 0..=2_i64 {
-                    for dx in -rad..=rad {
-                        for dy in -rad..=rad {
-                            if dx.abs().max(dy.abs()) != rad {
-                                continue;
-                            }
-                            let tx = px + dx;
-                            let ty = py + dy;
-                            if blocked.contains(&(tx, ty)) {
-                                continue;
-                            }
-                            let nxt = make(data, hop_pole, tx, ty, N)?.role("robonet");
-                            if !entity_in_bounds(&nxt, Some(eff_bounds))
-                                || !poles_wire_linked(data, &u_ent, &nxt)
-                                || !pole_footprint_clear(&nxt, b, blocked)
-                                || targets.iter().any(|t| entities_overlap(&nxt, t))
-                                || overlaps_ancestor(&nxt, &nodes)
-                            {
-                                continue;
-                            }
-                            placed = Some(nxt);
-                            break 'jitter;
+                let px = (uc.0 + r * ang.cos() - half_w).round() as i64;
+                let py = (uc.1 + r * ang.sin() - half_h).round() as i64;
+                let mut placed: Option<(i64, i64, bool)> = None;
+                for &(dx, dy) in &[(0_i64, 0_i64), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let tx = px + dx;
+                    let ty = py + dy;
+                    if !footprint_ok(tx, ty) {
+                        continue;
+                    }
+                    let nc = (tx as f64 + half_w, ty as f64 + half_h);
+                    if dist(uc, nc) > edge_reach - 1e-6 {
+                        continue;
+                    }
+                    let hits_target = target_reach
+                        .iter()
+                        .any(|&(qc, qw)| dist(nc, qc) <= qw);
+                    if !hits_target {
+                        let key = (tx.div_euclid(cell), ty.div_euclid(cell));
+                        if best_g.get(&key).is_some_and(|&bg| bg <= next_g) {
+                            continue;
                         }
                     }
+                    if overlaps_any_target(tx, ty) || overlaps_ancestor(tx, ty, &nodes) {
+                        continue;
+                    }
+                    placed = Some((tx, ty, hits_target));
+                    break;
                 }
-                let Some(nxt) = placed else { continue };
-                if targets.iter().any(|q| poles_wire_linked(data, &nxt, q)) {
+                let Some((tx, ty, hits_target)) = placed else { continue };
+                let nxt = make(data, hop_pole, tx, ty, N)?.role("robonet");
+                if hits_target {
                     let mut chain = vec![nxt];
                     let mut a = Some(u_idx);
                     while let Some(ai) = a {
@@ -415,11 +451,7 @@ fn astar_pole_bridge(
                     chain.reverse();
                     return Ok(Some(chain));
                 }
-                let next_g = u_g + 1;
-                let key = (nxt.x.div_euclid(cell), nxt.y.div_euclid(cell));
-                if best_g.get(&key).is_some_and(|&bg| bg <= next_g) {
-                    continue;
-                }
+                let key = (tx.div_euclid(cell), ty.div_euclid(cell));
                 best_g.insert(key, next_g);
                 let h = heuristic(nxt.center());
                 let idx = nodes.len();
@@ -447,9 +479,10 @@ fn power_for(
     poles: &[Entity],
     pole: &str,
 ) -> Result<Option<Vec<Entity>>> {
-    power_for_ex(data, b, blocked, poles, pole, None, None)
+    power_for_ex(data, b, blocked, poles, pole, None, None, true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn power_for_ex(
     data: &GameData,
     b: FBox,
@@ -458,6 +491,7 @@ fn power_for_ex(
     pole: &str,
     bridge_pole: Option<&str>,
     bounds: Option<(i64, i64, i64, i64)>,
+    allow_astar: bool,
 ) -> Result<Option<Vec<Entity>>> {
     let mx = (b.0 + b.2) / 2.0;
     let my = (b.1 + b.3) / 2.0;
@@ -545,10 +579,14 @@ fn power_for_ex(
     } else {
         starts.extend(candidates.iter().take(4).cloned());
     }
-    for st in &starts {
+    let greedy_starts = if allow_astar { starts.len() } else { starts.len().min(2) };
+    for st in &starts[..greedy_starts] {
         if let Some(chain) = greedy_pole_bridge(data, b, blocked, &targets, st.clone(), hop_pole, bounds)? {
             return Ok(Some(chain));
         }
+    }
+    if !allow_astar {
+        return Ok(None);
     }
     astar_pole_bridge(data, b, blocked, &targets, &starts, hop_pole, bounds)
 }
@@ -860,8 +898,16 @@ fn power_roboport_path(
             .cloned()
             .collect();
         let mut chosen_pos = (rx, ry);
-        let mut pw_opt =
-            power_for_ex(data, rp_box, &sim_blocked, &local, pole, bridge_pole, Some(bounds))?;
+        let mut pw_opt = power_for_ex(
+            data,
+            rp_box,
+            &sim_blocked,
+            &local,
+            pole,
+            bridge_pole,
+            Some(bounds),
+            true,
+        )?;
         if pw_opt.is_none() {
             let cell = (rx.div_euclid(CELL), ry.div_euclid(CELL));
             let prev_c = if idx == 0 {
@@ -881,7 +927,7 @@ fn power_roboport_path(
                     }
                 }
             }
-            for (ax, ay) in roboport_cell_spots(cell.0, cell.1, CELL, w, h, &sim_blocked, bounds, 6) {
+            for (ax, ay) in roboport_cell_spots(cell.0, cell.1, CELL, w, h, &sim_blocked, bounds, 4) {
                 if (ax, ay) == (rx, ry) {
                     continue;
                 }
@@ -897,9 +943,16 @@ fn power_roboport_path(
                     continue;
                 }
                 let alt_box = (ax as f64, ay as f64, (ax + w) as f64, (ay + h) as f64);
-                if let Some(pw) =
-                    power_for_ex(data, alt_box, &sim_blocked, &local, pole, bridge_pole, Some(bounds))?
-                {
+                if let Some(pw) = power_for_ex(
+                    data,
+                    alt_box,
+                    &sim_blocked,
+                    &local,
+                    pole,
+                    bridge_pole,
+                    Some(bounds),
+                    false,
+                )? {
                     chosen_pos = (ax, ay);
                     pw_opt = Some(pw);
                     break;
@@ -1024,10 +1077,30 @@ pub fn roboport_chain_ex(
                 }
             }
             spots.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Greedy fast-path probes at most 24 coarse 4x4 buckets without running pole A*;
+            // if blocked by oil sea / lava / cliffs, immediately hand off to bounded A* below.
+            const MAX_GREEDY_SPOTS: usize = 24;
+            let mut seen_buckets: HashSet<(i64, i64)> = HashSet::new();
+            let mut tried_spots = 0usize;
             for (score, x, y) in spots {
+                if !seen_buckets.insert((x.div_euclid(4), y.div_euclid(4))) {
+                    continue;
+                }
+                tried_spots += 1;
+                if tried_spots > MAX_GREEDY_SPOTS {
+                    break;
+                }
                 let rp_box = (x as f64, y as f64, (x + w) as f64, (y + h) as f64);
-                let Some(pw) =
-                    power_for_ex(data, rp_box, &sim_blocked, &local, pole, bridge_pole, bounds)?
+                let Some(pw) = power_for_ex(
+                    data,
+                    rp_box,
+                    &sim_blocked,
+                    &local,
+                    pole,
+                    bridge_pole,
+                    bounds,
+                    false,
+                )?
                 else {
                     continue;
                 };
@@ -1110,22 +1183,28 @@ pub fn roboport_chain_ex(
         )? {
             Ok(ents) => return Ok(Some(ents)),
             Err(failed_cell) => {
-                if let Ok(ents) = power_roboport_path(
-                    data,
-                    blocked,
-                    poles,
-                    start,
-                    goal,
-                    joins,
-                    pole,
-                    bridge_pole,
-                    eff_bounds,
-                    w,
-                    h,
-                    &path,
-                    true,
-                )? {
-                    return Ok(Some(ents));
+                let tail_has_power = path.last().is_some_and(|&(lx, ly)| {
+                    let lc = (lx as f64 + w as f64 / 2.0, ly as f64 + h as f64 / 2.0);
+                    poles.iter().any(|p| dist(p.center(), lc) <= 160.0)
+                });
+                if tail_has_power {
+                    if let Ok(ents) = power_roboport_path(
+                        data,
+                        blocked,
+                        poles,
+                        start,
+                        goal,
+                        joins,
+                        pole,
+                        bridge_pole,
+                        eff_bounds,
+                        w,
+                        h,
+                        &path,
+                        true,
+                    )? {
+                        return Ok(Some(ents));
+                    }
                 }
                 if !power_failed.insert(failed_cell) {
                     return Ok(None);
@@ -2309,6 +2388,7 @@ mod depot_chain_tests {
             "medium-electric-pole",
             Some("big-electric-pole"),
             Some((-40, -60, 90, 60)),
+            true,
         )
         .unwrap()
         .expect("A* power_for_ex must route around a 38-tile lava moat");
@@ -2331,5 +2411,92 @@ mod depot_chain_tests {
         let rep = check_power(&lay, &data, std::slice::from_ref(&anchor));
         assert!(rep.unpowered.is_empty(), "roboport must be powered");
         assert_eq!(rep.components, 1, "must connect to anchor in 1 electric component");
+    }
+
+    #[test]
+    fn fulgora_oil_ocean_barrier_exits_greedy_immediately_without_astar_explosion() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let start = (0.0, 0.0);
+        let join = (100.0, 0.0);
+        let goal = (join.0 - 2.0, join.1 - 2.0, join.0 + 2.0, join.1 + 2.0);
+        let bounds = (-64, -120, 164, 120);
+        let anchor = make(&data, "medium-electric-pole", -3, 0, N).unwrap();
+        let poles = vec![anchor.clone()];
+
+        // 1) Completely severed oil sea (36 tiles wide, > 32-tile big-electric-pole wire reach)
+        //    spanning the entire scan box height while leaving hundreds of linked dry spots at x in [44..52).
+        let mut severed: HashSet<Tile> = HashSet::new();
+        severed.extend(anchor.tiles());
+        for x in 8..44 {
+            for y in -120..120 {
+                severed.insert((x, y));
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let none_chain = roboport_chain_ex(
+            &data,
+            &severed,
+            &poles,
+            start,
+            goal,
+            "medium-electric-pole",
+            Some("big-electric-pole"),
+            24,
+            96,
+            &[join],
+            Some(bounds),
+        )
+        .unwrap();
+        let severed_ms = t0.elapsed().as_millis();
+        assert!(none_chain.is_none(), "severed 36-tile oil sea must return None");
+        assert!(
+            severed_ms < 2000,
+            "greedy cap must prevent thousands of pole-A* calls on oil sea (took {severed_ms}ms)"
+        );
+
+        // 2) Same 36-tile oil sea with a dry land bridge at y in [64..88): greedy exits
+        //    immediately and bounded A* routes cleanly across the north causeway.
+        let mut bridged = severed;
+        for x in 8..44 {
+            for y in 64..88 {
+                bridged.remove(&(x, y));
+            }
+        }
+        let t1 = std::time::Instant::now();
+        let chain = roboport_chain_ex(
+            &data,
+            &bridged,
+            &poles,
+            start,
+            goal,
+            "medium-electric-pole",
+            Some("big-electric-pole"),
+            24,
+            96,
+            &[join],
+            Some(bounds),
+        )
+        .unwrap()
+        .expect("bounded A* must detour across the north land bridge after greedy exits");
+        let bridged_ms = t1.elapsed().as_millis();
+        assert!(
+            bridged_ms < 2000,
+            "greedy exit + A* detour must complete quickly (took {bridged_ms}ms)"
+        );
+        let mut occupied: HashSet<Tile> = HashSet::new();
+        for e in &chain {
+            for t in e.tiles() {
+                assert!(!bridged.contains(&t), "{} collides with oil sea at {t:?}", e.name);
+                assert!(occupied.insert(t), "{} self-overlaps at {t:?}", e.name);
+            }
+        }
+        let lay = Layout {
+            name: "fulgora_oil_bridge".into(),
+            entities: chain,
+            ..Default::default()
+        };
+        let rep = check_power(&lay, &data, &poles);
+        assert!(rep.unpowered.is_empty(), "all roboports must be powered");
+        assert_eq!(rep.components, 1, "all poles must connect to anchor");
     }
 }

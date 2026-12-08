@@ -1529,7 +1529,15 @@ fn plan_locked(
         push_imports(&mut compiler, &imports);
         let no_new_bus_prod = !compiler.plan.steps.iter().any(step_takes_bus_slot);
         let lab_idx = compiler.plan.steps.len();
-        compiler.labs(labs, packs.clone(), rates.clone())?;
+        // Perishable agricultural science scales science value proportionally with freshness;
+        // scale the receiving lab chain to 32 labs without inflating upstream non-perishable pack
+        // manufacturing so each 700-pack shipment drains in ~6-7 min instead of aging on the belt.
+        let lab_count = if packs.iter().any(|p| p == "agricultural-science-pack") && labs < 32 {
+            32
+        } else {
+            labs
+        };
+        compiler.labs(lab_count, packs.clone(), rates.clone())?;
         if reuse && no_new_bus_prod {
             let new_lab_width = compiler
                 .plan
@@ -1990,7 +1998,7 @@ impl Compiler {
             .unwrap_or_else(|| self.tech.best("furnace", &self.data, None));
         let planet = crate::rules::surface_ctx::canonical_planet(&self.surface);
         if spec["furnace"].is_null() && spec["furnace_tier"].is_null()
-            && (self.beacons || self.modules!="none" || planet == "aquilo")
+            && (self.beacons || self.modules!="none" || matches!(planet.as_str(), "aquilo" | "gleba"))
             && self.tech.recipe_enabled("electric-furnace")
             && self.data.machines.contains_key("electric-furnace")
         {
@@ -2217,6 +2225,101 @@ impl Compiler {
                 &self.tier.belt,
             ));
         }
+    }
+
+    fn gleba_bacteria_ores(&mut self, ores: &[(String, f64)]) -> Result<()> {
+        let mut bioflux_need = 0.0;
+        let mut jelly_need = 0.0;
+        let mut mash_need = 0.0;
+        let mut nutrients_need = 0.0;
+        let mut specs: Vec<(&str, i64, f64, &str, f64, &str, &str)> = Vec::new();
+        for (ore, rate) in ores {
+            let cultivators = (*rate / 2.4 - 1e-9).ceil().clamp(1.0, 8.0) as i64;
+            let bf = 0.5 * cultivators as f64;
+            let (seed_feed, seed_rate, seed_rec, cult_rec) = if ore == "iron-ore" {
+                ("jelly", 1.0, "iron-bacteria", "iron-bacteria-cultivation")
+            } else {
+                ("yumako-mash", 0.5, "copper-bacteria", "copper-bacteria-cultivation")
+            };
+            bioflux_need += bf;
+            if ore == "iron-ore" {
+                jelly_need += seed_rate;
+            } else {
+                mash_need += seed_rate;
+            }
+            nutrients_need += (cultivators + 1) as f64 * 0.25;
+            specs.push((ore.as_str(), cultivators, bf, seed_feed, seed_rate, seed_rec, cult_rec));
+        }
+
+        let avail = |map: &IndexMap<String, f64>, item: &str| map.get(item).copied().unwrap_or_default();
+        let has_nutrients = avail(&self.available, "nutrients") + 1e-6 >= nutrients_need
+            || self.plan.steps.iter().any(|s| s.outputs.contains_key("nutrients"));
+        if !has_nutrients {
+            let nut_target = nutrients_need.max(1.0);
+            self.production("nutrients", nut_target, false)?;
+            *self.available.entry("nutrients".into()).or_default() += nut_target;
+        }
+        if avail(&self.available, planetary::BIOFLUX) + 1e-6 < bioflux_need {
+            let deficit = bioflux_need - avail(&self.available, planetary::BIOFLUX);
+            self.production(planetary::BIOFLUX, deficit, false)?;
+            *self.available.entry(planetary::BIOFLUX.into()).or_default() += deficit;
+        }
+        if jelly_need > 1e-6 && avail(&self.available, "jelly") + 1e-6 < jelly_need {
+            let deficit = jelly_need - avail(&self.available, "jelly");
+            self.production("jelly", deficit, false)?;
+            *self.available.entry("jelly".into()).or_default() += deficit;
+        }
+        if mash_need > 1e-6 && avail(&self.available, "yumako-mash") + 1e-6 < mash_need {
+            let deficit = mash_need - avail(&self.available, "yumako-mash");
+            self.production("yumako-mash", deficit, false)?;
+            *self.available.entry("yumako-mash".into()).or_default() += deficit;
+        }
+
+        for (ore, cultivators, bf, seed_feed, seed_rate, seed_rec, cult_rec) in specs {
+            let spec = planetary::BacteriaOre {
+                ore: ore.into(),
+                cultivators,
+                tiers: self.tier.clone(),
+            };
+            let lay = planetary::bacteria_ore(&spec, &self.data)?;
+            let ore_rate = 2.5 * cultivators as f64;
+            let nut_rate = (cultivators + 1) as f64 * 0.25;
+            let mut step = PlanStep::new(
+                &format!("s{}-{ore}", self.plan.steps.len() + 1),
+                "sa_bacteria_ore",
+                &format!("细菌培养制取 {ore} {ore_rate:.2}/s"),
+            );
+            step.item = Some(ore.into());
+            step.rate = ore_rate;
+            step.params = district::map(json!(spec));
+            step.inputs.insert(planetary::BIOFLUX.into(), bf);
+            step.inputs.insert(seed_feed.into(), seed_rate);
+            step.inputs.insert("nutrients".into(), nut_rate);
+            step.outputs.insert(ore.into(), ore_rate);
+            step.power_kw = 100.0 * (cultivators + 1) as f64;
+            step.needs = self
+                .plan
+                .steps
+                .iter()
+                .filter(|st| {
+                    st.outputs.keys().any(|i| step.inputs.contains_key(i))
+                        || (st.kind == "raw_lane"
+                            && st.params.get("_nutrients_head") == Some(&json!(true)))
+                })
+                .map(|s| s.id.clone())
+                .collect();
+            self.add(step, lay, &[seed_rec.into(), cult_rec.into()]);
+            for (k, v) in [
+                (planetary::BIOFLUX, bf),
+                (seed_feed, seed_rate),
+                ("nutrients", nut_rate),
+            ] {
+                if let Some(spare) = self.available.get_mut(k) {
+                    *spare = (*spare - v).max(0.0);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn captive(&mut self, rate: f64, final_output: bool) -> Result<()> {
@@ -2533,6 +2636,16 @@ impl Compiler {
                 }
             }
         }
+        if planet == "gleba" && !self.available.get("calcite").is_some_and(|r| *r > 1e-6) {
+            for (rname, r) in &self.data.recipes {
+                if r.ingredients.iter().any(|a| {
+                    matches!(a.name.as_str(), "calcite" | "molten-iron" | "molten-copper")
+                }) && !req.exclude_recipes.iter().any(|x| x == rname)
+                {
+                    req.exclude_recipes.push(rname.clone());
+                }
+            }
+        }
         if planet != "gleba" {
             for r in [
                 "yumako-processing",
@@ -2630,6 +2743,19 @@ impl Compiler {
             for (crop,rate) in solved.raw_inputs.iter().filter(|(name,_)| !req.inputs.contains(name)) {
                 if matches!(crop.as_str(),"yumako"|"jellynut"|"wood") { self.farm(crop,*rate,false)?; }
             }
+            let bacteria_ores: Vec<(String, f64)> = solved
+                .raw_inputs
+                .iter()
+                .filter(|(name, rate)| {
+                    matches!(name.as_str(), "iron-ore" | "copper-ore")
+                        && !req.inputs.contains(*name)
+                        && **rate > 1e-6
+                })
+                .map(|(name, rate)| (name.clone(), *rate))
+                .collect();
+            if self.mine && !bacteria_ores.is_empty() {
+                self.gleba_bacteria_ores(&bacteria_ores)?;
+            }
         }
         let local_resources = self.data.raw_resources_for_surface(&self.surface);
         let raw: HashSet<_> = solved.raw_inputs.keys().filter(|item| {
@@ -2644,6 +2770,7 @@ impl Compiler {
                 && !self.data.is_fluid(item)
                 && !via_existing_bus
                 && !(planet == "fulgora" && scrap_source(item).is_some())
+                && !(planet == "gleba" && self.mine && matches!(item.as_str(), "iron-ore" | "copper-ore"))
         }).cloned().collect();
         let produced: HashSet<_> = solved
             .steps
@@ -2960,6 +3087,51 @@ impl Compiler {
             return Err(Error::Command(
                 "rocket-turret 需要外星原料 carbon-fiber，但当前总线没有 carbon-fiber 车道；请先在 Gleba 生产 carbon-fiber 并通过 space_ops(action='setup_route') 运回 Nauvis 着陆台".into(),
             ));
+        }
+        // Clamp any quota-limited platform depot item whose requested horizon_s fill rate would
+        // exceed one dedicated single-lane producer module (40 dual-row assemblers or 1 input belt).
+        let belt_speed = self.data.belts.get(&self.tier.belt).map_or(15.0, |b| b.items_per_s);
+        let near_ips = self.data.inserter_of(&self.tier.inserter).map_or(2.31, |i| i.items_per_s(1));
+        let far_ips = self.data.inserters.get("long-handed-inserter").map_or(1.15, |i| i.items_per_s(1));
+        let asm_speed = self.data.machines.get(&self.assembler).map_or(1.0, |m| m.speed);
+        let dual_arms = self.tech.entity_enabled("long-handed-inserter", &self.data);
+        for (item, rate) in &mut local_depot.rates {
+            let Some(rec) = self.data.recipes.get(item) else { continue };
+            if rec.ingredients.iter().chain(&rec.products).any(|a| a.kind == "fluid") || rec.time <= 0.0 {
+                continue;
+            }
+            let Some(prod) = rec.products.iter().find(|p| p.kind == "item" && p.name == *item && p.amount > 0.0) else {
+                continue;
+            };
+            let max_ing = rec.ingredients.iter().filter(|a| a.kind == "item").map(|a| a.amount).fold(0.0_f64, f64::max);
+            if max_ing <= 0.0 {
+                continue;
+            }
+            let belt_cap = (belt_speed / max_ing) * prod.amount * 0.95;
+            let per_m = asm_speed / rec.time;
+            let load_x: f64 = rec.ingredients.iter().take(2).map(|a| a.amount * per_m).sum();
+            let load_y: f64 = rec.ingredients.iter().skip(2).take(2).map(|a| a.amount * per_m).sum();
+            let load_z: f64 = rec.ingredients.iter().skip(4).map(|a| a.amount * per_m).sum();
+            let load_out = prod.amount * per_m;
+            let util = |cap: f64, load: f64| if load > 0.0 { cap / load } else { 1.0 };
+            let ratio = |a: f64, b: f64| {
+                1.0_f64.min(util(near_ips, a)).min(util(far_ips, b)).min(util(far_ips, load_z)).min(util(near_ips, load_out))
+            };
+            let dual = load_z == 0.0 && (load_y > 0.0 || dual_arms);
+            let max_exact = if dual {
+                20.0 * (ratio(load_x, load_y) + ratio(load_y, load_x))
+            } else {
+                18.0 * ratio(load_x, load_y)
+            };
+            let machine_cap = max_exact * prod.amount * per_m * 0.95;
+            let cap = belt_cap.min(machine_cap);
+            if cap > 1e-4 && *rate > cap {
+                self.plan.warnings.push(format!(
+                    "{item} 补给速率由 {:.3}/s 下调至单模块上限 {:.3}/s 以保留单条专用补给车道",
+                    *rate, cap
+                ));
+                *rate = cap;
+            }
         }
         let local_silo = self.local_platform_silo_inputs(platform);
         let extra_bus_rates = local_silo
@@ -3780,8 +3952,33 @@ impl Compiler {
                     let farm_count = self.plan.steps.iter().filter(|st| {
                         st.kind == "sa_ag_farm" && st.params.get("crop").and_then(Json::as_str) == Some(crop_for_seed)
                     }).count() as i64;
-                    if farm_count > 0 && i >= farm_count {
+                    if self.mine && i >= farm_count {
                         spec.no_seed_return = true;
+                    } else if self.mine
+                        && matches!(s.recipe.as_str(), "yumako-processing" | "jellynut-processing")
+                        && spec.machines < 2
+                    {
+                        // Size both seed-returning fruit processors to 2 biochambers (4 fast-inserter
+                        // outputs) so yumako mash and jelly saturate bioflux + rocket-part plans
+                        // simultaneously with 100% seed return and zero duplicate no-seed-return rows.
+                        spec.machines = 2;
+                    }
+                }
+                if kind == "sa_biochamber" && planet == "gleba" {
+                    if s.recipe == "bioflux" && i == 0 && spec.machines < 2 {
+                        // Two bioflux biochambers (4.0/s = 240/min) supply both nutrients-from-bioflux
+                        // and dual agricultural-science-pack biochambers without starving science packs.
+                        spec.machines = 2;
+                    } else if s.recipe == "agricultural-science-pack" && spec.machines < 2 {
+                        // Two agricultural-science-pack biochambers (1.5/s = 90/min) turn over the
+                        // perishable export ring buffer in ~6-9 min so packs stay ~70% fresh even
+                        // across long freighter turnaround intervals.
+                        spec.machines = 2;
+                    } else if s.recipe == "pentapod-egg" && spec.machines < 2 {
+                        // Two pentapod-egg biochambers (480/min max nutrients -> ~32 net eggs/min
+                        // -> ~48 packs/min) stay safely below nutrients-from-bioflux's ~832/min
+                        // east lane even with tap priority, leaving >= 350/min for downstream fuel.
+                        spec.machines = 2;
                     }
                 }
                 spec.aquilo_heat = is_aquilo;
@@ -3928,7 +4125,13 @@ impl Compiler {
         {
             tiers.pole = "medium-electric-pole".into();
         }
-        let chain = if self.tech.entity_enabled("fast-inserter", &self.data) {
+        let has_agri = packs.iter().any(|p| p == "agricultural-science-pack");
+        let chain = if has_agri
+            && self.tech.entity_enabled("bulk-inserter", &self.data)
+            && self.data.inserters.contains_key("bulk-inserter")
+        {
+            "bulk-inserter".into()
+        } else if self.tech.entity_enabled("fast-inserter", &self.data) {
             "fast-inserter".into()
         } else {
             tiers.inserter.clone()
@@ -4935,7 +5138,10 @@ mod rocket_silo_planning_tests {
             tech: Arc::new(TechState::everything()),
             bus: None,
             plan: Plan::new("p-freighter", "platform:inner_freighter", 0.0),
-            tier: Tiers::default(),
+            tier: Tiers {
+                inserter: "fast-inserter".into(),
+                ..Tiers::default()
+            },
             available: IndexMap::new(),
             mine: false,
             modules: "none".into(),
@@ -5909,11 +6115,15 @@ mod research_bottleneck_guard_tests {
         let spoil_lay = production::layout(&spoil_step.kind, &json!(spoil_step.params), &data).unwrap();
         assert!(spoil_lay.ports.iter().any(|p| p.kind == "out" && p.items == vec!["spoilage"]));
         assert!(
-            spoil_lay
-                .entities
-                .iter()
-                .any(|e| e.role == "spoilage" && e.filter.as_deref() == Some("iron-bacteria")),
-            "spoilage-producing biochamber must purge iron-bacteria, not steal spoilage"
+            spoil_lay.entities.iter().any(|e| {
+                e.role == "spoilage"
+                    && (e.filter.as_deref() == Some("iron-bacteria")
+                        || e.filters.as_ref().is_some_and(|fs| {
+                            fs.iter().any(|f| f == "iron-bacteria")
+                                && !fs.iter().any(|f| f == "spoilage")
+                        }))
+            }),
+            "spoilage-producing biochamber must purge iron-bacteria (and spoiled iron-ore), not steal spoilage"
         );
 
         // 2) Nauvis refined-concrete (3 solid inputs + water in chemical_cell) & barrel.
@@ -6923,5 +7133,50 @@ mod research_bottleneck_guard_tests {
         assert_eq!(ctx_lava.active_district_id(), "bus-vulcanus-bootstrap");
         assert!(ctx_lava.bus_state(Some("bus-vulcanus-bootstrap-2")).is_none());
         let _ = std::fs::remove_dir_all(&dir_lava);
+    }
+
+    #[test]
+    fn gleba_rocket_part_uses_bacteria_ore_and_electric_furnaces_without_mining() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut compiler = Compiler {
+            data,
+            tech: Arc::new(TechState::everything()),
+            bus: None,
+            plan: Plan::new("p-gleba-silo", "rocket-part", 0.1),
+            tier: Tiers::default(),
+            available: IndexMap::new(),
+            mine: true,
+            modules: "none".into(),
+            meters: false,
+            beacons: false,
+            assembler: "assembling-machine-2".into(),
+            furnace: "electric-furnace".into(),
+            surface: "gleba".into(),
+            recipe_overrides: IndexMap::new(),
+            exclude_recipes: Vec::new(),
+            instant_research: false,
+            has_landing_pad: true,
+        };
+        compiler.production("rocket-part", 0.1, true).unwrap();
+        compiler.reconnect_farm_seeds();
+        compiler.finish_chemistry("rocket-part").unwrap();
+        assert!(
+            compiler.plan.steps.iter().any(|s| s.kind == "sa_bacteria_ore" && s.outputs.contains_key("iron-ore")),
+            "Gleba rocket-part must produce iron-ore via sa_bacteria_ore"
+        );
+        assert!(
+            compiler.plan.steps.iter().any(|s| s.kind == "sa_bacteria_ore" && s.outputs.contains_key("copper-ore")),
+            "Gleba rocket-part must produce copper-ore via sa_bacteria_ore"
+        );
+        assert!(
+            !compiler.plan.steps.iter().any(|s| s.kind == "mining"),
+            "Gleba rocket-part must never emit mining steps for non-existent iron/copper/coal ore patches: {:?}",
+            compiler.plan.steps.iter().filter(|s| s.kind == "mining" || s.kind == "raw_lane").map(|s| (&s.id, &s.kind, &s.outputs, &s.params)).collect::<Vec<_>>()
+        );
+        let smelters: Vec<_> = compiler.plan.steps.iter().filter(|s| s.kind == "smelting").collect();
+        assert!(!smelters.is_empty(), "Gleba rocket-part should smelt bacteria ore into plates");
+        for sm in smelters {
+            assert_eq!(sm.params.get("bus_inputs"), Some(&json!(true)), "Gleba smelter {} must take ore from bus", sm.id);
+        }
     }
 }

@@ -323,18 +323,27 @@ local function configure_propellant_gates(p, gates)
     local e = pos and surface.find_entity(name, pos)
     if e and e.valid and e.force == force then return e end
   end
+  local function find_inserter(pos)
+    if not pos then return nil end
+    for _, e in ipairs(surface.find_entities_filtered { position = pos, type = "inserter", force = force }) do
+      if e.valid then return e end
+    end
+  end
   local ox_tank = find_owned("storage-tank", gates.oxidizer_tank)
   local fu_tank = find_owned("storage-tank", gates.fuel_tank)
-  local fu_ins = find_owned("inserter", gates.fuel_inserter)
-  local ox_ins = gates.oxidizer_inserter and find_owned("inserter", gates.oxidizer_inserter) or nil
-  local coal_ins = find_owned("inserter", gates.coal_inserter)
-  if not (ox_tank and fu_tank and fu_ins and coal_ins) then return false end
+  local fu_ins = find_inserter(gates.fuel_inserter)
+  local ox_ins = gates.oxidizer_inserter and find_inserter(gates.oxidizer_inserter) or nil
+  local coal_ins_list = {}
+  for _, pos in ipairs(gates.coal_inserters or (gates.coal_inserter and { gates.coal_inserter } or {})) do
+    local ci = find_inserter(pos)
+    if ci then coal_ins_list[#coal_ins_list + 1] = ci end
+  end
+  if not (ox_tank and fu_tank and fu_ins and #coal_ins_list > 0) then return false end
   local function link(a, b)
     if not a.is_connected_to(b) then a.connect_to(b, false) end
   end
   link(ox_tank.get_wire_connector(W.circuit_red, true), fu_ins.get_wire_connector(W.circuit_red, true))
   link(fu_tank.get_wire_connector(W.circuit_red, true), fu_ins.get_wire_connector(W.circuit_red, true))
-  link(fu_tank.get_wire_connector(W.circuit_red, true), coal_ins.get_wire_connector(W.circuit_red, true))
   local fcb = fu_ins.get_or_create_control_behavior()
   fcb.circuit_enable_disable = true
   fcb.circuit_condition = {
@@ -353,20 +362,25 @@ local function configure_propellant_gates(p, gates)
       second_signal = { type = "fluid", name = "thruster-fuel" },
     }
   end
-  local ccb = coal_ins.get_or_create_control_behavior()
-  ccb.circuit_enable_disable = true
-  ccb.circuit_condition = {
-    first_signal = { type = "fluid", name = "thruster-fuel" },
-    comparator = ">=",
-    constant = math.floor(gates.coal_min_fuel or 4000),
-  }
+  for _, coal_ins in ipairs(coal_ins_list) do
+    link(fu_tank.get_wire_connector(W.circuit_red, true), coal_ins.get_wire_connector(W.circuit_red, true))
+    local ccb = coal_ins.get_or_create_control_behavior()
+    ccb.circuit_enable_disable = true
+    ccb.circuit_condition = {
+      first_signal = { type = "fluid", name = "thruster-fuel" },
+      comparator = ">=",
+      constant = math.floor(gates.coal_min_fuel or 4000),
+    }
+  end
   if gates.calcite_sensor_belt and gates.east_basic_overflow then
     local belt = find_owned("transport-belt", gates.calcite_sensor_belt)
-    local ovf = find_owned("inserter", gates.east_basic_overflow)
+    local ovf = find_inserter(gates.east_basic_overflow)
     if belt and ovf then
       local bcb = belt.get_or_create_control_behavior()
       bcb.read_contents = true
-      pcall(function() bcb.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.hold end)
+      if not pcall(function() bcb.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.entire_belt_hold end) then
+        pcall(function() bcb.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.hold end)
+      end
       link(belt.get_wire_connector(W.circuit_green, true), ovf.get_wire_connector(W.circuit_green, true))
       local vcb = ovf.get_or_create_control_behavior()
       vcb.circuit_enable_disable = true
@@ -375,6 +389,33 @@ local function configure_propellant_gates(p, gates)
         comparator = ">=",
         constant = math.floor(gates.calcite_min_buffered or 2),
       }
+    end
+  end
+  if gates.sulfur_sensor_belt and type(gates.explosives_sulfur_gates) == "table" then
+    local sbelt = find_owned("transport-belt", gates.sulfur_sensor_belt)
+    if sbelt then
+      local sbcb = sbelt.get_or_create_control_behavior()
+      sbcb.read_contents = true
+      pcall(function() sbcb.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.hold end)
+      local function bind_sulfur_gate(gpos, min_sulfur)
+        local gins = find_inserter(gpos)
+        if gins then
+          link(sbelt.get_wire_connector(W.circuit_green, true), gins.get_wire_connector(W.circuit_green, true))
+          local gcb = gins.get_or_create_control_behavior()
+          gcb.circuit_enable_disable = true
+          gcb.circuit_condition = {
+            first_signal = { type = "item", name = "sulfur" },
+            comparator = ">=",
+            constant = min_sulfur,
+          }
+        end
+      end
+      for _, gpos in ipairs(gates.explosives_sulfur_gates) do
+        bind_sulfur_gate(gpos, 1)
+      end
+      for _, gpos in ipairs(gates.explosives_sulfur_gates_secondary or {}) do
+        bind_sulfur_gate(gpos, math.floor(gates.explosives_secondary_min_sulfur or 3))
+      end
     end
   end
   local function sqdist(a, b)
@@ -403,7 +444,7 @@ local function configure_propellant_gates(p, gates)
       link(fuel_poles[i].get_wire_connector(W.circuit_green, true), fuel_poles[i + 1].get_wire_connector(W.circuit_green, true))
     end
     if gates.basic_carbonic_gate then
-      local bc = find_owned("inserter", gates.basic_carbonic_gate)
+      local bc = find_inserter(gates.basic_carbonic_gate)
       local tap = bc and nearest_entity(fuel_poles, bc)
       if bc and tap then
         link(tap.get_wire_connector(W.circuit_green, true), bc.get_wire_connector(W.circuit_green, true))
@@ -416,12 +457,132 @@ local function configure_propellant_gates(p, gates)
         }
       end
     end
+    if gates.stern_metallic_gate then
+      local sm = find_inserter(gates.stern_metallic_gate)
+      local tap = sm and nearest_entity(fuel_poles, sm)
+      if sm and tap then
+        link(tap.get_wire_connector(W.circuit_green, true), sm.get_wire_connector(W.circuit_green, true))
+        local smcb = sm.get_or_create_control_behavior()
+        smcb.circuit_enable_disable = true
+        if gates.stern_iron_sensor_belt then
+          smcb.circuit_condition = {
+            first_signal = { type = "item", name = "iron-ore" },
+            comparator = ">=",
+            constant = math.floor(gates.stern_min_bow_iron_ore or 16),
+          }
+        elseif gates.power_sensor then
+          smcb.circuit_condition = {
+            first_signal = { type = "virtual", name = "signal-A" },
+            comparator = ">=",
+            constant = math.floor(gates.crusher_min_charge_pct or 45),
+          }
+        else
+          smcb.circuit_condition = {
+            first_signal = { type = "fluid", name = "thruster-fuel" },
+            comparator = ">=",
+            constant = math.floor(gates.stern_metallic_min_fuel or 5000),
+          }
+        end
+      end
+    end
+    local mag_gates = gates.mag_craft_gates
+    if (type(mag_gates) ~= "table" or #mag_gates == 0) and gates.mag_craft_gate then
+      mag_gates = { gates.mag_craft_gate }
+    end
+    if type(mag_gates) == "table" and #mag_gates > 0 and p.hub and p.hub.valid then
+      local hcb = p.hub.get_or_create_control_behavior()
+      pcall(function() hcb.read_contents = true end)
+      link(p.hub.get_wire_connector(W.circuit_red, true), fuel_poles[1].get_wire_connector(W.circuit_red, true))
+      for i = 1, #fuel_poles - 1 do
+        link(fuel_poles[i].get_wire_connector(W.circuit_red, true), fuel_poles[i + 1].get_wire_connector(W.circuit_red, true))
+      end
+      for _, mpos in ipairs(mag_gates) do
+        local mg = find_inserter(mpos)
+        local tap = mg and nearest_entity(fuel_poles, mg)
+        if mg and tap then
+          link(tap.get_wire_connector(W.circuit_red, true), mg.get_wire_connector(W.circuit_red, true))
+          local mcb = mg.get_or_create_control_behavior()
+          mcb.circuit_enable_disable = true
+          mcb.circuit_condition = {
+            first_signal = { type = "item", name = "firearm-magazine" },
+            comparator = "<",
+            constant = math.floor(gates.mag_craft_max or 700),
+          }
+        end
+      end
+    end
+    if gates.stern_mag_craft_gate and p.hub and p.hub.valid then
+      local smg = find_inserter(gates.stern_mag_craft_gate)
+      local tap = smg and nearest_entity(fuel_poles, smg)
+      if smg and tap then
+        local hcb = p.hub.get_or_create_control_behavior()
+        pcall(function() hcb.read_contents = true end)
+        link(p.hub.get_wire_connector(W.circuit_red, true), fuel_poles[1].get_wire_connector(W.circuit_red, true))
+        for i = 1, #fuel_poles - 1 do
+          link(fuel_poles[i].get_wire_connector(W.circuit_red, true), fuel_poles[i + 1].get_wire_connector(W.circuit_red, true))
+        end
+        link(tap.get_wire_connector(W.circuit_red, true), smg.get_wire_connector(W.circuit_red, true))
+        local smcb = smg.get_or_create_control_behavior()
+        smcb.circuit_enable_disable = true
+        smcb.circuit_condition = {
+          first_signal = { type = "item", name = "firearm-magazine" },
+          comparator = "<",
+          constant = math.floor(gates.stern_mag_craft_max or 2400),
+        }
+      end
+    end
+    if gates.railgun_craft_gate and p.hub and p.hub.valid then
+      local rcg = find_inserter(gates.railgun_craft_gate)
+      local tap = rcg and nearest_entity(fuel_poles, rcg)
+      if rcg and tap then
+        local hcb = p.hub.get_or_create_control_behavior()
+        pcall(function() hcb.read_contents = true end)
+        link(p.hub.get_wire_connector(W.circuit_red, true), fuel_poles[1].get_wire_connector(W.circuit_red, true))
+        for i = 1, #fuel_poles - 1 do
+          link(fuel_poles[i].get_wire_connector(W.circuit_red, true), fuel_poles[i + 1].get_wire_connector(W.circuit_red, true))
+        end
+        link(tap.get_wire_connector(W.circuit_red, true), rcg.get_wire_connector(W.circuit_red, true))
+        local rcb = rcg.get_or_create_control_behavior()
+        rcb.circuit_enable_disable = true
+        rcb.circuit_condition = {
+          first_signal = { type = "item", name = "railgun-ammo" },
+          comparator = "<",
+          constant = math.floor(gates.railgun_craft_max or 750),
+        }
+      end
+    end
+  end
+  for _, rg in ipairs(gates.crusher_return_gates or {}) do
+    local sb = rg.sensor_type == "inserter" and find_inserter(rg.sensor) or find_owned("transport-belt", rg.sensor)
+    local ge = rg.gate_type == "inserter" and find_inserter(rg.gate) or find_owned("transport-belt", rg.gate)
+    if sb and ge and rg.chunk then
+      local sbcb = sb.get_or_create_control_behavior()
+      if rg.sensor_type == "inserter" then
+        sbcb.circuit_read_hand_contents = true
+        pcall(function() sbcb.circuit_hand_read_mode = defines.control_behavior.inserter.hand_read_mode.hold end)
+      else
+        sbcb.read_contents = true
+        local rmode = rg.entire_belt
+          and defines.control_behavior.transport_belt.content_read_mode.entire_belt_hold
+          or defines.control_behavior.transport_belt.content_read_mode.hold
+        pcall(function() sbcb.read_contents_mode = rmode end)
+      end
+      link(sb.get_wire_connector(W.circuit_red, true), ge.get_wire_connector(W.circuit_red, true))
+      local gcb = ge.get_or_create_control_behavior()
+      gcb.circuit_enable_disable = true
+      gcb.circuit_condition = {
+        first_signal = { type = "item", name = rg.chunk },
+        comparator = rg.comparator or "=",
+        constant = math.floor(rg.constant or 0),
+      }
+    end
   end
   if type(gates.repro) == "table" then
     local rp = gates.repro
-    local intake = find_owned("inserter", rp.intake)
-    local cap = find_owned("inserter", rp.cap)
-    local cst = find_owned("constant-combinator", rp.constant)
+    local intake = find_inserter(rp.intake)
+    local cap = find_inserter(rp.cap)
+    local cst = rp.constant and find_owned("constant-combinator", rp.constant) or nil
+    local mdec = rp.metallic_decider and find_owned("decider-combinator", rp.metallic_decider) or nil
     local dec = find_owned("decider-combinator", rp.decider)
     local obelt = find_owned("transport-belt", rp.oval_belt)
     local rpoles = {}
@@ -429,46 +590,161 @@ local function configure_propellant_gates(p, gates)
       local pole = find_owned("medium-electric-pole", pos)
       if pole then rpoles[#rpoles + 1] = pole end
     end
-    if intake and cap and cst and dec and obelt and #rpoles > 0 then
-      local tap = nearest_entity(fuel_poles, rpoles[1])
-      if tap then
-        link(tap.get_wire_connector(W.circuit_green, true), rpoles[1].get_wire_connector(W.circuit_green, true))
-        for i = 1, #rpoles - 1 do
-          link(rpoles[i].get_wire_connector(W.circuit_green, true), rpoles[i + 1].get_wire_connector(W.circuit_green, true))
-        end
-        link(rpoles[#rpoles].get_wire_connector(W.circuit_green, true), dec.get_wire_connector(W.combinator_input_green, true))
-      end
-      local dcb = dec.get_or_create_control_behavior()
-      dcb.parameters = {
-        conditions = { {
-          first_signal = { type = "fluid", name = "thruster-fuel" },
-          comparator = ">=",
-          constant = math.floor(rp.oxide_min_fuel or 15000),
-        } },
-        outputs = { {
-          signal = { type = "item", name = "oxide-asteroid-chunk" },
-          copy_count_from_input = false,
-        } },
-      }
-      local ccb_r = cst.get_or_create_control_behavior()
-      local sec_r = ccb_r.get_section(1) or ccb_r.add_section()
-      if sec_r then
-        if sec_r.filters then
-          for i, _ in pairs(sec_r.filters) do pcall(function() sec_r.clear_slot(i) end) end
-        end
-        sec_r.set_slot(1, { value = { type = "item", name = "metallic-asteroid-chunk", quality = "normal" }, min = 1 })
-      end
-      link(cst.get_wire_connector(W.circuit_red, true), dec.get_wire_connector(W.combinator_output_red, true))
-      link(dec.get_wire_connector(W.combinator_output_red, true), intake.get_wire_connector(W.circuit_red, true))
-      pcall(function() intake.use_filters = true end)
-      local icb = intake.get_or_create_control_behavior()
-      pcall(function() icb.circuit_set_filters = true end)
+    if intake and cap and (cst or mdec) and dec and obelt and #rpoles > 0 then
       local obcb = obelt.get_or_create_control_behavior()
       obcb.read_contents = true
       if not pcall(function() obcb.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.entire_belt_hold end) then
         pcall(function() obcb.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.hold end)
       end
-      link(obelt.get_wire_connector(W.circuit_red, true), cap.get_wire_connector(W.circuit_red, true))
+      local ibelt = rp.ice_belt and find_owned("transport-belt", rp.ice_belt) or nil
+      local dcb = dec.get_or_create_control_behavior()
+      if mdec and ibelt then
+        -- Dual-decider per-chunk gating: RED carries oval contents via rpoles[1], GREEN carries West ice belt via rpoles.
+        -- Metallic filter enables only while oval metallic < metallic_oval_max; oxide filter enables only while ice >= oxide_min_ice AND oval oxide < oxide_oval_max.
+        local ibcb = ibelt.get_or_create_control_behavior()
+        ibcb.read_contents = true
+        if not pcall(function() ibcb.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.entire_belt_hold end) then
+          pcall(function() ibcb.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.hold end)
+        end
+        link(dec.get_wire_connector(W.combinator_input_green, true), rpoles[1].get_wire_connector(W.circuit_green, true))
+        for i = 1, #rpoles - 1 do
+          link(rpoles[i].get_wire_connector(W.circuit_green, true), rpoles[i + 1].get_wire_connector(W.circuit_green, true))
+        end
+        link(rpoles[#rpoles].get_wire_connector(W.circuit_green, true), ibelt.get_wire_connector(W.circuit_green, true))
+        link(obelt.get_wire_connector(W.circuit_red, true), rpoles[1].get_wire_connector(W.circuit_red, true))
+        link(rpoles[1].get_wire_connector(W.circuit_red, true), dec.get_wire_connector(W.combinator_input_red, true))
+        link(rpoles[1].get_wire_connector(W.circuit_red, true), mdec.get_wire_connector(W.combinator_input_red, true))
+        link(rpoles[1].get_wire_connector(W.circuit_red, true), cap.get_wire_connector(W.circuit_red, true))
+        dcb.parameters = {
+          conditions = {
+            {
+              first_signal = { type = "item", name = "ice" },
+              comparator = ">=",
+              constant = math.floor(rp.oxide_min_ice or 16),
+            },
+            {
+              first_signal = { type = "item", name = "oxide-asteroid-chunk" },
+              comparator = "<",
+              constant = math.floor(rp.oxide_oval_max or 4),
+              compare_type = "and",
+            },
+          },
+          outputs = { {
+            signal = { type = "item", name = "oxide-asteroid-chunk" },
+            copy_count_from_input = false,
+          } },
+        }
+        local mdcb = mdec.get_or_create_control_behavior()
+        if rp.metallic_min_iron_ore then
+          link(rpoles[1].get_wire_connector(W.circuit_green, true), mdec.get_wire_connector(W.combinator_input_green, true))
+          mdcb.parameters = {
+            conditions = {
+              {
+                first_signal = { type = "item", name = "iron-ore" },
+                comparator = ">=",
+                constant = math.floor(rp.metallic_min_iron_ore),
+              },
+              {
+                first_signal = { type = "item", name = "metallic-asteroid-chunk" },
+                comparator = "<",
+                constant = math.floor(rp.metallic_oval_max or 3),
+                compare_type = "and",
+              },
+            },
+            outputs = { {
+              signal = { type = "item", name = "metallic-asteroid-chunk" },
+              copy_count_from_input = false,
+            } },
+          }
+        else
+          mdcb.parameters = {
+            conditions = { {
+              first_signal = { type = "item", name = "metallic-asteroid-chunk" },
+              comparator = "<",
+              constant = math.floor(rp.metallic_oval_max or 3),
+            } },
+            outputs = { {
+              signal = { type = "item", name = "metallic-asteroid-chunk" },
+              copy_count_from_input = false,
+            } },
+          }
+        end
+        link(mdec.get_wire_connector(W.combinator_output_red, true), dec.get_wire_connector(W.combinator_output_red, true))
+        link(dec.get_wire_connector(W.combinator_output_red, true), intake.get_wire_connector(W.circuit_red, true))
+        if rp.oxide_repro_2_intake and rp.oxide_repro_2_relay then
+          local intake2 = find_inserter(rp.oxide_repro_2_intake)
+          local relay2 = find_owned("medium-electric-pole", rp.oxide_repro_2_relay)
+          if intake2 and relay2 then
+            link(rpoles[1].get_wire_connector(W.circuit_green, true), relay2.get_wire_connector(W.circuit_green, true))
+            link(relay2.get_wire_connector(W.circuit_green, true), intake2.get_wire_connector(W.circuit_green, true))
+            local cb2 = intake2.get_or_create_control_behavior()
+            cb2.circuit_enable_disable = true
+            cb2.circuit_condition = {
+              first_signal = { type = "item", name = "ice" },
+              comparator = ">=",
+              constant = math.floor(rp.oxide_min_ice or 16),
+            }
+          end
+        end
+      else
+        if ibelt then
+          local ibcb = ibelt.get_or_create_control_behavior()
+          ibcb.read_contents = true
+          if not pcall(function() ibcb.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.entire_belt_hold end) then
+            pcall(function() ibcb.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.hold end)
+          end
+          link(dec.get_wire_connector(W.combinator_input_green, true), rpoles[1].get_wire_connector(W.circuit_green, true))
+          for i = 1, #rpoles - 1 do
+            link(rpoles[i].get_wire_connector(W.circuit_green, true), rpoles[i + 1].get_wire_connector(W.circuit_green, true))
+          end
+          link(rpoles[#rpoles].get_wire_connector(W.circuit_green, true), ibelt.get_wire_connector(W.circuit_green, true))
+          dcb.parameters = {
+            conditions = { {
+              first_signal = { type = "item", name = "ice" },
+              comparator = ">=",
+              constant = math.floor(rp.oxide_min_ice or 20),
+            } },
+            outputs = { {
+              signal = { type = "item", name = "oxide-asteroid-chunk" },
+              copy_count_from_input = false,
+            } },
+          }
+        else
+          local tap = nearest_entity(fuel_poles, rpoles[1])
+          if tap then
+            link(tap.get_wire_connector(W.circuit_green, true), rpoles[1].get_wire_connector(W.circuit_green, true))
+            for i = 1, #rpoles - 1 do
+              link(rpoles[i].get_wire_connector(W.circuit_green, true), rpoles[i + 1].get_wire_connector(W.circuit_green, true))
+            end
+            link(rpoles[#rpoles].get_wire_connector(W.circuit_green, true), dec.get_wire_connector(W.combinator_input_green, true))
+          end
+          dcb.parameters = {
+            conditions = { {
+              first_signal = { type = "fluid", name = "thruster-fuel" },
+              comparator = ">=",
+              constant = math.floor(rp.oxide_min_fuel or 15000),
+            } },
+            outputs = { {
+              signal = { type = "item", name = "oxide-asteroid-chunk" },
+              copy_count_from_input = false,
+            } },
+          }
+        end
+        local ccb_r = cst.get_or_create_control_behavior()
+        local sec_r = ccb_r.get_section(1) or ccb_r.add_section()
+        if sec_r then
+          if sec_r.filters then
+            for i, _ in pairs(sec_r.filters) do pcall(function() sec_r.clear_slot(i) end) end
+          end
+          sec_r.set_slot(1, { value = { type = "item", name = "metallic-asteroid-chunk", quality = "normal" }, min = 1 })
+        end
+        link(cst.get_wire_connector(W.circuit_red, true), dec.get_wire_connector(W.combinator_output_red, true))
+        link(dec.get_wire_connector(W.combinator_output_red, true), intake.get_wire_connector(W.circuit_red, true))
+        link(obelt.get_wire_connector(W.circuit_red, true), cap.get_wire_connector(W.circuit_red, true))
+      end
+      pcall(function() intake.use_filters = true end)
+      local icb = intake.get_or_create_control_behavior()
+      pcall(function() icb.circuit_set_filters = true end)
       local cap_cb = cap.get_or_create_control_behavior()
       cap_cb.circuit_enable_disable = true
       cap_cb.circuit_condition = {
@@ -482,38 +758,53 @@ local function configure_propellant_gates(p, gates)
     local ab = gates.gun_ammo_backup
     local cst = find_owned("constant-combinator", ab.constant)
     local dec = find_owned("decider-combinator", ab.decider)
+    local edec = ab.edge_decider and find_owned("decider-combinator", ab.edge_decider) or nil
     local rpole = find_owned("medium-electric-pole", ab.relay)
     if cst and dec and rpole then
       local hcb = p.hub.get_or_create_control_behavior()
       pcall(function() hcb.read_contents = true end)
+      pcall(function() hcb.read_moving_from = true end)
+      pcall(function() hcb.read_moving_to = true end)
       link(p.hub.get_wire_connector(W.circuit_green, true), dec.get_wire_connector(W.combinator_input_green, true))
       local dcb = dec.get_or_create_control_behavior()
-      dcb.parameters = {
-        conditions = { {
-          first_signal = { type = "item", name = "uranium-rounds-magazine" },
-          comparator = "=",
-          constant = 0,
-        } },
-        outputs = { {
-          signal = { type = "item", name = "firearm-magazine" },
-          copy_count_from_input = false,
-        } },
-      }
       local ccb_a = cst.get_or_create_control_behavior()
       local sec_a = ccb_a.get_section(1) or ccb_a.add_section()
-      if sec_a then
-        if sec_a.filters then
-          for i, _ in pairs(sec_a.filters) do pcall(function() sec_a.clear_slot(i) end) end
-        end
-        sec_a.set_slot(1, { value = { type = "item", name = "uranium-rounds-magazine", quality = "normal" }, min = 1 })
+      if sec_a and sec_a.filters then
+        for i, _ in pairs(sec_a.filters) do pcall(function() sec_a.clear_slot(i) end) end
       end
       local nodes = {
-        { e = cst, w = cst.get_wire_connector(W.circuit_red, true) },
         { e = dec, w = dec.get_wire_connector(W.combinator_output_red, true) },
         { e = rpole, w = rpole.get_wire_connector(W.circuit_red, true) },
       }
+      if edec then
+        link(p.hub.get_wire_connector(W.circuit_green, true), edec.get_wire_connector(W.combinator_input_green, true))
+        dcb.parameters = {
+          conditions = {
+            { first_signal = { type = "space-location", name = "solar-system-edge" }, comparator = "=", constant = 0 },
+            { first_signal = { type = "item", name = "uranium-rounds-magazine" }, comparator = "=", constant = 0, compare_type = "or" },
+          },
+          outputs = { { signal = { type = "item", name = "firearm-magazine" }, copy_count_from_input = false } },
+        }
+        edec.get_or_create_control_behavior().parameters = {
+          conditions = {
+            { first_signal = { type = "space-location", name = "solar-system-edge" }, comparator = ">", constant = 0 },
+            { first_signal = { type = "item", name = "uranium-rounds-magazine" }, comparator = ">", constant = 0, compare_type = "and" },
+          },
+          outputs = { { signal = { type = "item", name = "uranium-rounds-magazine" }, copy_count_from_input = false } },
+        }
+        nodes[#nodes + 1] = { e = edec, w = edec.get_wire_connector(W.combinator_output_red, true) }
+      else
+        dcb.parameters = {
+          conditions = { { first_signal = { type = "item", name = "uranium-rounds-magazine" }, comparator = "=", constant = 0 } },
+          outputs = { { signal = { type = "item", name = "firearm-magazine" }, copy_count_from_input = false } },
+        }
+        if sec_a then
+          sec_a.set_slot(1, { value = { type = "item", name = "uranium-rounds-magazine", quality = "normal" }, min = 1 })
+        end
+        nodes[#nodes + 1] = { e = cst, w = cst.get_wire_connector(W.circuit_red, true) }
+      end
       for _, ipos in ipairs(ab.inserters or {}) do
-        local ins = find_owned("inserter", ipos)
+        local ins = find_inserter(ipos)
         if ins then
           pcall(function() ins.use_filters = true end)
           local icb = ins.get_or_create_control_behavior()
@@ -525,6 +816,91 @@ local function configure_propellant_gates(p, gates)
         for j = i + 1, #nodes do
           if sqdist(nodes[i].e, nodes[j].e) <= 78 then
             link(nodes[i].w, nodes[j].w)
+          end
+        end
+      end
+    end
+  end
+  if gates.power_sensor and #fuel_poles > 0 then
+    local acc = find_owned("accumulator", gates.power_sensor)
+    if acc then
+      local acb = acc.get_or_create_control_behavior()
+      acb.read_charge = true
+      local p_min = math.floor(gates.crusher_min_charge_pct or 45)
+      local green_poles = {}
+      for _, fp in ipairs(fuel_poles) do green_poles[#green_poles + 1] = fp end
+      local ftap = nearest_entity(fuel_poles, acc)
+      if ftap and sqdist(ftap, acc) <= 80 then
+        link(acc.get_wire_connector(W.circuit_green, true), ftap.get_wire_connector(W.circuit_green, true))
+      end
+      if type(gates.repro) == "table" then
+        local rp = gates.repro
+        local r2 = rp.oxide_repro_2_relay and find_owned("medium-electric-pole", rp.oxide_repro_2_relay) or nil
+        if r2 then
+          if sqdist(acc, r2) <= 80 then
+            link(acc.get_wire_connector(W.circuit_green, true), r2.get_wire_connector(W.circuit_green, true))
+          end
+          green_poles[#green_poles + 1] = r2
+        end
+        for _, rpos in ipairs(rp.relays or {}) do
+          local rpl = find_owned("medium-electric-pole", rpos)
+          if rpl then green_poles[#green_poles + 1] = rpl end
+        end
+      end
+      -- Extend green power-gate mesh across unused green-wire poles so wing crushers stay gated during Nauvis cold start.
+      local gseen = {}
+      for _, gp in ipairs(green_poles) do
+        if gp.unit_number then gseen[gp.unit_number] = true end
+      end
+      local all_poles = surface.find_entities_filtered { name = "medium-electric-pole", force = force }
+      local changed = true
+      while changed do
+        changed = false
+        for _, cand in ipairs(all_poles) do
+          if cand.valid and cand.unit_number and not gseen[cand.unit_number] then
+            local gc = cand.get_wire_connector(W.circuit_green, true)
+            local ok_gc, gconns = pcall(function() return gc and gc.connections end)
+            if gc and (not ok_gc or type(gconns) ~= "table" or #gconns == 0) then
+              local tap = nearest_entity(green_poles, cand)
+              if tap and sqdist(tap, cand) <= 80 then
+                link(tap.get_wire_connector(W.circuit_green, true), gc)
+                gseen[cand.unit_number] = true
+                green_poles[#green_poles + 1] = cand
+                changed = true
+              end
+            end
+          end
+        end
+      end
+      if gates.stern_iron_sensor_belt then
+        local ib = find_owned("transport-belt", gates.stern_iron_sensor_belt)
+        local itap = ib and nearest_entity(green_poles, ib)
+        if ib and itap and sqdist(itap, ib) <= 80 then
+          local ibcb = ib.get_or_create_control_behavior()
+          ibcb.read_contents = true
+          if not pcall(function() ibcb.read_contents_mode = defines.control_behavior.transport_belt_content_read_mode.entire_belt_hold end) then
+            if not pcall(function() ibcb.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.entire_belt_hold end) then
+              pcall(function() ibcb.read_contents_mode = defines.control_behavior.transport_belt_content_read_mode.hold end)
+              pcall(function() ibcb.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.hold end)
+            end
+          end
+          link(ib.get_wire_connector(W.circuit_green, true), itap.get_wire_connector(W.circuit_green, true))
+        end
+      end
+      for _, cr in ipairs(surface.find_entities_filtered { name = "crusher", force = force }) do
+        if cr.valid then
+          local tap = nearest_entity(green_poles, cr)
+          if tap and sqdist(tap, cr) <= 80 then
+            link(tap.get_wire_connector(W.circuit_green, true), cr.get_wire_connector(W.circuit_green, true))
+            pcall(function()
+              local ccb = cr.get_or_create_control_behavior()
+              ccb.circuit_enable_disable = true
+              ccb.circuit_condition = {
+                first_signal = { type = "virtual", name = "signal-A" },
+                comparator = ">=",
+                constant = p_min,
+              }
+            end)
           end
         end
       end
@@ -553,8 +929,10 @@ local function configure_collector_filters(p, specs)
         for i, _ in pairs(sec.filters) do pcall(function() sec.clear_slot(i) end) end
       end
       local target = math.floor(spec.target or 1)
+      local tmap = type(spec.targets) == "table" and spec.targets or nil
       for idx, chunk in ipairs(spec.chunks or {}) do
-        sec.set_slot(idx, { value = { type = "item", name = chunk, quality = "normal" }, min = target })
+        local ct = (tmap and type(tmap[chunk]) == "number") and math.floor(tmap[chunk]) or target
+        sec.set_slot(idx, { value = { type = "item", name = chunk, quality = "normal" }, min = ct })
       end
     end
     local cb = col.get_or_create_control_behavior()
@@ -683,6 +1061,13 @@ local function configure_thruster_throttle(p, spec)
     -- Hub outputs speed (signal-S) plus moving_from=1 / moving_to=2 space-location signals.
     hub.read_moving_from = true
     hub.read_moving_to = true
+    local low_items = combs.low_ammo_items
+    if (type(low_items) ~= "table" or #low_items == 0) and combs.low_ammo_item then
+      low_items = { { item = combs.low_ammo_item, min = combs.low_ammo_min or 300 } }
+    end
+    if type(low_items) == "table" and #low_items > 0 then
+      pcall(function() hub.read_contents = true end)
+    end
     local tconds = {}
     for _, loc in ipairs(TRANSIT_LOCATIONS) do
       if not prototypes.space_location or prototypes.space_location[loc] then
@@ -721,15 +1106,42 @@ local function configure_thruster_throttle(p, spec)
       second_constant = cruise_p,
       output_signal = { type = "virtual", name = "signal-C" },
     }
-    gate.get_or_create_control_behavior().parameters = {
-      conditions = {
+    local gconds
+    if type(low_items) == "table" and #low_items > 0 then
+      local low_spd = math.max(1, math.min(limit, math.floor(combs.low_ammo_speed or 5)))
+      gconds = {
+        { first_signal = { type = "virtual", name = "signal-M" }, comparator = ">", constant = 0 },
+        { first_signal = signal_s, comparator = "<", constant = limit, compare_type = "and" },
+        { first_signal = { type = "virtual", name = "signal-C" }, comparator = "<", constant = 1, compare_type = "and" },
+      }
+      for _, li in ipairs(low_items) do
+        if type(li) == "table" and li.item then
+          gconds[#gconds + 1] = {
+            first_signal = { type = "item", name = li.item },
+            comparator = ">=",
+            constant = math.max(1, math.floor(li.min or 300)),
+            compare_type = "and",
+          }
+        end
+      end
+      gconds[#gconds + 1] = { first_signal = { type = "virtual", name = "signal-M" }, comparator = ">", constant = 0, compare_type = "or" }
+      gconds[#gconds + 1] = { first_signal = signal_s, comparator = "<", constant = low_spd, compare_type = "and" }
+      gconds[#gconds + 1] = { first_signal = { type = "virtual", name = "signal-C" }, comparator = "<", constant = 1, compare_type = "and" }
+      gconds[#gconds + 1] = { first_signal = { type = "virtual", name = "signal-M" }, comparator = "=", constant = 0, compare_type = "or" }
+      gconds[#gconds + 1] = { first_signal = signal_s, comparator = "<", constant = limit, compare_type = "and" }
+      gconds[#gconds + 1] = { first_signal = { type = "virtual", name = "signal-T" }, comparator = "<", constant = 1, compare_type = "and" }
+    else
+      gconds = {
         { first_signal = { type = "virtual", name = "signal-M" }, comparator = ">", constant = 0 },
         { first_signal = signal_s, comparator = "<", constant = limit, compare_type = "and" },
         { first_signal = { type = "virtual", name = "signal-C" }, comparator = "<", constant = 1, compare_type = "and" },
         { first_signal = { type = "virtual", name = "signal-M" }, comparator = "=", constant = 0, compare_type = "or" },
         { first_signal = signal_s, comparator = "<", constant = limit, compare_type = "and" },
         { first_signal = { type = "virtual", name = "signal-T" }, comparator = "<", constant = 1, compare_type = "and" },
-      },
+      }
+    end
+    gate.get_or_create_control_behavior().parameters = {
+      conditions = gconds,
       outputs = { {
         signal = { type = "virtual", name = "signal-P" },
         copy_count_from_input = false,
@@ -817,7 +1229,7 @@ local function prepare_fusion_departure(p, startup, throttle)
   local state = { ready = false, charge_j = charge,
     coolant = reactor.get_fluid_count("fluoroketone-cold") }
   if not power_ready then
-    if charge < 120000000 then
+    if charge < 90000000 then
       state.reason = "charging_accumulators"
       return state
     end
@@ -839,8 +1251,22 @@ local function prepare_fusion_departure(p, startup, throttle)
   end
   state.fuel = fluids["thruster-fuel"] or 0
   state.oxidizer = fluids["thruster-oxidizer"] or 0
-  state.ready = math.min(state.fuel, state.oxidizer) >= 9500
-  if not state.ready then state.reason = "awaiting_propellant" end
+  local inv = p.hub and p.hub.valid and p.hub.get_inventory(defines.inventory.hub_main) or nil
+  local rockets = inv and inv.get_item_count("rocket") or 0
+  local railgun = inv and inv.get_item_count("railgun-ammo") or 0
+  state.rockets = rockets
+  state.railgun = railgun
+  local prop_ok = math.min(state.fuel, state.oxidizer) >= 24500
+  local rockets_ok = rockets >= 1100
+  local railgun_ok = railgun >= 910
+  state.ready = prop_ok and rockets_ok and railgun_ok
+  if not prop_ok then
+    state.reason = "awaiting_propellant"
+  elseif not rockets_ok then
+    state.reason = "awaiting_rockets"
+  elseif not railgun_ok then
+    state.reason = "awaiting_railgun_ammo"
+  end
   return state
 end
 
@@ -1011,7 +1437,7 @@ local function inject_home_stores_wait_conditions(p, owner, recs)
   if owner.fusion_startup then return recs end
   local home = owner.stores_planet or "nauvis"
   local store_conds = {}
-  local ammo_floor = 0
+  local ammo_floors = {}
   for _, item in ipairs(util.sorted_keys(owner.hub_stores)) do
     local target = math.floor(tonumber(owner.hub_stores[item]) or 0)
     local iproto = prototypes.item[item]
@@ -1030,8 +1456,11 @@ local function inject_home_stores_wait_conditions(p, owner, recs)
             constant = need,
           },
         }
-        if item == "firearm-magazine" and need > 1 then
-          ammo_floor = math.min(math.max(100, math.floor(target * 0.35)), need - 1)
+        if (item == "firearm-magazine" or item == "piercing-rounds-magazine" or item == "rocket") and need > 1 then
+          ammo_floors[#ammo_floors + 1] = {
+            item = item,
+            floor = math.min(math.max(100, math.floor(target * 0.45)), need - 1),
+          }
         end
       end
     end
@@ -1073,33 +1502,35 @@ local function inject_home_stores_wait_conditions(p, owner, recs)
       }
       cloned.wait_conditions = merged
       out[idx] = cloned
-    elseif has_home_stop and ammo_floor > 0 and type(rec) == "table" and rec.station ~= home
+    elseif has_home_stop and #ammo_floors > 0 and type(rec) == "table" and rec.station ~= home
         and type(rec.wait_conditions) == "table" and #rec.wait_conditions > 0 then
-      -- Remote planet orbits spawn continuous asteroids; return home to restock magazines
-      -- before exhausting gun-turret ammo if remote cargo loading stalls.
+      -- Remote planet orbits spawn continuous asteroids; return home to restock ammo
+      -- before exhausting turret magazines or rockets if remote cargo loading stalls.
       local cloned = {}
       for k, v in pairs(rec) do cloned[k] = v end
       local merged = {}
-      local has_low_ammo = false
+      local has_low_ammo = {}
       for _, cond in ipairs(rec.wait_conditions) do
         merged[#merged + 1] = cond
         if type(cond) == "table" and cond.type == "item_count" and type(cond.condition) == "table"
             and type(cond.condition.first_signal) == "table"
-            and cond.condition.first_signal.name == "firearm-magazine"
+            and type(cond.condition.first_signal.name) == "string"
             and (cond.condition.comparator == "<" or cond.condition.comparator == "<=") then
-          has_low_ammo = true
+          has_low_ammo[cond.condition.first_signal.name] = true
         end
       end
-      if not has_low_ammo then
-        merged[#merged + 1] = {
-          type = "item_count",
-          compare_type = "or",
-          condition = {
-            first_signal = { type = "item", name = "firearm-magazine" },
-            comparator = "<",
-            constant = ammo_floor,
-          },
-        }
+      for _, af in ipairs(ammo_floors) do
+        if not has_low_ammo[af.item] then
+          merged[#merged + 1] = {
+            type = "item_count",
+            compare_type = "or",
+            condition = {
+              first_signal = { type = "item", name = af.item },
+              comparator = "<",
+              constant = af.floor,
+            },
+          }
+        end
       end
       cloned.wait_conditions = merged
       out[idx] = cloned
@@ -1327,6 +1758,24 @@ function P.set_schedule(a)
   if recs and #recs >= 2 and owner and owner.index == p.index and owner.hub_stores then
     recs = inject_home_stores_wait_conditions(p, owner, recs)
   end
+  if recs and #recs > 0 then
+    local normalized = {}
+    for i, r in ipairs(recs) do
+      if type(r) == "table" then
+        local copy = {}
+        for _, k in ipairs(util.sorted_keys(r)) do
+          copy[k] = r[k]
+        end
+        -- Factorio 2.1 treats omitted wait_conditions on a multi-stop schedule stop as 0-tick pass-through;
+        -- hold at terminal solar-system-edge via a vanilla time condition instead of immediately reversing.
+        if #recs > 1 and i == #recs and copy.station == "solar-system-edge" and copy.wait_conditions == nil then
+          copy.wait_conditions = { { type = "time", compare_type = "and", ticks = 36000 } }
+        end
+        normalized[#normalized + 1] = copy
+      end
+    end
+    recs = normalized
+  end
   local set_ok = false
   if recs and #recs > 0 then
     set_ok = apply_schedule_records(p, recs)
@@ -1336,6 +1785,9 @@ function P.set_schedule(a)
   end
   if a.paused ~= nil then
     pcall(function() p.paused = a.paused and true or false end)
+  end
+  if set_ok and owner and owner.index == p.index then
+    owner.visited_locations = {}
   end
   local paused = nil
   pcall(function() paused = p.paused end)
@@ -1473,6 +1925,15 @@ local function platform_status(a, p)
     out.ai_owned = (owner ~= nil and owner.index == p.index) or false
     if out.ai_owned and owner.stores_planet then
       out.stores_planet = owner.stores_planet
+    end
+    if out.ai_owned and type(owner.visited_locations) == "table" then
+      local visited = {}
+      for _, loc_name in ipairs(util.sorted_keys(owner.visited_locations)) do
+        visited[#visited + 1] = loc_name
+      end
+      if #visited > 0 then
+        out.visited_locations = visited
+      end
     end
     out.request_missing = p.hub.request_missing_construction_materials == true
     local s = p.surface
@@ -1628,7 +2089,7 @@ function P.status_owned(a)
   return platform_status(a, p)
 end
 
---- 纯原版退役外星永久搁浅 AI 平台（服务端严格复验 stranded_remote 与 AI 所有权，直接调用原版 p.destroy 作废整船，零免费返还）
+--- 纯原版退役外星永久搁浅 AI 平台，或清理已被小行星彻底摧毁的 AI 平台残余归属登记（零免费返还、绝不接管玩家同名平台）
 function P.retire_stranded(a)
   local force = util.force()
   local name = a and a.name
@@ -1639,9 +2100,31 @@ function P.retire_stranded(a)
   local map = owner_table(force)
   local owner = map[name]
   if not owner then
-    error("拒绝退役非 AI 登记平台：" .. tostring(name))
+    return { ok = false, reason = "not_registered", retired = name }
   end
-  local p = owned_platform(force, name, owner.index)
+  local p
+  for _, q in pairs(force.platforms) do
+    if q.valid and q.index == owner.index then
+      p = q
+      break
+    end
+  end
+  if not p then
+    if find(name) ~= nil then
+      return { ok = false, reason = "name_occupied", retired = name }
+    end
+    local prev_index = owner.index
+    map[name] = nil
+    return {
+      ok = true,
+      retired = name,
+      previous_index = prev_index,
+      already_destroyed = true,
+    }
+  end
+  if p.name ~= name then
+    error("AI 平台已改名，未修改任何平台")
+  end
   local vitals = inspect_stranded_vitals(p, home)
   if not vitals.stranded_remote then
     error(string.format(
@@ -2351,6 +2834,19 @@ function P.ensure_planet_surface(a)
     no_enemies = surface.map_gen_settings.no_enemies_mode == true,
     enemies = surface.count_entities_filtered { force = "enemy" },
   }
+end
+
+--- Record real platform arrivals from native space-platform state transitions.
+function P.on_platform_state_changed(e)
+  local p = e and e.platform
+  if not (p and p.valid) then return end
+  if p.space_connection then return end
+  local loc = p.space_location and p.space_location.name or nil
+  if not loc then return end
+  local owner = owner_table(p.force)[p.name]
+  if not (owner and owner.index == p.index) then return end
+  owner.visited_locations = owner.visited_locations or {}
+  owner.visited_locations[loc] = game.tick
 end
 
 return P

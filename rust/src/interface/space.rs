@@ -333,17 +333,27 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 landing_unloaders = Some(dst_summary);
             }
             let pads = district::store(ctx)?.with_snapshot(Some(to), |snap| {
-                snap.district_data
-                    .values()
-                    .filter_map(|blob| {
-                        serde_json::from_value::<BusState>(blob.get("bus_state")?.clone()).ok()
-                    })
-                    .flat_map(|b| b.modules.into_iter().chain(b.detached))
-                    .filter(|m| m.kind == "landing")
-                    .flat_map(|m| m.entities)
-                    .filter(|e| e.name == "cargo-landing-pad")
-                    .map(|e| center(&e))
-                    .collect::<Vec<_>>()
+                let mut out = Vec::new();
+                for blob in snap.district_data.values() {
+                    let Some(bus) = blob.get("bus_state") else { continue };
+                    for key in ["modules", "detached"] {
+                        let Some(mods) = bus.get(key).and_then(Json::as_array) else { continue };
+                        for m in mods {
+                            if m.get("kind").and_then(Json::as_str) != Some("landing") {
+                                continue;
+                            }
+                            let Some(ents) = m.get("entities").and_then(Json::as_array) else { continue };
+                            for e in ents {
+                                if e.get("name").and_then(Json::as_str) == Some("cargo-landing-pad") {
+                                    if let Some(c) = json_entity_center(e) {
+                                        out.push(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                out
             })?;
             let mut result = logistics.setup_interplanetary_route(
                 name,
@@ -367,6 +377,9 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 .is_some_and(|s| s["robonet_link_ok"] == false);
             if let Some(rep) = replaced_stranded {
                 result["replaced_stranded"] = json!(true);
+                if rep["rebuilt_destroyed"] == true {
+                    result["rebuilt_destroyed"] = json!(true);
+                }
                 result["stranded_replacement"] = rep;
             }
             if let Some(src_summary) = source_export {
@@ -1232,6 +1245,97 @@ fn pick_robonet_target(
     sorted.first().copied()
 }
 
+/// On Fulgora, attach one `lightning-rod` beside each newly planned relay `roboport`
+/// in `chain` that is not already covered by an existing or newly added lightning rod
+/// or collector. Placed strictly inside `bounds`, outside `blocked` and `chain`
+/// footprints, so rods flow through the same `check_placement` + `build` pipeline.
+fn attach_fulgora_relay_lightning_rods(
+    ctx: &LogisticsContext,
+    data: &crate::rules::gamedata::GameData,
+    surface: &str,
+    chain: &mut Vec<Entity>,
+    blocked: &HashSet<(i64, i64)>,
+    bounds: (i64, i64, i64, i64),
+) -> Result<usize> {
+    if crate::rules::surface_ctx::canonical_planet(surface) != "fulgora"
+        || !ctx.tech().entity_enabled("lightning-rod", data)
+    {
+        return Ok(0);
+    }
+    let (x0, y0, x1, y1) = bounds;
+    let mut protectors: Vec<(Point, f64)> = Vec::new();
+    let store = district::store(ctx)?;
+    let asset_prot = store.with_snapshot(Some(surface), |snap| {
+        snap.assets
+            .assets
+            .values()
+            .filter(|a| a.owner == "ai" && matches!(a.name.as_str(), "lightning-rod" | "lightning-collector"))
+            .map(|a| {
+                let r = if a.name == "lightning-collector" { 22.0 } else { 12.0 };
+                ((a.x as f64 + a.w as f64 / 2.0, a.y as f64 + a.h as f64 / 2.0), r)
+            })
+            .collect::<Vec<_>>()
+    })?;
+    protectors.extend(asset_prot);
+    for e in ctx.bus_entities(None) {
+        if matches!(e.name.as_str(), "lightning-rod" | "lightning-collector") {
+            let r = if e.name == "lightning-collector" { 22.0 } else { 12.0 };
+            protectors.push((e.center(), r));
+        }
+    }
+    let mut occupied: HashSet<(i64, i64)> = HashSet::new();
+    let mut roboports: Vec<(i64, i64, i64, i64)> = Vec::new();
+    for e in chain.iter() {
+        occupied.extend(e.tiles());
+        if e.name == ROBOPORT {
+            roboports.push((e.x, e.y, e.w, e.h));
+        } else if matches!(e.name.as_str(), "lightning-rod" | "lightning-collector") {
+            let r = if e.name == "lightning-collector" { 22.0 } else { 12.0 };
+            protectors.push((e.center(), r));
+        }
+    }
+    let mut added: Vec<Entity> = Vec::new();
+    for (rx, ry, rw, rh) in roboports {
+        let rcx = rx as f64 + rw as f64 / 2.0;
+        let rcy = ry as f64 + rh as f64 / 2.0;
+        if protectors
+            .iter()
+            .any(|&(pc, rad)| (rcx - pc.0).hypot(rcy - pc.1) <= rad)
+        {
+            continue;
+        }
+        let mut cands: Vec<(f64, i64, i64)> = Vec::new();
+        for tx in (rx - 6)..=(rx + rw + 5) {
+            if tx < x0 || tx >= x1 {
+                continue;
+            }
+            for ty in (ry - 6)..=(ry + rh + 5) {
+                if ty < y0 || ty >= y1 {
+                    continue;
+                }
+                if blocked.contains(&(tx, ty)) || occupied.contains(&(tx, ty)) {
+                    continue;
+                }
+                let d = (tx as f64 + 0.5 - rcx).hypot(ty as f64 + 0.5 - rcy);
+                if d <= 12.0 {
+                    cands.push((d, tx, ty));
+                }
+            }
+        }
+        cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
+        if let Some((_, tx, ty)) = cands.first().copied() {
+            let rod = crate::geometry::templates::base::make(data, "lightning-rod", tx, ty, N)?
+                .role("robonet");
+            occupied.extend(rod.tiles());
+            protectors.push((rod.center(), 12.0));
+            added.push(rod);
+        }
+    }
+    let count = added.len();
+    chain.extend(added);
+    Ok(count)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn link_export_roboports(
     ctx: &LogisticsContext,
@@ -1240,6 +1344,33 @@ fn link_export_roboports(
     all_ports: &[Point],
     target_boxes: &[FBox],
     extra_joins: &[Point],
+    mode: BuildMode,
+    tag: &str,
+) -> Result<(bool, Option<String>)> {
+    link_export_roboports_with_keepout(
+        ctx,
+        depot_id,
+        seeds,
+        all_ports,
+        target_boxes,
+        extra_joins,
+        0,
+        false,
+        mode,
+        tag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn link_export_roboports_with_keepout(
+    ctx: &LogisticsContext,
+    depot_id: &str,
+    seeds: &[Point],
+    all_ports: &[Point],
+    target_boxes: &[FBox],
+    extra_joins: &[Point],
+    target_keepout_pad: i64,
+    standalone: bool,
     mode: BuildMode,
     tag: &str,
 ) -> Result<(bool, Option<String>)> {
@@ -1303,6 +1434,21 @@ fn link_export_roboports(
         for y in y0..y1 {
             if crate::logistics::base::is_tile_in_boxes((x, y), &banned) {
                 blocked.insert((x, y));
+            }
+        }
+    }
+    let mut target_keepout: HashSet<(i64, i64)> = HashSet::new();
+    if target_keepout_pad > 0 {
+        for &(tx0, ty0, tx1, ty1) in target_boxes {
+            let kx0 = (tx0.floor() as i64 - target_keepout_pad).max(x0);
+            let ky0 = (ty0.floor() as i64 - target_keepout_pad).max(y0);
+            let kx1 = (tx1.ceil() as i64 + target_keepout_pad).min(x1 - 1);
+            let ky1 = (ty1.ceil() as i64 + target_keepout_pad).min(y1 - 1);
+            for x in kx0..=kx1 {
+                for y in ky0..=ky1 {
+                    target_keepout.insert((x, y));
+                    blocked.insert((x, y));
+                }
             }
         }
     }
@@ -1398,7 +1544,8 @@ fn link_export_roboports(
     if chain.is_none() && mode == BuildMode::Instant && can_fill {
         let margin = ctx.s_margin().max(2);
         blocked.retain(|&tile| {
-            !is_liquid_char(grid.at_char(tile))
+            target_keepout.contains(&tile)
+                || !is_liquid_char(grid.at_char(tile))
                 || crate::execution::terrain::protected_tile(&grid, &banned, tile, margin)
         });
         chain = find(&blocked, 24)?;
@@ -1414,6 +1561,9 @@ fn link_export_roboports(
     };
     if chain.is_empty() {
         return Ok((true, None));
+    }
+    if planet == "fulgora" {
+        attach_fulgora_relay_lightning_rods(ctx, &data, &surface, &mut chain, &blocked, (x0, y0, x1, y1))?;
     }
     if !fill_route {
         for _ in 0..8 {
@@ -1460,7 +1610,19 @@ fn link_export_roboports(
                 break;
             }
             match find(&blocked, 24)? {
-                Some(next) if !next.is_empty() => chain = next,
+                Some(mut next) if !next.is_empty() => {
+                    if planet == "fulgora" {
+                        attach_fulgora_relay_lightning_rods(
+                            ctx,
+                            &data,
+                            &surface,
+                            &mut next,
+                            &blocked,
+                            (x0, y0, x1, y1),
+                        )?;
+                    }
+                    chain = next;
+                }
                 _ => break,
             }
         }
@@ -1477,6 +1639,9 @@ fn link_export_roboports(
         let mut step = PlanStep::new("link", "robonet", &format!("串联 {depot_id} 到 {tag} 物流网"));
         step.params.insert("depot".into(), json!(depot_id));
         step.params.insert("allow_landfill".into(), json!(fill_route));
+        if standalone {
+            step.params.insert("standalone".into(), json!(true));
+        }
         step.params.insert("entities".into(), serde_json::to_value(&chain)?);
         plan.steps.push(step);
         if planet == "aquilo" {
@@ -1509,6 +1674,31 @@ fn link_export_roboports(
         crate::execution::power::shield_fulgora_logistics(ctx, mode.as_str(), false)?;
     }
     Ok((true, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn link_roboports_to_target(
+    ctx: &LogisticsContext,
+    depot_id: &str,
+    seeds: &[Point],
+    target: Point,
+    target_keepout_pad: i64,
+    mode: BuildMode,
+    tag: &str,
+) -> Result<(bool, Option<String>)> {
+    let target_box = (target.0 - 2.0, target.1 - 2.0, target.0 + 2.0, target.1 + 2.0);
+    link_export_roboports_with_keepout(
+        ctx,
+        depot_id,
+        seeds,
+        seeds,
+        &[target_box],
+        &[],
+        target_keepout_pad,
+        true,
+        mode,
+        tag,
+    )
 }
 
 /// Pick a clear, powered 4×7 site next to `silo_box` for a silo-side export relay
@@ -1826,7 +2016,21 @@ fn ensure_route_source_export(
                 );
                 let limits: serde_json::Map<String, Json> = missing
                     .iter()
-                    .map(|it| (it.clone(), json!(items.get(it).copied().unwrap_or(500))))
+                    .map(|it| {
+                        let req = items.get(it).copied().unwrap_or(500);
+                        let limit = if data.items.get(it).is_some_and(|proto| proto.spoil_ticks > 0) {
+                            if req > 600 {
+                                req
+                            } else {
+                                let stack = stack_of(it).max(1);
+                                let slots = ((req + stack - 1) / stack + 1).clamp(1, 6);
+                                slots * stack
+                            }
+                        } else {
+                            req
+                        };
+                        (it.clone(), json!(limit))
+                    })
                     .collect();
                 step.params.insert("items".into(), json!(missing));
                 step.params.insert("limits".into(), Json::Object(limits));
@@ -2244,41 +2448,62 @@ fn ensure_route_landing_unloaders(
     }
     let store = district::store(ctx)?;
     let found = store.with_snapshot(Some(dst), |snap| {
-        let mut cands: Vec<(String, String, BusState)> = Vec::new();
+        let mut cands: Vec<(String, String, String, HashSet<String>)> = Vec::new();
         for (did, blob) in &snap.district_data {
-            let Some(raw) = blob.get("bus_state") else {
+            let Some(bus) = blob.get("bus_state") else {
                 continue;
             };
-            let Ok(bus) = serde_json::from_value::<BusState>(raw.clone()) else {
+            let Some(mods) = bus.get("modules").and_then(Json::as_array) else {
                 continue;
             };
-            if let Some(m) = bus.modules.iter().find(|m| {
-                m.kind == "landing" && m.entities.iter().any(|e| e.name == "cargo-landing-pad")
+            if let Some(m) = mods.iter().find(|m| {
+                m.get("kind").and_then(Json::as_str) == Some("landing")
+                    && m.get("entities")
+                        .and_then(Json::as_array)
+                        .is_some_and(|ents| {
+                            ents.iter()
+                                .any(|e| e.get("name").and_then(Json::as_str) == Some("cargo-landing-pad"))
+                        })
             }) {
-                cands.push((did.clone(), m.id.clone(), bus));
+                let Some(mid) = m.get("id").and_then(Json::as_str) else {
+                    continue;
+                };
+                let pole = bus
+                    .get("pole")
+                    .and_then(Json::as_str)
+                    .unwrap_or("small-electric-pole")
+                    .to_string();
+                let exports: HashSet<String> = m
+                    .get("ports")
+                    .and_then(Json::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p.get("kind").and_then(Json::as_str) == Some("out"))
+                    .filter_map(|p| {
+                        let items = p.get("items")?.as_array()?;
+                        if items.len() == 1 {
+                            items[0].as_str().map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                cands.push((did.clone(), mid.to_string(), pole, exports));
             }
         }
         cands.sort_by(|a, b| a.0.cmp(&b.0));
         cands.into_iter().next()
     })?;
-    let Some((district_id, module_id, bus)) = found else {
+    let Some((district_id, module_id, pole, existing_exports)) = found else {
         return Ok((
             json!({"ok": true, "skipped": "no_bus_landing_module"}),
             vec![],
         ));
     };
-    let existing_exports: HashSet<String> = bus
-        .modules
-        .iter()
-        .find(|m| m.id == module_id)
-        .into_iter()
-        .flat_map(|m| m.ports.iter())
-        .filter(|p| p.kind == "out" && p.items.len() == 1)
-        .map(|p| p.items[0].clone())
-        .collect();
     let missing: Vec<String> = unload_items
-        .into_iter()
-        .filter(|it| !existing_exports.contains(it))
+        .iter()
+        .filter(|it| !existing_exports.contains(*it))
+        .cloned()
         .collect();
     if missing.is_empty() {
         return Ok((
@@ -2310,9 +2535,12 @@ fn ensure_route_landing_unloaders(
         ));
     }
     let dst_ctx = ctx.with_surface_and_district(dst, &district_id);
+    let _ = dst_ctx.perception.refresh_game_data();
     let data = dst_ctx.data();
-    let inserter = dst_ctx.tech().best("inserter", &data, None);
-    let pole = bus.pole.clone();
+    let tech = dst_ctx.tech();
+    let default_inserter = tech.best("inserter", &data, None);
+    let bulk_ready =
+        tech.entity_enabled("bulk-inserter", &data) && data.inserters.contains_key("bulk-inserter");
     let mut key_parts: Vec<&str> = vec![dst, &district_id, &module_id];
     for it in &missing {
         key_parts.push(it.as_str());
@@ -2333,10 +2561,15 @@ fn ensure_route_landing_unloaders(
             if let Some(prev) = &prev_id {
                 step.needs.push(prev.clone());
             }
+            let item_inserter = if item == "agricultural-science-pack" && bulk_ready {
+                "bulk-inserter"
+            } else {
+                default_inserter.as_str()
+            };
             step.params.insert("module_id".into(), json!(module_id));
             step.params.insert("item".into(), json!(item));
             step.params.insert("rate".into(), json!(0.5));
-            step.params.insert("inserter".into(), json!(inserter));
+            step.params.insert("inserter".into(), json!(item_inserter));
             step.params.insert("pole".into(), json!(pole));
             plan.steps.push(step);
             prev_id = Some(sid);
@@ -2689,11 +2922,15 @@ fn mark_platform_draw_hook_done(ctx: &LogisticsContext, surface: &str, name: &st
     }
 }
 
-/// Pure-vanilla replacement of a permanently stranded remote AI platform:
-/// strictly requires `stranded_remote == true` & `ai_owned == true`, verifies the home
-/// shipyard is ready before retiring the wreck via `platform_retire_stranded` (vanilla
-/// `p.destroy`, zero refunded materials), then launches and completes a fresh replacement
-/// ship on `home` using normal depot quotas and rocket launches.
+/// Pure-vanilla replacement of a permanently stranded OR already-destroyed AI platform:
+/// - When `exists == true`: strictly requires `stranded_remote == true` & `ai_owned == true`,
+///   verifies the home shipyard is ready, retires the wreck via `platform_retire_stranded`
+///   (vanilla `p.destroy`, zero refunded materials), then launches and builds a fresh ship.
+/// - When `exists != true`: verifies the home shipyard is ready and calls
+///   `platform_retire_stranded` to verify the name was an AI-owned platform whose hull was
+///   destroyed (`already_destroyed == true`, rejecting unregistered names and player ships),
+///   recovers the exact `previous_index` for idempotent quota funding (`{name}#r{prev_index}`),
+///   and launches & completes the replacement ship on `home` using normal rockets.
 #[allow(clippy::too_many_arguments)]
 fn replace_stranded_platform_if_needed(
     ctx: &LogisticsContext,
@@ -2718,18 +2955,22 @@ fn replace_stranded_platform_if_needed(
         "platform_status",
         json!({"name": name, "surface": home, "home": home, "silos": []}),
     )?;
-    if status["exists"] != true
-        || status["stranded_remote"] != true
-        || status["ai_owned"] != true
+    let exists = status["exists"] == true;
+    if exists
+        && (status["stranded_remote"] != true || status["ai_owned"] != true)
     {
         return Ok(None);
     }
 
-    // Verify the home shipyard (silos + depot + live logistic network) BEFORE retiring.
-    let Some(home_district) = find_home_launch_district(ctx, home)? else {
-        return Err(Error::Command(format!(
-            "平台 {name} 在外星轨道永久搁浅，但母星 {home} 缺少含发射井与补给站的发射区，无法建造替补船"
-        )));
+    // Verify the home shipyard (silos + depot + live logistic network) BEFORE retiring/clearing.
+    let home_district = match find_home_launch_district(ctx, home)? {
+        Some(d) => d,
+        None if !exists => return Ok(None),
+        None => {
+            return Err(Error::Command(format!(
+                "平台 {name} 在外星轨道永久搁浅，但母星 {home} 缺少含发射井与补给站的发射区，无法建造替补船"
+            )));
+        }
     };
     let home_ctx = ctx.with_surface_and_district(home, &home_district);
     let Some(bus) = home_ctx.bus_state(None) else {
@@ -2769,7 +3010,7 @@ fn replace_stranded_platform_if_needed(
     }
     if live_intakes.is_empty() {
         return Err(Error::Command(format!(
-            "母星发射区 {home_district} 补给站未接入实际物流网，拒绝退役外星搁浅平台 {name}"
+            "母星发射区 {home_district} 补给站未接入实际物流网，拒绝重建平台 {name}"
         )));
     }
     let all_ports: Vec<_> = modules
@@ -2788,13 +3029,13 @@ fn replace_stranded_platform_if_needed(
         .collect();
     if !depot_reaches_silo(&live_intakes, &all_ports, &bounds) {
         return Err(Error::Command(format!(
-            "母星发射区 {home_district} 补给站未与发射井连通，拒绝退役外星搁浅平台 {name}"
+            "母星发射区 {home_district} 补给站未与发射井连通，拒绝重建平台 {name}"
         )));
     }
     let live_silos = live_depot_silos(&home_ctx, &live_intakes, &all_ports, &bounds)?;
     if live_silos.is_empty() {
         return Err(Error::Command(format!(
-            "母星发射区 {home_district} 发射井未在补给站物流网覆盖内，拒绝退役外星搁浅平台 {name}"
+            "母星发射区 {home_district} 发射井未在补给站物流网覆盖内，拒绝重建平台 {name}"
         )));
     }
     let launch_silos: Vec<_> = live_silos.into_iter().map(|i| silos[i].clone()).collect();
@@ -2807,36 +3048,45 @@ fn replace_stranded_platform_if_needed(
         .map(center)
         .collect();
 
-    // 1) Retire the permanently stranded wreck (server re-verifies stranded_remote & ownership).
+    // 1) Retire stranded wreck OR clear stale AI owner entry for an already-destroyed hull.
     let retired = home_ctx.bridge().call(
         "platform_retire_stranded",
         json!({"name": name, "home": home}),
     )?;
     if retired["ok"] != true {
+        if !exists {
+            return Ok(None);
+        }
         return Err(Error::Command(format!(
             "退役外星永久搁浅平台 {name} 失败：{retired}"
         )));
     }
+    let already_destroyed = retired["already_destroyed"] == true;
     let prev_index = retired["previous_index"].as_u64().unwrap_or(0);
-
-    // 2) Wait for Factorio's scheduled deletion (1 tick) to remove the old platform cleanly.
-    let delete_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let mut deleted = false;
-    while std::time::Instant::now() < delete_deadline {
-        let probe = home_ctx.bridge().call(
-            "platform_status",
-            json!({"name": name, "surface": home, "home": home, "silos": []}),
-        )?;
-        if probe["exists"] == false {
-            deleted = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(poll_sleep_ms.clamp(1, 250)));
+    if !exists && !already_destroyed {
+        return Ok(None);
     }
-    if !deleted {
-        return Err(Error::Command(format!(
-            "旧搁浅平台 {name}（index={prev_index}）在 15s 内未完成销毁，取消重建以防重名冲突"
-        )));
+
+    // 2) If a live wreck was just retired, wait for Factorio's 1-tick deletion to finish.
+    if !already_destroyed {
+        let delete_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut deleted = false;
+        while std::time::Instant::now() < delete_deadline {
+            let probe = home_ctx.bridge().call(
+                "platform_status",
+                json!({"name": name, "surface": home, "home": home, "silos": []}),
+            )?;
+            if probe["exists"] == false {
+                deleted = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(poll_sleep_ms.clamp(1, 250)));
+        }
+        if !deleted {
+            return Err(Error::Command(format!(
+                "旧搁浅平台 {name}（index={prev_index}）在 15s 内未完成销毁，取消重建以防重名冲突"
+            )));
+        }
     }
 
     // 3) Launch a fresh replacement platform on home and top up depot quotas with a unique key.
@@ -2854,7 +3104,22 @@ fn replace_stranded_platform_if_needed(
         .as_u64()
         .filter(|&i| i > 0)
         .ok_or_else(|| Error::Command(format!("替补平台 {name} 未返回有效编号")))?;
-    let funding_key = format!("{name}#r{prev_index}");
+    let funding_key = if prev_index > 0 {
+        format!("{name}#r{prev_index}")
+    } else {
+        let prefix = format!("{name}#rebuild");
+        let next_n = depot
+            .and_then(|m| m.info.get("funded_platforms"))
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+            .filter_map(|s| s.strip_prefix(&prefix).and_then(|t| t.parse::<u64>().ok()))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        format!("{prefix}{next_n}")
+    };
     let quotas_res = if let Some(depot_mod) = depot {
         ensure_launch_platform_quotas_for_key(
             &home_ctx,
@@ -2925,6 +3190,7 @@ fn replace_stranded_platform_if_needed(
     }
     Ok(Some(json!({
         "replaced": true,
+        "rebuilt_destroyed": already_destroyed,
         "previous_index": prev_index,
         "new_index": new_index,
         "home": home,
@@ -2958,6 +3224,14 @@ fn ghost_repair_demand(status: &Json) -> BTreeMap<String, i64> {
     demand
 }
 
+fn json_entity_center(e: &Json) -> Option<Vec<f64>> {
+    let x = e.get("x")?.as_f64()?;
+    let y = e.get("y")?.as_f64()?;
+    let w = e.get("w").and_then(Json::as_f64).unwrap_or(1.0);
+    let h = e.get("h").and_then(Json::as_f64).unwrap_or(1.0);
+    Some(vec![x + w / 2.0, y + h / 2.0])
+}
+
 fn collect_surface_silos(
     store: &crate::world::WorldStore,
     surface: &str,
@@ -2971,14 +3245,23 @@ fn collect_surface_silos(
                 .district_data
                 .get(did)
                 .and_then(|blob| blob.get("bus_state"))
-                .and_then(|v| serde_json::from_value::<BusState>(v.clone()).ok())
             else {
                 continue;
             };
-            for m in bus.modules.iter().chain(bus.detached.iter()) {
-                for e in &m.entities {
-                    if e.name == "rocket-silo" {
-                        out.push(center(e));
+            for key in ["modules", "detached"] {
+                let Some(mods) = bus.get(key).and_then(Json::as_array) else {
+                    continue;
+                };
+                for m in mods {
+                    let Some(ents) = m.get("entities").and_then(Json::as_array) else {
+                        continue;
+                    };
+                    for e in ents {
+                        if e.get("name").and_then(Json::as_str) == Some("rocket-silo") {
+                            if let Some(c) = json_entity_center(e) {
+                                out.push(c);
+                            }
+                        }
                     }
                 }
             }
@@ -3018,27 +3301,43 @@ fn find_home_depot_for_repair(
                 .district_data
                 .get(did)
                 .and_then(|blob| blob.get("bus_state"))
-                .and_then(|v| serde_json::from_value::<BusState>(v.clone()).ok())
             else {
                 continue;
             };
-            for (midx, m) in bus.modules.iter().enumerate() {
-                if m.kind != "depot" || m.info.get("mall") == Some(&Json::Bool(true)) {
+            let Some(mods) = bus.get("modules").and_then(Json::as_array) else {
+                continue;
+            };
+            let quota_lanes: HashMap<i64, &str> = bus
+                .get("lanes")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|l| l.get("quota").and_then(Json::as_bool) == Some(true))
+                .filter_map(|l| Some((l.get("index")?.as_i64()?, l.get("item")?.as_str()?)))
+                .collect();
+            let taps = bus.get("taps").and_then(Json::as_array);
+            for (midx, m) in mods.iter().enumerate() {
+                if m.get("kind").and_then(Json::as_str) != Some("depot")
+                    || m.get("info").and_then(|i| i.get("mall")) == Some(&Json::Bool(true))
+                {
                     continue;
                 }
-                let quota_items: HashSet<&str> = bus
-                    .taps
-                    .iter()
-                    .filter(|t| t.module == m.id)
-                    .filter_map(|t| bus.lanes.iter().find(|l| l.index == t.lane && l.quota))
-                    .map(|l| l.item.as_str())
+                let Some(mid) = m.get("id").and_then(Json::as_str) else {
+                    continue;
+                };
+                let quota_items: HashSet<&str> = taps
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| t.get("module").and_then(Json::as_str) == Some(mid))
+                    .filter_map(|t| t.get("lane").and_then(Json::as_i64))
+                    .filter_map(|idx| quota_lanes.get(&idx).copied())
                     .collect();
                 if quota_items.is_empty() {
                     continue;
                 }
                 let funded_match = m
-                    .info
-                    .get("funded_platforms")
+                    .get("info")
+                    .and_then(|i| i.get("funded_platforms"))
                     .and_then(Json::as_array)
                     .is_some_and(|arr| {
                         arr.iter().any(|v| v.as_str() == Some(platform_name))
@@ -3065,7 +3364,7 @@ fn find_home_depot_for_repair(
                     quota_items.len(),
                     midx,
                     did.clone(),
-                    m.id.clone(),
+                    mid.to_string(),
                 );
                 if best.as_ref().is_none_or(|cur| cand > *cur) {
                     best = Some(cand);
@@ -3085,23 +3384,23 @@ fn clear_hull_repair_grants_on_surface(
     let to_clear: Vec<(String, Json, Vec<String>)> = store.with_snapshot(Some(home_surface), |snap| {
         let mut out = Vec::new();
         for (did, blob) in &snap.district_data {
-            let Some(bus) = blob
+            let Some(mods) = blob
                 .get("bus_state")
-                .and_then(|v| serde_json::from_value::<BusState>(v.clone()).ok())
+                .and_then(|v| v.get("modules"))
+                .and_then(Json::as_array)
             else {
                 continue;
             };
-            let depot_ids: Vec<String> = bus
-                .modules
+            let depot_ids: Vec<String> = mods
                 .iter()
                 .filter(|m| {
-                    m.kind == "depot"
-                        && m.info
-                            .get("repair_grants")
+                    m.get("kind").and_then(Json::as_str) == Some("depot")
+                        && m.get("info")
+                            .and_then(|i| i.get("repair_grants"))
                             .and_then(Json::as_object)
                             .is_some_and(|rg| rg.contains_key(platform_name))
                 })
-                .map(|m| m.id.clone())
+                .filter_map(|m| m.get("id").and_then(Json::as_str).map(str::to_owned))
                 .collect();
             if !depot_ids.is_empty() {
                 out.push((did.clone(), blob.clone(), depot_ids));
@@ -6105,6 +6404,296 @@ mod tests {
             assert!(out.is_none());
             assert!(!*bridge.retire_called.lock().unwrap());
         }
+    }
+
+    #[test]
+    fn replace_stranded_platform_rebuilds_destroyed_freighter_with_idempotent_quota_key() {
+        use super::replace_stranded_platform_if_needed;
+        use crate::core::{Bridge, BuildMode, Error, Json, Result, Settings};
+        use crate::geometry::bus_layout::{BusManager, FeedRec, Lane, ModuleRec, TapRec};
+        use crate::geometry::templates::production;
+        use crate::logistics::LogisticsContext;
+        use crate::perception::scanner::PerceptionEngine;
+        use crate::rules::TechState;
+        use crate::world::{WorldStore, WorldTransaction};
+        use indexmap::IndexMap;
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex, RwLock};
+
+        struct DestroyedBridge {
+            phase: Mutex<u8>,
+            polls: Mutex<u32>,
+            registered: Mutex<bool>,
+            quotas: Mutex<BTreeMap<String, (i64, i64)>>,
+            cas_calls: Mutex<u32>,
+            retire_calls: Mutex<u32>,
+        }
+        impl Bridge for DestroyedBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 100})),
+                    "export_prototypes" => Ok(json!({})),
+                    "platform_network" => Ok(json!([{"x": 0.0, "y": 0.0, "robots": 20, "idle": 20, "items": {}, "cells": 2}])),
+                    "landing_pads" => Ok(json!({"pads": []})),
+                    "platform_status" => {
+                        let ph = *self.phase.lock().unwrap();
+                        if ph == 0 {
+                            Ok(json!({"exists": false}))
+                        } else {
+                            Ok(json!({
+                                "exists": true,
+                                "index": 6,
+                                "hub": true,
+                                "ai_owned": true,
+                                "location": "nauvis",
+                                "entity_ghosts": 0,
+                                "tile_ghosts": 0,
+                                "thrusters": 2,
+                                "collectors": 3,
+                                "stranded_remote": false
+                            }))
+                        }
+                    }
+                    "platform_retire_stranded" => {
+                        *self.retire_calls.lock().unwrap() += 1;
+                        if !*self.registered.lock().unwrap() {
+                            return Ok(json!({"ok": false, "reason": "not_registered", "retired": args["name"]}));
+                        }
+                        *self.registered.lock().unwrap() = false;
+                        Ok(json!({
+                            "ok": true,
+                            "retired": "Fulgora freighter",
+                            "previous_index": 5,
+                            "already_destroyed": true
+                        }))
+                    }
+                    "platform_create_owned" => {
+                        assert_eq!(args["name"], "Fulgora freighter");
+                        assert_eq!(args["planet"], "nauvis");
+                        *self.phase.lock().unwrap() = 1;
+                        Ok(json!({"index": 6, "name": "Fulgora freighter", "state": "waiting_for_starter_pack", "created": true}))
+                    }
+                    "platform_ghosts_owned" => {
+                        let mut ph = self.phase.lock().unwrap();
+                        if *ph < 2 {
+                            Ok(json!({"ready": false, "state": "waiting_for_starter_pack"}))
+                        } else {
+                            *ph = 3;
+                            Ok(json!({"ready": true, "tiles": 200, "entities": 60}))
+                        }
+                    }
+                    "platform_status_owned" => {
+                        let mut p = self.polls.lock().unwrap();
+                        *p += 1;
+                        let mut ph = self.phase.lock().unwrap();
+                        if *ph == 1 && *p >= 2 {
+                            *ph = 2;
+                        }
+                        if *ph == 3 {
+                            Ok(json!({
+                                "exists": true, "index": 6, "hub": true, "ai_owned": true,
+                                "location": "nauvis", "entity_ghosts": 0, "tile_ghosts": 0,
+                                "thrusters": 2, "collectors": 3, "stranded_remote": false
+                            }))
+                        } else if *ph == 2 {
+                            Ok(json!({
+                                "exists": true, "index": 6, "hub": true, "ai_owned": true,
+                                "location": "nauvis", "entity_ghosts": 0, "tile_ghosts": 0,
+                                "thrusters": 0, "stranded_remote": false
+                            }))
+                        } else {
+                            Ok(json!({
+                                "exists": true, "index": 6, "hub": false, "ai_owned": true,
+                                "location": "nauvis", "stranded_remote": false
+                            }))
+                        }
+                    }
+                    "quota_cas" => {
+                        *self.cas_calls.lock().unwrap() += 1;
+                        let item = args["i"].as_str().unwrap().to_string();
+                        let target = args["target"].as_i64().unwrap();
+                        self.quotas.lock().unwrap().insert(item, (args["expected"].as_i64().unwrap(), target));
+                        Ok(json!({"ok": true, "g": target, "passed": 0}))
+                    }
+                    "share_bus_splitters" => Ok(json!({"ok": true, "updated": 0})),
+                    other => Err(Error::Command(format!("unexpected destroyed mock call: {other}"))),
+                }
+            }
+        }
+
+        let data = crate::rules::gamedata::bundled_space_age();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-rebuild-destroyed-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "nauvis");
+        let items = vec!["iron-plate".to_string()];
+        let supply = IndexMap::from([("iron-plate".to_string(), 1.0)]);
+        let mut bus = BusManager::create(
+            0, 0, &items, "transport-belt", 6, 4, "medium-electric-pole", &supply, data.clone(), true,
+        )
+        .unwrap();
+        let silo_lay = production::layout(
+            "silo",
+            &json!({
+                "items": ["low-density-structure", "processing-unit", "rocket-fuel"],
+                "recipe": "rocket-part",
+                "belt": "transport-belt",
+                "inserter": "fast-inserter",
+                "pole": "medium-electric-pole"
+            }),
+            &data,
+        )
+        .unwrap();
+        bus.add_module(&silo_lay, Some("p18:silo"), "silo", Some(0)).unwrap();
+        let silo_ent = bus.state.module("p18:silo").unwrap().entities.iter().find(|e| e.name == "rocket-silo").unwrap().clone();
+        let mut depot_info = crate::core::Map::new();
+        depot_info.insert("funded_platforms".into(), json!(["Fulgora freighter"]));
+        bus.state.modules.push(ModuleRec {
+            id: "p18:s80-depot".into(), kind: "depot".into(), name: "depot".into(),
+            x: silo_ent.x, y: silo_ent.y - 6, width: 8, height: 8,
+            entities: vec![Entity::new(ROBOPORT, silo_ent.x, silo_ent.y - 6, 4, 4, 0)],
+            ports: vec![], external: vec![], warnings: vec![], info: depot_info,
+        });
+        let mut qinfo = crate::core::Map::new();
+        qinfo.insert("quota".into(), json!({"item": STARTER_PACK, "grant": 1, "const": [20, 2]}));
+        bus.state.modules.push(ModuleRec {
+            id: "p18:s1-starter".into(), kind: "production".into(), name: "production".into(),
+            x: 20, y: 0, width: 8, height: 8, entities: vec![], ports: vec![], external: vec![], warnings: vec![], info: qinfo,
+        });
+        bus.state.lanes.push(Lane {
+            index: 1, item: STARTER_PACK.into(), fc: 20, from_west: false,
+            supply: 1.0, demand: 1.0, key: Some(format!("p18:{STARTER_PACK}")), to_end: false, quota: true,
+        });
+        bus.state.feeds.push(FeedRec { lane: 1, c: 20, module: "p18:s1-starter".into(), port: "out".into(), rate: 1.0 });
+        bus.state.taps.push(TapRec { lane: 1, x: 80, module: "p18:s80-depot".into(), port: STARTER_PACK.into(), rate: 1.0, share_output: false });
+        let mut tx = WorldTransaction::new("seed-nauvis-rebuild");
+        tx.district_data_updates.insert("bus-nauvis-orbit".into(), json!({"bus_state": serde_json::to_value(&bus.state).unwrap()}));
+        store.commit(&tx, Some("nauvis")).unwrap();
+
+        let bridge = Arc::new(DestroyedBridge {
+            phase: Mutex::new(0),
+            polls: Mutex::new(0),
+            registered: Mutex::new(false),
+            quotas: Mutex::new(BTreeMap::new()),
+            cas_calls: Mutex::new(0),
+            retire_calls: Mutex::new(0),
+        });
+        let settings = Arc::new(RwLock::new(Settings { surface: "fulgora".into(), ..Default::default() }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(), bridge.clone(), Some(data), Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), Some("bus-fulgora-recycling".into()), None);
+
+        // 1) Unregistered nonexistent name must return Ok(None) with 0 quota_cas calls.
+        let unreg = replace_stranded_platform_if_needed(
+            &ctx, "Unknown ship", "nauvis", Some("inner_freighter"), BuildMode::Instant, 5, 1,
+        )
+        .unwrap();
+        assert!(unreg.is_none());
+        assert_eq!(*bridge.cas_calls.lock().unwrap(), 0);
+
+        // 2) Destroyed AI-registered Fulgora freighter clears stale owner & rebuilds cleanly.
+        *bridge.registered.lock().unwrap() = true;
+        let rep = replace_stranded_platform_if_needed(
+            &ctx, "Fulgora freighter", "nauvis", Some("inner_freighter"), BuildMode::Instant, 5, 1,
+        )
+        .unwrap()
+        .expect("destroyed AI freighter must rebuild on Nauvis");
+        assert_eq!(rep["replaced"], true);
+        assert_eq!(rep["rebuilt_destroyed"], true);
+        assert_eq!(rep["previous_index"], 5);
+        assert_eq!(rep["new_index"], 6);
+        assert_eq!(bridge.quotas.lock().unwrap().get(STARTER_PACK), Some(&(1, 2)));
+        let cas_after_rebuild = *bridge.cas_calls.lock().unwrap();
+        let retire_after_rebuild = *bridge.retire_calls.lock().unwrap();
+
+        // 3) Re-calling when replacement exists & is healthy must be a zero-op (no double quota!).
+        let second = replace_stranded_platform_if_needed(
+            &ctx, "Fulgora freighter", "nauvis", Some("inner_freighter"), BuildMode::Instant, 5, 1,
+        )
+        .unwrap();
+        assert!(second.is_none());
+        assert_eq!(*bridge.cas_calls.lock().unwrap(), cas_after_rebuild);
+        assert_eq!(*bridge.retire_calls.lock().unwrap(), retire_after_rebuild);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_export_roboports_attaches_lightning_rods_on_fulgora() {
+        use super::attach_fulgora_relay_lightning_rods;
+        use crate::core::{Bridge, Error, Json, Result, Settings};
+        use crate::logistics::LogisticsContext;
+        use crate::perception::scanner::PerceptionEngine;
+        use crate::rules::TechState;
+        use crate::world::WorldStore;
+        use std::collections::HashSet;
+        use std::sync::{Arc, RwLock};
+
+        struct DummyBridge;
+        impl Bridge for DummyBridge {
+            fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+                Err(Error::Command(format!("unexpected call {cmd}")))
+            }
+        }
+
+        let data = crate::rules::gamedata::bundled_space_age();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-fulgora-relay-rods-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "fulgora");
+        let settings = Arc::new(RwLock::new(Settings { surface: "fulgora".into(), ..Default::default() }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(), Arc::new(DummyBridge), Some(data.clone()), Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), Some("bus-fulgora-recycling".into()), None);
+
+        let mut chain = vec![
+            Entity::new(ROBOPORT, 10, 10, 4, 4, 0),
+            Entity::new("big-electric-pole", 14, 11, 2, 2, 0),
+            Entity::new(ROBOPORT, 56, 10, 4, 4, 0),
+            Entity::new("big-electric-pole", 54, 11, 2, 2, 0),
+        ];
+        let mut blocked = HashSet::new();
+        blocked.insert((9, 10)); // block one adjacent tile to verify collision avoidance
+        let bounds = (0, 0, 80, 40);
+        let added = attach_fulgora_relay_lightning_rods(&ctx, &data, "fulgora", &mut chain, &blocked, bounds).unwrap();
+        assert_eq!(added, 2, "each unprotected Fulgora relay roboport should receive 1 lightning-rod");
+        let rods: Vec<&Entity> = chain.iter().filter(|e| e.name == "lightning-rod").collect();
+        assert_eq!(rods.len(), 2);
+
+        // Verify zero collisions with blocked/chain and every roboport is within 12 tiles of a rod.
+        let mut seen = HashSet::new();
+        for e in &chain {
+            for t in e.tiles() {
+                assert!(!blocked.contains(&t), "{} overlaps blocked tile {t:?}", e.name);
+                assert!(seen.insert(t), "{} overlaps another entity at {t:?}", e.name);
+            }
+        }
+        for rp in chain.iter().filter(|e| e.name == ROBOPORT) {
+            let rc = rp.center();
+            assert!(
+                rods.iter().any(|r| (rc.0 - r.center().0).hypot(rc.1 - r.center().1) <= 12.0),
+                "roboport at {rc:?} not covered by any attached lightning-rod"
+            );
+        }
+        // Calling again must be idempotent (0 extra rods once covered).
+        let added2 = attach_fulgora_relay_lightning_rods(&ctx, &data, "fulgora", &mut chain, &blocked, bounds).unwrap();
+        assert_eq!(added2, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
