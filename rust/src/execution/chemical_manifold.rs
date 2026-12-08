@@ -49,19 +49,51 @@ struct PlannedSource {
     pole: Option<Entity>,
 }
 
+const FLUID_SEGMENTS_BATCH: usize = 1024;
+const MAX_SEGMENT_TILES: usize = 4096;
+
 fn err(msg: &str) -> Error {
     Error::Command(format!("化工总管：{msg}"))
 }
 
 fn pipe_snapshot(ctx: &LogisticsContext, positions: &[Tile]) -> Result<Json> {
     let surface = ctx.surface();
-    let reply = ctx.bridge().call("fluid_segments", json!({"surface":surface,"positions":positions}))?;
-    if reply["surface"] != surface || reply["tick"].as_u64().is_none()
-        || reply["rows"].as_array().is_none_or(|r| r.len() != positions.len())
-    {
+    if positions.is_empty() {
         return Err(err("游戏返回的管网读数不完整"));
     }
-    Ok(reply)
+    if positions.len() <= FLUID_SEGMENTS_BATCH {
+        let reply = ctx.bridge().call("fluid_segments", json!({"surface":surface,"positions":positions}))?;
+        if reply["surface"] != surface || reply["tick"].as_u64().is_none()
+            || reply["rows"].as_array().is_none_or(|r| r.len() != positions.len())
+        {
+            return Err(err("游戏返回的管网读数不完整"));
+        }
+        return Ok(reply);
+    }
+    let mut rows = Vec::with_capacity(positions.len());
+    let mut last_tick = None;
+    let mut owned_job_restore = true;
+    for chunk in positions.chunks(FLUID_SEGMENTS_BATCH) {
+        let reply = ctx.bridge().call("fluid_segments", json!({"surface":surface,"positions":chunk}))?;
+        let Some(tick) = reply["tick"].as_u64() else {
+            return Err(err("游戏返回的管网读数不完整"));
+        };
+        let Some(chunk_rows) = reply["rows"].as_array().filter(|r| r.len() == chunk.len()) else {
+            return Err(err("游戏返回的管网读数不完整"));
+        };
+        if reply["surface"] != surface {
+            return Err(err("游戏返回的管网读数不完整"));
+        }
+        last_tick = Some(tick);
+        owned_job_restore &= reply["owned_job_restore"].as_bool().unwrap_or(false);
+        rows.extend(chunk_rows.iter().cloned());
+    }
+    Ok(json!({
+        "surface": surface,
+        "tick": last_tick.unwrap_or(0),
+        "rows": rows,
+        "owned_job_restore": owned_job_restore,
+    }))
 }
 
 /// Restrict membership to the completed cell steps of this plan and retain
@@ -338,7 +370,13 @@ fn known_non_fluid_tiles(snap: &crate::world::WorldSnapshot, halo: BoxI) -> FxSe
     tiles
 }
 
-pub(super) fn prepare(ctx: &LogisticsContext, plan: &Plan, step: &mut PlanStep, mode: &str) -> Result<Vec<Entity>> {
+pub(super) fn prepare_avoiding(
+    ctx: &LogisticsContext,
+    plan: &Plan,
+    step: &mut PlanStep,
+    mode: &str,
+    extra_blocked: &FxSet<Tile>,
+) -> Result<Vec<Entity>> {
     let data = ctx.data();
     let name = step.params.get("fluid").and_then(Json::as_str).filter(|n| data.is_fluid(n))
         .ok_or_else(|| err("缺少有效流体类型"))?.to_owned();
@@ -346,7 +384,7 @@ pub(super) fn prepare(ctx: &LogisticsContext, plan: &Plan, step: &mut PlanStep, 
     let new_raw = step.kind == "chemical_raw";
     if new_raw && !matches!(name.as_str(), "crude-oil" | "water") { return Err(err("暂仅支持独立原油井和取水点")); }
     let mut roots = sources(plan, step, &name, new_raw)?;
-    if roots.len() >= 256 {
+    if roots.len() >= MAX_SEGMENT_TILES {
         return Err(err("管口数量超过同一帧现场核对上限"));
     }
     let positions: Vec<_> = roots.iter().map(|r| r.stub.pipe).collect();
@@ -464,6 +502,7 @@ pub(super) fn prepare(ctx: &LogisticsContext, plan: &Plan, step: &mut PlanStep, 
             }
         }
     }
+    reserved.extend(extra_blocked.iter().copied());
     unavailable.extend(reserved.iter().copied());
     let mut fittings = Vec::new();
     let mut network_parts = Vec::new();
@@ -520,7 +559,7 @@ pub(super) fn prepare(ctx: &LogisticsContext, plan: &Plan, step: &mut PlanStep, 
     };
     network_parts.extend(added);
     let pumps: Vec<_> = network_parts.iter().filter(|e| e.name == PUMP).collect();
-    if network_parts.is_empty() || roots.len() + network_parts.len() - pumps.len() > 256 {
+    if network_parts.is_empty() || roots.len() + network_parts.len() - pumps.len() > MAX_SEGMENT_TILES {
         return Err(err("拟议总管无法在一帧内完整确认"));
     }
     if !pumps.is_empty() && step.rate > 1200.0 {
@@ -881,6 +920,47 @@ mod tests {
         assert!(!safe.contains(&(-905, 417)), "player entities must remain guarded");
         assert!(!safe.contains(&(-900, 417)), "drills can have uranium fluid boxes");
         assert!(!safe.contains(&(-895, 417)), "chemical plants have fluid boxes");
+    }
+
+    #[test]
+    fn pipe_snapshot_chunks_large_manifolds_within_bridge_batch_limit() {
+        use crate::core::{Bridge, Settings};
+        use crate::perception::scanner::PerceptionEngine;
+        use crate::rules::TechState;
+        use std::sync::{Arc, Mutex};
+
+        struct BatchBridge {
+            sizes: Mutex<Vec<usize>>,
+        }
+        impl Bridge for BatchBridge {
+            fn call(&self, command: &str, args: Json) -> Result<Json> {
+                assert_eq!(command, "fluid_segments");
+                let pos = args["positions"].as_array().unwrap();
+                assert!(pos.len() <= FLUID_SEGMENTS_BATCH);
+                self.sizes.lock().unwrap().push(pos.len());
+                let rows: Vec<Json> = pos
+                    .iter()
+                    .map(|p| json!({"x": p[0], "y": p[1], "status": "ok", "segment": 7}))
+                    .collect();
+                Ok(json!({"surface": args["surface"], "tick": 42, "rows": rows, "owned_job_restore": true}))
+            }
+        }
+        let bridge = Arc::new(BatchBridge { sizes: Mutex::new(Vec::new()) });
+        let data = crate::rules::gamedata::bundled_space_age();
+        let settings = Arc::new(std::sync::RwLock::new(Settings::default()));
+        let perc = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(data),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perc, None, None, None);
+        let positions: Vec<Tile> = (0..1500).map(|x| (x, -238)).collect();
+        let snap = pipe_snapshot(&ctx, &positions).unwrap();
+        assert_eq!(*bridge.sizes.lock().unwrap(), vec![FLUID_SEGMENTS_BATCH, 476]);
+        assert_eq!(snap["rows"].as_array().unwrap().len(), 1500);
+        assert_eq!(snap["owned_job_restore"], json!(true));
+        assert_eq!(snap["rows"][1499]["x"], json!(1499));
     }
 }
 

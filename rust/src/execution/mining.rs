@@ -316,33 +316,40 @@ pub(crate) fn build(
     rate: f64,
     mode: &str,
 ) -> Result<Json> {
-    let snapshot = ctx.store.as_ref().unwrap().snapshot(Some(&ctx.surface()))?;
-    if let Some((district, rec)) = existing_at(&snapshot.district_data, target)? {
+    let (existing, nearest) = ctx
+        .store
+        .as_ref()
+        .unwrap()
+        .with_snapshot(Some(&ctx.surface()), |snapshot| -> Result<_> {
+            let ex = existing_at(&snapshot.district_data, target)?;
+            let near = snapshot
+                .spatial
+                .districts
+                .iter()
+                .filter(|(id, _)| {
+                    snapshot
+                        .district_data
+                        .get(*id)
+                        .is_some_and(|blob| blob["bus_state"].is_object())
+                })
+                .min_by_key(|(_, district)| {
+                    let b = &district.bounds;
+                    let dx = (b.x0 - target.0).max(0).max(target.0 - (b.x1 - 1)) as i128;
+                    let dy = (b.y0 - target.1).max(0).max(target.1 - (b.y1 - 1)) as i128;
+                    dx * dx + dy * dy
+                })
+                .map(|(id, _)| id.clone());
+            Ok((ex, near))
+        })??;
+    if let Some((district, rec)) = existing {
         let goods = |values: &[String]| values.iter().cloned().collect::<BTreeSet<_>>();
         if goods(items) != goods(&rec.items) || rec.d != direction {
             return Err(Error::Command(format!("目标已有送料 {}，方向或物品不一致；未另建矿场", rec.id)));
         }
         return report_existing(ctx, &rec, &district);
     }
-    let nearest = snapshot
-        .spatial
-        .districts
-        .iter()
-        .filter(|(id, _)| {
-            snapshot
-                .district_data
-                .get(*id)
-                .is_some_and(|blob| blob["bus_state"].is_object())
-        })
-        .min_by_key(|(_, district)| {
-            let b = &district.bounds;
-            let dx = (b.x0 - target.0).max(0).max(target.0 - (b.x1 - 1)) as i128;
-            let dy = (b.y0 - target.1).max(0).max(target.1 - (b.y1 - 1)) as i128;
-            dx * dx + dy * dy
-        })
-        .map(|(id, _)| id.as_str());
     let active = ctx.active_district_id();
-    let owner = ctx.with_district(nearest.unwrap_or(&active));
+    let owner = ctx.with_district(nearest.as_deref().unwrap_or(&active));
     let (belt, mut anchors) = belt_and_anchors(&owner)?;
     let live = super::power::ready_poles_near(&owner, target, 96.0)?;
     if !live.is_empty() {
@@ -433,22 +440,25 @@ pub(crate) fn build(
 }
 
 fn mine_inventory(ctx: &LogisticsContext) -> Result<Vec<Json>> {
-    let snapshot = ctx.store.as_ref().ok_or_else(|| Error::Command("需要世界账本".into()))?
-        .snapshot(Some(&ctx.surface()))?;
-    let mut sites = vec![];
-    for (key, blob) in &snapshot.district_data {
-        let Some(district) = key.strip_prefix(SUPPLY_PREFIX) else { continue };
-        for (id, v) in blob.as_object().into_iter().flatten() {
-            let Ok(record) = serde_json::from_value::<SupplyRec>(v.clone()) else { continue };
-            if record.fluid.is_some() || record.mines.is_empty() {
-                continue;
+    ctx.store
+        .as_ref()
+        .ok_or_else(|| Error::Command("需要世界账本".into()))?
+        .with_snapshot(Some(&ctx.surface()), |snapshot| {
+            let mut sites = vec![];
+            for (key, blob) in &snapshot.district_data {
+                let Some(district) = key.strip_prefix(SUPPLY_PREFIX) else { continue };
+                for (id, v) in blob.as_object().into_iter().flatten() {
+                    let Ok(record) = serde_json::from_value::<SupplyRec>(v.clone()) else { continue };
+                    if record.fluid.is_some() || record.mines.is_empty() {
+                        continue;
+                    }
+                    let drill_targets: Vec<_> = record.entities.iter().filter(|e| e.role == "drill").collect();
+                    sites.push(json!({"id":id,"district":district,"target":record.target,"items":record.items,
+                                      "job":record.job,"first_drill":drill_targets.first().map(|e| e.center())}));
+                }
             }
-            let drill_targets: Vec<_> = record.entities.iter().filter(|e| e.role == "drill").collect();
-            sites.push(json!({"id":id,"district":district,"target":record.target,"items":record.items,
-                              "job":record.job,"first_drill":drill_targets.first().map(|e| e.center())}));
-        }
-    }
-    Ok(sites)
+            sites
+        })
 }
 
 fn inspect_supply_lines(

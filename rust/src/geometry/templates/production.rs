@@ -709,6 +709,8 @@ pub struct Silo {
     #[serde(default)]
     pub auto_launch: bool,
     #[serde(default)]
+    pub roboport: bool,
+    #[serde(default)]
     pub modules: Vec<String>,
     #[serde(flatten)]
     pub tiers: Tiers,
@@ -746,6 +748,11 @@ pub fn silo(spec: Silo, data: &GameData) -> Result<Layout> {
     };
     for &(x, y) in poles {
         lay.place(data, &spec.tiers.pole, x, y, N, "power")?;
+    }
+    if spec.roboport {
+        lay.place(data, "roboport", 4, 11, N, "logistics")?;
+        lay.place(data, &spec.tiers.pole, 1, 9, N, "power")?;
+        lay.place(data, &spec.tiers.pole, 3, 12, N, "power")?;
     }
     lay.info = json!({"kind":"rocket_silo","width":13,"auto_launch":spec.auto_launch})
         .as_object().unwrap().clone();
@@ -799,6 +806,7 @@ mod space_template_tests {
                 rates: IndexMap::from([("rocket-fuel".into(), 0.05)]),
                 recipe: "rocket-part".into(),
                 auto_launch: n == 4,
+                roboport: false,
                 modules: vec![],
                 tiers: Tiers::default(),
             }, &data).unwrap();
@@ -812,6 +820,22 @@ mod space_template_tests {
             assert_eq!(target.auto_launch, n == 4);
             assert_eq!(target.to_spec()["al"] == true, n == 4);
         }
+        let with_port = silo(Silo {
+            items: vec!["low-density-structure".into(), "processing-unit".into(), "rocket-fuel".into()],
+            rates: IndexMap::from([("rocket-fuel".into(), 0.25)]),
+            recipe: "rocket-part".into(),
+            auto_launch: false,
+            roboport: true,
+            modules: vec![],
+            tiers: Tiers::default(),
+        }, &data).unwrap();
+        assert!(with_port.collisions().is_empty());
+        assert_eq!(with_port.entities.iter().map(|e| e.x + e.w).max().unwrap(), 13);
+        let port = with_port.entities.iter().find(|e| e.name == "roboport").expect("local silo roboport");
+        let target = with_port.entities.iter().find(|e| e.name == "rocket-silo").unwrap();
+        let (px, py) = port.center();
+        let (sx, sy) = target.center();
+        assert!((px - sx).abs() <= 25.0 && (py - sy).abs() <= 25.0);
     }
 }
 

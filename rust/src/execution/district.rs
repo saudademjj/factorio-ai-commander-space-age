@@ -362,7 +362,7 @@ pub(crate) fn init(
     let mut tx = WorldTransaction::new(format!("init_bus:{id}"));
     bus_delta(ctx, &bm, l, &mut tx)?;
     tx.set_active_district = Some(id);
-    store.commit(&tx, Some(&surface))?;
+    store.commit_tx(&tx, Some(&surface))?;
     let g = bm.state.geom();
     Ok(
         json!({"origin":[x,y],"belt":belt,"lanes":lanes,"slot_y":g.slot_y(),"north_edge":g.north_edge((lanes.len() as i64).max(1))}),

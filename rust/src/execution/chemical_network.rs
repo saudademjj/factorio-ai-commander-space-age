@@ -33,12 +33,16 @@ pub(super) fn describe(steps: &[PlanStep], data: &GameData) -> Result<BTreeMap<S
     let mut nets = BTreeMap::<String, Manifold>::new();
     let mut identities = BTreeSet::new();
     for step in steps.iter().filter(|s| s.kind == "chemical_cell") {
+        let uranium_acid_src = step.params.get("_uranium_acid_source") == Some(&json!(true));
         let layout = production::layout(&step.kind, &json!(step.params), data)?;
         for port in &layout.ports {
             if !port.external || port.items.len() != 1 || !data.is_fluid(&port.items[0]) {
                 continue;
             }
             let item = &port.items[0];
+            if uranium_acid_src && port.kind == "out" && item == "sulfuric-acid" {
+                continue;
+            }
             if !identities.insert((&step.id, port.name.clone())) {
                 return Err(Error::Value(format!("{} 中出现重复化工管口 {}", step.id, port.name)));
             }
@@ -65,6 +69,29 @@ pub(super) fn describe(steps: &[PlanStep], data: &GameData) -> Result<BTreeMap<S
         }
     }
     Ok(nets)
+}
+
+pub(super) fn uranium_acid_sources(steps: &[PlanStep], data: &GameData) -> Result<Vec<Endpoint>> {
+    let mut out = Vec::new();
+    for step in steps.iter().filter(|s| {
+        s.kind == "chemical_cell" && s.params.get("_uranium_acid_source") == Some(&json!(true))
+    }) {
+        let layout = production::layout(&step.kind, &json!(step.params), data)?;
+        for port in &layout.ports {
+            if port.external
+                && port.kind == "out"
+                && port.items.len() == 1
+                && port.items[0] == "sulfuric-acid"
+            {
+                out.push(Endpoint {
+                    step: step.id.clone(),
+                    port: port.name.clone(),
+                    rate: port.rate,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 

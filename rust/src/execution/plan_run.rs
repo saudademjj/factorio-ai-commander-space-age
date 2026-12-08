@@ -58,7 +58,7 @@ pub(crate) fn abandon(ctx: &LogisticsContext, id: &str) -> Result<Json> {
         abandoned.plan.pending_hooks.clear();
         tx.expected_plans.insert(id.into(), Some(current));
         tx.upsert_plans.push(abandoned);
-        world.commit(&tx, Some(&surface))?;
+        world.commit_tx(&tx, Some(&surface))?;
     }
     Ok(json!({"plan":id,"status":"abandoned","ok":true}))
 }
@@ -501,6 +501,18 @@ pub(crate) fn run_locked(
                 Err(err) => result["gleba_kickstart"] = json!({"ok": false, "reason": err.to_string()}),
             }
         }
+        if crate::rules::surface_ctx::canonical_planet(&surf) == "aquilo"
+            && plan.steps.iter().any(|step| step.status == "done")
+        {
+            result["aquilo_boosters"] = super::power::fuel_aquilo_boosters(ctx, &plan.district_id)?;
+            if plan.product == "cryogenic-science-pack" {
+                result["aquilo_lithium"] = super::power::deliver_aquilo_starter_lithium(ctx, &plan)?;
+                let links = super::repair::lane_follow_up("feed_lanes", lane_feed::feed_locked(ctx, mode, 4, None))?;
+                if !links.is_empty() {
+                    result["lane_links"] = json!(links);
+                }
+            }
+        }
     }
     if result["left"].as_array().is_some_and(Vec::is_empty) {
         if !plan.steps.is_empty()
@@ -622,10 +634,13 @@ pub(crate) fn run_locked(
                     }
                 }
             }
-            if crate::rules::surface_ctx::canonical_planet(&surf) == "aquilo"
-                && plan.product == "cryogenic-science-pack"
-            {
-                result["aquilo_lithium"] = super::power::deliver_aquilo_starter_lithium(ctx, &plan)?;
+            if crate::rules::surface_ctx::canonical_planet(&surf) == "aquilo" {
+                if !plan.steps.iter().any(|s| s.kind == "heating_tower_power" && s.status == "done") {
+                    result["aquilo_boosters"] = super::power::fuel_aquilo_boosters(ctx, &plan.district_id)?;
+                }
+                if plan.product == "cryogenic-science-pack" {
+                    result["aquilo_lithium"] = super::power::deliver_aquilo_starter_lithium(ctx, &plan)?;
+                }
             }
             if is_gleba
                 && plan.steps.iter().any(|step| {
@@ -858,7 +873,7 @@ fn commit(
     mut delta: WorldTransaction,
 ) -> Result<()> {
     WorldStore::stage_plan_update(&mut delta, current, plan);
-    *current = store.commit(&delta, Some(surface))?.plans[&plan.id].clone();
+    *current = store.commit_plan(&delta, &plan.id, Some(surface))?;
     Ok(())
 }
 

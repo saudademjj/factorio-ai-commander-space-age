@@ -2268,7 +2268,8 @@ impl Supplier {
     }
 
     /// 找一处已建煤带分接；接不了返回 None。
-    fn plan_tap(&self, item: &str, need: f64, goal: Tile, gdir: i64, planned: &[Entity], taken: &TS, belt: &str, pole: &str, inserter: &str, anchors: &[Tile]) -> Result<Option<TapPlan>> {
+    #[allow(clippy::too_many_arguments)]
+    fn plan_tap(&self, item: &str, need: f64, goal: Tile, gdir: i64, planned: &[Entity], taken: &TS, belt: &str, pole: &str, inserter: &str, anchors: &[Tile], port_access: Option<&TS>) -> Result<Option<TapPlan>> {
         let data = self.data();
         let cap = self.tap_cap(inserter);
         if need <= 0.0 || need > cap {
@@ -2305,8 +2306,6 @@ impl Supplier {
         if sources.is_empty() {
             return Ok(None);
         }
-        sources.sort();
-        sources.truncate(TAP_SOURCES);
         let cl = self.clusters(item, goal, 512)?;
         if !cl.is_empty() {
             let g = (goal.0 as f64, goal.1 as f64);
@@ -2324,6 +2323,7 @@ impl Supplier {
                 return Ok(None);
             }
         }
+        sources = select_diverse_tap_sources(sources, TAP_SOURCES, 12, 160);
         let xs: Vec<i64> = sources.iter().map(|s| s.2 .0).collect();
         let ys: Vec<i64> = sources.iter().map(|s| s.2 .1).collect();
         let ps = &data.poles[pole];
@@ -2347,14 +2347,14 @@ impl Supplier {
             }
         }
         let mut bad = g.blocked_tiles(self.c.s_margin(), None);
-        bad.extend(self.forbidden(bx, true, false, true)?);
+        bad.extend(self.forbidden_with_access(bx, true, false, true, port_access)?);
         bad.extend(taken.iter().copied());
         bad.extend(occ);
         let inside = |t: Tile| bx.0 <= t.0 && t.0 < bx.2 && bx.1 <= t.1 && t.1 < bx.3;
         let sd = ps.supply_distance.floor() as i64;
         let powered: Vec<Tile> = self.powered_poles(anchors).into_iter().filter(|p| inside(*p)).collect();
         let covered = |t: Tile| powered.iter().any(|p| (t.0 - p.0).abs() <= sd && (t.1 - p.1).abs() <= sd);
-        let mut cands: Vec<(i64, (String, String), Tile, Tile, i64, Vec<Tile>)> = Vec::new();
+        let mut cands: Vec<TapCandidate> = Vec::new();
         for (_dist, key, src) in &sources {
             for dd in [0, 4, 8, 12] {
                 let ins = add(*src, dd, 1);
@@ -2394,19 +2394,15 @@ impl Supplier {
                     poles = b;
                 }
                 let score = (drop.0 - goal.0).abs() + (drop.1 - goal.1).abs() + 4 * poles.len() as i64;
-                cands.push((score, key.clone(), *src, ins, dd, poles));
-            }
-            if cands.len() >= 40 {
-                break;
+                cands.push(TapCandidate { score, key: key.clone(), src: *src, ins, dd, poles });
             }
         }
-        cands.sort_by_key(|c| c.0);
-        for (_, key, src, ins, dd, poles) in cands.into_iter().take(4) {
+        for TapCandidate { key, src, ins, dd, poles, .. } in select_diverse_tap_candidates(cands, 16, 2) {
             let drop = add(ins, dd, 1);
             let mut avoid = taken.clone();
             avoid.insert(ins);
             avoid.extend(poles.iter().copied());
-            let path = match self.route(belt, drop, dd, goal, gdir, planned, &avoid, false, true, None, false, None, None) {
+            let path = match self.route(belt, drop, dd, goal, gdir, planned, &avoid, false, true, None, false, None, port_access) {
                 Ok(p) => p,
                 Err(e) if is_supply_err(&e) => continue,
                 Err(e) => return Err(e),
@@ -2684,7 +2680,7 @@ impl Supplier {
                     taken.extend(leg_goals.iter().copied().filter(|g| g != goal));
                     let mut tap = None;
                     if opt.share && is_fuel(item) {
-                        tap = self.plan_tap(item, *r, *goal, *gdir, &planned, &taken, belt, pole, &opt.inserter, anchors)?;
+                        tap = self.plan_tap(item, *r, *goal, *gdir, &planned, &taken, belt, pole, &opt.inserter, anchors, opt.port_access.as_ref())?;
                     }
                     if let Some(tp) = tap {
                         planned.extend(tp.path.iter().cloned());
@@ -2731,7 +2727,7 @@ impl Supplier {
                                 }
                                 tried.extend(mine.entities.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()));
                                 tried.insert(port.outside());
-                                if ex.to_string().contains("不连通") {
+                                if should_blacklist_mine_cluster(&ex.to_string()) {
                                     if let Some(b) = mine.info.get("cluster_box").and_then(|v| v.as_array()) {
                                         let bx0 = b.first().and_then(as_i64).unwrap_or(0);
                                         let by0 = b.get(1).and_then(as_i64).unwrap_or(0);
@@ -3447,9 +3443,15 @@ fn bus_keepout_boxes(
     end: i64,
 ) -> [(i64, i64, i64, i64); 3] {
     let g = st.geom();
-    let bus_y0 = b.y0.min(g.north_edge(st.rows() + 4) - 2);
+    let compact = b.x1 - b.x0 <= 128;
+    // Reserve northward lane-growth headroom and an eastward growth buffer past `end` even
+    // after the bus outgrows its initial lease bounds, so pipes and mining belts coming from
+    // northern/eastern patches route clear of future bus lanes and module slots.
+    let north_lanes = if compact { 8 } else { 16 };
+    let bus_y0 = b.y0.min(g.north_edge(st.rows() + north_lanes) - 2);
+    let east_reserve = if compact { 48 } else { 192 };
     [
-        (end, bus_y0.min(east.y0), (end + 1).max(b.x1).max(east.x1), b.y1.max(east.y1)),
+        (end, bus_y0.min(east.y0), (end + east_reserve).max(b.x1).max(east.x1), b.y1.max(east.y1)),
         (b.x0, bus_y0, st.x0 + 1, g.b + 1),
         (st.x0, bus_y0, (st.x0 + 1).max(end), g.slot_y()),
     ]
@@ -3693,13 +3695,20 @@ mod tests {
         assert!(lane32_y < lease.y0 && lane44_y < lease.y0 && lane56_y < lease.y0);
         let main_bus_box = boxes[2];
         assert!(
-            main_bus_box.1 <= g.north_edge(st.rows() + 4) - 2,
-            "main bus keepout y0={} must cover north_edge(rows+4)-2={}",
+            main_bus_box.1 <= g.north_edge(st.rows() + 16) - 2,
+            "main bus keepout y0={} must cover north_edge(rows+16)-2={}",
             main_bus_box.1,
-            g.north_edge(st.rows() + 4) - 2
+            g.north_edge(st.rows() + 16) - 2
         );
         let future_lane60_y = g.lane_row(60);
-        for (lane, y) in [(32, lane32_y), (44, lane44_y), (56, lane56_y), (60, future_lane60_y)] {
+        let future_lane72_y = g.lane_row(72);
+        for (lane, y) in [
+            (32, lane32_y),
+            (44, lane44_y),
+            (56, lane56_y),
+            (60, future_lane60_y),
+            (72, future_lane72_y),
+        ] {
             assert!(
                 main_bus_box.1 <= y && y < main_bus_box.3,
                 "lane {lane} at y={y} must lie inside bus keepout {main_bus_box:?}"
@@ -3709,6 +3718,15 @@ mod tests {
                 "east/west bus keepout boxes must also extend north to cover lane {lane} (y={y})"
             );
         }
+        assert!(
+            boxes[0].2 >= 1360 + 192,
+            "east keepout x1={} must reserve 192-tile eastward growth band past end=1360",
+            boxes[0].2
+        );
+        let compact_lease = crate::core::BoxI::new(0, -280, 96, -160);
+        let compact_boxes = bus_keepout_boxes(&st, compact_lease, compact_lease, 80);
+        assert_eq!(compact_boxes[0].2, 80 + 48);
+        assert!(compact_boxes[2].1 <= g.north_edge(st.rows() + 8) - 2);
     }
 
     #[test]
@@ -3759,4 +3777,141 @@ mod tests {
         avoid.insert((496, 168));
         assert!(cluster_box_avoided(cbox, &avoid));
     }
+
+    #[test]
+    fn select_diverse_tap_candidates_includes_opposite_side_and_alternate_feed() {
+        let make_cand = |score: i64, feed: &str, x: i64, dd: i64| TapCandidate {
+            score,
+            key: (feed.to_string(), "coal".to_string()),
+            src: (x, -204),
+            ins: (x, -204),
+            dd,
+            poles: Vec::new(),
+        };
+        let cands = vec![
+            make_cand(44, "s18:in_a", 3536, N),
+            make_cand(45, "s18:in_a", 3535, N),
+            make_cand(45, "s18:in_a", 3537, W),
+            make_cand(46, "s18:in_a", 3537, W),
+            make_cand(46, "s18:in_a", 3534, N),
+            make_cand(47, "s18:in_a", 3533, N),
+            make_cand(47, "s18:in_a", 3537, S),
+            make_cand(71, "s14:in_a", 3504, E),
+        ];
+        let picked = select_diverse_tap_candidates(cands, 6, 2);
+        assert_eq!(picked.len(), 6);
+        assert!(
+            picked.iter().any(|c| c.key.0 == "s18:in_a" && c.dd == S),
+            "south-side tap candidate must not be crowded out by trapped north/west candidates"
+        );
+        assert!(
+            picked.iter().any(|c| c.key.0 == "s14:in_a"),
+            "alternate root coal feed must also be represented"
+        );
+        assert!(should_blacklist_mine_cluster("不连通"));
+        assert!(should_blacklist_mine_cluster("送料带 (3506, 214) → (3574, -212) 找不到路线"));
+        assert!(!should_blacklist_mine_cluster("冲突 2 处"));
+    }
+
+    #[test]
+    fn select_diverse_tap_sources_prevents_parallel_belts_from_starving_reachable_feed() {
+        let mut sources = Vec::new();
+        for i in 0..30 {
+            sources.push((31 + i, ("s7:in_a".into(), "coal".into()), (3546 + i, -181)));
+            sources.push((33 + i, ("s7:in_b".into(), "coal".into()), (3546 + i, -179)));
+            sources.push((36 + i, ("s9:in_a".into(), "coal".into()), (3546 + i, -176)));
+        }
+        for i in 0..10 {
+            sources.push((43 + i, ("s14:in_a".into(), "coal".into()), (3504 - i, -208)));
+        }
+        // Distant legacy feed outside the locality window must not inflate scan bounds.
+        sources.push((3300, ("p8:s4:in_a".into(), "coal".into()), (200, -210)));
+        let picked = select_diverse_tap_sources(sources, 60, 12, 160);
+        assert_eq!(picked.len(), 60);
+        let s14_count = picked.iter().filter(|(_, (rid, _), _)| rid == "s14:in_a").count();
+        assert_eq!(s14_count, 10, "all 10 nearby s14:in_a tiles must survive TAP_SOURCES truncation");
+        assert!(
+            picked.iter().all(|(_, (rid, _), _)| rid != "p8:s4:in_a"),
+            "distant legacy feeds beyond max_extra_dist must be excluded"
+        );
+    }
+}
+
+struct TapCandidate {
+    score: i64,
+    key: (String, String),
+    src: Tile,
+    ins: Tile,
+    dd: i64,
+    poles: Vec<Tile>,
+}
+
+fn select_diverse_tap_sources(
+    mut sources: Vec<(i64, (String, String), Tile)>,
+    max_total: usize,
+    max_per_feed: usize,
+    max_extra_dist: i64,
+) -> Vec<(i64, (String, String), Tile)> {
+    if sources.is_empty() {
+        return sources;
+    }
+    sources.sort();
+    let max_dist = sources[0].0 + max_extra_dist;
+    sources.retain(|s| s.0 <= max_dist);
+    let mut picked = Vec::with_capacity(max_total.min(sources.len()));
+    let mut deferred = Vec::new();
+    let mut per_feed: HashMap<(String, String), usize> = HashMap::new();
+    for item in sources {
+        let count = per_feed.entry(item.1.clone()).or_insert(0);
+        if *count < max_per_feed && picked.len() < max_total {
+            *count += 1;
+            picked.push(item);
+        } else {
+            deferred.push(item);
+        }
+    }
+    for item in deferred {
+        if picked.len() >= max_total {
+            break;
+        }
+        picked.push(item);
+    }
+    picked.sort();
+    picked
+}
+
+fn select_diverse_tap_candidates(
+    mut cands: Vec<TapCandidate>,
+    max_total: usize,
+    max_per_bucket: usize,
+) -> Vec<TapCandidate> {
+    cands.sort_by_key(|c| (c.score, c.src, c.dd));
+    let mut buckets: IndexMap<((String, String), i64), VecDeque<TapCandidate>> = IndexMap::new();
+    for cand in cands {
+        buckets.entry((cand.key.clone(), cand.dd)).or_default().push_back(cand);
+    }
+    let mut picked = Vec::with_capacity(max_total);
+    for _round in 0..max_per_bucket {
+        for queue in buckets.values_mut() {
+            if picked.len() >= max_total {
+                return picked;
+            }
+            if let Some(cand) = queue.pop_front() {
+                picked.push(cand);
+            }
+        }
+    }
+    let mut rest: Vec<TapCandidate> = buckets.into_values().flatten().collect();
+    rest.sort_by_key(|c| (c.score, c.src, c.dd));
+    for cand in rest {
+        if picked.len() >= max_total {
+            break;
+        }
+        picked.push(cand);
+    }
+    picked
+}
+
+fn should_blacklist_mine_cluster(err: &str) -> bool {
+    err.contains("不连通") || err.contains("找不到路线")
 }

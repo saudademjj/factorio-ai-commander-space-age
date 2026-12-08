@@ -53,10 +53,6 @@ pub const ASTEROID_PRIO_RAILGUN: [&str; 7] = [
 const DEEP_SPACE_RAILGUN_HUGE_TARGETS: [&str; 4] = [
     "huge-metallic-asteroid", "huge-carbonic-asteroid", "huge-oxide-asteroid", "huge-promethium-asteroid",
 ];
-const DEEP_SPACE_ROCKET_TARGETS: [&str; 6] = [
-    "big-metallic-asteroid", "big-carbonic-asteroid", "big-oxide-asteroid",
-    "medium-metallic-asteroid", "medium-carbonic-asteroid", "medium-oxide-asteroid",
-];
 const DEEP_SPACE_STERN_ROCKET_TARGETS: [&str; 6] = [
     "medium-metallic-asteroid", "medium-carbonic-asteroid", "medium-oxide-asteroid",
     "big-metallic-asteroid", "big-carbonic-asteroid", "big-oxide-asteroid",
@@ -72,7 +68,7 @@ const AQUILO_GUN_TARGETS: [&str; 6] = [
     "medium-metallic-asteroid", "medium-carbonic-asteroid", "medium-oxide-asteroid",
 ];
 const INNER_SPEED_KM_S: i64 = 36;
-const AQUILO_SPEED_KM_S: i64 = 16;
+const AQUILO_SPEED_KM_S: i64 = 24;
 const DEEP_SPACE_SPEED_KM_S: i64 = 12;
 
 fn pmake(data: &GameData, name: &str, x: i64, y: i64, d: i64) -> Result<Entity> {
@@ -146,8 +142,8 @@ impl PlatformLayout {
                 *rockets = 3000;
             }
             let piercing = out.entry("piercing-rounds-magazine".into()).or_insert(0);
-            if *piercing < 2400 {
-                *piercing = 2400;
+            if *piercing < 3000 {
+                *piercing = 3000;
             }
             let repairs = out.entry("repair-pack".into()).or_insert(0);
             if *repairs < 100 {
@@ -182,8 +178,8 @@ impl PlatformLayout {
                     .copied()
                     .unwrap_or(0)
                     .saturating_sub(turret_ammo.get("rocket").copied().unwrap_or(0) + 200)
-                    .min(2000);
-                if rockets >= 500 {
+                    .min(1400);
+                if rockets >= 300 {
                     out.insert("rocket".into(), (rockets / 50) * 50);
                 }
                 let piercing = bill
@@ -197,8 +193,8 @@ impl PlatformLayout {
                             .unwrap_or(0)
                             + 100,
                     )
-                    .min(2000);
-                if piercing >= 500 {
+                    .min(2600);
+                if piercing >= 300 {
                     out.insert("piercing-rounds-magazine".into(), (piercing / 100) * 100);
                 }
             }
@@ -1117,9 +1113,9 @@ pub fn inner_freighter_platform(data: &GameData) -> Result<PlatformLayout> {
 
 pub fn aquilo_cruiser_platform(data: &GameData) -> Result<PlatformLayout> {
     let mut b = B { d: data, v: vec![], prios: IndexMap::new() };
-    // Full-beam bow armor + layered cross-firing defense: 6 front gun turrets (small first,
-    // medium fallback, ignore big) shield the full -15..+16 beam inside rocket min_range;
-    // 5 rear rocket turrets cover big+medium with cross-beam coverage over both side wings.
+    // Full-beam bow armor + layered cross-firing defense: 6 front gun turrets (small + medium,
+    // ignore big) shield the full -15..+16 beam; 5 rear rocket turrets focus exclusively on
+    // big-* asteroids so Nauvis<->Gleba burns zero rockets and full rocket stores guard Aquilo.
     for x in -15..=16 {
         b.p("stone-wall", x, -21, N)?;
     }
@@ -1130,7 +1126,7 @@ pub fn aquilo_cruiser_platform(data: &GameData) -> Result<PlatformLayout> {
         b.p("stone-wall", 16, y, N)?;
     }
     for (tx, ix) in [(-14, -13), (-9, -8), (-4, -3), (2, 3), (7, 8), (12, 13)] {
-        b.turret("gun-turret", tx, -20, "piercing-rounds-magazine", 50, &AQUILO_GUN_TARGETS, true)?;
+        b.turret("gun-turret", tx, -20, "piercing-rounds-magazine", 20, &AQUILO_GUN_TARGETS, true)?;
         b.pr("fast-inserter", ix, -18, S, "ammo_feed")?;
     }
     for x in -13..-2 {
@@ -1151,7 +1147,7 @@ pub fn aquilo_cruiser_platform(data: &GameData) -> Result<PlatformLayout> {
         }
     }
     for (rx, ix) in [(-11, -10), (-7, -6), (-2, -1), (4, 5), (8, 9)] {
-        b.turret("rocket-turret", rx, -15, "rocket", 50, &DEEP_SPACE_ROCKET_TARGETS, true)?;
+        b.turret("rocket-turret", rx, -15, "rocket", 15, &ASTEROID_PRIO_ROCKET, true)?;
         b.pr("fast-inserter", ix, -12, S, "ammo_feed")?;
     }
     for x in -10..0 {
@@ -3909,7 +3905,7 @@ mod ground_supply_tests {
     }
 
     #[test]
-    fn aquilo_cruiser_rocket_turrets_cover_big_and_medium_asteroids() {
+    fn aquilo_cruiser_rocket_turrets_focus_big_and_guns_cover_medium_small() {
         let data = crate::rules::gamedata::bundled_space_age();
         let layout = aquilo_cruiser_platform(&data).unwrap();
         let errors = check_platform(&layout, &data);
@@ -3924,7 +3920,11 @@ mod ground_supply_tests {
         assert!(layout.bill()["piercing-rounds-magazine"] >= 2400);
         for rt in rockets {
             assert_eq!(rt["iu"], true);
-            assert_eq!(rt["pt"], json!(DEEP_SPACE_ROCKET_TARGETS));
+            assert_eq!(rt["pt"], json!(ASTEROID_PRIO_ROCKET));
+        }
+        for gt in guns {
+            assert_eq!(gt["iu"], true);
+            assert_eq!(gt["pt"], json!(AQUILO_GUN_TARGETS));
         }
     }
 
@@ -4013,6 +4013,30 @@ mod ground_supply_tests {
                     *cnt <= billed,
                     "{name}: hub_stores[{item}]={cnt} exceeds bill={billed}"
                 );
+            }
+            if name == "aquilo_cruiser" {
+                for (item, expected) in [
+                    ("uranium-fuel-cell", 20),
+                    ("repair-pack", 100),
+                    ("rocket", 1400),
+                    ("piercing-rounds-magazine", 2600),
+                ] {
+                    assert_eq!(
+                        stores.get(item).copied(),
+                        Some(expected),
+                        "aquilo_cruiser hub_stores[{item}]"
+                    );
+                    let turret_load: i64 = lay
+                        .entities
+                        .iter()
+                        .filter_map(|e| e.ammo.as_ref().filter(|(a, _)| a == item).map(|(_, n)| *n))
+                        .sum();
+                    let billed = bill.get(item).copied().unwrap_or(0);
+                    assert!(
+                        turret_load + expected <= billed,
+                        "aquilo_cruiser {item}: turret({turret_load}) + hub_stores({expected}) > bill({billed})"
+                    );
+                }
             }
             if name == "shattered_dreadnought" {
                 let railguns = lay.entities.iter().filter(|e| e.name == "railgun-turret").count();

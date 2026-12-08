@@ -15,6 +15,8 @@ pub const WEIGHT: f64 = 1.4;
 pub const CELL: i64 = 8;
 pub const UNREACHED: i64 = 100000;
 pub const PER_TILE: f64 = (2.0 * PTG_COST + PIPE_COST) / (2.0 * PTG_REACH as f64 + 2.0);
+/// Hard cap on A* state table entries per search so an unroutable wide box stays <120 MB RAM.
+pub const MAX_STATES: usize = 600_000;
 
 pub fn pipe_err(msg: String) -> Error {
     Error::Named("PipeRouteError".into(), msg)
@@ -25,6 +27,7 @@ type Key = (Tile, i64);
 #[derive(Clone, Copy)]
 struct Item {
     f: f64,
+    g: f64,
     tie: u64,
     k: Key,
 }
@@ -176,12 +179,14 @@ impl<'a> PipeRouter<'a> {
         let mut reason = None;
         for reach in (2..=PTG_REACH).rev().chain([0]) {
             let path = match self.route_with_socket_reach(start, goals, max_expand, start_d, isolated_socket, reach) {
-                Ok(path) => path,
-                Err(err @ Error::Named(_, _)) => {
+                Ok((path, _)) => path,
+                Err((err, stop_early)) => {
+                    if !matches!(err, Error::Named(_, _)) || stop_early {
+                        return Err(reason.unwrap_or(err));
+                    }
                     reason.get_or_insert(err);
                     continue;
                 }
-                Err(err) => return Err(err),
             };
             // A cheaper candidate can revisit an endpoint as a different A*
             // state. It is safe to return only one entity per tile, with the
@@ -206,13 +211,13 @@ impl<'a> PipeRouter<'a> {
 
     fn route_with_socket_reach(&mut self, start: Tile, goals: &HashSet<Tile>, max_expand: u64,
         start_d: Option<i64>, isolated_socket: bool, tunnel_reach: i64,
-    ) -> Result<Vec<Entity>> {
+    ) -> std::result::Result<(Vec<Entity>, bool), (Error, bool)> {
         if goals.is_empty() {
-            return Err(pipe_err("没有终点".into()));
+            return Err((pipe_err("没有终点".into()), true));
         }
         let surface_start = self.ok(start);
         if !surface_start && !(isolated_socket && start_d.is_some() && self.free(start)) {
-            return Err(pipe_err(format!("起点 ({}, {}) 被占或贴着别的流体", start.0, start.1)));
+            return Err((pipe_err(format!("起点 ({}, {}) 被占或贴着别的流体", start.0, start.1)), true));
         }
         let gx0 = goals.iter().map(|g| g.0).min().unwrap();
         let gy0 = goals.iter().map(|g| g.1).min().unwrap();
@@ -236,7 +241,7 @@ impl<'a> PipeRouter<'a> {
         prev.insert(startk, (None, None));
         let mut heap = BinaryHeap::new();
         if surface_start {
-            heap.push(Item { f: h(self, start) * WEIGHT, tie, k: startk });
+            heap.push(Item { f: h(self, start) * WEIGHT, g: 0.0, tie, k: startk });
         }
         if let Some(sd) = start_d {
             if isolated_socket || !surface_start || ![N, E, S, W].iter().any(|d| self.ok(add(start, *d, 1))) {
@@ -252,21 +257,26 @@ impl<'a> PipeRouter<'a> {
                         best.insert(bk, g);
                         prev.insert(bk, (Some(startk), Some((None, start, sd))));
                         tie += 1;
-                        heap.push(Item { f: g + h(self, b) * WEIGHT, tie, k: bk });
+                        heap.push(Item { f: g + h(self, b) * WEIGHT, g, tie, k: bk });
                     }
                 }
             }
         }
         let mut expanded = 0u64;
-        while let Some(Item { k: cur, .. }) = heap.pop() {
+        let mut budget_hit = false;
+        while let Some(Item { g, k: cur, .. }) = heap.pop() {
             let (t, fd) = cur;
             let gcur = best[&cur];
+            if g > gcur + 1e-9 {
+                continue;
+            }
             if fd == -1 && goals.contains(&t) {
                 self.expanded += expanded;
-                return self.build(cur, &prev);
+                return self.build(cur, &prev).map(|p| (p, false)).map_err(|e| (e, false));
             }
             expanded += 1;
-            if expanded > max_expand {
+            if expanded > max_expand || best.len() >= MAX_STATES {
+                budget_hit = true;
                 break;
             }
             let back = prev[&cur].0.map(|k| k.0);
@@ -358,13 +368,14 @@ impl<'a> PipeRouter<'a> {
                         best.insert(nk, g2);
                         prev.insert(nk, (Some(cur), hop));
                         tie += 1;
-                        heap.push(Item { f: g2 + h(self, nk.0) * WEIGHT, tie, k: nk });
+                        heap.push(Item { f: g2 + h(self, nk.0) * WEIGHT, g: g2, tie, k: nk });
                     }
                 }
             }
         }
         self.expanded += expanded;
-        Err(pipe_err(format!("管道 ({}, {}) → {} 个终点格找不到路线（展开 {}）", start.0, start.1, goals.len(), expanded)))
+        let stop_early = budget_hit && max_expand >= 100_000;
+        Err((pipe_err(format!("管道 ({}, {}) → {} 个终点格找不到路线（展开 {}）", start.0, start.1, goals.len(), expanded)), stop_early))
     }
 
     fn build(&self, key: Key, prev: &FxMap<Key, (Option<Key>, Option<(Option<Tile>, Tile, i64)>)>) -> Result<Vec<Entity>> {
@@ -758,5 +769,27 @@ mod tests {
             "must cross the foreign surface pipe wall with valid paired PTGs"
         );
         assert!(r2.expanded < 5_000, "recessed port wall crossing must stay fast, expanded={}", r2.expanded);
+    }
+
+    #[test]
+    fn route_checked_stops_after_large_budget_exhaustion_without_retrying_all_reaches() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        // Thick 12-tile vertical barrier dividing a large open box so no tunnel can cross.
+        let mut wall = FxSet::default();
+        for x in 40..52 {
+            for y in -200..=200 {
+                wall.insert((x, y));
+            }
+        }
+        let goals = HashSet::from([(80, 0)]);
+        let mut r = PipeRouter::new(&data, "crude-oil", (-200, -200, 200, 200), wall, FxSet::default(), &[], HashMap::new());
+        let err = r.route((0, 0), &goals, 100_000, Some(E));
+        assert!(err.is_err());
+        // Must stop after the first budget exhaustion (~100k) instead of 10x (~1M) across reach=10..0.
+        assert!(
+            r.expanded <= 105_000,
+            "large budget exhaustion must not retry all 10 reach values (expanded={})",
+            r.expanded
+        );
     }
 }

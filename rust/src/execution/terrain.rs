@@ -1,7 +1,11 @@
 use crate::core::{BoxI, Error, Json, JsonExt, Result, Tile};
 use crate::geometry::{
-    bus_layout::{BusManager, BusState, Diff},
-    templates::{base::Entity, production},
+    bus_layout::{BusManager, BusState, Diff, LaneDetour},
+    routers::belt_router::{route_with_retry, FxSet, RouteResult},
+    templates::{
+        base::{is_ug, underground_pairs, Entity, Layout, E},
+        production,
+    },
     terrain_math::{
         is_liquid_char, is_meltable_char, planet_terrain_plan, CONCRETE_ITEM, FILL_MAX, LOOK_MAX,
         MERGE, SPAN_MAX,
@@ -11,7 +15,7 @@ use crate::logistics::{base::{is_tile_in_boxes, Box4}, LogisticsContext};
 use crate::perception::scanner::Grid;
 use crate::world::{CorridorLease, Plan, PlanStep};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 fn ground(ch: char) -> bool {
     is_liquid_char(ch) || is_meltable_char(ch) || ch == 'X'
@@ -230,6 +234,7 @@ struct PlacementTerrain {
     water: HashSet<Tile>,
     cliffs: Vec<(f64, f64)>,
     cliff_hits: Vec<Json>,
+    cliff_tiles: BTreeSet<Tile>,
     obstructions: Vec<Json>,
 }
 
@@ -260,6 +265,13 @@ fn collect_placement_terrain(
                 let mut hit = row.as_object()?.clone();
                 hit.remove("i");
                 terrain.cliff_hits.push(Json::Object(hit));
+                if let Some(index) = row["i"].as_u64().and_then(|v| v.checked_sub(1)) {
+                    if let Some(ent) = entities.get(index as usize) {
+                        terrain.cliff_tiles.extend(ent.tiles());
+                    }
+                } else if let Some((x, y)) = row["x"].as_f64().zip(row["y"].as_f64()) {
+                    terrain.cliff_tiles.insert((x.floor() as i64, y.floor() as i64));
+                }
             }
             Some("human_entity" | "player_entity") => return None,
             _ => {
@@ -351,14 +363,9 @@ pub(crate) fn fill_blocking_water(
             return reject_water_fill(preflight, "collect_failed");
         }
     } else {
-        // Sparse conflicts need few reads; dense lake overlaps (> 500) jump
-        // straight to 40-entity slices to avoid redundant binary split passes.
-        let chunk_size = if preflight["preflight"]["conflict"].as_u64().unwrap_or(0) > 500 {
-            40
-        } else {
-            256
-        };
-        let mut pending: Vec<_> = diff.add.chunks(chunk_size).rev().collect();
+        // Slice in 256-entity chunks first so unobstructed regions finish in 1 RPC each;
+        // only chunks whose conflict count exceeds the 40-row cap bisect further.
+        let mut pending: Vec<_> = diff.add.chunks(256).rev().collect();
         while let Some(batch) = pending.pop() {
             let probe = Diff { add: batch.to_vec(), remove: diff.remove.clone() };
             let request = super::placement::request(ctx, &probe, &surface, label, "instant");
@@ -378,7 +385,7 @@ pub(crate) fn fill_blocking_water(
             }
         }
     }
-    let PlacementTerrain { water: cells, cliffs, cliff_hits, obstructions } = terrain;
+    let PlacementTerrain { water: cells, cliffs, cliff_hits, cliff_tiles, obstructions } = terrain;
     if !obstructions.is_empty() {
         preflight["other_obstructions"] = json!(obstructions.iter().take(256).collect::<Vec<_>>());
     }
@@ -387,11 +394,14 @@ pub(crate) fn fill_blocking_water(
     } else if !cliffs.is_empty() {
         preflight["other_cliffs"] = json!(cliffs.iter().take(256).map(|(x, y)| json!({"x": x, "y": y, "reason": "cliff"})).collect::<Vec<_>>());
     }
+    if !cliff_tiles.is_empty() {
+        preflight["cliff_tiles"] = json!(cliff_tiles.iter().map(|&(x, y)| [x, y]).collect::<Vec<_>>());
+    }
     if cells.is_empty() {
         return reject_water_fill(preflight, "empty_cells");
     }
     if !allow_relocations {
-        if !cliffs.is_empty() {
+        if !cliffs.is_empty() && !ctx.tech().recipe_enabled("cliff-explosives") {
             return reject_water_fill(preflight, "disallowed_cliffs");
         }
         if !obstructions.is_empty() {
@@ -400,6 +410,16 @@ pub(crate) fn fill_blocking_water(
     }
     let mut adjusted = None;
     if !obstructions.is_empty() {
+        let all_relocatable_poles = obstructions.len() <= 16
+            && obstructions.iter().all(|row| {
+                row["reason"] == "ai_entity"
+                    && row["what"]
+                        .as_str()
+                        .is_some_and(|w| ctx.data().poles.contains_key(w))
+            });
+        if !all_relocatable_poles {
+            return reject_water_fill(preflight, "pole_relocation_failed");
+        }
         let mut moved = diff.clone();
         if !super::placement::move_blocking_poles(ctx, &mut moved, &obstructions)?
             || !obstructions.iter().all(|row| {
@@ -485,8 +505,18 @@ pub(crate) fn fill_blocking_water(
         }
         plans.push(plan);
     }
-    if !cliffs.is_empty() && !clear_cliff_positions(ctx, label, &cliffs)? {
-        return reject_water_fill(preflight, "cliff_clear_failed");
+    if !cliffs.is_empty() {
+        let bus_lane_only_locked_cliffs = allow_relocations
+            && !ctx.tech().recipe_enabled("cliff-explosives")
+            && !cliff_tiles.is_empty()
+            && cliff_tiles.iter().all(|t| {
+                diff.add.iter().any(|e| {
+                    matches!(e.role.as_str(), "bus-lane" | "bus-lane-detour") && e.tile() == *t
+                })
+            });
+        if !bus_lane_only_locked_cliffs && !clear_cliff_positions(ctx, label, &cliffs)? {
+            return reject_water_fill(preflight, "cliff_clear_failed");
+        }
     }
     let mut filled = false;
     for (idx, plan) in plans.iter().enumerate() {
@@ -1198,6 +1228,7 @@ fn narrow_belt_columns(
 fn valid_gaps_to_open(
     spans: Vec<(i64, i64)>,
     before: &BusState,
+    after: &BusState,
     reach: i64,
     data: std::sync::Arc<crate::rules::GameData>,
 ) -> Vec<(i64, i64)> {
@@ -1207,18 +1238,69 @@ fn valid_gaps_to_open(
     }
     let mut kept = Vec::new();
     let mut state = before.clone();
+    let mut after_state = after.clone();
     for (a, b) in candidates {
-        let mut trial = state.clone();
-        trial.gaps.retain(|&(c, d)| d < a || b < c);
-        trial.gaps.push((a, b));
-        trial.gaps.sort_unstable();
-        let mgr = BusManager::new(trial.clone(), data.clone());
-        if mgr.try_structure_near(&trial, a - 4, b + 4).is_some() {
-            state = trial;
+        let mut trial_before = state.clone();
+        trial_before.gaps.retain(|&(c, d)| d < a || b < c);
+        trial_before.gaps.push((a, b));
+        trial_before.gaps.sort_unstable();
+        let mut trial_after = after_state.clone();
+        trial_after.end_x = trial_after.end_x.max(b + 2);
+        trial_after.gaps.retain(|&(c, d)| d < a || b < c);
+        trial_after.gaps.push((a, b));
+        trial_after.gaps.sort_unstable();
+        let mgr_before = BusManager::new(trial_before.clone(), data.clone());
+        let mgr_after = BusManager::new(trial_after.clone(), data.clone());
+        if mgr_before.try_structure_window(&trial_before, a - 24, b + 24).is_some()
+            && mgr_after.try_structure_window(&trial_after, a - 24, b + 24).is_some()
+        {
+            state = trial_before;
+            after_state = trial_after;
             kept.push((a, b));
         }
     }
     kept
+}
+
+fn filter_bridgeable_ground_spans(
+    ground: Vec<(i64, i64)>,
+    belt_spans: &[(i64, i64)],
+    reach: i64,
+    hit: i64,
+    before_end_x: i64,
+) -> Vec<(i64, i64)> {
+    ground
+        .into_iter()
+        .filter(|&(a, b)| {
+            b - a + 1 <= reach
+                && (b >= hit - 1 || a >= before_end_x)
+                && !belt_spans
+                    .iter()
+                    .any(|&(bx, _)| a - 2 <= bx && bx <= b + 2 && b.max(bx) - a.min(bx) + 1 > reach)
+        })
+        .collect()
+}
+
+fn narrow_belt_boxes(boxes: &[BoxI], reach: i64) -> Vec<BoxI> {
+    boxes
+        .iter()
+        .copied()
+        .filter(|&b| {
+            if b.width() > reach {
+                return false;
+            }
+            if b.height() > 1 {
+                return true;
+            }
+            !boxes.iter().any(|o| {
+                o.width() > reach
+                    && o.y0 < b.y1
+                    && b.y0 < o.y1
+                    && o.x0 <= b.x1 + reach + 2
+                    && b.x0 <= o.x1 + reach + 2
+            })
+        })
+        .collect()
 }
 
 pub(super) fn narrow_gaps(
@@ -1240,7 +1322,13 @@ pub(super) fn narrow_gaps(
         .filter_map(|row| xy(row).map(|(x, _)| x))
         .min();
     let reach = bridge_width(ctx, before)?;
-    let belt_columns = if rows.iter().any(|row| row["reason"] == "ai_entity") {
+    let other_rows = conflicts.list_of("other_obstructions");
+    let has_ai_hit = rows
+        .iter()
+        .chain(other_rows.iter())
+        .any(|row| row["reason"] == "ai_entity");
+    let belt_columns = if has_ai_hit {
+        let combined: Vec<Json> = rows.iter().chain(other_rows.iter()).cloned().collect();
         ctx.with_snap(|snap| {
             let corridors: Vec<_> = snap
                 .spatial
@@ -1248,7 +1336,7 @@ pub(super) fn narrow_gaps(
                 .values()
                 .filter(|lease| super::district::is_managed_belt(lease))
                 .collect();
-            narrow_belt_columns(rows, &corridors, y0, y1, reach)
+            narrow_belt_columns(&combined, &corridors, y0, y1, reach)
         })
         .unwrap_or_default()
     } else {
@@ -1257,6 +1345,7 @@ pub(super) fn narrow_gaps(
     if ground_hit.is_none() && belt_columns.is_empty() {
         return Ok(vec![]);
     }
+    let belt_spans: Vec<(i64, i64)> = belt_columns.into_iter().map(|x| (x, x)).collect();
     let mut spans_to_bridge = Vec::new();
     if let Some(hit) = ground_hit {
         let x0 = (hit.min(before.end_x) - reach - 4).max(before.x0 + 2);
@@ -1264,12 +1353,17 @@ pub(super) fn narrow_gaps(
         if x1 > x0 && x1 - x0 <= LOOK_MAX {
             let area = BoxI::new(x0, y0, x1, y1);
             let grid = ctx.scan_grid(x0, y0, x1, y1)?;
-            spans_to_bridge.extend(spans(&grid, &area).into_iter()
-                .filter(|&(a, b)| b >= hit - 1 || a >= before.end_x));
+            spans_to_bridge.extend(filter_bridgeable_ground_spans(
+                spans(&grid, &area),
+                &belt_spans,
+                reach,
+                hit,
+                before.end_x,
+            ));
         }
     }
-    spans_to_bridge.extend(belt_columns.into_iter().map(|x| (x, x)));
-    Ok(valid_gaps_to_open(spans_to_bridge, before, reach, ctx.data()))
+    spans_to_bridge.extend(belt_spans);
+    Ok(valid_gaps_to_open(spans_to_bridge, before, trial, reach, ctx.data()))
 }
 
 pub(super) fn pipe_lane_gaps(
@@ -1279,59 +1373,148 @@ pub(super) fn pipe_lane_gaps(
     conflicts: &Json,
 ) -> BTreeMap<i64, Vec<(i64, i64)>> {
     let district = ctx.active_district_id();
-    let managed = ctx.with_snap(|snapshot| {
-        snapshot.spatial.corridors.values()
-            .filter(|lease| super::district::is_managed_pipe(lease, &district))
-            .flat_map(|lease| lease.boxes.iter().copied())
-            .collect::<Vec<_>>()
+    let reach = bridge_width(ctx, &bus.state).unwrap_or(4);
+    let (managed, pole_corridors) = ctx.with_snap(|snapshot| {
+        let mut narrow = Vec::new();
+        let mut wide = Vec::new();
+        for lease in snapshot.spatial.corridors.values().filter(|lease| {
+            super::district::is_managed_pipe(lease, &district)
+                || super::district::is_managed_belt(lease)
+        }) {
+            let is_belt = super::district::is_managed_belt(lease);
+            let boxes = &lease.boxes;
+            if !is_belt {
+                narrow.extend(boxes.iter().copied());
+            } else {
+                narrow.extend(narrow_belt_boxes(boxes, reach));
+            }
+            for &b in boxes {
+                if b.width() > reach {
+                    wide.push(b);
+                }
+            }
+        }
+        (narrow, wide)
     }).unwrap_or_default();
-    pipe_lane_gaps_from(bus, pending, conflicts, &managed)
+    pipe_lane_gaps_with_poles(bus, pending, conflicts, &managed, &pole_corridors)
 }
 
+#[cfg(test)]
 fn pipe_lane_gaps_from(
     bus: &BusManager,
     pending: &Diff,
     conflicts: &Json,
     managed: &[BoxI],
 ) -> BTreeMap<i64, Vec<(i64, i64)>> {
-    let proposed: BTreeSet<_> = conflicts
+    pipe_lane_gaps_with_poles(bus, pending, conflicts, managed, &[])
+}
+
+fn pipe_lane_gaps_with_poles(
+    bus: &BusManager,
+    pending: &Diff,
+    conflicts: &Json,
+    managed: &[BoxI],
+    pole_corridors: &[BoxI],
+) -> BTreeMap<i64, Vec<(i64, i64)>> {
+    let mut proposed: BTreeSet<(i64, i64)> = conflicts
         .list_of("conflicts")
         .iter()
-        .chain(conflicts.list_of("other_obstructions"))
+        .chain(conflicts.list_of("other_obstructions").iter())
         .filter_map(|row| {
-            if row["reason"] != "ai_entity" || !matches!(row["what"].as_str(), Some("pipe" | "pipe-to-ground")) {
+            if row["reason"] != "ai_entity" {
+                return None;
+            }
+            let what = row["what"].as_str()?;
+            let is_conduit = matches!(
+                what,
+                "pipe"
+                    | "pipe-to-ground"
+                    | "transport-belt"
+                    | "fast-transport-belt"
+                    | "express-transport-belt"
+                    | "turbo-transport-belt"
+                    | "underground-belt"
+                    | "fast-underground-belt"
+                    | "express-underground-belt"
+                    | "turbo-underground-belt"
+            );
+            let is_pole = matches!(
+                what,
+                "small-electric-pole" | "medium-electric-pole" | "big-electric-pole"
+            );
+            if !is_conduit && !is_pole {
                 return None;
             }
             let tile = (row["x"].as_f64()?.floor() as i64, row["y"].as_f64()?.floor() as i64);
             let blocker = (row["at"]["x"].as_f64()?.floor() as i64, row["at"]["y"].as_f64()?.floor() as i64);
-            (tile == blocker && pending.add.iter().any(|e| {
-                e.role == "bus-lane" && e.tile() == tile && row["name"] == e.name
-            })).then_some(tile)
+            let in_managed = if is_conduit {
+                managed.iter().any(|area| area.contains_tile(tile))
+            } else {
+                (row["name"].as_str().is_some_and(is_ug)
+                    && managed.iter().any(|area| area.expanded(1).contains_tile(tile)))
+                    || pole_corridors
+                        .iter()
+                        .any(|area| area.expanded(1).contains_tile(tile))
+            };
+            (in_managed
+                && tile == blocker
+                && pending.add.iter().any(|e| {
+                    e.role == "bus-lane" && e.tile() == tile && row["name"] == e.name
+                }))
+            .then_some(tile)
         })
         .collect();
-    if proposed.is_empty() || managed.is_empty() { return BTreeMap::new(); }
+    if proposed.is_empty() || (managed.is_empty() && pole_corridors.is_empty()) {
+        return BTreeMap::new();
+    }
+    // When preflight truncates conflicts (>40), also bridge every other newly added
+    // bus-lane tile crossing the exact same managed vertical corridor column(s) in one pass.
+    let truncated = conflicts["preflight"]["conflict"].as_u64().unwrap_or(0)
+        > conflicts.list_of("conflicts").len() as u64;
+    if truncated {
+        let hit_cols: HashSet<i64> = proposed
+            .iter()
+            .filter(|&&(x, y)| managed.iter().any(|area| area.contains_tile((x, y))))
+            .map(|&(x, _)| x)
+            .collect();
+        if !hit_cols.is_empty() {
+            for e in &pending.add {
+                if e.role == "bus-lane" && hit_cols.contains(&e.x) {
+                    let tile = e.tile();
+                    if managed.iter().any(|area| area.contains_tile(tile)) {
+                        proposed.insert(tile);
+                    }
+                }
+            }
+        }
+    }
     let geom = bus.state.geom();
+    let row_to_lane: HashMap<i64, usize> = bus
+        .state
+        .lanes
+        .iter()
+        .enumerate()
+        .map(|(idx, ln)| (geom.lane_row(ln.index), idx))
+        .collect();
     let mut state = bus.state.clone();
     let mut gaps = BTreeMap::<i64, Vec<(i64, i64)>>::new();
     for (x, y) in proposed {
-        if !managed.iter().any(|area| area.contains_tile((x, y))) { continue; }
-        let Some((lane_index, lane_fc)) = state
-            .lanes
-            .iter()
-            .find(|lane| geom.lane_row(lane.index) == y)
-            .map(|lane| (lane.index, lane.fc))
-        else {
+        let Some(&li) = row_to_lane.get(&y) else { continue; };
+        let lane = &state.lanes[li];
+        if x <= lane.fc + 1 || x >= state.end_x { continue; }
+        let lane_index = lane.index;
+        if state
+            .lane_gaps
+            .get(&lane_index)
+            .is_some_and(|windows| windows.iter().any(|&(left, right)| (left..=right).contains(&x)))
+        {
             continue;
-        };
-        if x <= lane_fc + 1 || x >= state.end_x { continue; }
-        let mut trial = state.clone();
-        let windows = trial.lane_gaps.entry(lane_index).or_default();
-        if !windows.iter().any(|&(left, right)| (left..=right).contains(&x)) {
-            windows.push((x, x));
-            if bus.try_structure_near(&trial, x - 4, x + 4).is_some() {
-                state = trial;
-                gaps.entry(lane_index).or_default().push((x, x));
-            }
+        }
+        let mut next = state.clone();
+        next.lane_gaps.entry(lane_index).or_default().push((x, x));
+        if bus.try_structure_window(&next, x - 24, x + 24).is_some() {
+            state = next;
+            gaps.entry(lane_index).or_default().push((x, x));
         }
     }
     gaps
@@ -1723,6 +1906,958 @@ fn terrain_lane_gaps_from(
     Ok(out)
 }
 
+fn row_ground_spans_with_cliffs(
+    grid: &Grid,
+    y: i64,
+    x0: i64,
+    x1: i64,
+    extra_cliffs: &HashSet<Tile>,
+) -> Vec<(i64, i64)> {
+    let mut blocked: Vec<(i64, i64)> = Vec::new();
+    for x in x0..x1 {
+        if !ground(grid.at_char((x, y))) && !extra_cliffs.contains(&(x, y)) {
+            continue;
+        }
+        // Adjacent underground windows need >= 2 clear tiles (exit at end+1, next entrance at start-1),
+        // so merge spans separated by <= 1 clear tile (x <= end + 2), matching merge_windows.
+        match blocked.last_mut() {
+            Some((_, end)) if x <= *end + 2 => *end = x,
+            _ => blocked.push((x, x)),
+        }
+    }
+    blocked
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(super) struct LaneTerrainRepair {
+    pub gaps: BTreeMap<i64, Vec<(i64, i64)>>,
+    pub detours: BTreeMap<i64, Vec<LaneDetour>>,
+}
+
+#[cfg(test)]
+impl LaneTerrainRepair {
+    pub(super) fn is_empty(&self) -> bool {
+        self.gaps.is_empty() && self.detours.is_empty()
+    }
+}
+
+fn active_lane_end(st: &BusState, ln: &crate::geometry::bus_layout::Lane) -> i64 {
+    if ln.has_key() || st.trimmed(ln) || st.lane_caps.contains_key(&ln.index) {
+        st.key_end(ln)
+    } else {
+        st.end_x
+    }
+}
+
+fn lane_detour_conflicts(
+    data: &crate::rules::gamedata::GameData,
+    local_base: &Layout,
+    old: &HashSet<(String, Option<Tile>)>,
+    lava: &FxSet<Tile>,
+    res: &RouteResult,
+) -> Vec<Tile> {
+    let mut ents = local_base.entities.clone();
+    ents.extend(res.entities.iter().cloned());
+    let lay = Layout::with_entities(ents);
+    let n0 = local_base.entities.len();
+    let mut bad: Vec<Tile> = lay
+        .collisions()
+        .into_iter()
+        .filter(|(_, a, b)| *a >= n0 || *b >= n0)
+        .map(|(t, _, _)| t)
+        .collect();
+    let (pairs, issues) = underground_pairs(&lay, data);
+    let route_tiles: HashSet<Tile> = res.entities.iter().map(|e| e.tile()).collect();
+    for i in issues {
+        if old.contains(&(i.kind.clone(), i.at)) || i.at.is_none() {
+            continue;
+        }
+        let at = i.at.unwrap();
+        if route_tiles.contains(&at) {
+            bad.push(at);
+        } else {
+            bad.extend(
+                res.entities
+                    .iter()
+                    .filter(|e| is_ug(&e.name) && (e.x == at.0 || e.y == at.1))
+                    .map(|e| e.tile()),
+            );
+        }
+    }
+    if !lava.is_empty() {
+        for (ia, ib) in pairs {
+            if ia < n0 && ib < n0 {
+                continue;
+            }
+            let (a, b) = (&lay.entities[ia], &lay.entities[ib]);
+            let spans_lava = if a.x == b.x {
+                ((a.y.min(b.y) + 1)..a.y.max(b.y)).any(|yy| lava.contains(&(a.x, yy)))
+            } else if a.y == b.y {
+                ((a.x.min(b.x) + 1)..a.x.max(b.x)).any(|xx| lava.contains(&(xx, a.y)))
+            } else {
+                false
+            };
+            if spans_lava {
+                if ia >= n0 {
+                    bad.push(a.tile());
+                }
+                if ib >= n0 {
+                    bad.push(b.tile());
+                }
+            }
+        }
+    }
+    bad
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_route_detour_with_state(
+    trial: &BusManager,
+    trial_state: &BusState,
+    before_state: &BusState,
+    lane_index: i64,
+    x0: i64,
+    x1: i64,
+    by0: i64,
+    by1: i64,
+    detour_grid: &Grid,
+    base_blocked: &FxSet<Tile>,
+    lava: &FxSet<Tile>,
+) -> Option<LaneDetour> {
+    let ln = trial_state.lanes.iter().find(|l| l.index == lane_index)?;
+    let geom = trial_state.geom();
+    let y = geom.lane_row(lane_index);
+    let lo = if ln.from_west { ln.fc } else { ln.fc + 1 };
+    let lane_end = active_lane_end(trial_state, ln);
+    if x0 < lo || x1 > lane_end || x0 + 1 >= x1 {
+        return None;
+    }
+    if base_blocked.contains(&(x0, y))
+        || base_blocked.contains(&(x0 + 1, y))
+        || base_blocked.contains(&(x1 - 1, y))
+        || base_blocked.contains(&(x1, y))
+    {
+        return None;
+    }
+    if trial_state
+        .lane_detours
+        .get(&lane_index)
+        .is_some_and(|ds| ds.iter().any(|d| x0 <= d.x1 && d.x0 <= x1))
+    {
+        return None;
+    }
+    if trial_state
+        .taps
+        .iter()
+        .any(|t| t.lane == lane_index && (x0..=x1).contains(&t.x))
+        || trial_state
+            .feeds
+            .iter()
+            .any(|f| f.lane == lane_index && (x0..=x1).contains(&f.c))
+    {
+        return None;
+    }
+    let bx0 = (x0 - 18).max(lo).max(detour_grid.x0);
+    let bx1 = (x1 + 18).min(trial_state.end_x).min(detour_grid.x1 - 1);
+    if bx0 > x0 || bx1 < x1 {
+        return None;
+    }
+    let mut probe_state = trial_state.clone();
+    probe_state
+        .lane_detours
+        .entry(lane_index)
+        .or_default()
+        .push(LaneDetour {
+            x0,
+            x1,
+            entities: vec![],
+        });
+    let probe_lay = trial
+        .full_layout_window(&probe_state, true, bx0 - 12, bx1 + 12)
+        .ok()?;
+    const LOCAL_PAD: i64 = 16;
+    let local_base = Layout::with_entities(
+        probe_lay
+            .entities
+            .into_iter()
+            .filter(|e| {
+                e.x + e.w > bx0 - LOCAL_PAD
+                    && e.x <= bx1 + LOCAL_PAD
+                    && e.y + e.h > by0 - LOCAL_PAD
+                    && e.y <= by1 + LOCAL_PAD
+            })
+            .collect(),
+    );
+    let (_, before_issues) = underground_pairs(&local_base, &trial.data);
+    let old: HashSet<(String, Option<Tile>)> = before_issues
+        .into_iter()
+        .map(|i| (i.kind, i.at))
+        .collect();
+    let validator = |r: &RouteResult| lane_detour_conflicts(&trial.data, &local_base, &old, lava, r);
+    let res = route_with_retry(
+        &trial.data,
+        &trial_state.belt,
+        &local_base.entities,
+        (bx0, by0, bx1, by1),
+        (x0 + 1, y),
+        E,
+        (x1 - 1, y),
+        E,
+        base_blocked,
+        Some(&validator),
+        8,
+        true,
+    )
+    .ok()?;
+    let entities: Vec<Entity> = res
+        .entities
+        .into_iter()
+        .map(|e| e.role("bus-lane-detour"))
+        .collect();
+    let dt = LaneDetour { x0, x1, entities };
+
+    let mut next_trial = trial_state.clone();
+    let t_entry = next_trial.lane_detours.entry(lane_index).or_default();
+    t_entry.push(dt.clone());
+    t_entry.sort_by_key(|d| d.x0);
+    if trial
+        .try_structure_window(&next_trial, bx0 - 12, bx1 + 12)
+        .is_none()
+    {
+        return None;
+    }
+    let mut next_before = before_state.clone();
+    let b_entry = next_before.lane_detours.entry(lane_index).or_default();
+    b_entry.push(dt.clone());
+    b_entry.sort_by_key(|d| d.x0);
+    let next_before_mgr = BusManager::new(next_before.clone(), trial.data.clone());
+    if next_before_mgr
+        .try_structure_window(&next_before, bx0 - 12, bx1 + 12)
+        .is_none()
+    {
+        return None;
+    }
+    Some(dt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_lane_detour(
+    trial: &BusManager,
+    trial_state: &BusState,
+    before_state: &BusState,
+    lane_index: i64,
+    span: (i64, i64),
+    prefer_pad: i64,
+    detour_grid: &Grid,
+    extra_cliffs: &HashSet<Tile>,
+    no_ai: &[Box4],
+    margin: i64,
+) -> Option<(LaneDetour, Vec<(i64, Vec<(i64, i64)>)>)> {
+    let ln = trial_state.lanes.iter().find(|l| l.index == lane_index)?;
+    let geom = trial_state.geom();
+    let y = geom.lane_row(lane_index);
+    let lo = if ln.from_west { ln.fc } else { ln.fc + 1 };
+    let lane_end = active_lane_end(trial_state, ln);
+    let max_lane = trial_state
+        .lanes
+        .iter()
+        .map(|l| l.index + 1)
+        .max()
+        .unwrap_or(0);
+    let north_top = geom.north_edge(max_lane);
+    let by0 = (if y - north_top <= 36 {
+        (y - 28).min(north_top - 16)
+    } else {
+        y - 28
+    })
+    .max(detour_grid.y0);
+    let by1 = (y + 24).min(geom.b).min(detour_grid.y1 - 1);
+    if by0 > y || by1 < y {
+        return None;
+    }
+
+    let mut base_blocked = detour_grid.blocked_tiles(margin, None);
+    for &ct in extra_cliffs {
+        base_blocked.insert(ct);
+    }
+    for &(nx0, ny0, nx1, ny1) in no_ai {
+        let ix0 = (nx0.floor() as i64).max(detour_grid.x0);
+        let iy0 = (ny0.floor() as i64).max(by0);
+        let ix1 = (nx1.ceil() as i64).min(detour_grid.x1);
+        let iy1 = (ny1.ceil() as i64).min(by1 + 1);
+        for yy in iy0..iy1 {
+            for xx in ix0..ix1 {
+                base_blocked.insert((xx, yy));
+            }
+        }
+    }
+    // Own straight lane belts already placed in `before_state` appear as 'A' on the live map;
+    // allow replacing only those tiles on row `y` (or bridged neighbor portals) if adjacent to `before`.
+    let before_mgr = BusManager::new(before_state.clone(), trial.data.clone());
+    let before_lane_tiles: HashSet<Tile> = before_mgr
+        .full_layout_window(before_state, false, span.0 - 24, span.1 + 24)
+        .map(|lay| {
+            lay.entities
+                .into_iter()
+                .filter(|e| e.role == "bus-lane" && detour_grid.at(e.tile()) == b'A')
+                .map(|e| e.tile())
+                .collect()
+        })
+        .unwrap_or_default();
+    for &t in &before_lane_tiles {
+        if t.1 == y {
+            base_blocked.remove(&t);
+        }
+    }
+    let lava = detour_grid.underground_barriers();
+    let tile_ok = |x: i64| !base_blocked.contains(&(x, y));
+    let mut base_x0 = span.0 - 2;
+    for shift in 0..=12 {
+        let cand = span.0 - 2 - shift;
+        if cand < lo {
+            break;
+        }
+        if tile_ok(cand) && tile_ok(cand + 1) {
+            base_x0 = cand;
+            break;
+        }
+    }
+    let mut base_x1 = span.1 + 2;
+    for shift in 0..=12 {
+        let cand = span.1 + 2 + shift;
+        if cand > lane_end {
+            break;
+        }
+        if tile_ok(cand - 1) && tile_ok(cand) {
+            base_x1 = cand;
+            break;
+        }
+    }
+
+    let mut pads: Vec<i64> = Vec::new();
+    if prefer_pad > 0 {
+        pads.push(prefer_pad);
+        pads.push(prefer_pad + 1);
+    }
+    for p in [0i64, 1, 2, 4, 6] {
+        if !pads.contains(&p) {
+            pads.push(p);
+        }
+    }
+
+    // Attempt 1: direct route (outer lanes and inner lanes whose outer neighbor already vacated).
+    let mut direct_pads: Vec<(i64, i64)> = pads.iter().map(|&p| (p, p)).collect();
+    for pair in [(0i64, 2i64), (2, 0), (0, 3), (3, 0)] {
+        if !direct_pads.contains(&pair) {
+            direct_pads.push(pair);
+        }
+    }
+    for &(left_pad, right_pad) in &direct_pads {
+        let x0 = base_x0 - left_pad;
+        let x1 = base_x1 + right_pad;
+        // When widening an outer lane for inner lanes behind it, keep the vacated shoulder
+        // tiles on row `y` empty so inner lanes can turn straight through them without needing
+        // extra underground portal gaps.
+        let nested_blocked;
+        let blocked_ref = if prefer_pad > 0 && left_pad >= prefer_pad && right_pad >= prefer_pad {
+            let mut b = base_blocked.clone();
+            for xx in (x0 + 2)..span.0 {
+                b.insert((xx, y));
+            }
+            for xx in (span.1 + 1)..=(x1 - 2) {
+                b.insert((xx, y));
+            }
+            nested_blocked = b;
+            &nested_blocked
+        } else {
+            &base_blocked
+        };
+        if let Some(dt) = try_route_detour_with_state(
+            trial,
+            trial_state,
+            before_state,
+            lane_index,
+            x0,
+            x1,
+            by0,
+            by1,
+            detour_grid,
+            blocked_ref,
+            &lava,
+        ) {
+            return Some((dt, Vec::new()));
+        }
+    }
+
+    // Attempt 2: sandwiched inner lane (j in {1, 2}) punches 1-tile underground bridge portals
+    // at `start.x = x0 + 1` and `goal.x = x1 - 1` across the adjacent outer lane(s) in its
+    // 4-lane group to escape into the neighboring empty inter-group gap.
+    let j = lane_index.rem_euclid(4);
+    if j == 1 || j == 2 {
+        let gi = lane_index.div_euclid(4);
+        let south_neighbors: Vec<i64> = (0..j)
+            .map(|jj| gi * 4 + jj)
+            .filter(|&li| trial_state.lanes.iter().any(|l| l.index == li))
+            .collect();
+        let north_neighbors: Vec<i64> = ((j + 1)..4)
+            .map(|jj| gi * 4 + jj)
+            .filter(|&li| trial_state.lanes.iter().any(|l| l.index == li))
+            .collect();
+        let escape_sets: [&[i64]; 2] = if j == 1 {
+            [&south_neighbors, &north_neighbors]
+        } else {
+            [&north_neighbors, &south_neighbors]
+        };
+        for neighbors in escape_sets {
+            if neighbors.is_empty() {
+                continue;
+            }
+            for (left_pad, right_pad) in [
+                (0i64, 0i64),
+                (0, 2),
+                (2, 0),
+                (0, 3),
+                (3, 0),
+                (1, 1),
+                (2, 2),
+                (4, 4),
+            ] {
+                let x0 = base_x0 - left_pad;
+                let x1 = base_x1 + right_pad;
+                let (sx, gx) = (x0 + 1, x1 - 1);
+                if x0 < lo || x1 > lane_end || sx >= gx {
+                    continue;
+                }
+                let mut cand_trial = trial_state.clone();
+                let mut cand_before = before_state.clone();
+                let mut cand_blocked = base_blocked.clone();
+                let mut added_gaps: Vec<(i64, Vec<(i64, i64)>)> = Vec::new();
+                let mut ok_neighbors = true;
+                for &n_idx in neighbors {
+                    let Some(n_ln) = cand_trial.lanes.iter().find(|l| l.index == n_idx) else {
+                        continue;
+                    };
+                    let n_lo = if n_ln.from_west { n_ln.fc } else { n_ln.fc + 1 };
+                    let n_y = geom.lane_row(n_idx);
+                    if sx - 1 < n_lo || gx + 1 > cand_trial.end_x {
+                        ok_neighbors = false;
+                        break;
+                    }
+                    let mut n_added = Vec::new();
+                    for px in [sx, gx] {
+                        let already_vacated = cand_trial
+                            .lane_detours
+                            .get(&n_idx)
+                            .is_some_and(|ds| ds.iter().any(|d| d.x0 < px && px < d.x1));
+                        if already_vacated {
+                            continue;
+                        }
+                        if cand_trial
+                            .taps
+                            .iter()
+                            .any(|t| t.lane == n_idx && (px - 1..=px + 1).contains(&t.x))
+                            || cand_trial
+                                .feeds
+                                .iter()
+                                .any(|f| f.lane == n_idx && (px - 1..=px + 1).contains(&f.c))
+                        {
+                            ok_neighbors = false;
+                            break;
+                        }
+                        let tw = cand_trial.lane_gaps.entry(n_idx).or_default();
+                        if !tw.iter().any(|&(a, b)| a <= px && px <= b) {
+                            tw.push((px, px));
+                            tw.sort_unstable();
+                            tw.dedup();
+                            let bw = cand_before.lane_gaps.entry(n_idx).or_default();
+                            bw.push((px, px));
+                            bw.sort_unstable();
+                            bw.dedup();
+                            n_added.push((px, px));
+                        }
+                        if before_lane_tiles.contains(&(px, n_y)) {
+                            cand_blocked.remove(&(px, n_y));
+                        }
+                    }
+                    if !ok_neighbors {
+                        break;
+                    }
+                    if !n_added.is_empty() {
+                        added_gaps.push((n_idx, n_added));
+                    }
+                }
+                if !ok_neighbors {
+                    continue;
+                }
+                if let Some(dt) = try_route_detour_with_state(
+                    trial,
+                    &cand_trial,
+                    &cand_before,
+                    lane_index,
+                    x0,
+                    x1,
+                    by0,
+                    by1,
+                    detour_grid,
+                    &cand_blocked,
+                    &lava,
+                ) {
+                    return Some((dt, added_gaps));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Bridge narrow per-row cliff/water obstacles via `lane_gaps` and route `LaneDetour`
+/// bypasses around locked cliffs wider than underground reach (`!cliff-explosives`).
+/// When `conflicts` is truncated (>40), inspects all newly added bus-lane extents in one pass.
+pub(super) fn repair_bus_lane_terrain(
+    ctx: &LogisticsContext,
+    before: &BusState,
+    trial: &BusManager,
+    pending: &Diff,
+    conflicts: &Json,
+    extra_cliffs: &HashSet<Tile>,
+) -> Result<LaneTerrainRepair> {
+    let reach = bridge_width(ctx, before)?;
+    if reach <= 0 {
+        return Ok(LaneTerrainRepair::default());
+    }
+    let cliff_explosives = ctx.tech().recipe_enabled("cliff-explosives");
+    let mut no_ai_cache: Option<Vec<Box4>> = None;
+    let margin = ctx.s_margin().max(2);
+    let mut cached_grid: Option<Grid> = None;
+    let mut scan_box = |x0: i64, y0: i64, x1: i64, y1: i64| -> Result<Grid> {
+        if let Some(g) = &cached_grid {
+            if g.x0 <= x0 && g.y0 <= y0 && g.x1 >= x1 && g.y1 >= y1 {
+                return Ok(g.clone());
+            }
+        }
+        let grid = ctx.scan_grid(x0, y0, x1, y1)?;
+        cached_grid = Some(grid.clone());
+        Ok(grid)
+    };
+    let mut get_no_ai = || -> Vec<Box4> {
+        if let Some(v) = &no_ai_cache {
+            return v.clone();
+        }
+        let v = ctx.zones().map(|z| z.1).unwrap_or_default();
+        no_ai_cache = Some(v.clone());
+        v
+    };
+    repair_bus_lane_terrain_from(
+        before,
+        trial,
+        pending,
+        conflicts,
+        extra_cliffs,
+        reach,
+        cliff_explosives,
+        margin,
+        &mut scan_box,
+        &mut get_no_ai,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn repair_bus_lane_terrain_from(
+    before: &BusState,
+    trial: &BusManager,
+    pending: &Diff,
+    conflicts: &Json,
+    extra_cliffs: &HashSet<Tile>,
+    reach: i64,
+    cliff_explosives: bool,
+    margin: i64,
+    scan_box: &mut impl FnMut(i64, i64, i64, i64) -> Result<Grid>,
+    get_no_ai: &mut impl FnMut() -> Vec<Box4>,
+) -> Result<LaneTerrainRepair> {
+    if reach <= 0 {
+        return Ok(LaneTerrainRepair::default());
+    }
+    let mut all_cliffs = extra_cliffs.clone();
+    if let Some(arr) = conflicts.get("cliff_tiles").and_then(Json::as_array) {
+        for pt in arr {
+            if let (Some(x), Some(y)) = (
+                pt.get(0).and_then(Json::as_i64),
+                pt.get(1).and_then(Json::as_i64),
+            ) {
+                all_cliffs.insert((x, y));
+            }
+        }
+    }
+    for row in conflicts.list_of("conflicts") {
+        if row["reason"].as_str() == Some("cliff") {
+            if let (Some(x), Some(y)) = (row["x"].as_f64(), row["y"].as_f64()) {
+                all_cliffs.insert((x.floor() as i64, y.floor() as i64));
+            }
+        }
+    }
+    let geom = trial.state.geom();
+    let row_to_lane: HashMap<i64, i64> = trial
+        .state
+        .lanes
+        .iter()
+        .map(|ln| (geom.lane_row(ln.index), ln.index))
+        .collect();
+    let mut hits_by_lane: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for row in conflicts.list_of("conflicts") {
+        if !matches!(row["reason"].as_str(), Some("cliff" | "water" | "meltable")) {
+            continue;
+        }
+        let (Some(x), Some(y)) = (
+            row["x"].as_f64().map(|v| v.floor() as i64),
+            row["y"].as_f64().map(|v| v.floor() as i64),
+        ) else {
+            continue;
+        };
+        let tile = (x, y);
+        if !pending
+            .add
+            .iter()
+            .any(|e| e.role == "bus-lane" && e.tile() == tile && row["name"] == e.name)
+        {
+            continue;
+        }
+        if let Some(&lane_index) = row_to_lane.get(&y) {
+            hits_by_lane.entry(lane_index).or_default().push(x);
+        }
+    }
+    if !all_cliffs.is_empty() {
+        for e in &pending.add {
+            if e.role == "bus-lane" && all_cliffs.contains(&e.tile()) {
+                if let Some(&lane_index) = row_to_lane.get(&e.y) {
+                    hits_by_lane.entry(lane_index).or_default().push(e.x);
+                }
+            }
+        }
+    }
+
+    let mut trial_state = trial.state.clone();
+    let mut before_state = before.clone();
+    let mut out = LaneTerrainRepair::default();
+    let mut pending_detours: Vec<(i64, (i64, i64))> = Vec::new();
+
+    // If an existing LaneDetour grazed a rotated cliff edge missed by scan_grid,
+    // drop it and queue a re-route with `all_cliffs` explicitly blocked.
+    if !cliff_explosives && !all_cliffs.is_empty() && !trial_state.lane_detours.is_empty() {
+        let mut broken: Vec<(i64, (i64, i64))> = Vec::new();
+        for (&lane_index, detours) in &mut trial_state.lane_detours {
+            detours.retain(|dt| {
+                let hit = dt
+                    .entities
+                    .iter()
+                    .any(|e| e.tiles().any(|t| all_cliffs.contains(&t)));
+                if hit {
+                    let s0 = (dt.x0 + 2).min(dt.x1 - 1);
+                    let s1 = (dt.x1 - 2).max(s0);
+                    broken.push((lane_index, (s0, s1)));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for &(lane_index, (s0, s1)) in &broken {
+            if let Some(bd) = before_state.lane_detours.get_mut(&lane_index) {
+                bd.retain(|dt| {
+                    let bs0 = (dt.x0 + 2).min(dt.x1 - 1);
+                    let bs1 = (dt.x1 - 2).max(bs0);
+                    !(bs0 == s0 && bs1 == s1)
+                });
+            }
+            pending_detours.push((lane_index, (s0, s1)));
+        }
+    }
+
+    if hits_by_lane.is_empty() && pending_detours.is_empty() {
+        return Ok(LaneTerrainRepair::default());
+    }
+
+    let truncated = conflicts["preflight"]["conflict"].as_u64().unwrap_or(0)
+        > conflicts.list_of("conflicts").len() as u64;
+    // (lane_index -> (scan_x0, scan_x1, active_x0, active_x1, optional_hit_filter))
+    let mut targets: BTreeMap<i64, (i64, i64, i64, i64, Option<Vec<i64>>)> = BTreeMap::new();
+    if truncated {
+        let mut added_span: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+        for e in &pending.add {
+            if e.role != "bus-lane" {
+                continue;
+            }
+            if let Some(&lane_index) = row_to_lane.get(&e.y) {
+                added_span
+                    .entry(lane_index)
+                    .and_modify(|(mn, mx)| {
+                        *mn = (*mn).min(e.x);
+                        *mx = (*mx).max(e.x);
+                    })
+                    .or_insert((e.x, e.x));
+            }
+        }
+        for (lane_index, (min_x, max_x)) in added_span {
+            let Some(ln) = trial.state.lanes.iter().find(|l| l.index == lane_index) else {
+                continue;
+            };
+            let lo = if ln.from_west { ln.fc } else { ln.fc + 1 };
+            let x0 = (min_x - reach - 4).max(lo);
+            let x1 = (max_x + reach + 5).min(trial.state.end_x + 1);
+            if x1 > x0 && x1 - x0 <= 1280 {
+                targets.insert(lane_index, (x0, x1, min_x, max_x, None));
+            }
+        }
+    }
+    for (lane_index, xs) in hits_by_lane {
+        let Some(ln) = trial.state.lanes.iter().find(|l| l.index == lane_index) else {
+            continue;
+        };
+        let lo = if ln.from_west { ln.fc } else { ln.fc + 1 };
+        let min_hit = *xs.iter().min().unwrap();
+        let max_hit = *xs.iter().max().unwrap();
+        let x0 = (min_hit - reach - 4).max(lo);
+        let x1 = (max_hit + reach + 5).min(trial.state.end_x + 1);
+        if x1 > x0 && x1 - x0 <= 1280 {
+            targets
+                .entry(lane_index)
+                .and_modify(|(tx0, tx1, ax0, ax1, _)| {
+                    *tx0 = (*tx0).min(x0);
+                    *tx1 = (*tx1).max(x1);
+                    *ax0 = (*ax0).min(min_hit);
+                    *ax1 = (*ax1).max(max_hit);
+                })
+                .or_insert((x0, x1, min_hit, max_hit, Some(xs)));
+        }
+    }
+    if targets.is_empty() && pending_detours.is_empty() {
+        return Ok(LaneTerrainRepair::default());
+    }
+
+    // Batch-scan all target rows in one `scan_grid` call when compact.
+    let (mut g_x0, mut g_y0, mut g_x1, mut g_y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+    for (&lane_index, &(x0, x1, _, _, _)) in &targets {
+        let y = geom.lane_row(lane_index);
+        g_x0 = g_x0.min(x0);
+        g_x1 = g_x1.max(x1);
+        g_y0 = g_y0.min(y);
+        g_y1 = g_y1.max(y + 1);
+    }
+    let batch_grid = if !targets.is_empty() && g_x1 - g_x0 <= 1280 && g_y1 - g_y0 <= 384 {
+        Some(scan_box(g_x0, g_y0, g_x1, g_y1)?)
+    } else {
+        None
+    };
+
+    let near = |(a, b): (i64, i64), (c, d): (i64, i64)| a - 2 <= d && c <= b + 2;
+
+    // Pass 1: per-lane underground `lane_gaps` for all bridgeable spans (`len <= reach`),
+    // collecting unbridgeable locked-cliff spans (`!cliff_explosives` + contains `'X'`) for Pass 2.
+    for (&lane_index, (x0, x1, ax0, ax1, filter_xs)) in &targets {
+        let Some(ln) = trial_state
+            .lanes
+            .iter()
+            .find(|l| l.index == lane_index)
+            .cloned()
+        else {
+            continue;
+        };
+        let y = geom.lane_row(lane_index);
+        let lo = if ln.from_west { ln.fc } else { ln.fc + 1 };
+        let row_grid = match &batch_grid {
+            Some(g) => g.clone(),
+            None => scan_box(*x0, y, *x1, y + 1)?,
+        };
+        let raw_spans = row_ground_spans_with_cliffs(&row_grid, y, *x0, *x1, &all_cliffs);
+        if raw_spans.is_empty() {
+            continue;
+        }
+        let existing: Vec<(i64, i64)> = trial_state
+            .gaps
+            .iter()
+            .chain(trial_state.lane_gaps.get(&lane_index).into_iter().flatten())
+            .copied()
+            .collect();
+        let existing_detours = trial_state.lane_detours.get(&lane_index);
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for span in raw_spans {
+            if let Some(xs) = filter_xs {
+                if !xs.iter().any(|&hx| span.0 - 1 <= hx && hx <= span.1 + 1) {
+                    continue;
+                }
+            } else if span.1 < *ax0 - 1 || span.0 > *ax1 + 1 {
+                continue;
+            }
+            if existing_detours
+                .is_some_and(|ds| ds.iter().any(|d| d.x0 < span.0 && span.1 < d.x1))
+            {
+                continue;
+            }
+            let span = existing
+                .iter()
+                .copied()
+                .filter(|&gap| near(span, gap))
+                .fold(span, |(a, b), (c, d)| (a.min(c), b.max(d)));
+            match merged.last_mut() {
+                Some(last) if near(*last, span) => {
+                    *last = (last.0.min(span.0), last.1.max(span.1));
+                }
+                _ => merged.push(span),
+            }
+        }
+        for (a, b) in merged {
+            let has_locked_cliff = !cliff_explosives
+                && (a..=b).any(|xx| {
+                    row_grid.at_char((xx, y)) == 'X' || all_cliffs.contains(&(xx, y))
+                });
+            if existing.iter().any(|&(c, d)| c <= a && b <= d) {
+                continue;
+            }
+            let mut bridged = false;
+            if b - a + 1 <= reach
+                && a - 1 >= lo
+                && b < trial_state.end_x
+                && !trial_state
+                    .taps
+                    .iter()
+                    .any(|t| t.lane == lane_index && (a - 1..=b + 1).contains(&t.x))
+                && !trial_state
+                    .feeds
+                    .iter()
+                    .any(|f| f.lane == lane_index && (a - 1..=b + 1).contains(&f.c))
+            {
+                let mut next_trial = trial_state.clone();
+                {
+                    let windows = next_trial.lane_gaps.entry(lane_index).or_default();
+                    windows.retain(|&(c, d)| !(a <= c && d <= b));
+                    windows.push((a, b));
+                    windows.sort_unstable();
+                    windows.dedup();
+                }
+                if trial
+                    .try_structure_window(&next_trial, a - 24, b + 24)
+                    .is_some()
+                {
+                    let mut next_before = before_state.clone();
+                    {
+                        let windows = next_before.lane_gaps.entry(lane_index).or_default();
+                        windows.retain(|&(c, d)| !(a <= c && d <= b));
+                        windows.push((a, b));
+                        windows.sort_unstable();
+                        windows.dedup();
+                    }
+                    let before_mgr = BusManager::new(next_before.clone(), trial.data.clone());
+                    if before_mgr
+                        .try_structure_window(&next_before, a - 24, b + 24)
+                        .is_some()
+                    {
+                        trial_state = next_trial;
+                        before_state = next_before;
+                        out.gaps.entry(lane_index).or_default().push((a, b));
+                        bridged = true;
+                    }
+                }
+            }
+            if !bridged && has_locked_cliff && b - a + 1 <= 64 {
+                if !pending_detours
+                    .iter()
+                    .any(|&(li, (pa, pb))| li == lane_index && pa <= b && a <= pb)
+                {
+                    pending_detours.push((lane_index, (a, b)));
+                }
+            }
+        }
+    }
+
+    // Pass 2: route pure-vanilla `LaneDetour` around unbridgeable locked cliffs.
+    // Route outer/edge lanes before inner lanes so outer detours take a wider nested span
+    // and vacate adjacent tiles for sandwiched inner lanes in the same 4-lane group.
+    if !pending_detours.is_empty() {
+        let occupied_rows: HashSet<i64> = trial_state
+            .lanes
+            .iter()
+            .map(|l| geom.lane_row(l.index))
+            .collect();
+        let edge_rank = |lane_index: i64| -> u8 {
+            let y = geom.lane_row(lane_index);
+            if !occupied_rows.contains(&(y - 1)) || !occupied_rows.contains(&(y + 1)) {
+                0
+            } else {
+                1
+            }
+        };
+        pending_detours.sort_by_key(|&(li, span)| (edge_rank(li), li.div_euclid(4), li, span));
+        let no_ai = get_no_ai();
+        let max_lane = trial_state
+            .lanes
+            .iter()
+            .map(|l| l.index + 1)
+            .max()
+            .unwrap_or(0);
+        let north_top = geom.north_edge(max_lane);
+        for idx in 0..pending_detours.len() {
+            let (lane_index, span) = pending_detours[idx];
+            let gi = lane_index.div_euclid(4);
+            let remaining_in_group = pending_detours[(idx + 1)..]
+                .iter()
+                .filter(|&&(other_li, other_span)| {
+                    other_li.div_euclid(4) == gi
+                        && other_span.0 <= span.1 + 4
+                        && span.0 <= other_span.1 + 4
+                })
+                .count() as i64;
+            let prefer_pad = remaining_in_group.min(3);
+            let y = geom.lane_row(lane_index);
+            let dy0 = if y - north_top <= 36 {
+                (y - 32).min(north_top - 20)
+            } else {
+                y - 32
+            };
+            let dy1 = (y + 28).min(geom.b + 1);
+            let dx0 = span.0 - 36;
+            let dx1 = span.1 + 37;
+            let detour_grid = scan_box(dx0, dy0, dx1, dy1)?;
+            if let Some((dt, neighbor_gaps)) = route_lane_detour(
+                trial,
+                &trial_state,
+                &before_state,
+                lane_index,
+                span,
+                prefer_pad,
+                &detour_grid,
+                &all_cliffs,
+                &no_ai,
+                margin,
+            ) {
+                for (n_idx, n_gaps) in neighbor_gaps {
+                    let tw = trial_state.lane_gaps.entry(n_idx).or_default();
+                    let bw = before_state.lane_gaps.entry(n_idx).or_default();
+                    for g in n_gaps {
+                        if !tw.contains(&g) {
+                            tw.push(g);
+                        }
+                        if !bw.contains(&g) {
+                            bw.push(g);
+                        }
+                        out.gaps.entry(n_idx).or_default().push(g);
+                    }
+                    tw.sort_unstable();
+                    tw.dedup();
+                    bw.sort_unstable();
+                    bw.dedup();
+                }
+                let t_entry = trial_state.lane_detours.entry(lane_index).or_default();
+                t_entry.push(dt.clone());
+                t_entry.sort_by_key(|d| d.x0);
+                let b_entry = before_state.lane_detours.entry(lane_index).or_default();
+                b_entry.push(dt.clone());
+                b_entry.sort_by_key(|d| d.x0);
+                out.detours.entry(lane_index).or_default().push(dt);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Trunk gaps that bridge `spans`. Two gaps need a tile between one's underground
 /// exit and the next one's entrance, so spans less than that apart, or that close
 /// to a gap the bus already has, become one wider gap; the caller replaces the
@@ -1762,11 +2897,16 @@ fn belt_trunk_shift(blockers: &[(Tile, i64)], corridors: &[&CorridorLease]) -> O
 }
 
 pub(super) fn slot_after_belt_trunks(ctx: &LogisticsContext, x: i64, preflight: &Json) -> Option<i64> {
-    let conflicts = preflight.list_of("conflicts");
-    if conflicts.is_empty() || preflight["preflight"]["conflict"].as_u64() != Some(conflicts.len() as u64) {
-        return None;
-    }
-    let blockers: Vec<_> = conflicts.iter().map(|row| {
+    let rows = if !preflight.list_of("other_obstructions").is_empty() {
+        preflight.list_of("other_obstructions")
+    } else {
+        let conflicts = preflight.list_of("conflicts");
+        if conflicts.is_empty() || preflight["preflight"]["conflict"].as_u64() != Some(conflicts.len() as u64) {
+            return None;
+        }
+        conflicts
+    };
+    let blockers: Vec<_> = rows.iter().map(|row| {
         if row["reason"] != "ai_entity" {
             return None;
         }
@@ -1775,9 +2915,13 @@ pub(super) fn slot_after_belt_trunks(ctx: &LogisticsContext, x: i64, preflight: 
         let proposed_x = row["x"].as_f64()?.floor() as i64;
         Some(((tx, ty), proposed_x))
     }).collect::<Option<_>>()?;
+    let did = ctx.active_district_id();
     let shift = ctx.with_snap(|snapshot| {
         let corridors: Vec<_> = snapshot.spatial.corridors.values()
-            .filter(|lease| super::district::is_managed_belt(lease))
+            .filter(|lease| {
+                super::district::is_managed_belt(lease)
+                    || super::district::is_managed_pipe(lease, &did)
+            })
             .collect();
         belt_trunk_shift(&blockers, &corridors)
     }).flatten()?;
@@ -1948,6 +3092,25 @@ mod tests {
             ]
         });
         assert!(pipe_lane_gaps_from(&bus, &pending_wide, &too_wide, &managed).is_empty());
+
+        // Belt crossings hidden behind >40 water conflicts arrive in `other_obstructions`;
+        // per-lane gaps must still be opened for narrow managed belt crossings.
+        bus.state.lane_gaps.clear();
+        let pending_clean = Diff { add: bus.bus_entities(&bus.state, true).unwrap(), remove: vec![] };
+        let water_truncated = json!({
+            "conflicts": [
+                {"name": "transport-belt", "x": 5.5, "y": y1 as f64 + 0.5, "reason": "water"}
+            ],
+            "other_obstructions": [
+                {"name": "transport-belt", "x": 10.5, "y": y1 as f64 + 0.5, "reason": "ai_entity", "what": "transport-belt", "at": {"x": 10.5, "y": y1 as f64 + 0.5}},
+                {"name": "transport-belt", "x": 14.5, "y": y1 as f64 + 0.5, "reason": "ai_entity", "what": "transport-belt", "at": {"x": 14.5, "y": y1 as f64 + 0.5}},
+                {"name": "transport-belt", "x": 11.5, "y": y1 as f64 + 0.5, "reason": "ai_entity", "what": "small-electric-pole", "at": {"x": 11.5, "y": y1 as f64 + 0.5}}
+            ]
+        });
+        assert_eq!(
+            pipe_lane_gaps_from(&bus, &pending_clean, &water_truncated, &[BoxI::new(10, y1 - 2, 11, y1 + 3), BoxI::new(14, y1 - 2, 15, y1 + 3)]),
+            std::collections::BTreeMap::from([(1, vec![(10, 10), (14, 14)])]),
+        );
     }
 
     #[test]
@@ -2000,13 +3163,25 @@ mod tests {
         // merges into [10..=15] (width 6 > reach 4) and makes bus_entities return Err!
         bus.state.lane_gaps.insert(0, vec![(10, 13)]);
         assert!(
-            valid_gaps_to_open(vec![(15, 15)], &bus.state, 4, data.clone()).is_empty(),
+            valid_gaps_to_open(vec![(15, 15)], &bus.state, &bus.state, 4, data.clone()).is_empty(),
             "poison gap that breaks bus_entities must be rejected"
         );
         // Meanwhile an unobstructed gap (25, 25) well clear of [10..=13] is accepted and keeps bus valid.
         assert_eq!(
-            valid_gaps_to_open(vec![(25, 25)], &bus.state, 4, data),
+            valid_gaps_to_open(vec![(25, 25)], &bus.state, &bus.state, 4, data.clone()),
             vec![(25, 25)]
+        );
+        // 3) When a candidate gap lies past `before.end_x` (so `before` skips it) but merges with
+        //    a tail tap once `after.end_x` advances, validating against `after` must reject it.
+        let mut before_tail = bus.state.clone();
+        before_tail.lane_gaps.clear();
+        before_tail.end_x = 14;
+        before_tail.lane_gaps.insert(0, vec![(12, 13)]);
+        let mut after_tail = before_tail.clone();
+        after_tail.end_x = 34;
+        assert!(
+            valid_gaps_to_open(vec![(15, 17)], &before_tail, &after_tail, 4, data).is_empty(),
+            "gap past before.end_x that merges into [12,17] (len 6 > 4) on after must be rejected"
         );
     }
 
@@ -2110,11 +3285,12 @@ mod tests {
     }
 
     #[test]
-    fn terrain_lane_gaps_bridges_diagonal_cliffs_per_row_and_refuses_wide_single_row() {
-        use super::terrain_lane_gaps_from;
+    fn repair_bus_lane_terrain_bridges_diagonal_cliffs_and_detours_locked_wide_cliffs() {
+        use super::repair_bus_lane_terrain_from;
+        use crate::perception::scanner::Grid;
 
         let data = crate::rules::gamedata::bundled();
-        let items = ["iron-plate".into(), "copper-plate".into()];
+        let items = ["iron-plate".into(), "copper-plate".into(), "steel-plate".into()];
         let mut bus = BusManager::create(
             0,
             -244,
@@ -2125,52 +3301,311 @@ mod tests {
             "small-electric-pole",
             &Default::default(),
             data,
-            true,
+            false,
         )
         .unwrap();
-        bus.state.end_x = 40;
+        bus.state.end_x = 80;
         let y0 = bus.state.geom().lane_row(0);
         let y1 = bus.state.geom().lane_row(1);
+        let y2 = bus.state.geom().lane_row(2);
         let pending = Diff {
             add: bus.bus_entities(&bus.state, true).unwrap(),
             remove: vec![],
         };
-        // Diagonal cliff: lane 0 blocked at 18..=20 (width 3), lane 1 blocked at 20..=22 (width 3).
-        // Combined 1D span is 18..=22 (width 5 > reach 4), so global narrow_gaps skips it,
-        // while terrain_lane_gaps bridges each row independently!
-        let conflicts = json!({
+        let make_grid = |x0: i64, y0: i64, x1: i64, y1: i64, cells_fn: &dyn Fn(i64, i64) -> u8| {
+            let mut g = Grid::new(x0, y0, x1, y1);
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    let idx = ((yy - y0) as usize) * g.w + (xx - x0) as usize;
+                    g.cells[idx] = cells_fn(xx, yy);
+                }
+            }
+            g
+        };
+
+        // 1) Diagonal cliff: lane 0 blocked at 18..=20 (width 3), lane 1 blocked at 20..=22 (width 3).
+        // Combined 1D span is 18..=22 (width 5 > reach 4), so per-lane gaps bridge each row independently.
+        let diag_conflicts = json!({
             "conflicts": [
                 {"name": "transport-belt", "x": 19.5, "y": y0 as f64 + 0.5, "reason": "cliff"},
                 {"name": "transport-belt", "x": 21.5, "y": y1 as f64 + 0.5, "reason": "cliff"}
             ]
         });
-        let gaps = terrain_lane_gaps_from(&bus.state, &bus, &pending, &conflicts, 4, |_x0, y, _x1| {
-            Ok(if y == y0 {
-                vec![(18, 20)]
-            } else if y == y1 {
-                vec![(20, 22)]
-            } else {
-                vec![]
-            })
-        })
+        let no_extra = std::collections::HashSet::new();
+        let diag_res = repair_bus_lane_terrain_from(
+            &bus.state,
+            &bus,
+            &pending,
+            &diag_conflicts,
+            &no_extra,
+            4,
+            true,
+            2,
+            &mut |x0, y_lo, x1, y_hi| {
+                Ok(make_grid(x0, y_lo, x1, y_hi, &|x, y| {
+                    if (y == y0 && (18..=20).contains(&x)) || (y == y1 && (20..=22).contains(&x)) {
+                        b'X'
+                    } else {
+                        b'.'
+                    }
+                }))
+            },
+            &mut Vec::new,
+        )
         .unwrap();
         assert_eq!(
-            gaps,
+            diag_res.gaps,
             std::collections::BTreeMap::from([(0, vec![(18, 20)]), (1, vec![(20, 22)])])
         );
+        assert!(diag_res.detours.is_empty());
 
-        // Single-row 5-tile cliff exceeds reach 4 and must be refused.
+        // 2) Wide 5-tile cliff when cliff-explosives IS unlocked is NOT detoured.
         let wide_conflicts = json!({
             "conflicts": [
                 {"name": "transport-belt", "x": 20.5, "y": y0 as f64 + 0.5, "reason": "cliff"}
             ]
         });
-        let refused =
-            terrain_lane_gaps_from(&bus.state, &bus, &pending, &wide_conflicts, 4, |_x0, _y, _x1| {
-                Ok(vec![(18, 22)])
-            })
-            .unwrap();
-        assert!(refused.is_empty());
+        let unlocked_refused = repair_bus_lane_terrain_from(
+            &bus.state,
+            &bus,
+            &pending,
+            &wide_conflicts,
+            &no_extra,
+            4,
+            true,
+            2,
+            &mut |x0, y_lo, x1, y_hi| {
+                Ok(make_grid(x0, y_lo, x1, y_hi, &|x, y| {
+                    if y == y0 && (18..=22).contains(&x) { b'X' } else { b'.' }
+                }))
+            },
+            &mut Vec::new,
+        )
+        .unwrap();
+        assert!(unlocked_refused.is_empty());
+
+        // 3) Wide 6-tile water (no cliff 'X') is NOT detoured even when !cliff-explosives.
+        let water_conflicts = json!({
+            "conflicts": [
+                {"name": "transport-belt", "x": 20.5, "y": y0 as f64 + 0.5, "reason": "water"}
+            ]
+        });
+        let water_not_detoured = repair_bus_lane_terrain_from(
+            &bus.state,
+            &bus,
+            &pending,
+            &water_conflicts,
+            &no_extra,
+            4,
+            false,
+            2,
+            &mut |x0, y_lo, x1, y_hi| {
+                Ok(make_grid(x0, y_lo, x1, y_hi, &|x, y| {
+                    if y == y0 && (18..=23).contains(&x) { b'~' } else { b'.' }
+                }))
+            },
+            &mut Vec::new,
+        )
+        .unwrap();
+        assert!(water_not_detoured.is_empty());
+
+        // 4) 12-tile solid locked cliff across 3 adjacent lanes (0, 1, 2) with !cliff-explosives:
+        //    all 3 lanes get non-colliding pure-vanilla LaneDetours that pass full bus validation
+        //    and flow every item past the cliff.
+        let multi_conflicts = json!({
+            "preflight": {"conflict": 50},
+            "conflicts": [
+                {"name": "transport-belt", "x": 30.5, "y": y0 as f64 + 0.5, "reason": "cliff"}
+            ]
+        });
+        let multi = repair_bus_lane_terrain_from(
+            &bus.state,
+            &bus,
+            &pending,
+            &multi_conflicts,
+            &no_extra,
+            4,
+            false,
+            2,
+            &mut |x0, y_lo, x1, y_hi| {
+                Ok(make_grid(x0, y_lo, x1, y_hi, &|x, y| {
+                    if (y == y0 || y == y1 || y == y2) && (25..=36).contains(&x) {
+                        b'X'
+                    } else {
+                        b'.'
+                    }
+                }))
+            },
+            &mut Vec::new,
+        )
+        .unwrap();
+        assert!(multi.gaps.is_empty(), "nested staircase should not need extra neighbor portal gaps: {:?}", multi.gaps);
+        assert_eq!(multi.detours.len(), 3, "all 3 adjacent lanes must detour around 12-tile cliff");
+        for lane in 0..=2 {
+            let ds = &multi.detours[&lane];
+            assert_eq!(ds.len(), 1);
+            assert!(ds[0].entities.iter().all(|e| {
+                !((e.y == y0 || e.y == y1 || e.y == y2) && (25..=36).contains(&e.x))
+            }));
+            bus.state.lane_detours.insert(lane, ds.clone());
+        }
+        let report = bus.validate(&bus.state);
+        assert!(
+            report.ok(),
+            "detoured bus must validate cleanly: issues={} collisions={}",
+            report.fmt_issues(5),
+            report.fmt_collisions(5)
+        );
+        assert_eq!(report.lane_items.get("0:iron-plate"), Some(&vec!["iron-plate".to_string()]));
+        assert_eq!(report.lane_items.get("1:copper-plate"), Some(&vec!["copper-plate".to_string()]));
+        assert_eq!(report.lane_items.get("2:steel-plate"), Some(&vec!["steel-plate".to_string()]));
+
+        // 5) Isolated sandwiched inner lane (lane 1 in full 4-lane group [0, 1, 2, 3]) hits a
+        //    12-tile locked cliff while neighbors 0, 2, 3 stay straight: escapes via 1-tile
+        //    underground bridge portals on outer neighbor lane 0 and validates cleanly.
+        let items4 = [
+            "iron-plate".into(),
+            "copper-plate".into(),
+            "steel-plate".into(),
+            "coal".into(),
+        ];
+        let mut bus4 = BusManager::create(
+            0,
+            -244,
+            &items4,
+            "transport-belt",
+            6,
+            4,
+            "small-electric-pole",
+            &Default::default(),
+            crate::rules::gamedata::bundled(),
+            false,
+        )
+        .unwrap();
+        bus4.state.end_x = 80;
+        let pending4 = Diff {
+            add: bus4.bus_entities(&bus4.state, true).unwrap(),
+            remove: vec![],
+        };
+        let inner_conflicts = json!({
+            "conflicts": [
+                {"name": "transport-belt", "x": 30.5, "y": y1 as f64 + 0.5, "reason": "cliff"}
+            ]
+        });
+        let inner_res = repair_bus_lane_terrain_from(
+            &bus4.state,
+            &bus4,
+            &pending4,
+            &inner_conflicts,
+            &no_extra,
+            4,
+            false,
+            2,
+            &mut |x0, y_lo, x1, y_hi| {
+                Ok(make_grid(x0, y_lo, x1, y_hi, &|x, y| {
+                    if y == y1 && (25..=36).contains(&x) { b'X' } else { b'.' }
+                }))
+            },
+            &mut Vec::new,
+        )
+        .unwrap();
+        assert_eq!(inner_res.detours.len(), 1);
+        assert!(inner_res.detours.contains_key(&1));
+        assert!(!inner_res.gaps.is_empty(), "sandwiched inner lane should open neighbor portal gaps");
+        for (li, gs) in inner_res.gaps {
+            bus4.state.lane_gaps.entry(li).or_default().extend(gs);
+        }
+        for (li, ds) in inner_res.detours {
+            bus4.state.lane_detours.entry(li).or_default().extend(ds);
+        }
+        let rep4 = bus4.validate(&bus4.state);
+        assert!(
+            rep4.ok(),
+            "sandwiched inner detour must validate cleanly: issues={} collisions={}",
+            rep4.fmt_issues(5),
+            rep4.fmt_collisions(5)
+        );
+        assert_eq!(rep4.lane_items.get("0:iron-plate"), Some(&vec!["iron-plate".to_string()]));
+        assert_eq!(rep4.lane_items.get("1:copper-plate"), Some(&vec!["copper-plate".to_string()]));
+        assert_eq!(rep4.lane_items.get("2:steel-plate"), Some(&vec!["steel-plate".to_string()]));
+        assert_eq!(rep4.lane_items.get("3:coal"), Some(&vec!["coal".to_string()]));
+
+        // 6) Exact `cliff_tiles` reported by check_placement (even when scan_grid did not mark 'X')
+        //    forces an existing detour to re-route around the grazed tile.
+        let hit_tile = bus4.state.lane_detours[&1][0]
+            .entities
+            .iter()
+            .find(|e| e.y != y1)
+            .unwrap()
+            .tile();
+        let reroute_conflicts = json!({
+            "cliff_tiles": [[hit_tile.0, hit_tile.1]]
+        });
+        let reroute = repair_bus_lane_terrain_from(
+            &bus4.state,
+            &bus4,
+            &pending4,
+            &reroute_conflicts,
+            &no_extra,
+            4,
+            false,
+            2,
+            &mut |x0, y_lo, x1, y_hi| {
+                Ok(make_grid(x0, y_lo, x1, y_hi, &|x, y| {
+                    if y == y1 && (25..=36).contains(&x) { b'X' } else { b'.' }
+                }))
+            },
+            &mut Vec::new,
+        )
+        .unwrap();
+        assert_eq!(reroute.detours.len(), 1);
+        assert!(
+            reroute.detours[&1][0]
+                .entities
+                .iter()
+                .all(|e| e.tile() != hit_tile),
+            "re-routed detour must avoid newly reported cliff tile {:?}",
+            hit_tile
+        );
+    }
+
+    #[test]
+    fn wide_ground_spans_do_not_swallow_narrow_belt_columns_and_vertical_shafts_stay_managed() {
+        use super::{filter_bridgeable_ground_spans, narrow_belt_boxes};
+
+        // Wide ground span (4601..=4614) overlapping belt column 4609 must be dropped so
+        // gaps_to_open does not merge (4609,4609) into an unbridgeable span.
+        let filtered = filter_bridgeable_ground_spans(
+            vec![(3653, 4300), (4601, 4614), (4606, 4607), (4620, 4621)],
+            &[(4609, 4609), (4673, 4673)],
+            4,
+            3653,
+            4564,
+        );
+        // (4606, 4607) merged with (4609, 4609) has width 4 <= 4 so stays; wide spans are dropped.
+        assert_eq!(filtered, vec![(4606, 4607), (4620, 4621)]);
+
+        // A 4-wide ground span adjacent to belt column 4609 would merge to width 5 > 4 -> dropped.
+        let filtered2 = filter_bridgeable_ground_spans(
+            vec![(4605, 4608)],
+            &[(4609, 4609)],
+            4,
+            3653,
+            4564,
+        );
+        assert!(filtered2.is_empty());
+
+        // Tall vertical belt shaft at x=4609 must stay in narrow_belt_boxes even when the same
+        // corridor has a distant wide horizontal run at x=3559..3960 overlapping its y span.
+        let boxes = vec![
+            BoxI::new(3559, -184, 3960, -183),
+            BoxI::new(4313, -540, 4610, -539),
+            BoxI::new(4609, -539, 4610, -176),
+            // 1-row stub right next to the horizontal run at y=-184: excluded.
+            BoxI::new(3962, -184, 3964, -183),
+        ];
+        let narrow = narrow_belt_boxes(&boxes, 4);
+        assert_eq!(narrow, vec![BoxI::new(4609, -539, 4610, -176)]);
     }
 
     #[test]
