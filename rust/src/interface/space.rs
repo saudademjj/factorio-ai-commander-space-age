@@ -2088,6 +2088,7 @@ fn ensure_route_source_export(
     let mut linked_silos = 0usize;
     let mut linked_robonet = 0usize;
     let mut retrofitted_inlet_spoilage = 0usize;
+    let mut retrofitted_seed_burners = 0usize;
     let mut gleba_kickstart: Option<Json> = None;
     let mut robonet_link_ok = true;
     let load_ports = |store: &crate::world::WorldStore| -> Result<(Option<BusState>, Vec<Point>)> {
@@ -2123,6 +2124,15 @@ fn ensure_route_source_export(
             retrofitted_inlet_spoilage = added_purge;
             warnings.extend(purge_warns);
             if planet == "gleba" {
+                let (added_burners, burner_warns) = ensure_gleba_farm_seed_overflow_burner(
+                    &src_ctx,
+                    src,
+                    &district_id,
+                    &fresh_bus,
+                    mode,
+                )?;
+                retrofitted_seed_burners = added_burners;
+                warnings.extend(burner_warns);
                 let (ks, ks_warn) = ensure_gleba_biochambers_running(
                     &src_ctx,
                     src,
@@ -2408,6 +2418,7 @@ fn ensure_route_source_export(
         "linked_silos": linked_silos,
         "linked_robonet": linked_robonet,
         "retrofitted_inlet_spoilage": retrofitted_inlet_spoilage,
+        "retrofitted_seed_burners": retrofitted_seed_burners,
         "robonet_link_ok": robonet_link_ok,
         "silos": all_silos.len(),
     });
@@ -2415,6 +2426,376 @@ fn ensure_route_source_export(
         summary["gleba_kickstart"] = ks;
     }
     Ok((all_silos, summary, warnings))
+}
+
+fn gleba_seed_from_hint(text: &str) -> Option<&'static str> {
+    if text.contains("yumako") {
+        Some("yumako-seed")
+    } else if text.contains("jellynut") {
+        Some("jellynut-seed")
+    } else if text.contains("tree-seed") || text == "wood" || text == "farm:wood" {
+        Some("tree-seed")
+    } else {
+        None
+    }
+}
+
+/// Retrofits legacy Gleba agricultural towers whose seed-return belt dead-ends at `(tx+1, ty-2)`
+/// without an overflow `heating-tower`, preventing +50% biochamber seed surplus from permanently
+/// backing up `yumako-processing` / `jellynut-processing` into `full_output`.
+/// Runs idempotently under the caller's surface lock, with automatic shallow-wetland landfill.
+fn ensure_gleba_farm_seed_overflow_burner(
+    ctx: &LogisticsContext,
+    src: &str,
+    district_id: &str,
+    bus: &BusState,
+    mode: BuildMode,
+) -> Result<(usize, Vec<String>)> {
+    if mode == BuildMode::Ghost || crate::rules::surface_ctx::canonical_planet(src) != "gleba" {
+        return Ok((0, vec![]));
+    }
+    let data = ctx.data();
+    if !data.sizes.contains_key("heating-tower")
+        || !ctx.tech().entity_enabled("heating-tower", &data)
+    {
+        return Ok((0, vec![]));
+    }
+    let store = district::store(ctx)?;
+    let (asset_towers, asset_burners, asset_inserters, asset_belts, asset_poles, asset_tiles, plan_crops) =
+        store.with_snapshot(Some(src), |snap| {
+            let mut towers: Vec<(i64, i64, String)> = Vec::new();
+            let mut burners: Vec<(i64, i64)> = Vec::new();
+            let mut inserters: HashMap<(i64, i64), String> = HashMap::new();
+            let mut belts: HashMap<(i64, i64), String> = HashMap::new();
+            let mut poles: HashMap<(i64, i64), String> = HashMap::new();
+            let mut tiles: HashSet<(i64, i64)> = HashSet::new();
+            for a in snap.assets.assets.values() {
+                if a.owner != "ai" {
+                    continue;
+                }
+                for dx in 0..a.w.max(1) {
+                    for dy in 0..a.h.max(1) {
+                        tiles.insert((a.x + dx, a.y + dy));
+                    }
+                }
+                if a.name == "agricultural-tower" {
+                    towers.push((a.x, a.y, a.module_id.clone()));
+                } else if a.name == "heating-tower" {
+                    burners.push((a.x, a.y));
+                } else if data.inserters.contains_key(&a.name) {
+                    inserters.insert((a.x, a.y), a.name.clone());
+                } else if data.belts.contains_key(&a.name) {
+                    belts.insert((a.x, a.y), a.name.clone());
+                } else if data.poles.contains_key(&a.name) {
+                    poles.insert((a.x, a.y), a.name.clone());
+                }
+            }
+            let mut crops: HashMap<String, String> = HashMap::new();
+            for (pid, rec) in &snap.plans {
+                for step in &rec.plan.steps {
+                    if let Some(crop) = step.params.get("crop").and_then(Json::as_str) {
+                        crops.insert(format!("{pid}:{}", step.id), crop.to_string());
+                    }
+                }
+            }
+            (towers, burners, inserters, belts, poles, tiles, crops)
+        })?;
+
+    struct TowerSite {
+        x: i64,
+        y: i64,
+        seed: Option<&'static str>,
+        belt: String,
+        inserter: String,
+        pole: String,
+    }
+    let default_belt = bus.belt_now();
+    let default_inserter = ctx.tech().best("inserter", &data, None);
+    let default_pole = bus.pole.clone();
+
+    let mut sites: Vec<TowerSite> = Vec::new();
+    let mut seen_towers: HashSet<(i64, i64)> = HashSet::new();
+    let mut occupied_bus_tiles: HashSet<(i64, i64)> = HashSet::new();
+    let mut bus_burners: Vec<(i64, i64)> = Vec::new();
+    let mut bus_inserters: HashSet<(i64, i64)> = HashSet::new();
+    for m in bus.modules.iter().chain(&bus.detached) {
+        for e in &m.entities {
+            occupied_bus_tiles.extend(e.tiles());
+            if e.name == "heating-tower" {
+                bus_burners.push((e.x, e.y));
+            } else if data.inserters.contains_key(&e.name) {
+                bus_inserters.insert((e.x, e.y));
+            }
+        }
+        let mod_seed = m
+            .info
+            .get("seed")
+            .and_then(Json::as_str)
+            .and_then(gleba_seed_from_hint)
+            .or_else(|| {
+                m.info
+                    .get("crop")
+                    .and_then(Json::as_str)
+                    .and_then(gleba_seed_from_hint)
+            })
+            .or_else(|| gleba_seed_from_hint(&m.name));
+        let mod_pole = m
+            .entities
+            .iter()
+            .find(|e| data.poles.contains_key(&e.name))
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| default_pole.clone());
+        for e in m.entities.iter().filter(|e| e.name == "agricultural-tower") {
+            if !seen_towers.insert((e.x, e.y)) {
+                continue;
+            }
+            let ins_ent = m.entities.iter().find(|i| {
+                i.x == e.x + 1 && i.y == e.y - 1 && data.inserters.contains_key(&i.name)
+            });
+            let seed = mod_seed
+                .or_else(|| e.smelts.as_deref().and_then(gleba_seed_from_hint))
+                .or_else(|| {
+                    ins_ent
+                        .and_then(|i| i.filter.as_deref())
+                        .and_then(gleba_seed_from_hint)
+                });
+            let belt = m
+                .entities
+                .iter()
+                .find(|b| b.x == e.x + 1 && b.y == e.y - 2 && data.belts.contains_key(&b.name))
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| default_belt.clone());
+            let inserter = ins_ent
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| default_inserter.clone());
+            sites.push(TowerSite {
+                x: e.x,
+                y: e.y,
+                seed,
+                belt,
+                inserter,
+                pole: mod_pole.clone(),
+            });
+        }
+    }
+    for e in &bus.poles {
+        occupied_bus_tiles.extend(e.tiles());
+    }
+    occupied_bus_tiles.extend(asset_tiles);
+    for (ax, ay, mid) in asset_towers {
+        if !seen_towers.insert((ax, ay)) {
+            continue;
+        }
+        let seed = plan_crops
+            .get(&mid)
+            .and_then(|c| gleba_seed_from_hint(c))
+            .or_else(|| gleba_seed_from_hint(&mid));
+        let belt = asset_belts
+            .get(&(ax + 1, ay - 2))
+            .cloned()
+            .unwrap_or_else(|| default_belt.clone());
+        let inserter = asset_inserters
+            .get(&(ax + 1, ay - 1))
+            .cloned()
+            .unwrap_or_else(|| default_inserter.clone());
+        let pole = asset_poles
+            .get(&(ax + 3, ay - 1))
+            .cloned()
+            .unwrap_or_else(|| default_pole.clone());
+        sites.push(TowerSite {
+            x: ax,
+            y: ay,
+            seed,
+            belt,
+            inserter,
+            pole,
+        });
+    }
+    if sites.is_empty() {
+        return Ok((0, vec![]));
+    }
+    sites.sort_by_key(|s| (s.x, s.y));
+    let all_tower_coords: Vec<(i64, i64)> = sites.iter().map(|s| (s.x, s.y)).collect();
+    let all_burners: Vec<(i64, i64)> = bus_burners.into_iter().chain(asset_burners).collect();
+    let banned = ctx.zones()?.1;
+
+    let mut retrofitted = 0usize;
+    let mut warnings = Vec::new();
+    for site in &sites {
+        let (tx, ty) = (site.x, site.y);
+        // Multi-tower farm: only retrofit the eastmost tower of each row.
+        if all_tower_coords
+            .iter()
+            .any(|&(ox, oy)| ox > tx && ox <= tx + 24 && (oy - ty).abs() <= 1)
+        {
+            continue;
+        }
+        // Skip if seed belt already continues east (downstream tower or already-upgraded template).
+        if occupied_bus_tiles.contains(&(tx + 2, ty - 2))
+            || asset_belts.contains_key(&(tx + 2, ty - 2))
+        {
+            continue;
+        }
+        // Idempotent guard: already has overflow inserter or nearby heating-tower.
+        if bus_inserters.contains(&(tx + 3, ty - 2))
+            || asset_inserters.contains_key(&(tx + 3, ty - 2))
+            || bus_inserters.contains(&(tx + 2, ty - 3))
+            || asset_inserters.contains_key(&(tx + 2, ty - 3))
+            || all_burners
+                .iter()
+                .any(|&(bx, by)| bx >= tx && bx <= tx + 6 && by >= ty - 7 && by <= ty + 1)
+        {
+            continue;
+        }
+        let Some(seed) = site.seed else {
+            continue;
+        };
+        let plan_id = format!(
+            "gleba-seed-overflow-{src}-{}",
+            short_hash(&[src, district_id, &tx.to_string(), &ty.to_string(), seed])
+        );
+        let mut recorded = store.with_snapshot(Some(src), |s| s.plans.get(&plan_id).cloned())?;
+        if recorded.as_ref().is_some_and(|r| {
+            r.status == "done"
+                || (!r.plan.steps.is_empty() && r.plan.steps.iter().all(|s| s.status == "done"))
+        }) {
+            continue;
+        }
+        if recorded.as_ref().is_none_or(|r| r.status == "abandoned") {
+            let mut ins_east =
+                Entity::new(&site.inserter, tx + 3, ty - 2, 1, 1, W).role("seed-overflow");
+            ins_east.filter = Some(seed.into());
+            let mut ins_north =
+                Entity::new(&site.inserter, tx + 2, ty - 3, 1, 1, S).role("seed-overflow");
+            ins_north.filter = Some(seed.into());
+
+            let candidates = vec![
+                // Candidate 1 (aligned with planetary::farm): east of (tx+1, ty-2), powered by existing pole (tx+3, ty-1).
+                vec![
+                    Entity::new(&site.belt, tx + 2, ty - 2, 1, 1, E).role("seed-overflow"),
+                    ins_east.clone(),
+                    Entity::new("heating-tower", tx + 4, ty - 2, 3, 3, N).role("seed-overflow"),
+                ],
+                // Candidate 2 (fallback): shift heating-tower 2 tiles north so (tx+4, ty-2) receives the drop.
+                vec![
+                    Entity::new(&site.belt, tx + 2, ty - 2, 1, 1, E).role("seed-overflow"),
+                    ins_east,
+                    Entity::new("heating-tower", tx + 4, ty - 4, 3, 3, N).role("seed-overflow"),
+                ],
+                // Candidate 3 (fallback): turn north into a north-side heating-tower with dedicated pole.
+                vec![
+                    Entity::new(&site.belt, tx + 2, ty - 2, 1, 1, N).role("seed-overflow"),
+                    ins_north,
+                    Entity::new("heating-tower", tx + 1, ty - 6, 3, 3, N).role("seed-overflow"),
+                    Entity::new(&site.pole, tx + 3, ty - 3, 1, 1, N).role("power"),
+                ],
+            ];
+
+            let mut chosen: Option<Vec<Entity>> = None;
+            let mut already_live = false;
+            for cand in candidates {
+                if cand.iter().any(|e| {
+                    e.tiles().any(|t| {
+                        occupied_bus_tiles.contains(&t)
+                            || crate::logistics::base::is_tile_in_boxes(t, &banned)
+                    })
+                }) {
+                    continue;
+                }
+                let mut check = ctx.bridge().call(
+                    "check_placement",
+                    json!({
+                        "surface": src,
+                        "mode": mode.as_str(),
+                        "entities": ctx.to_specs(&cand),
+                    }),
+                )?;
+                let mut conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
+                let mut pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
+                let mut exists = check["preflight"]["exists"].as_u64().unwrap_or(0);
+                let has_water = check.list_of("conflicts").iter().any(|row| {
+                    matches!(row["reason"].as_str(), Some("water" | "meltable"))
+                });
+                if mode == BuildMode::Instant && conflict > 0 && pblock == 0 && has_water {
+                    let mut diff = crate::geometry::bus_layout::Diff {
+                        add: cand.clone(),
+                        remove: vec![],
+                    };
+                    if crate::execution::terrain::fill_blocking_water(
+                        ctx,
+                        &plan_id,
+                        &mut check,
+                        &mut diff,
+                        false,
+                    )? {
+                        check = ctx.bridge().call(
+                            "check_placement",
+                            json!({
+                                "surface": src,
+                                "mode": mode.as_str(),
+                                "entities": ctx.to_specs(&cand),
+                            }),
+                        )?;
+                        conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
+                        pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
+                        exists = check["preflight"]["exists"].as_u64().unwrap_or(0);
+                    }
+                }
+                if conflict == 0 && pblock == 0 {
+                    if exists as usize == cand.len() {
+                        already_live = true;
+                    } else {
+                        chosen = Some(cand);
+                    }
+                    break;
+                }
+            }
+            if already_live {
+                continue;
+            }
+            let Some(entities) = chosen else {
+                warnings.push(format!(
+                    "{src} 农业塔 ({tx},{ty}) 补装 {seed} 溢出焚烧塔受阻（冲突或禁建区）"
+                ));
+                continue;
+            };
+            for e in &entities {
+                occupied_bus_tiles.extend(e.tiles());
+            }
+            let mut plan = Plan::new(&plan_id, &format!("gleba-seed-overflow:{src}"), 0.0);
+            plan.district_id = district_id.to_string();
+            let mut step = PlanStep::new(
+                "burner",
+                "standalone",
+                &format!("为 {src} 农业塔 ({tx},{ty}) 补装 {seed} 溢出焚烧塔"),
+            );
+            step.params
+                .insert("entities".into(), serde_json::to_value(&entities)?);
+            step.params.insert("_skip_follow_up".into(), json!(true));
+            plan.steps.push(step);
+            let snap = store.save_plan(&plan, Some(src), "pending")?;
+            recorded = snap.plans.get(&plan_id).cloned();
+        }
+        let recorded =
+            recorded.ok_or_else(|| Error::Command("找不到已保存的农业塔种子溢出焚烧补装计划".into()))?;
+        let progress = plan_run::run_locked(
+            ctx,
+            recorded,
+            plan_run::Options {
+                mode: Some(mode),
+                max_steps: 1,
+                wait: true,
+                timeout: 120.0,
+            },
+        )?;
+        if !progress.list_of("left").is_empty() {
+            return Err(Error::Command(format!(
+                "{src} 农业塔 ({tx},{ty}) 种子溢出焚烧补装未完成（{plan_id}）：{progress}"
+            )));
+        }
+        retrofitted += 1;
+    }
+    Ok((retrofitted, warnings))
 }
 
 fn gleba_kickstart_cooldowns(
@@ -7851,14 +8232,28 @@ mod tests {
             .filter(|(a, p)| a == "put" && p["entity_name"] == "assembling-machine-2")
             .collect();
         assert_eq!(igniter_puts.len(), 4, "must prime only the westmost 4 core AM2 igniters");
+        let mine_pos = acts.iter().position(|(a, _)| a == "mine").expect("must mine spoilage");
+        let egg_pos = acts.iter().position(|(a, _)| a == "harvest_egg_raft").expect("must harvest fresh eggs");
+        let am2_pos = acts
+            .iter()
+            .position(|(a, p)| a == "put" && p["entity_name"] == "assembling-machine-2")
+            .expect("must prime AM2 igniter");
+        let craft_pos = acts.iter().position(|(a, _)| a == "craft").expect("must craft nutrients");
         let refuel_pos = acts.iter().position(|(a, _)| a == "refuel").expect("must refuel biochambers");
         let refuel_params = &acts[refuel_pos].1;
         assert_eq!(refuel_params["position"], json!({"x": 55.0, "y": 12.0}));
         assert_eq!(refuel_params["radius"], json!(100));
-        let egg_pos = acts.iter().position(|(a, _)| a == "harvest_egg_raft").expect("must harvest fresh eggs");
+        let egg_put_pos = acts
+            .iter()
+            .position(|(a, p)| a == "put" && p["entity_name"] == "biochamber")
+            .expect("must put harvested eggs straight into fueled egg biochamber");
         assert!(
-            refuel_pos < egg_pos,
-            "15x ordering: refuel must execute BEFORE harvest_egg_raft so eggs never spoil in inventory ({acts:?})"
+            mine_pos < egg_pos
+                && egg_pos < am2_pos
+                && am2_pos < craft_pos
+                && craft_pos < refuel_pos
+                && refuel_pos < egg_put_pos,
+            "15x ordering: mine -> harvest_egg_raft -> put(AM2) -> craft -> refuel -> put(egg) ({acts:?})"
         );
 
         // 3) Re-entering within 120s cooldown must NOT trigger a second kickstart.
@@ -7868,6 +8263,293 @@ mod tests {
         );
         assert!(ks2.is_none() && warn2.is_none());
         assert_eq!(bridge.actions.lock().unwrap().len(), count_after_first);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_gleba_farm_seed_overflow_burner_retrofits_dry_and_wetland_skips_non_last_and_is_idempotent() {
+        use super::ensure_gleba_farm_seed_overflow_burner;
+        use crate::core::{Bridge, BuildMode, Error, Json, Result, Settings};
+        use crate::geometry::bus_layout::{BusState, ModuleRec};
+        use crate::geometry::templates::base::{Entity, E, N};
+        use crate::logistics::LogisticsContext;
+        use crate::perception::scanner::PerceptionEngine;
+        use crate::rules::TechState;
+        use crate::world::{Plan, PlanStep, WorldStore, WorldTransaction};
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex, RwLock};
+
+        struct SeedBurnerBridge {
+            wet_tiles: HashSet<(i64, i64)>,
+            filled: Mutex<HashSet<(i64, i64)>>,
+            terraform_calls: Mutex<Vec<Vec<(i64, i64)>>>,
+            built: Mutex<Vec<Vec<Json>>>,
+            jobs: Mutex<Vec<Json>>,
+        }
+        impl Bridge for SeedBurnerBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "export_prototypes" => match args["kind"].as_str() {
+                        Some("recipes") => Ok(json!({
+                            "landfill": {"e": true},
+                            "heating-tower": {"e": true},
+                            "fast-transport-belt": {"e": true},
+                            "fast-inserter": {"e": true},
+                            "medium-electric-pole": {"e": true},
+                        })),
+                        Some("technologies") => Ok(json!({
+                            "landfill": {"r": true},
+                            "heating-tower": {"r": true},
+                        })),
+                        _ => Ok(json!({})),
+                    },
+                    "set_config" => Ok(json!({"ok": true})),
+                    "get_config" => Ok(json!({
+                        "human_margin": 2,
+                        "build_mode": "instant",
+                        "build_mode_from_game": true,
+                        "free_materials": false,
+                        "auto_craft": false
+                    })),
+                    "generate_chunks" => Ok(json!({"ok": true, "requested": 0})),
+                    "pole_networks" => Ok(json!({"networks": []})),
+                    "scan_area" => {
+                        let a = args["area"].as_array().unwrap();
+                        let x0 = a[0][0].as_i64().unwrap();
+                        let y0 = a[0][1].as_i64().unwrap();
+                        let x1 = a[1][0].as_i64().unwrap();
+                        let y1 = a[1][1].as_i64().unwrap();
+                        let filled = self.filled.lock().unwrap();
+                        let mut rows = Vec::with_capacity((y1 - y0).max(1) as usize);
+                        for y in y0..y1 {
+                            let mut row = String::with_capacity((x1 - x0).max(1) as usize);
+                            for x in x0..x1 {
+                                let wet = self.wet_tiles.contains(&(x, y)) && !filled.contains(&(x, y));
+                                row.push(if wet { 'W' } else { '.' });
+                            }
+                            rows.push(row);
+                        }
+                        Ok(json!({"x0": x0, "y0": y0, "rows": rows}))
+                    }
+                    "check_placement" => {
+                        let ents = args["entities"].as_array().cloned().unwrap_or_default();
+                        let filled = self.filled.lock().unwrap();
+                        let mut conflicts = Vec::new();
+                        for (idx, e) in ents.iter().enumerate() {
+                            let name = e["n"].as_str().unwrap_or("");
+                            let (w, h) = if name == "heating-tower" { (3, 3) } else { (1, 1) };
+                            let cx = e["x"].as_f64().unwrap_or(0.0);
+                            let cy = e["y"].as_f64().unwrap_or(0.0);
+                            let x0 = (cx - (w as f64) / 2.0).round() as i64;
+                            let y0 = (cy - (h as f64) / 2.0).round() as i64;
+                            let mut blocked = false;
+                            for dx in 0..w {
+                                for dy in 0..h {
+                                    let t = (x0 + dx, y0 + dy);
+                                    if self.wet_tiles.contains(&t) && !filled.contains(&t) {
+                                        blocked = true;
+                                    }
+                                }
+                            }
+                            if blocked {
+                                conflicts.push(json!({
+                                    "i": idx + 1,
+                                    "reason": "water",
+                                    "what": "wetland-jellynut",
+                                    "at": {"x": cx, "y": cy},
+                                }));
+                            }
+                        }
+                        let c = conflicts.len();
+                        Ok(json!({
+                            "preflight": {
+                                "conflict": c,
+                                "player_block": 0,
+                                "self_block": 0,
+                                "exists": 0,
+                                "ok": ents.len().saturating_sub(c),
+                            },
+                            "conflicts": conflicts,
+                        }))
+                    }
+                    "terraform" => {
+                        let mut batch = Vec::new();
+                        let mut filled = self.filled.lock().unwrap();
+                        if let Some(tiles) = args["tiles"].as_array() {
+                            for t in tiles {
+                                if let (Some(x), Some(y)) = (t[0].as_i64(), t[1].as_i64()) {
+                                    filled.insert((x, y));
+                                    batch.push((x, y));
+                                }
+                            }
+                        }
+                        let n = batch.len();
+                        self.terraform_calls.lock().unwrap().push(batch);
+                        Ok(json!({"ok": true, "tiles": n}))
+                    }
+                    "build" => {
+                        let ents = args["entities"].as_array().cloned().unwrap_or_default();
+                        let n = ents.len();
+                        self.built.lock().unwrap().push(ents);
+                        let mut jobs = self.jobs.lock().unwrap();
+                        let jid = (jobs.len() + 1) as u64;
+                        let label = args["label"].as_str().unwrap_or("").to_string();
+                        jobs.push(json!({
+                            "id": jid,
+                            "state": "done",
+                            "label": label,
+                            "mode": args["mode"].as_str().unwrap_or("instant"),
+                            "placed": n,
+                            "built": n,
+                            "failed": 0,
+                            "counts": {"ok": n, "exists": 0, "conflict": 0},
+                        }));
+                        Ok(json!({"ok": true, "accepted": true, "job": jid, "state": "done", "built": n, "placed": n}))
+                    }
+                    "job_status" => {
+                        let jobs = self.jobs.lock().unwrap();
+                        if let Some(id) = args["id"].as_u64() {
+                            Ok(jobs
+                                .iter()
+                                .find(|j| j["id"].as_u64() == Some(id))
+                                .cloned()
+                                .unwrap_or_else(|| json!({"id": id, "state": "gone"})))
+                        } else {
+                            Ok(json!(jobs.clone()))
+                        }
+                    }
+                    other => Err(Error::Command(format!("unexpected seed burner mock call: {other}"))),
+                }
+            }
+        }
+
+        let data = crate::rules::gamedata::bundled_space_age();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-gleba-seed-burner-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "gleba");
+
+        // 1) Field-outpost 1-tower Jellynut farm at (172, 141) recorded only in snap.assets + snap.plans
+        //    (matching live _field_outpost placement) with 7 wetland tiles east at (176..178, 139..141).
+        let j_tower = Entity::new("agricultural-tower", 172, 141, 3, 3, N);
+        let j_seed_belt = Entity::new("fast-transport-belt", 173, 139, 1, 1, E);
+        let j_seed_ins = Entity::new("fast-inserter", 173, 140, 1, 1, N);
+        let j_pole = Entity::new("medium-electric-pole", 175, 140, 1, 1, N);
+        let mut jelly_plan = Plan::new("p3", "gleba-ag", 0.0);
+        jelly_plan.district_id = "bus-gleba-agriculture".into();
+        let mut jelly_step = PlanStep::new("s1-jelly", "sa_ag_farm", "jellynut field outpost");
+        jelly_step.status = "done".into();
+        jelly_step.params.insert("crop".into(), json!("jellynut"));
+        jelly_plan.steps.push(jelly_step);
+        store.save_plan(&jelly_plan, Some("gleba"), "done").unwrap();
+
+        // 2) Detached 2-tower Yumako farm at (-172, -162) and (-151, -162) on dry land:
+        //    only the eastmost tower (-151, -162) must be retrofitted; west tower (-172, -162) skipped!
+        let mut y_west = Entity::new("agricultural-tower", -172, -162, 3, 3, N);
+        y_west.smelts = Some("yumako".into());
+        let y_west_cont = Entity::new("fast-transport-belt", -170, -164, 1, 1, E);
+        let mut y_east = Entity::new("agricultural-tower", -151, -162, 3, 3, N);
+        y_east.smelts = Some("yumako".into());
+        let y_east_belt = Entity::new("fast-transport-belt", -150, -164, 1, 1, E);
+        let mut y_east_ins = Entity::new("fast-inserter", -150, -163, 1, 1, N);
+        y_east_ins.filter = Some("yumako-seed".into());
+        let y_east_pole = Entity::new("medium-electric-pole", -148, -163, 1, 1, N);
+
+        let mut bus = BusState::new(0, 0);
+        bus.detached.push(ModuleRec {
+            id: "p3:s2-yumako".into(),
+            name: "farm:yumako".into(),
+            kind: "sa_ag_farm".into(),
+            x: -175,
+            y: -165,
+            width: 30,
+            height: 10,
+            entities: vec![y_west, y_west_cont, y_east, y_east_belt, y_east_ins, y_east_pole],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: crate::world::store::map_from(json!({"crop": "yumako", "seed": "yumako-seed"})),
+        });
+        let mut tx = WorldTransaction::new("seed-gleba-farms");
+        tx.district_data_updates.insert(
+            "bus-gleba-agriculture".into(),
+            json!({"bus_state": serde_json::to_value(&bus).unwrap()}),
+        );
+        tx.upsert_assets = crate::world::entities_to_asset_records(
+            &crate::logistics::base::entlikes(&[j_tower, j_seed_belt, j_seed_ins, j_pole]),
+            "ai",
+            "bus-gleba-agriculture",
+            "p3:s1-jelly",
+            "p3:s1-jelly",
+            false,
+        );
+        store.commit(&tx, Some("gleba")).unwrap();
+
+        let wet_tiles: HashSet<(i64, i64)> = [
+            (176, 139), (177, 139), (178, 139),
+            (176, 140), (177, 140), (178, 140),
+            (177, 141),
+        ]
+        .into_iter()
+        .collect();
+        let bridge = Arc::new(SeedBurnerBridge {
+            wet_tiles: wet_tiles.clone(),
+            filled: Mutex::new(HashSet::new()),
+            terraform_calls: Mutex::new(Vec::new()),
+            built: Mutex::new(Vec::new()),
+            jobs: Mutex::new(Vec::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "gleba".into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(data),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store),
+            Some("bus-gleba-agriculture".into()),
+            None,
+        );
+
+        // Pass 1: retrofits east Yumako (dry) + Jellynut (7 wetland tiles landfilled), skips west Yumako.
+        let (added1, warns1) = ensure_gleba_farm_seed_overflow_burner(
+            &ctx, "gleba", "bus-gleba-agriculture", &bus, BuildMode::Instant,
+        )
+        .unwrap();
+        assert!(warns1.is_empty(), "unexpected burner retrofit warnings: {warns1:?}");
+        assert_eq!(added1, 2, "must retrofit exactly 2 eastmost towers (skipping west tower of 2-tower farm)");
+        assert_eq!(bridge.terraform_calls.lock().unwrap().len(), 1);
+        assert_eq!(bridge.filled.lock().unwrap().clone(), wet_tiles);
+        let built = bridge.built.lock().unwrap().clone();
+        assert_eq!(built.len(), 2);
+        for batch in &built {
+            assert_eq!(batch.len(), 3, "each burner retrofit places 3 entities (belt + inserter + heating-tower)");
+            assert!(batch.iter().any(|e| e["n"] == "heating-tower"));
+        }
+
+        // Pass 2: 100% idempotent (0 extra terraform or build calls).
+        let (added2, warns2) = ensure_gleba_farm_seed_overflow_burner(
+            &ctx, "gleba", "bus-gleba-agriculture", &bus, BuildMode::Instant,
+        )
+        .unwrap();
+        assert!(warns2.is_empty());
+        assert_eq!(added2, 0);
+        assert_eq!(bridge.terraform_calls.lock().unwrap().len(), 1);
+        assert_eq!(bridge.built.lock().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
