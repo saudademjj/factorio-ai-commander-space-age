@@ -8224,8 +8224,8 @@ mod tests {
             .expect("must mine spoilage trees");
         assert_eq!(
             mine_params["until_count"].as_i64(),
-            Some(1000),
-            "core-chain kickstart must cap spoilage demand to 4*100 + 60*10 = 1000"
+            Some(1840),
+            "core-chain kickstart must size spoilage demand to 4*100 + 12*12*10 = 1840"
         );
         let igniter_puts: Vec<_> = acts
             .iter()
@@ -8239,21 +8239,37 @@ mod tests {
             .position(|(a, p)| a == "put" && p["entity_name"] == "assembling-machine-2")
             .expect("must prime AM2 igniter");
         let craft_pos = acts.iter().position(|(a, _)| a == "craft").expect("must craft nutrients");
-        let refuel_pos = acts.iter().position(|(a, _)| a == "refuel").expect("must refuel biochambers");
-        let refuel_params = &acts[refuel_pos].1;
-        assert_eq!(refuel_params["position"], json!({"x": 55.0, "y": 12.0}));
-        assert_eq!(refuel_params["radius"], json!(100));
+        let fuel_puts: Vec<(usize, f64)> = acts
+            .iter()
+            .enumerate()
+            .filter(|(_, (a, p))| {
+                a == "put" && p["entity_name"] == "biochamber" && p["slot"] == "fuel"
+            })
+            .map(|(i, (_, p))| {
+                assert_eq!(p["fill_to"], true);
+                assert_eq!(p["items"]["nutrients"], 12);
+                (i, p["position"]["x"].as_f64().unwrap())
+            })
+            .collect();
+        let fuel_xs: Vec<f64> = fuel_puts.iter().map(|(_, x)| *x).collect();
+        assert_eq!(
+            fuel_xs,
+            vec![37.5, 41.5, 21.5, 25.5, 53.5, 57.5, 69.5, 73.5, 85.5, 89.5, 105.5, 109.5],
+            "must fuel 12 core biochambers in jellynut -> yumako -> bioflux -> nutrients -> egg -> ag-sci order without leaking to east bacteria"
+        );
+        let fuel_first = fuel_puts.first().unwrap().0;
+        let fuel_last = fuel_puts.last().unwrap().0;
         let egg_put_pos = acts
             .iter()
-            .position(|(a, p)| a == "put" && p["entity_name"] == "biochamber")
+            .position(|(a, p)| a == "put" && p["entity_name"] == "biochamber" && p["slot"] == "input")
             .expect("must put harvested eggs straight into fueled egg biochamber");
         assert!(
             mine_pos < egg_pos
                 && egg_pos < am2_pos
                 && am2_pos < craft_pos
-                && craft_pos < refuel_pos
-                && refuel_pos < egg_put_pos,
-            "15x ordering: mine -> harvest_egg_raft -> put(AM2) -> craft -> refuel -> put(egg) ({acts:?})"
+                && craft_pos < fuel_first
+                && fuel_last < egg_put_pos,
+            "15x ordering: mine -> harvest_egg_raft -> put(AM2) -> craft -> put(fuel x12) -> put(egg) ({acts:?})"
         );
 
         // 3) Re-entering within 120s cooldown must NOT trigger a second kickstart.
