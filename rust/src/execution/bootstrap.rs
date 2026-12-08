@@ -139,7 +139,7 @@ pub(crate) fn red_science(ctx: &LogisticsContext, spec: &Json) -> Result<Json> {
             .map(|t| t.name.clone()).unwrap_or(verified);
     }
     if !ctx.tech().researched(&verified) {
-        bridge.call("set_research", json!({"tech":verified,"mode":"append"}))?;
+        bridge.call("set_research", json!({"tech":verified,"mode":"append","best_effort":true}))?;
     }
     let mut made: f64 = 0.0;
     let mut used: f64 = 0.0;
@@ -353,13 +353,49 @@ impl<'a> Starter<'a> {
     }
 
     fn connect(&mut self, tag: &str, pole: Tile) -> Result<()> {
+        if self.state["completed"][tag] == true {
+            return Ok(());
+        }
+        let ctx = self.worker.ctx;
         let source: Vec<Tile> = serde_json::from_value(self.state["power_poles"].clone())?;
-        let nearest = source.into_iter().min_by_key(|&(x,y)| (x-pole.0).pow(2)+(y-pole.1).pow(2))
+        let nearest = source.iter().copied().min_by_key(|&(x,y)| (x-pole.0).pow(2)+(y-pole.1).pow(2))
             .ok_or_else(|| Error::Command("未登记开局电站电杆".into()))?;
-        self.step(tag, |boot| {
+        if super::power::anchors_power_status(ctx, &[pole])? == super::power::AnchorPowerStatus::Powered {
+            self.state["completed"][tag] = json!(true);
+            self.checkpoint(tag, &[])?;
+            return Ok(());
+        }
+        let primary_err = match self.step(tag, |boot| {
             Ok(Layout::with_entities(boot.worker.ctx.pole_line(nearest, pole, POLE, None, 48, None)?))
-        })?;
-        Ok(())
+        }) {
+            Ok(_) => return Ok(()),
+            Err(err) => err,
+        };
+        if self.mode == BuildMode::Instant {
+            if let Ok(linked) = super::power::link_anchors(ctx, self.mode.as_str(), 1024.0, &[pole]) {
+                if linked["ok"] == true
+                    && super::power::anchors_power_status(ctx, &[pole])? == super::power::AnchorPowerStatus::Powered
+                {
+                    self.state["completed"][tag] = json!(true);
+                    self.checkpoint(tag, &[])?;
+                    return Ok(());
+                }
+            }
+        }
+        if let Ok(planned) = super::power::plan_next_anchor_link(ctx, self.mode.as_str(), 1024.0, &[pole]) {
+            if !planned.entities.is_empty() {
+                let relay_tag = format!("{tag}-relay");
+                self.state["layouts"][&relay_tag] = Json::Null;
+                self.state["completed"][&relay_tag] = Json::Null;
+                self.step(&relay_tag, |_| Ok(Layout::with_entities(planned.entities)))?;
+                if super::power::anchors_power_status(ctx, &[pole])? == super::power::AnchorPowerStatus::Powered {
+                    self.state["completed"][tag] = json!(true);
+                    self.checkpoint(tag, &[])?;
+                    return Ok(());
+                }
+            }
+        }
+        Err(primary_err)
     }
 
     fn early_research(&mut self) -> Result<()> {
@@ -401,7 +437,7 @@ impl<'a> Starter<'a> {
         ctx.perception.refresh_game_data()?;
         for &name in early {
             if !ctx.tech().researched(name) {
-                bridge.call("set_research", json!({"tech":name,"mode":"append"}))?;
+                bridge.call("set_research", json!({"tech":name,"mode":"append","best_effort":true}))?;
             }
         }
         let at = self.at("lab_center");
@@ -1569,7 +1605,7 @@ pub(crate) fn run_stage(ctx: &LogisticsContext, stage: &str, spec: &Json) -> Res
                 if !ctx.tech().researched(verify_tech) {
                     let _ = bridge.call(
                         "set_research",
-                        json!({"tech": verify_tech, "mode": "append"}),
+                        json!({"tech": verify_tech, "mode": "append", "best_effort": true}),
                     );
                 }
                 let prod = bridge.call(
@@ -1752,5 +1788,68 @@ mod stage_builder_tests {
         assert_eq!(ready["ready"], true);
         assert!(ready["missing_research"].as_array().unwrap().is_empty());
         assert!(ready["missing_triggers"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn starter_connect_marks_completed_when_bus_already_powered() {
+        use std::sync::{Arc, Mutex, RwLock};
+        use crate::core::{Bridge, BuildMode, Settings};
+        use crate::logistics::LogisticsContext;
+        use crate::perception::PerceptionEngine;
+        use crate::world::WorldStore;
+
+        struct PoweredBridge {
+            calls: Mutex<Vec<String>>,
+        }
+        impl Bridge for PoweredBridge {
+            fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+                self.calls.lock().unwrap().push(cmd.into());
+                match cmd {
+                    "pole_networks" => Ok(json!({
+                        "networks": [{
+                            "id": 1,
+                            "poles": [[45.5, 3.5, 2], [-318.5, -113.5, 2]],
+                            "gen_ready": 8,
+                            "gen_total": 8,
+                            "consumers": 20,
+                            "starved": 0
+                        }]
+                    })),
+                    other => Err(crate::core::Error::Command(format!("unexpected bridge call: {other}"))),
+                }
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-boot-connect-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bridge = Arc::new(PoweredBridge { calls: Mutex::new(Vec::new()) });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            build_mode: BuildMode::Instant,
+            state_file: dir.join("world_state.json"),
+            ..Default::default()
+        }));
+        let store = WorldStore::new(&dir, "nauvis");
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), Some("bus-main".into()), None);
+        let mut starter = super::Starter {
+            worker: super::Character::new(&ctx, "main".to_string(), 60.0),
+            state: json!({"power_poles": [[45, 3]], "completed": {}, "layouts": {}}),
+            mode: BuildMode::Instant,
+            free: false,
+        };
+        starter.connect("wire-bus", (-319, -114)).expect("already powered bus must succeed");
+        assert_eq!(starter.state["completed"]["wire-bus"], json!(true));
+        assert_eq!(*bridge.calls.lock().unwrap(), vec!["pole_networks".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

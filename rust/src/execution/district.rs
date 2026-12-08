@@ -380,6 +380,15 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
         snapshot.spatial_registry().query_obstacles(None, &[id.into()], &[], true, true)
     })?;
     let planet = canonical_planet(surface);
+    let is_nauvis_main = planet == "nauvis" && id == "bus-main";
+    let starter_power_center: Option<Tile> = if is_nauvis_main && zones.is_empty() {
+        store.with_snapshot(Some(surface), |snapshot| {
+            let pt = snapshot.district_data.get("bootstrap")?.get("power_center")?;
+            Some((pt[0].as_f64()?.round() as i64, pt[1].as_f64()?.round() as i64))
+        })?
+    } else {
+        None
+    };
     let existing_fulgora_bus: Option<Tile> = if planet == "fulgora" {
         store.with_snapshot(Some(surface), |snapshot| {
             snapshot
@@ -395,10 +404,12 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
     } else {
         None
     };
-    let center = existing_fulgora_bus.unwrap_or(center);
+    let center = existing_fulgora_bus.or(starter_power_center).unwrap_or(center);
     // (width, north, south, allow_ore): for large Nauvis/Vulcanus districts, prefer wide
     // obstacle- and water-free corridors (allowing spare ore tiles if no ore-free wide plain
     // exists) before shrinking into a narrow pocket trapped by lakes or existing belts.
+    // For Nauvis starter `bus-main`, keep the initial bus near the starter steam plant so
+    // `bootstrap_starter` wiring and early mining belts stay short.
     let sizes: &[(usize, usize, usize, bool)] = match planet.as_str() {
         "fulgora" if existing_fulgora_bus.is_some() => &[
             (120, 16, 22, false), (120, 14, 22, true),
@@ -426,6 +437,11 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
             (160, 18, 26, true),
             (120, 16, 24, true), (96, 14, 22, true),
         ],
+        "nauvis" if is_nauvis_main => &[
+            (280, 36, 60, false), (280, 36, 60, true),
+            (200, 36, 60, false), (200, 36, 60, true),
+            (160, 20, 60, false), (160, 20, 60, true),
+        ],
         _ => &[
             (640, 36, 60, false), (640, 36, 60, true),
             (560, 36, 60, false), (560, 36, 60, true),
@@ -434,9 +450,10 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
             (160, 36, 60, false),
         ],
     };
-    let prefer_full_rank = matches!(planet.as_str(), "nauvis" | "vulcanus")
+    let prefer_full_rank = (matches!(planet.as_str(), "nauvis" | "vulcanus") && !is_nauvis_main)
         || (planet == "fulgora" && existing_fulgora_bus.is_none());
     let windows: &[i64] = match planet.as_str() {
+        "nauvis" if is_nauvis_main => &[256, 512, 1024],
         "nauvis" => &[1024, 1536],
         "vulcanus" => &[512, 768, 1024, 1536],
         _ => &[256, 512, 1024],
@@ -924,6 +941,68 @@ mod tests {
         assert!(
             picked.1 <= -260 && picked.1 >= -380,
             "vulcanus must prefer the 360-wide plain over the 140-wide pocket in the 512 window: got {picked:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nauvis_bus_main_prefers_nearby_starter_power_corridor_over_distant_640_plain() {
+        use std::sync::{Arc, RwLock};
+        struct NauvisStarterMockBridge;
+        impl crate::core::Bridge for NauvisStarterMockBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 100})),
+                    "set_config" | "export_prototypes" => Ok(json!({})),
+                    "read_map_tags" => Ok(json!({"tags": []})),
+                    "agent_status" => Ok(json!([])),
+                    "scan_area" => {
+                        let ((x0, y0), (x1, y1)): ((i64, i64), (i64, i64)) =
+                            serde_json::from_value(args["area"].clone())?;
+                        let mut rows = Vec::with_capacity((y1 - y0) as usize);
+                        for y in y0..y1 {
+                            let mut row = String::with_capacity((x1 - x0) as usize);
+                            for x in x0..x1 {
+                                // Near starter power (45, 3): clean 200-wide corridor at x in -40..170, y in -40..70.
+                                // Far away: clean 640-wide plain at x in -450..220, y in -420..-310.
+                                let near_corridor = (-40..170).contains(&x) && (-40..70).contains(&y);
+                                let far_plain = (-450..220).contains(&x) && (-420..-310).contains(&y);
+                                row.push(if near_corridor || far_plain { '.' } else { '~' });
+                            }
+                            rows.push(row);
+                        }
+                        Ok(json!({"x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows}))
+                    }
+                    other => Err(Error::Command(format!("unexpected nauvis site mock call: {other}"))),
+                }
+            }
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-nauvis-origin-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "nauvis");
+        let mut seed_tx = WorldTransaction::new("seed-bootstrap");
+        seed_tx.district_data_updates.insert("bootstrap".into(), json!({"power_center": [45.0, 3.0]}));
+        store.commit_tx(&seed_tx, Some("nauvis")).unwrap();
+        let settings = Arc::new(RwLock::new(crate::core::Settings {
+            surface: "nauvis".into(),
+            state_file: dir.join("world_state.json"),
+            ..Default::default()
+        }));
+        let perception = Arc::new(crate::perception::PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(NauvisStarterMockBridge),
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(crate::rules::TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), None, None);
+        let picked = auto_origin(&ctx, crate::execution::district::store(&ctx).unwrap(), "nauvis", "bus-main").unwrap();
+        assert!(
+            picked.0 >= -40 && picked.1 >= -40 && picked.1 <= 70,
+            "bus-main must stay near starter power instead of jumping 380 tiles away: got {picked:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
