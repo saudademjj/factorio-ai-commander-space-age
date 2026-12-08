@@ -1,5 +1,6 @@
 use super::{district, lane_feed, mining_exec, placement};
 use crate::core::{taskctl, BuildMode, Error, Json, JsonExt, Result};
+use crate::geometry::bus_layout::BusState;
 use crate::logistics::{
     rail_direct::RailSupplier, rail_network::RailNetworkManager, LogisticsContext,
 };
@@ -8,7 +9,7 @@ use crate::world::{
     Plan, PlanRecord, WorldStore, WorldTransaction,
 };
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Options {
@@ -936,6 +937,134 @@ fn gleba_kickstart(ctx: &LogisticsContext, plan: &Plan) -> Result<Json> {
     gleba_kickstart_bus(ctx, needs_egg)
 }
 
+const GLEBA_KEEP_ITEMS: &[&str] = &[
+    "spoilage",
+    "nutrients",
+    "pentapod-egg",
+    "bioflux",
+    "yumako",
+    "jellynut",
+    "yumako-seed",
+    "jellynut-seed",
+];
+
+fn gleba_clutter(inv: &BTreeMap<String, i64>) -> BTreeMap<String, i64> {
+    inv.iter()
+        .filter(|(k, &v)| v > 0 && !GLEBA_KEEP_ITEMS.contains(&k.as_str()))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect()
+}
+
+fn needs_gleba_clutter_dump(clutter: &BTreeMap<String, i64>) -> bool {
+    clutter.values().any(|&n| n >= 50) || clutter.values().sum::<i64>() >= 200
+}
+
+fn dump_gleba_clutter(
+    ctx: &LogisticsContext,
+    surf: &str,
+    bus: &BusState,
+    center: (f64, f64),
+    worker: &super::character::Character<'_>,
+) -> Result<()> {
+    use super::character::point;
+
+    let mut clutter = gleba_clutter(&worker.inventory()?);
+    if !needs_gleba_clutter_dump(&clutter) {
+        return Ok(());
+    }
+
+    let dist2 = |p: (f64, f64)| -> f64 {
+        let dx = p.0 - center.0;
+        let dy = p.1 - center.1;
+        dx * dx + dy * dy
+    };
+    let mut chests: Vec<(bool, f64, (f64, f64))> = Vec::new();
+    let mut towers: Vec<(f64, (f64, f64))> = Vec::new();
+    let mut push_chest = |p: (f64, f64), nearly_full: bool| {
+        if !chests.iter().any(|(_, _, q)| (q.0 - p.0).abs() < 0.5 && (q.1 - p.1).abs() < 0.5) {
+            chests.push((nearly_full, dist2(p), p));
+        }
+    };
+    let mut push_tower = |p: (f64, f64)| {
+        if !towers.iter().any(|(_, q)| (q.0 - p.0).abs() < 0.5 && (q.1 - p.1).abs() < 0.5) {
+            towers.push((dist2(p), p));
+        }
+    };
+
+    let max_x = bus.end_x.max(bus.x0 + 256) + 128;
+    if let Ok(resp) = ctx.bridge().call(
+        "inspect_entities",
+        json!({
+            "surface": surf,
+            "area": [[bus.x0 - 128, bus.b - 128], [max_x, bus.b + 128]],
+            "names": ["storage-chest", "heating-tower"],
+            "limit": 64,
+        }),
+    ) {
+        for ent in resp.list_of("entities") {
+            let Some((x, y)) = ent["x"].as_f64().zip(ent["y"].as_f64()) else {
+                continue;
+            };
+            match ent["name"].as_str() {
+                Some("storage-chest") => {
+                    let used: i64 = ent["chest"]
+                        .as_object()
+                        .map(|m| m.values().filter_map(Json::as_i64).sum())
+                        .unwrap_or(0);
+                    push_chest((x, y), used >= 2000);
+                }
+                Some("heating-tower") => push_tower((x, y)),
+                _ => {}
+            }
+        }
+    }
+    for e in bus.modules.iter().flat_map(|m| m.entities.iter()) {
+        if e.name == "storage-chest" {
+            push_chest(e.center(), false);
+        } else if e.name == "heating-tower" {
+            push_tower(e.center());
+        }
+    }
+
+    chests.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    for (_, _, pos) in chests.into_iter().take(16) {
+        if clutter.is_empty() {
+            break;
+        }
+        let _ = worker.act(
+            "put",
+            json!({
+                "position": point(pos),
+                "entity_name": "storage-chest",
+                "slot": "chest",
+                "items": clutter,
+            }),
+        );
+        clutter = gleba_clutter(&worker.inventory()?);
+    }
+
+    if clutter.get("wood").copied().unwrap_or_default() > 0 {
+        towers.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, pos) in towers.into_iter().take(8) {
+            let wood = clutter.get("wood").copied().unwrap_or_default();
+            if wood <= 0 {
+                break;
+            }
+            let _ = worker.act(
+                "put",
+                json!({
+                    "position": point(pos),
+                    "entity_name": "heating-tower",
+                    "slot": "fuel",
+                    "items": {"wood": wood},
+                }),
+            );
+            clutter = gleba_clutter(&worker.inventory()?);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Result<Json> {
     use super::character::{point, Character};
 
@@ -953,6 +1082,10 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
         "no_starter_kit": true,
     }))?;
     worker.idle()?;
+
+    // Clear accumulated wood/stone/ore clutter from prior restarts into storage chests
+    // (and heating towers for remaining wood) so mine(spoilage) never stalls on a full bag.
+    let _ = dump_gleba_clutter(ctx, &surf, &bus, center, &worker);
 
     // 1) Mine non-perishable Gleba spoilage trees FIRST, prime the westmost core
     // nutrients-from-spoilage AM2 igniters (at most 4, covering fruit/bioflux/nutrients),
@@ -1061,17 +1194,36 @@ pub(crate) fn gleba_kickstart_bus(ctx: &LogisticsContext, needs_egg: bool) -> Re
     let mut egg_seeded = false;
     let mut egg_note: Option<String> = None;
     if needs_egg {
+        let _ = dump_gleba_clutter(ctx, &surf, &bus, center, &worker);
         ctx.ensure_chunks(bus.x0 - 448, bus.b - 448, bus.x0 + 448, bus.b + 448);
-        match worker.act("harvest_egg_raft", json!({
+        let r512 = worker.act("harvest_egg_raft", json!({
             "position": point(center),
             "radius": 512,
             "until_count": 3,
-        })) {
-            Ok(()) => {}
-            Err(err) => egg_note = Some(err.to_string()),
+        }));
+        let mut have_eggs = worker
+            .inventory()?
+            .get("pentapod-egg")
+            .copied()
+            .unwrap_or_default();
+        if have_eggs == 0 {
+            ctx.ensure_chunks(bus.x0 - 1024, bus.b - 1024, bus.x0 + 1024, bus.b + 1024);
+            match worker.act("harvest_egg_raft", json!({
+                "position": point(center),
+                "radius": 1024,
+                "until_count": 3,
+            })) {
+                Ok(()) => {}
+                Err(err) => egg_note = Some(err.to_string()),
+            }
+            have_eggs = worker
+                .inventory()?
+                .get("pentapod-egg")
+                .copied()
+                .unwrap_or_default();
+        } else if let Err(err) = r512 {
+            egg_note = Some(err.to_string());
         }
-        let inv_after = worker.inventory()?;
-        let mut have_eggs = inv_after.get("pentapod-egg").copied().unwrap_or_default();
         if have_eggs > 0 {
             let mut egg_ents: Vec<_> = bus.modules.iter()
                 .flat_map(|m| m.entities.iter())
@@ -2141,6 +2293,195 @@ mod tests {
         let pole_cy = mach.1 - 1.0;
         let dist = ((pole_cx + 52.5).powi(2) + (pole_cy + 5.5).powi(2)).sqrt();
         assert!(dist <= 6.51, "bootstrap pole must wire directly to live ready pole, got dist={dist}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gleba_kickstart_bus_dumps_full_bag_clutter_and_expands_egg_raft_radius() {
+        use crate::geometry::bus_layout::ModuleRec;
+        use crate::geometry::templates::base::{Entity, N};
+        use std::sync::Mutex;
+
+        struct FullBagKickstartBridge {
+            actions: Mutex<Vec<(String, Json)>>,
+            inventory: Mutex<BTreeMap<String, i64>>,
+            chest1_free: Mutex<i64>,
+        }
+        impl Bridge for FullBagKickstartBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "generate_chunks" => Ok(json!({"ok": true, "requested": 0})),
+                    "inspect_entities" => Ok(json!({
+                        "entities": [
+                            {"name": "storage-chest", "type": "logistic-container", "x": -43.0, "y": 26.0, "chest": {}},
+                            {"name": "storage-chest", "type": "logistic-container", "x": -44.0, "y": 26.0, "chest": {"wood": 4800}},
+                        ],
+                        "total": 2,
+                    })),
+                    "control_agent" => {
+                        let action = args["action"].as_str().unwrap_or("").to_string();
+                        if action == "status" {
+                            return Ok(json!({
+                                "ok": true,
+                                "alive": true,
+                                "surface": "gleba",
+                                "state": "IDLE",
+                                "queue": 0,
+                                "task": null,
+                            }));
+                        }
+                        if action == "inventory" {
+                            let inv = self.inventory.lock().unwrap().clone();
+                            return Ok(json!({"ok": true, "items": inv}));
+                        }
+                        self.actions
+                            .lock()
+                            .unwrap()
+                            .push((action.clone(), args["params"].clone()));
+                        let mut inv = self.inventory.lock().unwrap();
+                        let clutter_total: i64 = inv
+                            .iter()
+                            .filter(|(k, _)| !GLEBA_KEEP_ITEMS.contains(&k.as_str()))
+                            .map(|(_, &v)| v)
+                            .sum();
+                        match action.as_str() {
+                            "put" => {
+                                let ent_name = args["params"]["entity_name"].as_str().unwrap_or("");
+                                let pos_x = args["params"]["position"]["x"].as_f64().unwrap_or(0.0);
+                                if let Some(obj) = args["params"]["items"].as_object() {
+                                    for (k, v) in obj {
+                                        let want = v.as_i64().unwrap_or(0);
+                                        let moved = if ent_name == "storage-chest" {
+                                            if (pos_x + 44.0).abs() < 0.5 {
+                                                // Second storage chest is already full.
+                                                0
+                                            } else {
+                                                // First storage chest holds 5,600 items (leaves 500 wood for heating-tower).
+                                                let mut cap = self.chest1_free.lock().unwrap();
+                                                let m = want.min(*cap);
+                                                *cap -= m;
+                                                m
+                                            }
+                                        } else {
+                                            want
+                                        };
+                                        if moved > 0 {
+                                            let e = inv.entry(k.clone()).or_insert(0);
+                                            *e = (*e - moved).max(0);
+                                        }
+                                    }
+                                }
+                            }
+                            "mine" => {
+                                // Simulate a full 80/80 bag refusing spoilage until clutter is dumped.
+                                if clutter_total < 200 {
+                                    let want = args["params"]["until_count"].as_i64().unwrap_or(300);
+                                    *inv.entry("spoilage".into()).or_insert(0) += want;
+                                    // Mining trees also picks up new wood clutter.
+                                    *inv.entry("wood".into()).or_insert(0) += 250;
+                                }
+                            }
+                            "craft" => {
+                                let cnt = args["params"]["count"].as_i64().unwrap_or(20);
+                                *inv.entry("nutrients".into()).or_insert(0) += cnt;
+                            }
+                            "harvest_egg_raft" => {
+                                let radius = args["params"]["radius"].as_i64().unwrap_or(512);
+                                // Simulate depleted r=512 rafts and full-bag refusal; only r>=1024 with cleared bag succeeds.
+                                if radius >= 1024 && clutter_total < 200 {
+                                    *inv.entry("pentapod-egg".into()).or_insert(0) += 3;
+                                }
+                            }
+                            _ => {}
+                        }
+                        Ok(json!({"ok": true}))
+                    }
+                    other => panic!("unexpected full-bag kickstart call: {other}"),
+                }
+            }
+        }
+
+        let bridge = Arc::new(FullBagKickstartBridge {
+            actions: Mutex::new(Vec::new()),
+            inventory: Mutex::new(BTreeMap::from([
+                ("wood".into(), 4900),
+                ("stone".into(), 759),
+                ("iron-ore".into(), 428),
+                ("copper-ore".into(), 28),
+                ("iron-plate".into(), 3),
+            ])),
+            chest1_free: Mutex::new(5618),
+        });
+        let (ctx, store, dir) = test_ctx(bridge.clone());
+        let gleba_ctx = ctx.with_surface_and_district("gleba", "bus-gleba-agriculture");
+
+        let mut ig = Entity::new("assembling-machine-2", 16, 26, 3, 3, N);
+        ig.recipe = Some("nutrients-from-spoilage".into());
+        let mut bio_y = Entity::new("biochamber", 24, 26, 3, 3, N);
+        bio_y.recipe = Some("yumako-processing".into());
+        let mut bio_egg = Entity::new("biochamber", 60, 26, 3, 3, N);
+        bio_egg.recipe = Some("pentapod-egg".into());
+        let mut bio_ag = Entity::new("biochamber", 90, 26, 3, 3, N);
+        bio_ag.recipe = Some("agricultural-science-pack".into());
+        let ht = Entity::new("heating-tower", 12, 18, 3, 3, N);
+
+        let mut bus = BusState::new(0, 0);
+        bus.end_x = 120;
+        bus.modules.push(ModuleRec {
+            id: "p3:s1-bio".into(),
+            name: "sa_biochamber".into(),
+            kind: "sa_biochamber".into(),
+            x: 12,
+            y: 18,
+            width: 85,
+            height: 12,
+            entities: vec![ht, ig, bio_y, bio_egg, bio_ag],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        });
+        let mut tx = WorldTransaction::new("seed-gleba-full-bag");
+        tx.district_data_updates.insert(
+            "bus-gleba-agriculture".into(),
+            json!({"bus_state": serde_json::to_value(&bus).unwrap()}),
+        );
+        store.commit(&tx, Some("gleba")).unwrap();
+
+        let res = gleba_kickstart_bus(&gleba_ctx, true).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["egg_seeded"], true);
+
+        let acts = bridge.actions.lock().unwrap().clone();
+        let chest_dump_pos = acts
+            .iter()
+            .position(|(a, p)| a == "put" && p["entity_name"] == "storage-chest" && p["slot"] == "chest")
+            .expect("must dump clutter into storage-chest");
+        let tower_dump_pos = acts
+            .iter()
+            .position(|(a, p)| a == "put" && p["entity_name"] == "heating-tower" && p["slot"] == "fuel")
+            .expect("must burn leftover wood in heating-tower");
+        let mine_pos = acts.iter().position(|(a, _)| a == "mine").expect("must mine spoilage");
+        let refuel_pos = acts.iter().position(|(a, _)| a == "refuel").expect("must refuel biochambers");
+        let egg_512_pos = acts
+            .iter()
+            .position(|(a, p)| a == "harvest_egg_raft" && p["radius"] == 512)
+            .expect("must try radius 512 egg raft first");
+        let egg_1024_pos = acts
+            .iter()
+            .position(|(a, p)| a == "harvest_egg_raft" && p["radius"] == 1024)
+            .expect("must expand to radius 1024 when r=512 yields 0 eggs");
+        assert!(chest_dump_pos < tower_dump_pos && tower_dump_pos < mine_pos);
+        assert!(mine_pos < refuel_pos && refuel_pos < egg_512_pos && egg_512_pos < egg_1024_pos);
+
+        // Pre-egg clutter dump must also have cleared the 250 wood acquired during mine().
+        assert!(
+            acts[refuel_pos..egg_512_pos]
+                .iter()
+                .any(|(a, p)| a == "put" && p["entity_name"] == "heating-tower" && p["slot"] == "fuel"),
+            "must clear newly mined wood clutter before harvest_egg_raft"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
