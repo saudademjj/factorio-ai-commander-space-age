@@ -63,6 +63,7 @@ pub(super) fn bus_step(kind: &str) -> bool {
             | "sa_chem_fluid"
             | "sa_scrap_recycler"
             | "sa_ag_farm"
+            | "sa_bacteria_ore"
             | "sa_captive_spawner"
             | "uranium"
             | "kovarex"
@@ -228,6 +229,7 @@ fn clear_cliff_positions(ctx: &LogisticsContext, label: &str, positions: &[(f64,
 struct PlacementTerrain {
     water: HashSet<Tile>,
     cliffs: Vec<(f64, f64)>,
+    cliff_hits: Vec<Json>,
     obstructions: Vec<Json>,
 }
 
@@ -255,6 +257,9 @@ fn collect_placement_terrain(
                 if !terrain.cliffs.contains(&at) {
                     terrain.cliffs.push(at);
                 }
+                let mut hit = row.as_object()?.clone();
+                hit.remove("i");
+                terrain.cliff_hits.push(Json::Object(hit));
             }
             Some("human_entity" | "player_entity") => return None,
             _ => {
@@ -290,7 +295,7 @@ fn cell_scan_groups(cells: &HashSet<Tile>, margin: i64) -> Option<Vec<(BoxI, Vec
             .or_default()
             .push(tile);
     }
-    if buckets.len() > 64 {
+    if buckets.len() > 256 {
         return None;
     }
     let mut groups = Vec::with_capacity(buckets.len());
@@ -373,9 +378,14 @@ pub(crate) fn fill_blocking_water(
             }
         }
     }
-    let PlacementTerrain { water: cells, cliffs, obstructions } = terrain;
+    let PlacementTerrain { water: cells, cliffs, cliff_hits, obstructions } = terrain;
     if !obstructions.is_empty() {
-        preflight["other_obstructions"] = json!(obstructions.iter().take(24).collect::<Vec<_>>());
+        preflight["other_obstructions"] = json!(obstructions.iter().take(256).collect::<Vec<_>>());
+    }
+    if !cliff_hits.is_empty() {
+        preflight["other_cliffs"] = json!(cliff_hits.iter().take(256).collect::<Vec<_>>());
+    } else if !cliffs.is_empty() {
+        preflight["other_cliffs"] = json!(cliffs.iter().take(256).map(|(x, y)| json!({"x": x, "y": y, "reason": "cliff"})).collect::<Vec<_>>());
     }
     if cells.is_empty() {
         return reject_water_fill(preflight, "empty_cells");
@@ -415,7 +425,24 @@ pub(crate) fn fill_blocking_water(
     let no_ai = ctx.zones()?.1;
     let district = ctx.active_district_id();
     let obstacles = super::district::store(ctx)?.with_snapshot(Some(&surface), |snapshot| {
-        snapshot.spatial_registry().query_obstacles(None, &[district], &[], true, true)
+        let traversable = snapshot
+            .spatial
+            .districts
+            .get(&district)
+            .is_some_and(|lease| lease.allow_internal_traversal);
+        let passable_corridors: Vec<String> = snapshot
+            .spatial
+            .corridors
+            .values()
+            .filter(|corridor| {
+                super::district::is_managed_belt(corridor)
+                    || (traversable && super::district::is_managed_pipe(corridor, &district))
+            })
+            .map(|corridor| corridor.corridor_id.clone())
+            .collect();
+        snapshot
+            .spatial_registry()
+            .query_obstacles(None, &[district], &passable_corridors, true, true)
     })?;
     let is_aquilo = crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo";
     let mut water = BTreeMap::new();
@@ -571,6 +598,9 @@ fn growth_area(bus: &BusState, x0: i64, x1: i64, depth: i64) -> BoxI {
 }
 
 fn nest_points(ctx: &LogisticsContext, area: &BoxI) -> Vec<(f64, f64)> {
+    if ctx.perception.enemies_disabled(&ctx.surface()) {
+        return vec![];
+    }
     let near = area.expanded(NEST_CLEAR);
     let center = ((near.x0 + near.x1) / 2, (near.y0 + near.y1) / 2);
     let radius = (near.width() as f64).hypot(near.height() as f64) / 2.0 + 1.0;
@@ -579,6 +609,9 @@ fn nest_points(ctx: &LogisticsContext, area: &BoxI) -> Vec<(f64, f64)> {
     })) else {
         return vec![];
     };
+    if found["peaceful"] == true {
+        return vec![];
+    }
     found.list_of("points").iter()
         .filter_map(|p| Some((p.get(0)?.as_f64()?, p.get(1)?.as_f64()?)))
         .collect()
@@ -1097,6 +1130,45 @@ pub(crate) fn submit(
     Ok(out)
 }
 
+fn narrow_belt_span_at(
+    corridors: &[&CorridorLease],
+    tile: Tile,
+    reach: i64,
+) -> Option<(i64, i64)> {
+    for lease in corridors {
+        if !lease.boxes.iter().any(|bbox| bbox.contains_tile(tile)) {
+            continue;
+        }
+        // Measure only the contiguous horizontal segment containing `tile` on row `tile.1`,
+        // so a U-shaped corridor with two separate 1-wide vertical legs far apart is not
+        // misclassified as a wide horizontal run, while a true horizontal run (even split
+        // across touching corner boxes) still merges and is rejected when width > reach.
+        let mut intervals: Vec<(i64, i64)> = lease
+            .boxes
+            .iter()
+            .filter(|bbox| bbox.y0 <= tile.1 && tile.1 < bbox.y1 && bbox.x1 > bbox.x0)
+            .map(|bbox| (bbox.x0, bbox.x1))
+            .collect();
+        intervals.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for (a, b) in intervals {
+            match merged.last_mut() {
+                Some((_, end)) if a <= *end => *end = (*end).max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        if let Some((lo, hi)) = merged
+            .into_iter()
+            .find(|&(lo, hi)| lo <= tile.0 && tile.0 < hi)
+        {
+            if hi > lo && hi - lo <= reach {
+                return Some((lo, hi - 1));
+            }
+        }
+    }
+    None
+}
+
 fn narrow_belt_columns(
     rows: &[Json],
     corridors: &[&CorridorLease],
@@ -1116,23 +1188,7 @@ fn narrow_belt_columns(
             continue;
         }
         let tile = (x.floor() as i64, y.floor() as i64);
-        let matching_narrow = corridors.iter().any(|lease| {
-            if !lease.boxes.iter().any(|bbox| bbox.contains_tile(tile)) {
-                return false;
-            }
-            // Only bridge narrow north-south belt crossings whose horizontal
-            // footprint on this row fits within underground-belt reach; ignore
-            // horizontal belt_trunk runs lying along a bus lane.
-            let (mut min_x, mut max_x) = (i64::MAX, i64::MIN);
-            for bbox in &lease.boxes {
-                if bbox.y0 <= tile.1 && tile.1 < bbox.y1 {
-                    min_x = min_x.min(bbox.x0);
-                    max_x = max_x.max(bbox.x1);
-                }
-            }
-            max_x > min_x && max_x - min_x <= reach
-        });
-        if matching_narrow {
+        if narrow_belt_span_at(corridors, tile, reach).is_some() {
             out.push(tile.0);
         }
     }
@@ -1157,14 +1213,7 @@ fn valid_gaps_to_open(
         trial.gaps.push((a, b));
         trial.gaps.sort_unstable();
         let mgr = BusManager::new(trial.clone(), data.clone());
-        let ok = mgr.full_layout_of(&trial, true).ok().is_some_and(|lay| {
-            (!trial.trim_shared || mgr.full_layout_of(&trial, false).is_ok())
-                && lay.collisions().is_empty()
-                && crate::geometry::templates::base::underground_pairs(&lay, &data)
-                    .1
-                    .is_empty()
-        });
-        if ok {
+        if mgr.try_structure_near(&trial, a - 4, b + 4).is_some() {
             state = trial;
             kept.push((a, b));
         }
@@ -1245,34 +1294,230 @@ fn pipe_lane_gaps_from(
     conflicts: &Json,
     managed: &[BoxI],
 ) -> BTreeMap<i64, Vec<(i64, i64)>> {
-    let proposed: BTreeSet<_> = conflicts.list_of("conflicts").iter().filter_map(|row| {
-        if row["reason"] != "ai_entity" || !matches!(row["what"].as_str(), Some("pipe" | "pipe-to-ground")) {
-            return None;
-        }
-        let tile = (row["x"].as_f64()?.floor() as i64, row["y"].as_f64()?.floor() as i64);
-        let blocker = (row["at"]["x"].as_f64()?.floor() as i64, row["at"]["y"].as_f64()?.floor() as i64);
-        (tile == blocker && pending.add.iter().any(|e| {
-            e.role == "bus-lane" && e.tile() == tile && row["name"] == e.name
-        })).then_some(tile)
-    }).collect();
+    let proposed: BTreeSet<_> = conflicts
+        .list_of("conflicts")
+        .iter()
+        .chain(conflicts.list_of("other_obstructions"))
+        .filter_map(|row| {
+            if row["reason"] != "ai_entity" || !matches!(row["what"].as_str(), Some("pipe" | "pipe-to-ground")) {
+                return None;
+            }
+            let tile = (row["x"].as_f64()?.floor() as i64, row["y"].as_f64()?.floor() as i64);
+            let blocker = (row["at"]["x"].as_f64()?.floor() as i64, row["at"]["y"].as_f64()?.floor() as i64);
+            (tile == blocker && pending.add.iter().any(|e| {
+                e.role == "bus-lane" && e.tile() == tile && row["name"] == e.name
+            })).then_some(tile)
+        })
+        .collect();
     if proposed.is_empty() || managed.is_empty() { return BTreeMap::new(); }
     let geom = bus.state.geom();
     let mut state = bus.state.clone();
     let mut gaps = BTreeMap::<i64, Vec<(i64, i64)>>::new();
     for (x, y) in proposed {
         if !managed.iter().any(|area| area.contains_tile((x, y))) { continue; }
-        let Some(lane) = state.lanes.iter().find(|lane| geom.lane_row(lane.index) == y) else { continue; };
-        if x <= lane.fc + 1 || x >= state.end_x { continue; }
-        let windows = state.lane_gaps.entry(lane.index).or_default();
+        let Some((lane_index, lane_fc)) = state
+            .lanes
+            .iter()
+            .find(|lane| geom.lane_row(lane.index) == y)
+            .map(|lane| (lane.index, lane.fc))
+        else {
+            continue;
+        };
+        if x <= lane_fc + 1 || x >= state.end_x { continue; }
+        let mut trial = state.clone();
+        let windows = trial.lane_gaps.entry(lane_index).or_default();
         if !windows.iter().any(|&(left, right)| (left..=right).contains(&x)) {
             windows.push((x, x));
-            gaps.entry(lane.index).or_default().push((x, x));
+            if bus.try_structure_near(&trial, x - 4, x + 4).is_some() {
+                state = trial;
+                gaps.entry(lane_index).or_default().push((x, x));
+            }
         }
     }
-    if !gaps.is_empty() && bus.bus_entities(&state, true).is_err() {
+    gaps
+}
+
+fn is_belt_blocker(what: &str) -> bool {
+    matches!(
+        what,
+        "transport-belt"
+            | "fast-transport-belt"
+            | "express-transport-belt"
+            | "turbo-transport-belt"
+            | "underground-belt"
+            | "fast-underground-belt"
+            | "express-underground-belt"
+            | "turbo-underground-belt"
+    )
+}
+
+/// Bridge narrow north-south managed `belt_trunk` crossings per bus lane via `lane_gaps`
+/// (including crossings discovered inside `fill_blocking_water`'s `other_obstructions`),
+/// avoiding global `bm.state.gaps` modifications on unrelated lanes that already have taps/feeds.
+pub(super) fn belt_lane_gaps(
+    ctx: &LogisticsContext,
+    before: &BusState,
+    trial: &BusManager,
+    pending: &Diff,
+    conflicts: &Json,
+) -> Result<BTreeMap<i64, Vec<(i64, i64)>>> {
+    let reach = bridge_width(ctx, before)?;
+    if reach <= 0 {
+        return Ok(BTreeMap::new());
+    }
+    let has_belt = conflicts
+        .list_of("conflicts")
+        .iter()
+        .chain(conflicts.list_of("other_obstructions"))
+        .any(|row| {
+            row["reason"] == "ai_entity"
+                && row["what"].as_str().is_some_and(is_belt_blocker)
+        });
+    if !has_belt {
+        return Ok(BTreeMap::new());
+    }
+    Ok(ctx
+        .with_snap(|snap| {
+            let corridors: Vec<_> = snap
+                .spatial
+                .corridors
+                .values()
+                .filter(|lease| super::district::is_managed_belt(lease))
+                .collect();
+            belt_lane_gaps_from(before, trial, pending, conflicts, &corridors, reach)
+        })
+        .unwrap_or_default())
+}
+
+fn belt_lane_gaps_from(
+    before: &BusState,
+    trial: &BusManager,
+    pending: &Diff,
+    conflicts: &Json,
+    corridors: &[&CorridorLease],
+    reach: i64,
+) -> BTreeMap<i64, Vec<(i64, i64)>> {
+    if reach <= 0 || corridors.is_empty() {
         return BTreeMap::new();
     }
-    gaps
+    let geom = trial.state.geom();
+    let mut raw_by_lane: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+    for row in conflicts
+        .list_of("conflicts")
+        .iter()
+        .chain(conflicts.list_of("other_obstructions"))
+    {
+        if row["reason"] != "ai_entity" || !row["what"].as_str().is_some_and(is_belt_blocker) {
+            continue;
+        }
+        let (Some(x), Some(y)) = (
+            row["x"].as_f64().map(|v| v.floor() as i64),
+            row["y"].as_f64().map(|v| v.floor() as i64),
+        ) else {
+            continue;
+        };
+        let tile = (x, y);
+        if !pending
+            .add
+            .iter()
+            .any(|e| e.role == "bus-lane" && e.tile() == tile && row["name"] == e.name)
+        {
+            continue;
+        }
+        let Some(span) = narrow_belt_span_at(corridors, tile, reach) else {
+            continue;
+        };
+        let Some(lane) = trial
+            .state
+            .lanes
+            .iter()
+            .find(|ln| geom.lane_row(ln.index) == y)
+        else {
+            continue;
+        };
+        raw_by_lane.entry(lane.index).or_default().push(span);
+    }
+    if raw_by_lane.is_empty() {
+        return BTreeMap::new();
+    }
+    let near = |(a, b): (i64, i64), (c, d): (i64, i64)| a - 2 <= d && c <= b + 2;
+    let mut trial_state = trial.state.clone();
+    let mut before_state = before.clone();
+    let mut out = BTreeMap::<i64, Vec<(i64, i64)>>::new();
+    for (lane_index, mut spans) in raw_by_lane {
+        let Some(ln) = trial_state
+            .lanes
+            .iter()
+            .find(|l| l.index == lane_index)
+            .cloned()
+        else {
+            continue;
+        };
+        let lo = if ln.from_west { ln.fc } else { ln.fc + 1 };
+        let existing: Vec<(i64, i64)> = trial_state
+            .gaps
+            .iter()
+            .chain(trial_state.lane_gaps.get(&lane_index).into_iter().flatten())
+            .copied()
+            .collect();
+        spans.sort_unstable();
+        spans.dedup();
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for span in spans {
+            let span = existing
+                .iter()
+                .copied()
+                .filter(|&gap| near(span, gap))
+                .fold(span, |(a, b), (c, d)| (a.min(c), b.max(d)));
+            match merged.last_mut() {
+                Some(last) if near(*last, span) => *last = (last.0.min(span.0), last.1.max(span.1)),
+                _ => merged.push(span),
+            }
+        }
+        for (a, b) in merged {
+            if b - a + 1 > reach
+                || a - 1 < lo
+                || b + 1 > trial_state.end_x
+                || existing.iter().any(|&(c, d)| c <= a && b <= d)
+                || trial_state
+                    .taps
+                    .iter()
+                    .any(|t| t.lane == lane_index && (a - 1..=b + 1).contains(&t.x))
+                || trial_state
+                    .feeds
+                    .iter()
+                    .any(|f| f.lane == lane_index && (a - 1..=b + 1).contains(&f.c))
+            {
+                continue;
+            }
+            let mut next_trial = trial_state.clone();
+            {
+                let windows = next_trial.lane_gaps.entry(lane_index).or_default();
+                windows.retain(|&(c, d)| !(a <= c && d <= b));
+                windows.push((a, b));
+                windows.sort_unstable();
+                windows.dedup();
+            }
+            if trial.try_structure_near(&next_trial, a - 4, b + 4).is_none() {
+                continue;
+            }
+            let mut next_before = before_state.clone();
+            {
+                let windows = next_before.lane_gaps.entry(lane_index).or_default();
+                windows.retain(|&(c, d)| !(a <= c && d <= b));
+                windows.push((a, b));
+                windows.sort_unstable();
+                windows.dedup();
+            }
+            let before_mgr = BusManager::new(next_before.clone(), trial.data.clone());
+            if before_mgr.try_structure_near(&next_before, a - 4, b + 4).is_some() {
+                trial_state = next_trial;
+                before_state = next_before;
+                out.entry(lane_index).or_default().push((a, b));
+            }
+        }
+    }
+    out
 }
 
 fn row_ground_spans(grid: &Grid, y: i64, x0: i64, x1: i64) -> Vec<(i64, i64)> {
@@ -1321,8 +1566,19 @@ fn terrain_lane_gaps_from(
     }
     let geom = trial.state.geom();
     let mut hits_by_lane: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-    for row in conflicts.list_of("conflicts") {
-        if !matches!(row["reason"].as_str(), Some("cliff" | "water" | "meltable")) {
+    let mut foreign_by_lane: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for row in conflicts
+        .list_of("conflicts")
+        .iter()
+        .chain(conflicts.list_of("other_cliffs"))
+    {
+        let is_ground = matches!(row["reason"].as_str(), Some("cliff" | "water" | "meltable"));
+        let is_passive_egg_raft = row["reason"].as_str() == Some("foreign_entity")
+            && matches!(
+                row["what"].as_str(),
+                Some("gleba-spawner" | "gleba-spawner-small")
+            );
+        if !is_ground && !is_passive_egg_raft {
             continue;
         }
         let (Some(x), Some(y)) = (
@@ -1332,11 +1588,11 @@ fn terrain_lane_gaps_from(
             continue;
         };
         let tile = (x, y);
-        if !pending
-            .add
-            .iter()
-            .any(|e| e.role == "bus-lane" && e.tile() == tile && row["name"] == e.name)
-        {
+        if !pending.add.iter().any(|e| {
+            e.role == "bus-lane"
+                && e.tile() == tile
+                && (row["name"].is_null() || row["name"] == e.name)
+        }) {
             continue;
         }
         let Some(lane) = trial
@@ -1348,6 +1604,9 @@ fn terrain_lane_gaps_from(
             continue;
         };
         hits_by_lane.entry(lane.index).or_default().push(x);
+        if is_passive_egg_raft {
+            foreign_by_lane.entry(lane.index).or_default().push(x);
+        }
     }
     if hits_by_lane.is_empty() {
         return Ok(BTreeMap::new());
@@ -1356,7 +1615,7 @@ fn terrain_lane_gaps_from(
     let mut trial_state = trial.state.clone();
     let mut before_state = before.clone();
     let mut out = BTreeMap::<i64, Vec<(i64, i64)>>::new();
-    for (lane_index, xs) in hits_by_lane {
+    for (lane_index, mut xs) in hits_by_lane {
         let Some(ln) = trial_state
             .lanes
             .iter()
@@ -1367,14 +1626,36 @@ fn terrain_lane_gaps_from(
         };
         let y = geom.lane_row(lane_index);
         let lo = if ln.from_west { ln.fc } else { ln.fc + 1 };
-        let min_hit = *xs.iter().min().unwrap();
-        let max_hit = *xs.iter().max().unwrap();
-        let x0 = (min_hit - reach - 4).max(lo);
-        let x1 = (max_hit + reach + 5).min(trial_state.end_x + 1);
-        if x1 <= x0 || x1 - x0 > LOOK_MAX {
-            continue;
+        xs.sort_unstable();
+        xs.dedup();
+        let mut raw_spans: Vec<(i64, i64)> = Vec::new();
+        let mut cluster_start = xs[0];
+        let mut cluster_end = xs[0];
+        let mut scan_cluster = |c0: i64, c1: i64, acc: &mut Vec<(i64, i64)>| -> Result<()> {
+            let x0 = (c0 - reach - 4).max(lo);
+            let x1 = (c1 + reach + 5).min(trial_state.end_x + 1);
+            if x1 > x0 && x1 - x0 <= LOOK_MAX {
+                acc.extend(scan_row(x0, y, x1)?);
+            }
+            Ok(())
+        };
+        for &hx in &xs[1..] {
+            if hx - cluster_end <= 256 {
+                cluster_end = hx;
+            } else {
+                scan_cluster(cluster_start, cluster_end, &mut raw_spans)?;
+                cluster_start = hx;
+                cluster_end = hx;
+            }
         }
-        let raw_spans = scan_row(x0, y, x1)?;
+        scan_cluster(cluster_start, cluster_end, &mut raw_spans)?;
+        if let Some(fxs) = foreign_by_lane.get(&lane_index) {
+            for &fx in fxs {
+                raw_spans.push((fx, fx));
+            }
+        }
+        raw_spans.sort_unstable();
+        raw_spans.dedup();
         let existing: Vec<(i64, i64)> = trial_state
             .gaps
             .iter()
@@ -1420,14 +1701,7 @@ fn terrain_lane_gaps_from(
                 windows.sort_unstable();
                 windows.dedup();
             }
-            let trial_ok = trial.full_layout_of(&next_trial, true).ok().is_some_and(|lay| {
-                (!next_trial.trim_shared || trial.full_layout_of(&next_trial, false).is_ok())
-                    && lay.collisions().is_empty()
-                    && crate::geometry::templates::base::underground_pairs(&lay, &trial.data)
-                        .1
-                        .is_empty()
-            });
-            if !trial_ok {
+            if trial.try_structure_near(&next_trial, a - 4, b + 4).is_none() {
                 continue;
             }
             let mut next_before = before_state.clone();
@@ -1439,18 +1713,7 @@ fn terrain_lane_gaps_from(
                 windows.dedup();
             }
             let before_mgr = BusManager::new(next_before.clone(), trial.data.clone());
-            let before_ok = before_mgr
-                .full_layout_of(&next_before, true)
-                .ok()
-                .is_some_and(|lay| {
-                    (!next_before.trim_shared
-                        || before_mgr.full_layout_of(&next_before, false).is_ok())
-                        && lay.collisions().is_empty()
-                        && crate::geometry::templates::base::underground_pairs(&lay, &trial.data)
-                            .1
-                            .is_empty()
-                });
-            if before_ok {
+            if before_mgr.try_structure_near(&next_before, a - 4, b + 4).is_some() {
                 trial_state = next_trial;
                 before_state = next_before;
                 out.entry(lane_index).or_default().push((a, b));
@@ -1926,8 +2189,8 @@ mod tests {
         assert!(groups.iter().all(|(b, _)| b.width() <= 68 && b.height() <= 68));
         assert_eq!(groups.iter().map(|(_, ts)| ts.len()).sum::<usize>(), 3);
 
-        // Over 64 distinct 64x64 buckets must still be refused.
-        let huge: HashSet<Tile> = (0..65).map(|i| (i * 64, 0)).collect();
+        // Over 256 distinct 64x64 buckets must still be refused.
+        let huge: HashSet<Tile> = (0..257).map(|i| (i * 64, 0)).collect();
         assert!(cell_scan_groups(&huge, 2).is_none());
 
         // Large depot water fills (e.g. 13,109 tiles) split cleanly into <= FILL_MAX batches.
@@ -1970,5 +2233,122 @@ mod tests {
         // With cliffs allowed, x=108 joins 109.
         let got_cliffs = water_prefill_spans(&grid, &band, true, &obstacles, 100);
         assert_eq!(got_cliffs, vec![(102, 104), (108, 109)]);
+    }
+
+    #[test]
+    fn terrain_lane_gaps_bridges_passive_gleba_egg_raft_with_underground_belt() {
+        use super::terrain_lane_gaps_from;
+        use crate::geometry::bus_layout::{BusManager, Diff};
+        use crate::geometry::templates::base::{Entity, E};
+
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut supply = indexmap::IndexMap::new();
+        supply.insert("iron-plate".to_string(), 10.0);
+        let mut before = BusManager::create(
+            400,
+            0,
+            &["iron-plate".to_string()],
+            "fast-transport-belt",
+            6,
+            2,
+            "small-electric-pole",
+            &supply,
+            data.clone(),
+            true,
+        )
+        .unwrap();
+        before.state.end_x = 420;
+        let mut trial = BusManager::new(before.state.clone(), data);
+        trial.state.end_x = 450;
+        let y0 = trial.state.geom().lane_row(0);
+        let pending = Diff {
+            add: (421..=450)
+                .map(|x| Entity::new("fast-transport-belt", x, y0, 1, 1, E).role("bus-lane"))
+                .collect(),
+            remove: vec![],
+        };
+        let conflicts = json!({
+            "conflicts": [
+                {"name": "fast-transport-belt", "x": 429.5, "y": y0 as f64 + 0.5, "reason": "foreign_entity", "what": "gleba-spawner"},
+                {"name": "fast-transport-belt", "x": 430.5, "y": y0 as f64 + 0.5, "reason": "foreign_entity", "what": "gleba-spawner"},
+                {"name": "fast-transport-belt", "x": 431.5, "y": y0 as f64 + 0.5, "reason": "foreign_entity", "what": "gleba-spawner"}
+            ]
+        });
+        let gaps = terrain_lane_gaps_from(&before.state, &trial, &pending, &conflicts, 6, |_, _, _| Ok(vec![]))
+            .unwrap();
+        assert_eq!(gaps.get(&0), Some(&vec![(429, 431)]));
+    }
+
+    #[test]
+    fn belt_lane_gaps_bridges_u_shaped_corridor_legs_and_adjacent_trunks_from_other_obstructions() {
+        use super::belt_lane_gaps_from;
+
+        let data = crate::rules::gamedata::bundled();
+        let items = ["iron-plate".into(), "copper-plate".into()];
+        let mut bus = BusManager::create(
+            0,
+            -244,
+            &items,
+            "transport-belt",
+            6,
+            4,
+            "small-electric-pole",
+            &Default::default(),
+            data,
+            true,
+        )
+        .unwrap();
+        bus.state.end_x = 120;
+        let y0 = bus.state.geom().lane_row(0);
+        let y1 = bus.state.geom().lane_row(1);
+        let pending = Diff {
+            add: bus.bus_entities(&bus.state, true).unwrap(),
+            remove: vec![],
+        };
+        // U-shaped corridor with two 1-wide vertical legs 60 tiles apart (x=22 and x=82)
+        // plus a separate adjacent vertical leg at x=20 (merges with x=22 into [20, 22]).
+        let u_corridor = CorridorLease {
+            corridor_id: "cor:belt:u-shaped".into(),
+            kind: "belt_trunk".into(),
+            boxes: vec![
+                BoxI::new(22, y1 - 20, 23, y1 + 20),
+                BoxI::new(82, y1 - 20, 83, y1 + 20),
+            ],
+            metadata: Default::default(),
+        };
+        let adj_corridor = CorridorLease {
+            corridor_id: "cor:belt:adj".into(),
+            kind: "belt_trunk".into(),
+            boxes: vec![BoxI::new(20, y1 - 20, 21, y1 + 20)],
+            metadata: Default::default(),
+        };
+        // Horizontal run on y0 must still be refused.
+        let horiz_corridor = CorridorLease {
+            corridor_id: "cor:belt:horiz".into(),
+            kind: "belt_trunk".into(),
+            boxes: vec![BoxI::new(40, y0, 41, y0 + 1), BoxI::new(41, y0, 70, y0 + 1)],
+            metadata: Default::default(),
+        };
+        let conflicts = json!({
+            "conflicts": [],
+            "other_obstructions": [
+                {"name": "transport-belt", "x": 20.5, "y": y1 as f64 + 0.5, "reason": "ai_entity", "what": "transport-belt"},
+                {"name": "transport-belt", "x": 22.5, "y": y1 as f64 + 0.5, "reason": "ai_entity", "what": "transport-belt"},
+                {"name": "transport-belt", "x": 82.5, "y": y1 as f64 + 0.5, "reason": "ai_entity", "what": "transport-belt"},
+                {"name": "transport-belt", "x": 40.5, "y": y0 as f64 + 0.5, "reason": "ai_entity", "what": "transport-belt"}
+            ]
+        });
+        let gaps = belt_lane_gaps_from(
+            &bus.state,
+            &bus,
+            &pending,
+            &conflicts,
+            &[&u_corridor, &adj_corridor, &horiz_corridor],
+            4,
+        );
+        assert_eq!(
+            gaps,
+            std::collections::BTreeMap::from([(1, vec![(20, 22), (82, 82)])])
+        );
     }
 }

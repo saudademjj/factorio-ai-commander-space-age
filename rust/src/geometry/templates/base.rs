@@ -1080,8 +1080,15 @@ pub fn simulate_flow(lay: &Layout, data: &GameData, external: Option<&IndexMap<S
             } else if machines.contains_key(&pi) && (pe.name == "lab" || pe.name == "biolab") {
                 mach_in.get(&pi).cloned().unwrap_or_default()
             } else if machines.contains_key(&pi) {
-                let (need, out) = machine_needs(pe, data);
-                if need.is_subset(mach_in.get(&pi).unwrap_or(&BTreeSet::new())) { out } else { BTreeSet::new() }
+                let (need, mut out) = machine_needs(pe, data);
+                if need.is_subset(mach_in.get(&pi).unwrap_or(&BTreeSet::new())) {
+                    if pe.name == "biochamber" && ins.role == "spoilage" {
+                        out.insert("spoilage".into());
+                    }
+                    out
+                } else {
+                    BTreeSet::new()
+                }
             } else {
                 BTreeSet::new()
             };
@@ -1104,6 +1111,15 @@ pub fn simulate_flow(lay: &Layout, data: &GameData, external: Option<&IndexMap<S
                 }
             } else if is_belt_like(&de.name) || is_chest(&de.name) {
                 let cur = items.entry(drop).or_default();
+                if is_chest(&de.name) {
+                    // Factorio Space Age bacteria naturally spoil into ore inside spoil-buffer chests (60s).
+                    if avail.contains("iron-bacteria") {
+                        avail.insert("iron-ore".into());
+                    }
+                    if avail.contains("copper-bacteria") {
+                        avail.insert("copper-ore".into());
+                    }
+                }
                 if !avail.is_subset(cur) {
                     cur.extend(avail);
                     queue.push(drop);

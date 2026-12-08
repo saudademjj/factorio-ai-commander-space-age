@@ -9,7 +9,7 @@ local B = require("modules.builder")
 
 local A = {}
 
-local NATURAL_TYPES = { "tree", "simple-entity" }
+local NATURAL_TYPES = { "tree", "plant", "simple-entity" }
 local CONTAINER_TYPES = { "container", "logistic-container", "infinity-container" }
 
 function A.init()
@@ -638,7 +638,10 @@ local function walk_step(a)
       local blockers = c.surface.find_entities_filtered { position = ahead, radius = 2, type = NATURAL_TYPES, limit = 4 }
       local nb = nil
       for _, b in pairs(blockers) do
-        if b.prototype.mineable_properties.minable then nb = b; break end
+        if b.prototype.mineable_properties.minable
+            and (b.type ~= "plant" or (b.force and b.force.name == "neutral")) then
+          nb = b; break
+        end
       end
       if nb then
         a.obstacle = { target = nb, left = mining_ticks(c, nb) }

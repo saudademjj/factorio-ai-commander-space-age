@@ -28,7 +28,7 @@ function B.share_bus_splitters(args)
   return { shared = #splitters }
 end
 
-local NATURAL_TYPES = { tree = true, ["simple-entity"] = true }
+local NATURAL_TYPES = { tree = true, plant = true, ["simple-entity"] = true }
 local NATURAL_OBSTACLES = { ["fulgoran-ruin-attractor"] = true }
 local RAIL_ATTACH = { ["train-stop"] = true, ["rail-signal"] = true, ["rail-chain-signal"] = true }
 local ELEVATED_TRACK = {
@@ -520,7 +520,8 @@ function B.classify(surf, force, ent, mode, margin, remove_ai, agent_units, job_
       same_job_curve = true
     elseif ELEVATED_TRACK[ent.name] and not ELEVATED_RAILS[b.name] and ty ~= "entity-ghost" then
       -- 高架轨仅占 elevated_rail 碰撞层，地面悬崖/树/石头/己方地面建筑不阻挡高架轨飞越
-    elseif NATURAL_TYPES[ty] and b.prototype.mineable_properties.minable then
+    elseif NATURAL_TYPES[ty] and b.prototype.mineable_properties.minable
+        and (ty ~= "plant" or (b.force and b.force.name == "neutral")) then
       naturals[#naturals + 1] = b
     elseif ty == "character" then
       if agents[b.unit_number] then self_block = true else player_block = true end
@@ -549,7 +550,10 @@ function B.classify(surf, force, ent, mode, margin, remove_ai, agent_units, job_
   -- 2.1.24 实测：枯树碰撞框只蹭进格子 0.1 格时 can_place 为 false，但按缩小框找不到它（总线往东延伸被挡）。
   -- 外扩半格再找一遍树、石头，当成可清理的
   for _, b in pairs(surf.find_entities_filtered { area = util.box_expand(box, 0.5) }) do
-    if NATURAL_TYPES[b.type] and b.prototype.mineable_properties.minable then naturals[#naturals + 1] = b end
+    if NATURAL_TYPES[b.type] and b.prototype.mineable_properties.minable
+        and (b.type ~= "plant" or (b.force and b.force.name == "neutral")) then
+      naturals[#naturals + 1] = b
+    end
   end
   if #naturals > 0 then return "clearable", naturals, false end
   -- Game 2.1 can reject a straight continuation of a curve in manual mode.

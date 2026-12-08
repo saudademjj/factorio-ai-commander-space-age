@@ -8,7 +8,7 @@ local S = {}
 
 local MAX_RADIUS = 512
 local MAX_RESOURCE_RADIUS = 768
-local NATURAL_TYPES = { tree = true, ["simple-entity"] = true }
+local NATURAL_TYPES = { tree = true, plant = true, ["simple-entity"] = true }
 local NATURAL_OBSTACLES = { ["fulgoran-ruin-attractor"] = true }
 local TRANSIENT_TYPES = {
   character = true, ["item-entity"] = true, corpse = true, ["character-corpse"] = true, particle = true,
@@ -723,7 +723,7 @@ function S.area_grid(args)
           end
         end
       end
-    elseif ty == "tree" then
+    elseif ty == "tree" or (ty == "plant" and e.force and e.force.name == "neutral") then
       mark_entity(e, e.name, "T", 3)
     elseif ty == "simple-entity" then
       mark_box(e.bounding_box, "T", 3)
@@ -855,9 +855,31 @@ function S.resource_grid(args)
       end
     end
   end
+  local soil_rows = nil
+  local soil_n = 0
+  if type(args.soil_tiles) == "table" and #args.soil_tiles > 0 then
+    local sgrid = {}
+    for y = 1, h do
+      local row = {}
+      for x = 1, w do row[x] = "." end
+      sgrid[y] = row
+    end
+    local ok_s, stiles = pcall(surf.find_tiles_filtered, { area = { { x0, y0 }, { x1, y1 } }, name = args.soil_tiles })
+    if ok_s and stiles then
+      for _, tl in pairs(stiles) do
+        local tx, ty = math.floor(tl.position.x) - x0 + 1, math.floor(tl.position.y) - y0 + 1
+        if tx >= 1 and tx <= w and ty >= 1 and ty <= h then
+          sgrid[ty][tx] = "S"
+          soil_n = soil_n + 1
+        end
+      end
+    end
+    soil_rows = {}
+    for y = 1, h do soil_rows[y] = table.concat(sgrid[y]) end
+  end
   local rows = {}
   for y = 1, h do rows[y] = table.concat(grid[y]) end
-  return { x0 = x0, y0 = y0, w = w, h = h, rows = rows, ore_tiles = n, plant_tiles = plant_n, categories = categories }
+  return { x0 = x0, y0 = y0, w = w, h = h, rows = rows, ore_tiles = n, plant_tiles = plant_n, soil_rows = soil_rows, soil_tiles = soil_n, categories = categories }
 end
 
 --- 点火：给区域里 AI 建的、燃料栏是空的烧煤建筑（锅炉、烧煤机械臂…）各放几块燃料。

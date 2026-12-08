@@ -565,7 +565,31 @@ pub(crate) fn propose(
             // Slots freed between modules (e.g. by demolish_module) are tried first; one
             // that does not work out is skipped, and placement continues east as before.
             let mut holes = if matches!(step.kind.as_str(), "lab_chain" | "sa_biolab") {
-                lab_hole_candidates(&bm.state, layout.size().0)
+                let norm = crate::geometry::bus_layout::normalize(&layout);
+                let mut h = lab_hole_candidates(&bm.state, norm.size().0);
+                // Prune holes strictly upstream of any required input lane's earliest start column
+                // so cliff scans and slot trials never inspect unreachable western gaps on long buses.
+                let min_x = norm
+                    .ports
+                    .iter()
+                    .filter(|p| p.kind == "in" && !p.external && p.items.len() == 1)
+                    .filter_map(|p| {
+                        let min_lo = bm
+                            .state
+                            .lanes_of(&p.items[0], None)
+                            .into_iter()
+                            .map(|li| {
+                                let ln = &bm.state.lanes[li];
+                                if ln.from_west { ln.fc + 1 } else { ln.fc + 2 }
+                            })
+                            .min()?;
+                        Some(min_lo - p.x + 1 - (crate::geometry::bus_layout::SEARCH_SPAN + 8))
+                    })
+                    .max();
+                if let Some(mx) = min_x {
+                    h.retain(|&x| x >= mx);
+                }
+                h
             } else {
                 bm.free_slots(&bm.state, layout.size().0)
             };
@@ -795,47 +819,84 @@ pub(crate) fn propose(
                             conflicts["stage"].as_str(),
                             Some("fluid_port_approach" | "mining_port_approach")
                         );
-                        if repaired < 4 && !is_port_approach {
+                        if repaired < 6 && !is_port_approach {
                             let gaps = super::terrain::narrow_gaps(ctx, &bm.state, &trial.state, &conflicts)?;
-                            let lane_gaps = if gaps.is_empty() {
-                                let pipe_gaps =
-                                    super::terrain::pipe_lane_gaps(ctx, &trial, &placement, &conflicts);
-                                if pipe_gaps.is_empty() {
-                                    super::terrain::terrain_lane_gaps(
-                                        ctx,
-                                        &bm.state,
-                                        &trial,
-                                        &placement,
-                                        &conflicts,
-                                    )?
-                                } else {
-                                    pipe_gaps
+                            let mut lane_gaps: std::collections::BTreeMap<i64, Vec<(i64, i64)>> =
+                                Default::default();
+                            for (lane, gs) in
+                                super::terrain::pipe_lane_gaps(ctx, &trial, &placement, &conflicts)
+                            {
+                                lane_gaps.entry(lane).or_default().extend(gs);
+                            }
+                            for (lane, gs) in super::terrain::belt_lane_gaps(
+                                ctx,
+                                &bm.state,
+                                &trial,
+                                &placement,
+                                &conflicts,
+                            )? {
+                                lane_gaps.entry(lane).or_default().extend(gs);
+                            }
+                            for (lane, gs) in super::terrain::terrain_lane_gaps(
+                                ctx,
+                                &bm.state,
+                                &trial,
+                                &placement,
+                                &conflicts,
+                            )? {
+                                lane_gaps.entry(lane).or_default().extend(gs);
+                            }
+                            if !gaps.is_empty() {
+                                for gs in lane_gaps.values_mut() {
+                                    gs.retain(|&(a, b)| {
+                                        !gaps.iter().any(|&(ga, gb)| ga <= a && b <= gb)
+                                    });
                                 }
-                            } else {
-                                Default::default()
-                            };
+                                lane_gaps.retain(|_, gs| !gs.is_empty());
+                            }
                             if !gaps.is_empty() || !lane_gaps.is_empty() {
                                 if original_bus.is_none() {
                                     original_bus = Some(bm.full_layout()?);
                                 }
+                                let mut applied_any = !gaps.is_empty();
                                 for (a,b) in gaps {
                                     bm.reserve(a-1,b+2)?;
                                     bm.state.gaps.retain(|&(c,d)| d < a || b < c);
                                     bm.state.gaps.push((a,b));
                                 }
                                 bm.state.gaps.sort_unstable();
+                                let mut check_trial = trial.state.clone();
+                                check_trial.gaps = bm.state.gaps.clone();
                                 for (lane, gaps) in lane_gaps {
-                                    let windows = bm.state.lane_gaps.entry(lane).or_default();
                                     for (a, b) in gaps {
-                                        windows.retain(|&(c, d)| !(a <= c && d <= b));
-                                        windows.push((a, b));
+                                        let mut next_bm = bm.state.clone();
+                                        let bw = next_bm.lane_gaps.entry(lane).or_default();
+                                        bw.retain(|&(c, d)| !(a <= c && d <= b));
+                                        bw.push((a, b));
+                                        bw.sort_unstable();
+                                        bw.dedup();
+                                        let mut next_trial = check_trial.clone();
+                                        let tw = next_trial.lane_gaps.entry(lane).or_default();
+                                        tw.retain(|&(c, d)| !(a <= c && d <= b));
+                                        tw.push((a, b));
+                                        tw.sort_unstable();
+                                        tw.dedup();
+                                        if bm.try_structure_near(&next_bm, a - 4, b + 4).is_some()
+                                            && trial.try_structure_near(&next_trial, a - 4, b + 4).is_some()
+                                        {
+                                            bm.state = next_bm;
+                                            check_trial = next_trial;
+                                            applied_any = true;
+                                        }
                                     }
-                                    windows.sort_unstable();
-                                    windows.dedup();
                                 }
-                                repaired += 1;
-                                offset = 0;
-                                retried_gap = true;
+                                if applied_any {
+                                    repaired += 1;
+                                    early_water_tries = 0;
+                                    early_water_filled = false;
+                                    offset = 0;
+                                    retried_gap = true;
+                                }
                             }
                         }
                         // Wait for early_water (offset >= 2) to fill water under trimmed bus
@@ -1030,14 +1091,20 @@ fn propose_depot_link(
         return Err(Error::Command("Depot link intersects a [NO_AI] area".into()));
     }
 
-    let state = ctx.bus_state(None)
-        .ok_or_else(|| Error::Command("Depot link needs an existing bus".into()))?;
-    let mut bus = BusManager::new(state, data);
-    let depot = bus.state.modules.iter_mut().find(|m| m.id == depot_id
-        && matches!(m.kind.as_str(), "depot" | "export_depot" | "bus_export")
-        && m.info.get("mall") != Some(&Json::Bool(true)))
-        .ok_or_else(|| Error::Command(format!("Depot {depot_id} no longer exists in {district_id}")))?;
-    depot.entities.extend(entities.iter().cloned());
+    let standalone = step.params.get("standalone") == Some(&json!(true));
+    let mut bus_opt = if standalone {
+        None
+    } else {
+        let state = ctx.bus_state(None)
+            .ok_or_else(|| Error::Command("Depot link needs an existing bus".into()))?;
+        let mut bus = BusManager::new(state, data);
+        let depot = bus.state.modules.iter_mut().find(|m| m.id == depot_id
+            && matches!(m.kind.as_str(), "depot" | "export_depot" | "bus_export")
+            && m.info.get("mall") != Some(&Json::Bool(true)))
+            .ok_or_else(|| Error::Command(format!("Depot {depot_id} no longer exists in {district_id}")))?;
+        depot.entities.extend(entities.iter().cloned());
+        Some(bus)
+    };
     let mut diff = Diff { add: entities, remove: vec![] };
     let mut specs = request(ctx, &diff, &surface, label, mode);
     let mut check = ctx.bridge().call("check_placement", specs.clone())?;
@@ -1055,8 +1122,10 @@ fn propose_depot_link(
     let mut next = step.clone();
     next.module_id = Some(depot_id.into());
     let mut delta = WorldTransaction::new(label);
-    // This can be far outside the bus: update its ownership, not its bounds.
-    district::bus_delta(ctx, &bus, district::lease(ctx, &bus, None)?, &mut delta)?;
+    if let Some(bus) = bus_opt.take() {
+        // This can be far outside the bus: update its ownership, not its bounds.
+        district::bus_delta(ctx, &bus, district::lease(ctx, &bus, None)?, &mut delta)?;
+    }
     delta.upsert_assets =
         entities_to_asset_records(&entlikes(&diff.add), "ai", &district_id, depot_id, label, false);
     Ok(Proposal { step: next, delta, request: specs })
@@ -1922,10 +1991,16 @@ fn place_gleba_farm(
     let data = ctx.data();
     let surface = ctx.surface();
     let crop = step.params.get("crop").and_then(Json::as_str).unwrap_or("yumako");
-    let plant = match crop {
-        "yumako" => "yumako-tree",
-        "jellynut" => "jellystem",
-        _ => "yumako-tree",
+    let (plant, soil_tiles): (&str, &[&str]) = match crop {
+        "yumako" => (
+            "yumako-tree",
+            &["natural-yumako-soil", "artificial-yumako-soil", "overgrowth-yumako-soil"],
+        ),
+        "jellynut" => (
+            "jellystem",
+            &["natural-jellynut-soil", "artificial-jellynut-soil", "overgrowth-jellynut-soil"],
+        ),
+        _ => ("yumako-tree", &[]),
     };
     let layout = production::layout(&step.kind, &json!(step.params), &data)?;
     let (w, h) = layout.size();
@@ -1950,21 +2025,24 @@ fn place_gleba_farm(
         return Err(Error::Named("PlacementError".into(), format!("512 格内未找到 {plant} 植物群落")));
     }
     let (_, banned) = ctx.zones()?;
+    let can_fill = mode == "instant" && ctx.tech().recipe_enabled("landfill");
     let tower_offsets: Vec<Tile> = layout.entities.iter()
         .filter(|e| e.name == "agricultural-tower")
         .map(|e| (e.x + 1, e.y + 1))
         .collect();
     let mut last_error: Option<String> = None;
+    let mut all_candidates: Vec<((bool, i64, i64, i64, i64, i64), Tile, i64, i64)> = Vec::new();
 
-    for cluster in clusters.iter().take(6) {
+    for cluster in clusters.iter().take(8) {
         let Some(cx) = cluster["center"]["x"].as_f64().map(|v| v.floor() as i64) else { continue };
         let Some(cy) = cluster["center"]["y"].as_f64().map(|v| v.floor() as i64) else { continue };
-        let (x0, y0, x1, y1) = (cx - 48, cy - 48, cx + 48, cy + 48);
+        let (x0, y0, x1, y1) = (cx - 64, cy - 64, cx + 64, cy + 64);
         let grid = ctx.scan_grid(x0, y0, x1, y1)?;
         let rgrid = ctx.bridge().call("resource_grid", json!({
             "area": [[x0, y0], [x1, y1]],
             "ore": plant,
             "include_plants": true,
+            "soil_tiles": soil_tiles,
             "surface": surface,
         }))?;
         let mut plant_tiles: Vec<Tile> = Vec::new();
@@ -1976,24 +2054,71 @@ fn place_gleba_farm(
                 }
             }
         }
-        if plant_tiles.is_empty() {
+        let mut soil_set: HashSet<Tile> = HashSet::new();
+        for (ry, row) in rgrid.list_of("soil_rows").iter().enumerate() {
+            let Some(s) = row.as_str() else { continue };
+            for (rx, b) in s.bytes().enumerate() {
+                if b == b'S' {
+                    soil_set.insert((x0 + rx as i64, y0 + ry as i64));
+                }
+            }
+        }
+        if plant_tiles.is_empty() && soil_set.is_empty() {
             continue;
         }
-        let mut candidates: Vec<((bool, i64, i64), Tile, i64)> = Vec::new();
+        let has_soil = !soil_set.is_empty();
+        let mut best_soil_here = 0i64;
         for ax in (x0 + 4)..=(x1 - 4 - w) {
             for ay in (y0 + 4)..=(y1 - 4 - h) {
-                let fits = layout.entities.iter().all(|e| {
-                    e.tiles().all(|(ex, ey)| {
+                let mut water_tiles = 0i64;
+                let mut fits = true;
+                'check: for e in &layout.entities {
+                    for (ex, ey) in e.tiles() {
                         let t = (ax + ex, ay + ey);
-                        crate::perception::scanner::is_site_free_ch(grid.at(t))
-                            && !crate::logistics::base::is_tile_in_boxes(t, &banned)
-                    })
-                }) && layout.ports.iter().filter(|p| p.external).all(|p| {
-                    let (ox, oy) = p.outside();
-                    let t = (ax + ox, ay + oy);
-                    crate::perception::scanner::is_site_free_ch(grid.at(t))
-                        && !crate::logistics::base::is_tile_in_boxes(t, &banned)
-                });
+                        if crate::logistics::base::is_tile_in_boxes(t, &banned) {
+                            fits = false;
+                            break 'check;
+                        }
+                        let ch = grid.at(t);
+                        if crate::perception::scanner::is_site_free_ch(ch) {
+                            continue;
+                        }
+                        if can_fill && ch == b'W' {
+                            water_tiles += 1;
+                            if water_tiles > 32 {
+                                fits = false;
+                                break 'check;
+                            }
+                        } else {
+                            fits = false;
+                            break 'check;
+                        }
+                    }
+                }
+                if fits {
+                    for p in layout.ports.iter().filter(|p| p.external) {
+                        let (ox, oy) = p.outside();
+                        let t = (ax + ox, ay + oy);
+                        if crate::logistics::base::is_tile_in_boxes(t, &banned) {
+                            fits = false;
+                            break;
+                        }
+                        let ch = grid.at(t);
+                        if crate::perception::scanner::is_site_free_ch(ch) {
+                            continue;
+                        }
+                        if can_fill && ch == b'W' {
+                            water_tiles += 1;
+                            if water_tiles > 32 {
+                                fits = false;
+                                break;
+                            }
+                        } else {
+                            fits = false;
+                            break;
+                        }
+                    }
+                }
                 if !fits {
                     continue;
                 }
@@ -2003,28 +2128,81 @@ fn place_gleba_farm(
                         (px - (ax + tx)).abs() <= 10 && (py - (ay + ty)).abs() <= 10
                     })
                 }).count() as i64;
-                if harvestable < 2 {
+                let (full_soil_slots, center_soil_slots) = if has_soil {
+                    let mut full = 0i64;
+                    let mut center = 0i64;
+                    for &(tx, ty) in &tower_offsets {
+                        let (tcx, tcy) = (ax + tx, ay + ty);
+                        for gx in -3..=3 {
+                            for gy in -3..=3 {
+                                if gx == 0 && gy == 0 {
+                                    continue;
+                                }
+                                let (sx, sy) = (tcx + gx * 3, tcy + gy * 3);
+                                let overlaps_fp = sx + 1 >= ax && sx - 1 < ax + w && sy + 1 >= ay && sy - 1 < ay + h;
+                                if overlaps_fp || !soil_set.contains(&(sx, sy)) {
+                                    continue;
+                                }
+                                center += 1;
+                                if (-1..=1).all(|dx| (-1..=1).all(|dy| soil_set.contains(&(sx + dx, sy + dy)))) {
+                                    full += 1;
+                                }
+                            }
+                        }
+                    }
+                    (full, center)
+                } else {
+                    (0, 0)
+                };
+                if has_soil {
+                    if center_soil_slots < 2 && harvestable < 2 {
+                        continue;
+                    }
+                } else if harvestable < 2 {
                     continue;
                 }
+                best_soil_here = best_soil_here.max(full_soil_slots);
                 let dist2 = (ax - bx).pow(2) + (ay - by).pow(2);
-                // Prefer sites with >= 4 mature plants first, then closest to bus, then more plants.
-                candidates.push(((harvestable < 4, dist2, -harvestable), (ax, ay), harvestable));
+                let key = if has_soil {
+                    // Prioritize rich natural-soil plots (>= 12 full 3x3 slots, up to 24), then minimal landfill, then closer to bus.
+                    (full_soil_slots < 12, -full_soil_slots.min(24), -center_soil_slots.min(30), water_tiles, dist2, -harvestable)
+                } else {
+                    (harvestable < 4, 0, 0, water_tiles, dist2, -harvestable)
+                };
+                all_candidates.push((key, (ax, ay), harvestable, full_soil_slots));
             }
         }
-        candidates.sort_by_key(|c| c.0);
-        for (_, at, harvestable) in candidates.into_iter().take(24) {
-            crate::core::taskctl::checkpoint()?;
-            let moved = layout.moved(at.0, at.1);
-            let mut diff = Diff { add: moved.entities.clone(), remove: vec![] };
-            match preflight(ctx, &mut diff, &surface, label, mode)? {
-                None => {
-                    collect_ports(next, &moved.ports, &diff.add, ctx);
-                    next.params.insert("_at".into(), json!(at));
-                    next.params.insert("_harvestable_plants".into(), json!(harvestable));
-                    return Ok(diff);
+        if has_soil && best_soil_here >= 20 {
+            break;
+        }
+    }
+    all_candidates.sort_by_key(|c| c.0);
+    for (_, at, harvestable, soil_slots) in all_candidates.into_iter().take(32) {
+        crate::core::taskctl::checkpoint()?;
+        let moved = layout.moved(at.0, at.1);
+        let mut diff = Diff { add: moved.entities.clone(), remove: vec![] };
+        let mut checked = preflight(ctx, &mut diff, &surface, label, mode)?;
+        if can_fill {
+            if let Some(conflicts) = &mut checked {
+                let has_water = conflicts.list_of("conflicts").iter().any(|row| {
+                    matches!(row["reason"].as_str(), Some("meltable" | "water"))
+                });
+                if has_water
+                    && super::terrain::fill_blocking_water(ctx, label, conflicts, &mut diff, true)?
+                {
+                    checked = preflight(ctx, &mut diff, &surface, label, mode)?;
                 }
-                Some(conflict) => last_error = Some(conflict.to_string()),
             }
+        }
+        match checked {
+            None => {
+                collect_ports(next, &moved.ports, &diff.add, ctx);
+                next.params.insert("_at".into(), json!(at));
+                next.params.insert("_harvestable_plants".into(), json!(harvestable));
+                next.params.insert("_plantable_soil_slots".into(), json!(soil_slots));
+                return Ok(diff);
+            }
+            Some(conflict) => last_error = Some(conflict.to_string()),
         }
     }
     Err(Error::Named(
@@ -3074,16 +3252,29 @@ fn route_belt_link(ctx: &LogisticsContext, plan: &Plan, step: &PlanStep, label: 
         let Some(conflicts) = preflight(ctx, &mut diff, &surface, label, mode)? else {
             return Ok(diff);
         };
+        let mut wf = conflicts.clone();
         if mode == "instant"
             && conflicts.list_of("conflicts").iter().any(|r| matches!(r["reason"].as_str(), Some("water" | "meltable")))
-            && super::terrain::fill_blocking_water(ctx, label, &mut conflicts.clone(), &mut diff, false)?
         {
-            if preflight(ctx, &mut diff, &surface, label, mode)?.is_none() {
-                return Ok(diff);
+            if super::terrain::fill_blocking_water(ctx, label, &mut wf, &mut diff, false)? {
+                if preflight(ctx, &mut diff, &surface, label, mode)?.is_none() {
+                    return Ok(diff);
+                }
+            } else if !bridged
+                && crate::rules::surface_ctx::canonical_planet(&surface) == "gleba"
+                && bridge_gleba_wetland_causeway(ctx, label, from, to, &avoid, access.as_ref())?
+            {
+                bridged = true;
+                continue;
             }
         }
         let before = avoid.len();
-        for row in conflicts.list_of("conflicts") {
+        for row in conflicts
+            .list_of("conflicts")
+            .iter()
+            .chain(wf.list_of("other_obstructions").iter())
+            .chain(wf.list_of("other_cliffs").iter())
+        {
             let is_cliff = row["reason"] == "cliff";
             let mut mark = |x: f64, y: f64| {
                 let t = (x.floor() as i64, y.floor() as i64);

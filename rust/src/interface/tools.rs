@@ -869,6 +869,84 @@ fn deploy_output_drain(
     build_and_commit_trigger_entities(ctx, surface, mode_str, &label, &ents, pole_added)
 }
 
+/// Pure-vanilla construction-network bridge when a `mine-entity` / `build-entity`
+/// research trigger target lies outside the coverage of existing AI roboports on the
+/// surface (e.g. Gleba `yumako-tree`, `jellystem`, or `copper-stromatolite` in wetlands
+/// >55 tiles from the starter district). Never touches targets already inside a roboport's
+/// construction radius (such as Fulgora orbital pod drops waiting for robots to land) and
+/// preserves a ±5 tile keepout box around the target so instant build never crushes it.
+fn bridge_trigger_construction_network(
+    ctx: &crate::logistics::LogisticsContext,
+    surface: &str,
+    tech: &str,
+    status: &Json,
+    protected: &[crate::logistics::base::Box4],
+) -> Result<Option<Json>> {
+    use crate::core::config::BuildMode;
+    use crate::geometry::templates::base::Entity;
+
+    let mode = ctx.perception.build_policy().0;
+    if mode == BuildMode::Ghost {
+        return Ok(None);
+    }
+    let Some((tx, ty)) = extract_xy(&status["target"]["position"]) else {
+        return Ok(None);
+    };
+    let probe_target = Entity::new("roboport", tx.floor() as i64 - 2, ty.floor() as i64 - 2, 4, 4, 0);
+    if entities_hit_protected(std::slice::from_ref(&probe_target), protected) {
+        return Ok(None);
+    }
+    let store = crate::execution::district::store(ctx)?;
+    let (district_id, seeds) = store.with_snapshot(Some(surface), |snap| {
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        for a in snap.assets.assets.values() {
+            if a.owner == "ai" && a.name == "roboport" {
+                let pt = (a.x as f64 + a.w as f64 / 2.0, a.y as f64 + a.h as f64 / 2.0);
+                if !pts.iter().any(|&(qx, qy)| (qx - pt.0).abs() <= 0.5 && (qy - pt.1).abs() <= 0.5) {
+                    pts.push(pt);
+                }
+            }
+        }
+        (snap.active_district.clone(), pts)
+    })?;
+    if seeds.is_empty() || roboports_cover_target(&seeds, (tx, ty), 53.0) {
+        return Ok(None);
+    }
+    let did = if district_id.is_empty() {
+        ctx.active_district_id()
+    } else {
+        district_id
+    };
+    let surface_ctx = ctx.with_surface_and_district(surface, &did);
+    let _guard = store.lock_game_mutation(Some(surface))?;
+    let (ok, warn) = crate::interface::space::link_roboports_to_target(
+        &surface_ctx,
+        &format!("trigger-{tech}"),
+        &seeds,
+        (tx, ty),
+        5,
+        mode,
+        tech,
+    )?;
+    if !ok {
+        return Ok(None);
+    }
+    let _ = crate::execution::power::link(&surface_ctx, mode.as_str(), 512.0, false, true);
+    Ok(Some(json!({
+        "bridged": true,
+        "surface": surface,
+        "target": [tx, ty],
+        "seeds": seeds.len(),
+        "warning": warn,
+    })))
+}
+
+fn roboports_cover_target(seeds: &[(f64, f64)], target: (f64, f64), radius: f64) -> bool {
+    seeds
+        .iter()
+        .any(|&(sx, sy)| (sx - target.0).abs() <= radius && (sy - target.1).abs() <= radius)
+}
+
 fn run_satisfy_research_trigger_inner(
     ctx: &crate::logistics::LogisticsContext,
     tech: &str,
@@ -977,6 +1055,31 @@ fn run_satisfy_research_trigger_inner(
     let mut poll_surface = status["surface"]
         .as_str()
         .map_or_else(|| surface.clone(), str::to_owned);
+
+    // 1b) If the surface already has AI roboports but the trigger target sits outside
+    // their construction radius (e.g. Gleba yumako-tree / jellystem / copper-stromatolite),
+    // extend a powered roboport relay chain toward the target with a ±5 tile keepout.
+    let mut auto_bridged: Option<Json> = None;
+    if status["state"].as_str() == Some("needs_construction_network")
+        && extract_xy(&status["target"]["position"]).is_some()
+    {
+        if let Some(bridged) =
+            bridge_trigger_construction_network(ctx, &poll_surface, tech, &status, &protected)?
+        {
+            auto_bridged = Some(bridged);
+            if !poll_interval.is_zero() {
+                std::thread::sleep(poll_interval);
+            }
+            status = {
+                let store = crate::execution::district::store(ctx)?;
+                let _guard = store.lock_game_mutation(Some(&poll_surface))?;
+                bridge.call("satisfy_research_trigger", make_request())?
+            };
+            if let Some(next_surface) = status["surface"].as_str() {
+                poll_surface = next_surface.to_owned();
+            }
+        }
+    }
 
     while status["state"].as_str() == Some("needs_construction_network") && started.elapsed() < wait
     {
@@ -1105,6 +1208,38 @@ fn run_satisfy_research_trigger_inner(
         }
     }
 
+    // 3c) One-shot pure-vanilla Gleba bootstrap for biochamber (nutrients x 10) and bioflux (biochamber x 1).
+    let mut gleba_bootstrap_started: Option<Instant> = None;
+    let mut gleba_bootstrap_polls: usize = 0;
+    let mut auto_gleba_bootstrap: Option<Json> = None;
+    if matches!(
+        status["state"].as_str(),
+        Some("production_required" | "craft_stalled")
+    ) && crate::rules::surface_ctx::canonical_planet(&poll_surface) == "gleba"
+        && matches!(tech, "biochamber" | "bioflux")
+    {
+        if let Some(boot_res) = crate::execution::plan_run::gleba_bootstrap_craft_trigger(
+            ctx,
+            &poll_surface,
+            tech,
+            &protected,
+        )? {
+            auto_gleba_bootstrap = Some(boot_res);
+            gleba_bootstrap_started = Some(Instant::now());
+            if !poll_interval.is_zero() {
+                std::thread::sleep(poll_interval);
+            }
+            status = {
+                let store = crate::execution::district::store(ctx)?;
+                let _guard = store.lock_game_mutation(Some(&poll_surface))?;
+                bridge.call("satisfy_research_trigger", make_request())?
+            };
+            if let Some(next_surface) = status["surface"].as_str() {
+                poll_surface = next_surface.to_owned();
+            }
+        }
+    }
+
     let drain_warming_up = |st: &Json, started_at: Option<Instant>, polls: usize| -> bool {
         let Some(t0) = started_at else {
             return false;
@@ -1133,17 +1268,38 @@ fn run_satisfy_research_trigger_inner(
         }
     };
 
+    let gleba_bootstrap_warming_up = |st: &Json, started_at: Option<Instant>, polls: usize| -> bool {
+        let Some(t0) = started_at else {
+            return false;
+        };
+        if !matches!(st["state"].as_str(), Some("craft_stalled" | "production_required")) {
+            return false;
+        }
+        if poll_interval.is_zero() {
+            polls < 3
+        } else {
+            t0.elapsed() < Duration::from_secs(60)
+        }
+    };
+
     while (is_awaiting_trigger_state(status["state"].as_str())
         || is_craft_warming_up(&status)
         || drain_warming_up(&status, drain_started, drain_warmup_polls)
-        || rock_harvest_warming_up(&status, rock_harvest_started, rock_harvest_warmup_polls))
-        && started.elapsed() < wait
+        || rock_harvest_warming_up(&status, rock_harvest_started, rock_harvest_warmup_polls)
+        || gleba_bootstrap_warming_up(&status, gleba_bootstrap_started, gleba_bootstrap_polls))
+        && (started.elapsed() < wait
+            || gleba_bootstrap_warming_up(&status, gleba_bootstrap_started, gleba_bootstrap_polls))
     {
         if drain_started.is_some() && is_output_full_stall(&status) {
             drain_warmup_polls += 1;
         }
         if rock_harvest_started.is_some() && status["state"].as_str() == Some("craft_stalled") {
             rock_harvest_warmup_polls += 1;
+        }
+        if gleba_bootstrap_started.is_some()
+            && matches!(status["state"].as_str(), Some("craft_stalled" | "production_required"))
+        {
+            gleba_bootstrap_polls += 1;
         }
         crate::core::taskctl::checkpoint()?;
         if !poll_interval.is_zero() {
@@ -1231,6 +1387,9 @@ fn run_satisfy_research_trigger_inner(
     if !resolved_prereqs.is_empty() {
         status["resolved_prerequisites"] = json!(resolved_prereqs);
     }
+    if let Some(bridged) = auto_bridged {
+        status["auto_bridged_construction_network"] = bridged;
+    }
     if let Some(mined) = auto_mined {
         status["auto_mined"] = mined;
     }
@@ -1242,6 +1401,9 @@ fn run_satisfy_research_trigger_inner(
     }
     if let Some(rock_harvest) = auto_rock_harvest {
         status["auto_rock_harvest"] = rock_harvest;
+    }
+    if let Some(boot) = auto_gleba_bootstrap {
+        status["auto_gleba_bootstrap"] = boot;
     }
 
     if is_awaiting_trigger_state(status["state"].as_str()) {
@@ -2475,52 +2637,6 @@ mod research_trigger_tests {
     }
 
     #[test]
-    fn unpowered_extractor_recovery_adds_pole_and_links_power() {
-        let bridge = Arc::new(TriggerBuildMockBridge::new(
-            vec![
-                json!({
-                    "tech": "calcite-processing",
-                    "surface": "vulcanus",
-                    "researched": false,
-                    "trigger_type": "mine-entity",
-                    "trigger_kind": "resource",
-                    "resources": ["calcite"],
-                    "extractor_kind": "mining-drill",
-                    "extractors": {"built": 1, "working": 0, "unpowered": 1, "blocked": 0, "ghosts": 0, "statuses": {"unpowered": 1}},
-                    "target": {"name": "electric-mining-drill", "position": {"x": 45.5, "y": -30.5}, "status": "unpowered"},
-                    "state": "extractor_needs_attention",
-                    "ok": false
-                }),
-                json!({
-                    "tech": "calcite-processing",
-                    "surface": "vulcanus",
-                    "researched": true,
-                    "state": "triggered",
-                    "ok": true
-                }),
-            ],
-            |_| false,
-        ));
-        let (ctx, dir) = mock_ctx_dyn("vulcanus", bridge.clone());
-        let res = run_satisfy_research_trigger(
-            &ctx,
-            "calcite-processing",
-            &json!(384),
-            10,
-            false,
-            Duration::ZERO,
-        )
-        .unwrap();
-        assert_eq!(res["state"], json!("triggered"));
-        assert_eq!(res["auto_powered_extractor"]["built"], json!(true));
-        let calls = bridge.calls.lock().unwrap();
-        let build = calls.iter().find(|(c, _)| c == "build").unwrap();
-        assert_eq!(build.1["label"], json!("trigger-power:calcite-processing"));
-        assert!(calls.iter().any(|(c, _)| c == "pole_networks"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn big_mining_drill_trigger_expands_rock_relay_once_and_preview_never_mutates() {
         struct RockTriggerMockBridge {
             replies: Mutex<VecDeque<Json>>,
@@ -2715,5 +2831,90 @@ mod research_trigger_tests {
             .iter()
             .all(|(c, _)| c != "harvest_rocks" && c != "build" && c != "pole_networks"));
         let _ = std::fs::remove_dir_all(&pdir);
+    }
+
+    #[test]
+    fn unpowered_extractor_recovery_adds_pole_and_links_power() {
+        let bridge = Arc::new(TriggerBuildMockBridge::new(
+            vec![
+                json!({
+                    "tech": "calcite-processing",
+                    "surface": "vulcanus",
+                    "researched": false,
+                    "trigger_type": "mine-entity",
+                    "trigger_kind": "resource",
+                    "resources": ["calcite"],
+                    "extractor_kind": "mining-drill",
+                    "extractors": {"built": 1, "working": 0, "unpowered": 1, "blocked": 0, "ghosts": 0, "statuses": {"unpowered": 1}},
+                    "target": {"name": "electric-mining-drill", "position": {"x": 45.5, "y": -30.5}, "status": "unpowered"},
+                    "state": "extractor_needs_attention",
+                    "ok": false
+                }),
+                json!({
+                    "tech": "calcite-processing",
+                    "surface": "vulcanus",
+                    "researched": true,
+                    "state": "triggered",
+                    "ok": true
+                }),
+            ],
+            |_| false,
+        ));
+        let (ctx, dir) = mock_ctx_dyn("vulcanus", bridge.clone());
+        let res = run_satisfy_research_trigger(
+            &ctx,
+            "calcite-processing",
+            &json!(384),
+            10,
+            false,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(res["state"], json!("triggered"));
+        assert_eq!(res["auto_powered_extractor"]["built"], json!(true));
+        let calls = bridge.calls.lock().unwrap();
+        let build = calls.iter().find(|(c, _)| c == "build").unwrap();
+        assert_eq!(build.1["label"], json!("trigger-power:calcite-processing"));
+        assert!(calls.iter().any(|(c, _)| c == "pole_networks"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roboports_cover_target_distinguishes_in_range_pod_wait_from_distant_gleba_target() {
+        // Fulgora vault outpost: roboport at (331, 341), vault at (330.3, 369.1) -> covered (wait for pods).
+        assert!(roboports_cover_target(&[(331.0, 341.0)], (330.3, 369.1), 53.0));
+        // Gleba starter base: roboport at (-40, 23), yumako-tree at (-132, -152) -> out of range (bridge needed).
+        assert!(!roboports_cover_target(&[(-40.0, 23.0)], (-132.0, -152.0), 53.0));
+        // Gleba copper-stromatolite at (-110, -21) -> dx=70 > 53 -> bridge needed.
+        assert!(!roboports_cover_target(&[(-40.0, 23.0)], (-110.0, -21.0), 53.0));
+        assert!(!roboports_cover_target(&[], (0.0, 0.0), 53.0));
+    }
+
+    #[test]
+    fn gleba_biochamber_trigger_preview_never_mutates_world() {
+        let bridge = Arc::new(TriggerMockBridge::new(vec![json!({
+            "tech": "biochamber",
+            "surface": "gleba",
+            "researched": false,
+            "trigger_type": "craft-item",
+            "state": "production_required",
+            "ok": false
+        })]));
+        let (ctx, dir) = mock_ctx("gleba", bridge.clone());
+        let res = run_satisfy_research_trigger(
+            &ctx,
+            "biochamber",
+            &json!(384),
+            10,
+            true,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(res["state"], json!("production_required"));
+        let calls = bridge.calls.lock().unwrap();
+        assert!(calls.iter().all(|(c, _)| {
+            c != "build" && c != "check_placement" && c != "agent_command" && c != "pole_networks"
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

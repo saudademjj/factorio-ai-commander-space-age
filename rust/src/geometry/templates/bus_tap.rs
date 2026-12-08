@@ -175,6 +175,22 @@ pub fn merge_windows(windows: &[(i64, i64)], max_between: i64) -> Result<Vec<(i6
 }
 
 pub fn lane_entities(g: &BusGeom, data: &GameData, k: i64, fc: i64, end: i64, windows: &[(i64, i64)], splitter_cols: &[i64], from_west: bool) -> Result<Vec<Entity>> {
+    lane_entities_window(g, data, k, fc, end, windows, splitter_cols, &[], from_west, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn lane_entities_window(
+    g: &BusGeom,
+    data: &GameData,
+    k: i64,
+    fc: i64,
+    end: i64,
+    windows: &[(i64, i64)],
+    splitter_cols: &[i64],
+    side_feed_cols: &[i64],
+    from_west: bool,
+    x_win: Option<(i64, i64)>,
+) -> Result<Vec<Entity>> {
     let y = g.lane_row(k);
     let ug = data.underground_for(&g.belt)?;
     let max_between = data.undergrounds.get(&ug).map(|u| u.max_distance).unwrap_or(5) - 1;
@@ -203,8 +219,31 @@ pub fn lane_entities(g: &BusGeom, data: &GameData, k: i64, fc: i64, end: i64, wi
     let ent_in: HashSet<i64> = merged.iter().map(|(a, _)| a - 1).collect();
     let ent_out: HashSet<i64> = merged.iter().map(|(_, b)| b + 1).collect();
     let hole: HashSet<i64> = merged.iter().flat_map(|(a, b)| *a..=*b).collect();
-    let mut out = Vec::new();
-    for x in fc..=end {
+    for &c in side_feed_cols {
+        if c < fc || c > end || skip.contains(&c) || hole.contains(&c) || ent_in.contains(&c) || ent_out.contains(&c) {
+            return Err(geom_err(format!("车道 {} 第 {} 列不是普通传送带，不能从侧面汇入", k, c)));
+        }
+    }
+    let (mut lo_x, mut hi_x) = match x_win {
+        Some((wx0, wx1)) if wx0 > wx1 => return Ok(Vec::new()),
+        Some((wx0, wx1)) => (fc.max(wx0), end.min(wx1)),
+        None => (fc, end),
+    };
+    if lo_x > hi_x {
+        return Ok(Vec::new());
+    }
+    if x_win.is_some() {
+        for &(a, b) in &merged {
+            if a - 1 <= lo_x && lo_x <= b + 1 {
+                lo_x = lo_x.min(a - 1);
+            }
+            if a - 1 <= hi_x && hi_x <= b + 1 {
+                hi_x = hi_x.max(b + 1);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity((hi_x - lo_x + 1).max(0) as usize);
+    for x in lo_x..=hi_x {
         if skip.contains(&x) || hole.contains(&x) {
             continue;
         }

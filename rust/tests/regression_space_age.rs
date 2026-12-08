@@ -17,7 +17,7 @@ use fai::geometry::templates::chemical::{self, ChemicalCell};
 use fai::geometry::templates::fluids::{check_sa_fluids, role_fluid};
 use fai::geometry::templates::platform::{
     check_platform, inserter_ends, overhang, platform_power, shattered_dreadnought_platform,
-    ASTEROID_PRIO_GUN, HUB_HALF,
+    HUB_HALF,
 };
 use fai::geometry::templates::production;
 use fai::geometry::templates::sa_machines::{build_biochamber_row, build_cryogenic_row, SaSpec};
@@ -1093,30 +1093,39 @@ fn s8_shattered_dreadnought_strict_invariants() {
     let ghosts = layout.ghost_spec();
     let ents = ghosts["entities"].as_array().unwrap();
 
-    // Rocket turrets MUST keep all 6 targets (3 big + 3 medium) — guard against regressing to 3 big-only!
+    // Tight-centerline 9 bow/midship/mid-stern rocket turrets target medium-* only to keep the rocket swath narrow
+    // and avoid wasting rockets on big-* asteroids covered by the 11 forward/flank railguns; stern (2,72)
+    // prioritizes medium-* first and big-* second (iu=true) to back up huge-only stern railguns.
     let rockets: Vec<_> = ents.iter().filter(|e| e["n"] == "rocket-turret").collect();
     assert_eq!(rockets.len(), fx["rocket_turret_count"].as_u64().unwrap() as usize);
     for rt in rockets {
         assert_eq!(rt["iu"], json!(true));
-        assert_eq!(rt["pt"], fx["rocket_targets"]);
-        assert_eq!(rt["pt"].as_array().unwrap().len(), 6);
+        let ry = rt["y"].as_f64().unwrap();
+        let expected = if ry >= 70.0 { &fx["rocket_targets"] } else { &fx["rocket_medium_targets"] };
+        assert_eq!(&rt["pt"], expected);
     }
 
-    // Railgun turrets MUST target all 7 (4 huge + 3 big) with ignore_unprioritized=true.
+    // 13 railguns: 11 bow/shoulder/flank railguns target huge+big; 2 stern railguns (-13,77 W & 10,77 E)
+    // target huge-only (iu=true) to conserve railgun shells.
     let railguns: Vec<_> = ents.iter().filter(|e| e["n"] == "railgun-turret").collect();
     assert_eq!(railguns.len(), fx["railgun_turret_count"].as_u64().unwrap() as usize);
     for rg in railguns {
         assert_eq!(rg["iu"], json!(true));
-        assert_eq!(rg["pt"], fx["railgun_targets"]);
-        assert_eq!(rg["pt"].as_array().unwrap().len(), 7);
+        let ry = rg["y"].as_f64().unwrap();
+        let expected = if ry > 70.0 {
+            &fx["railgun_huge_targets"]
+        } else {
+            &fx["railgun_targets"]
+        };
+        assert_eq!(&rg["pt"], expected);
     }
 
-    // Gun turrets cover medium+small without ignoring unprioritized.
+    // 13 small-only gun turrets (iu=true) conserve uranium/firearm mags against small asteroids.
     let guns: Vec<_> = ents.iter().filter(|e| e["n"] == "gun-turret").collect();
     assert_eq!(guns.len(), fx["gun_turret_count"].as_u64().unwrap() as usize);
     for gt in guns {
-        assert_eq!(gt["pt"], json!(ASTEROID_PRIO_GUN));
-        assert!(gt.get("iu").is_none());
+        assert_eq!(gt["pt"], fx["gun_targets"]);
+        assert_eq!(gt["iu"], json!(true));
     }
 
     // Fusion cold-start: solar panels, startup accumulators, barrel unbarreling, coolant loop,

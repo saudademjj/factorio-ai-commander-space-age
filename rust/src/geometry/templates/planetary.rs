@@ -1,7 +1,7 @@
 use super::{
     base::{Layout, Port, E, N, S, W},
     production::Tiers,
-    sa_machines::{add_heat_pipes, ensure_connected_power},
+    sa_machines::{add_heat_pipes, ensure_connected_power, HEATING_TOWER},
 };
 use crate::core::{Error, Result};
 use crate::rules::GameData;
@@ -489,6 +489,263 @@ pub(crate) fn captive(spec: &Captive, data: &GameData) -> Result<Layout> {
     Ok(lay.moved(-x, -y))
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct BacteriaOre {
+    pub ore: String,
+    pub cultivators: i64,
+    #[serde(flatten)]
+    pub tiers: Tiers,
+}
+
+/// Self-seeding Gleba bacteria cultivation module that turns bioflux + fruit pulp + nutrients
+/// into infinite iron-ore or copper-ore via pure-vanilla 60s bacteria spoilage in chest buffers.
+pub(crate) fn bacteria_ore(spec: &BacteriaOre, data: &GameData) -> Result<Layout> {
+    let (bacteria, seed_recipe, cult_recipe, seed_feed) = match spec.ore.as_str() {
+        "iron-ore" => (
+            "iron-bacteria",
+            "iron-bacteria",
+            "iron-bacteria-cultivation",
+            "jelly",
+        ),
+        "copper-ore" => (
+            "copper-bacteria",
+            "copper-bacteria",
+            "copper-bacteria-cultivation",
+            "yumako-mash",
+        ),
+        other => {
+            return Err(Error::Command(format!(
+                "格莱巴细菌制矿仅支持 iron-ore / copper-ore，不支持 {other}"
+            )));
+        }
+    };
+    if !(1..=8).contains(&spec.cultivators) {
+        return Err(Error::Command("细菌培养模块支持 1–8 台培养生物室".into()));
+    }
+    let t = &spec.tiers;
+    let belt = t.belt.as_str();
+    let ug = data.underground_for(belt)?;
+    let ins = t.inserter.as_str();
+    let long = "long-handed-inserter";
+    let pole = t.pole.as_str();
+    let n = spec.cultivators;
+    let burn_spoilage = data.sizes.contains_key(HEATING_TOWER);
+    let mut lay = Layout {
+        name: format!("bacteria-ore:{}", spec.ore),
+        ..Default::default()
+    };
+    let row = |lay: &mut Layout, y, x1, x2, d, role| -> Result<()> {
+        let mut cells: Vec<_> = (x1..=x2).map(|x| (x, y)).collect();
+        if d == W {
+            cells.reverse();
+        }
+        lay.belt_line(data, belt, &cells, d, role)
+    };
+    let col = |lay: &mut Layout, x, y1, y2, d, role| -> Result<()> {
+        let mut cells: Vec<_> = (y1..=y2).map(|y| (x, y)).collect();
+        if d == N {
+            cells.reverse();
+        }
+        lay.belt_line(data, belt, &cells, d, role)
+    };
+
+    let cxs: Vec<i64> = (0..n).map(|k| 6 + 5 * k).collect();
+    let last_cult = *cxs.last().unwrap();
+    let sx = 6 + 5 * n;
+    let x_nut = if burn_spoilage { sx + 6 } else { sx + 5 };
+
+    // Ore output bus column (x = 0) fed by two filtered inserters from two spoil-buffer chests.
+    col(&mut lay, 0, 0, 3, N, "out")?;
+    for y in [2, 3] {
+        lay.place_with(data, ins, 1, y, E, "out", |e| {
+            e.filter = Some(spec.ore.clone());
+        })?;
+        lay.place(data, "steel-chest", 2, y, N, "spoil-buffer")?;
+        // Only admit live bacteria or spoiled ore into the buffer chests so stray spoilage
+        // can never clog ore output.
+        lay.place_with(data, ins, 3, y, E, "spoil-buffer", |e| {
+            e.filters = Some(vec![bacteria.into(), spec.ore.clone()]);
+        })?;
+    }
+    lay.place(data, pole, 2, 1, N, "power")?;
+    col(&mut lay, 4, 2, 3, N, "bacteria")?;
+    row(&mut lay, 3, 5, sx + 2, W, "bacteria")?;
+
+    // Bioflux input belt for cultivation biochambers + end spoilage purge.
+    col(&mut lay, 6, 0, 1, S, "in")?;
+    row(&mut lay, 2, 6, last_cult + 2, E, "in")?;
+    lay.place_with(data, ins, last_cult + 3, 2, W, "spoilage", |e| {
+        e.filter = Some("spoilage".into());
+        e.spoil_priority = Some("spoiled-first".into());
+    })?;
+    if burn_spoilage {
+        // Route bioflux-end spoilage south under y=3 into last_cult's spoilage column -> heating-tower.
+        lay.place_with(data, &ug, last_cult + 4, 2, S, "spoilage", |e| {
+            e.ug = Some("input".into());
+        })?;
+        lay.place_with(data, &ug, last_cult + 4, 4, S, "spoilage", |e| {
+            e.ug = Some("output".into());
+        })?;
+        lay.place(data, belt, last_cult + 4, 5, S, "spoilage")?;
+    } else {
+        lay.place(data, "steel-chest", last_cult + 4, 2, N, "spoilage")?;
+    }
+
+    // Fruit pulp feed for the self-seeding bacteria biochamber + spoilage incinerator.
+    // Turn (sx + 1, 2) East so fruit pulp / spoilage never side-loads onto the y = 3 bacteria belt!
+    col(&mut lay, sx + 1, 0, 1, S, "in")?;
+    lay.place(data, belt, sx + 1, 2, E, "in")?;
+    lay.place_with(data, ins, sx + 2, 2, W, "spoilage", |e| {
+        e.filter = Some("spoilage".into());
+        e.spoil_priority = Some("spoiled-first".into());
+    })?;
+    if burn_spoilage {
+        lay.place(data, HEATING_TOWER, sx + 3, 0, N, "spoilage")?;
+    } else {
+        lay.place(data, "steel-chest", sx + 3, 2, N, "spoilage")?;
+    }
+
+    // Cultivation biochambers (self-recycling bacteria from y=3 + bioflux from y=2).
+    for &mx in &cxs {
+        lay.place_with(data, "biochamber", mx, 5, S, "sa-biochamber", |e| {
+            e.recipe = Some(cult_recipe.into());
+        })?;
+        lay.place_with(data, ins, mx, 4, N, "seed-recycle", |e| {
+            e.filter = Some(bacteria.into());
+            e.spoil_priority = Some("fresh-first".into());
+        })?;
+        lay.place(data, long, mx + 1, 4, N, "in")?;
+        lay.place_with(data, ins, mx + 2, 4, S, "out", |e| {
+            e.filters = Some(vec![bacteria.into(), spec.ore.clone()]);
+        })?;
+        lay.place(data, pole, mx + 3, 5, N, "power")?;
+        lay.place_with(data, ins, mx + 3, 6, W, "spoilage", |e| {
+            e.filter = Some("spoilage".into());
+            e.spoil_priority = Some("spoiled-first".into());
+        })?;
+        if burn_spoilage {
+            lay.place(data, belt, mx + 4, 6, S, "spoilage")?;
+            lay.place(data, belt, mx + 4, 7, S, "spoilage")?;
+            lay.place_with(data, &ug, mx + 4, 8, S, "spoilage", |e| {
+                e.ug = Some("input".into());
+            })?;
+            lay.place_with(data, &ug, mx + 4, 10, S, "spoilage", |e| {
+                e.ug = Some("output".into());
+            })?;
+        } else {
+            lay.place(data, "steel-chest", mx + 4, 6, N, "spoilage")?;
+        }
+        lay.place(data, ins, mx + 1, 8, S, "fuel")?;
+    }
+
+    // Seeder biochamber on the east end so starter bacteria travel west past every cultivator.
+    lay.place_with(data, "biochamber", sx, 5, S, "sa-biochamber", |e| {
+        e.recipe = Some(seed_recipe.into());
+    })?;
+    lay.place(data, long, sx + 1, 4, N, "in")?;
+    lay.place_with(data, ins, sx + 2, 4, S, "out", |e| {
+        e.filters = Some(vec![bacteria.into(), spec.ore.clone()]);
+    })?;
+    lay.place(data, pole, sx + 3, 5, N, "power")?;
+    lay.place_with(data, ins, sx + 3, 6, W, "spoilage", |e| {
+        e.filter = Some("spoilage".into());
+        e.spoil_priority = Some("spoiled-first".into());
+    })?;
+    if burn_spoilage {
+        lay.place(data, belt, sx + 4, 6, S, "spoilage")?;
+        lay.place(data, belt, sx + 4, 7, S, "spoilage")?;
+        lay.place_with(data, &ug, sx + 4, 8, S, "spoilage", |e| {
+            e.ug = Some("input".into());
+        })?;
+        lay.place_with(data, &ug, sx + 4, 10, S, "spoilage", |e| {
+            e.ug = Some("output".into());
+        })?;
+    } else {
+        lay.place(data, "steel-chest", sx + 4, 6, N, "spoilage")?;
+    }
+    lay.place(data, ins, sx + 1, 8, S, "fuel")?;
+
+    // Nutrients fuel belt along the south edge + spoilage collector -> cold-start igniter + heating-tower.
+    col(&mut lay, x_nut, 0, 8, S, "fuel")?;
+    row(&mut lay, 9, 7, x_nut, W, "fuel")?;
+    let has_igniter = data.recipes.contains_key("nutrients-from-spoilage")
+        && data.sizes.contains_key("assembling-machine-2");
+    if burn_spoilage {
+        lay.place_with(data, ins, 7, 10, N, "spoilage", |e| {
+            e.filter = Some("spoilage".into());
+            e.spoil_priority = Some("spoiled-first".into());
+        })?;
+        let spoil_end = if has_igniter { x_nut + 3 } else { x_nut + 1 };
+        row(&mut lay, 11, 7, spoil_end, E, "spoilage")?;
+        lay.place_with(data, ins, spoil_end + 1, 11, W, "spoilage", |e| {
+            e.filter = Some("spoilage".into());
+            e.spoil_priority = Some("spoiled-first".into());
+        })?;
+        lay.place(data, HEATING_TOWER, spoil_end + 2, 9, N, "spoilage")?;
+        lay.place(data, pole, 5, 8, N, "power")?;
+    } else {
+        lay.place_with(data, ins, 6, 9, E, "spoilage", |e| {
+            e.filter = Some("spoilage".into());
+            e.spoil_priority = Some("spoiled-first".into());
+        })?;
+        lay.place(data, "steel-chest", 5, 9, N, "spoilage")?;
+        lay.place(data, pole, 5, 8, N, "power")?;
+    }
+    if has_igniter {
+        lay.place_with(data, "assembling-machine-2", x_nut + 2, 5, N, "nutrients-igniter", |e| {
+            e.recipe = Some("nutrients-from-spoilage".into());
+        })?;
+        lay.place_with(data, ins, x_nut + 1, 5, W, "nutrients-igniter", |e| {
+            e.filter = Some("spoilage".into());
+            e.spoil_priority = Some("spoiled-first".into());
+        })?;
+        if burn_spoilage {
+            // Keep a 1-stack cold-start spoilage reserve for the igniter; surplus flows east to the heating-tower.
+            lay.place_with(data, ins, x_nut + 2, 10, S, "nutrients-igniter", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            lay.place_with(data, "steel-chest", x_nut + 2, 9, N, "spoilage", |e| {
+                e.bar = Some(1);
+            })?;
+            lay.place_with(data, ins, x_nut + 2, 8, S, "nutrients-igniter", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+        } else {
+            lay.place_with(data, long, x_nut + 1, 6, W, "nutrients-igniter", |e| {
+                e.filter = Some("spoilage".into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+        }
+        lay.place(data, ins, x_nut + 1, 7, E, "nutrients-igniter")?;
+        lay.place(data, pole, x_nut + 1, 4, N, "power")?;
+        lay.place(data, pole, x_nut + 1, 8, N, "power")?;
+    }
+
+    let ore_rate = 2.5 * n as f64;
+    let bioflux_rate = 0.5 * n as f64;
+    let seed_rate = if spec.ore == "iron-ore" { 1.0 } else { 0.5 };
+    let nutrients_rate = (n + 1) as f64 * 0.25;
+    lay.ports.extend([
+        Port::new("out", "out", vec![spec.ore.clone()], 0, 0, N, ore_rate),
+        Port::new("in", "in_bioflux", vec![BIOFLUX.into()], 6, 0, S, bioflux_rate),
+        Port::new("in", "in_seed", vec![seed_feed.into()], sx + 1, 0, S, seed_rate),
+        Port::new("in", "in_nutrients", vec!["nutrients".into()], x_nut, 0, S, nutrients_rate),
+    ]);
+    ensure_connected_power(&mut lay, data, pole)?;
+    lay.info = crate::world::store::map_from(json!({
+        "kind": "sa_bacteria_ore",
+        "ore": spec.ore,
+        "cultivators": n,
+        "rate": ore_rate,
+        "bioflux_rate": bioflux_rate,
+        "seed_feed": seed_feed,
+        "nutrients_rate": nutrients_rate,
+    }));
+    Ok(lay)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,5 +900,67 @@ mod tests {
         ext.insert("in".into(), vec![SCRAP.into()]);
         let flow = crate::geometry::templates::base::simulate_flow(&layout, &data, Some(&ext));
         assert!(flow.issues.is_empty(), "flow issues: {:?}", flow.issues);
+    }
+
+    #[test]
+    fn bacteria_ore_builds_cleanly_for_iron_and_copper_on_bus() {
+        use super::super::base::check_power;
+        let data = crate::rules::gamedata::bundled_space_age();
+        for (ore, seed_feed, cultivators) in [("iron-ore", "jelly", 2), ("copper-ore", "yumako-mash", 3)] {
+            let spec = BacteriaOre {
+                ore: ore.into(),
+                cultivators,
+                tiers: Tiers::default(),
+            };
+            let layout = bacteria_ore(&spec, &data).unwrap_or_else(|e| panic!("{ore}: {e}"));
+            assert!(layout.collisions().is_empty(), "{ore} collisions: {:?}", layout.collisions());
+            let (_, ug_issues) = super::super::base::underground_pairs(&layout, &data);
+            assert!(ug_issues.is_empty(), "{ore} ug issues: {ug_issues:?}");
+            // Fruit-pulp end belt at (sx+1, 2) must face East (not South into y=3 bacteria belt).
+            let sx = 6 + 5 * cultivators;
+            let pulp_end = layout.entities.iter().find(|e| e.x == sx + 1 && e.y == 2).expect("pulp end belt");
+            assert_eq!(pulp_end.d, E, "{ore} fruit pulp end belt must face East to avoid side-loading y=3");
+            // All spoilage sinks must burn in heating-towers (no unbounded steel-chest spoilage dumps).
+            let ht_count = layout.entities.iter().filter(|e| e.name == HEATING_TOWER && e.role == "spoilage").count();
+            assert_eq!(ht_count, 2, "{ore} expected 2 heating-tower spoilage incinerators");
+            assert!(
+                !layout.entities.iter().any(|e| e.name == "steel-chest" && e.role == "spoilage" && e.bar.is_none()),
+                "{ore} must not contain unbounded spoilage steel-chests"
+            );
+            let power = check_power(&layout, &data, &[]);
+            assert_eq!(power.components, 1, "{ore} power components");
+            assert!(power.unpowered.is_empty(), "{ore} unpowered: {:?}", power.unpowered);
+            for port in &layout.ports {
+                assert!(!layout.occupied(port.outside()), "{ore} port {} blocked", port.name);
+            }
+            let lanes = vec![BIOFLUX.to_string(), seed_feed.to_string(), "nutrients".to_string()];
+            let supply: IndexMap<String, f64> = lanes.iter().map(|l| (l.clone(), 10.0)).collect();
+            let mut bus = BusManager::create(
+                0, 0, &lanes, &spec.tiers.belt, 6, 4, &spec.tiers.pole, &supply, data.clone(), true,
+            ).unwrap();
+            let placed = bus.add_module(&layout, Some("p1:s1"), "sa_bacteria_ore", None)
+                .unwrap_or_else(|e| panic!("{ore} bus mount: {e}"));
+            assert!(placed.report.ok(), "{ore} bus mount report: {:?}", placed.report);
+            // Verify simulate_flow models bacteria->ore spoiling in buffer chests and feeds downstream electric furnaces.
+            let flow = crate::geometry::templates::base::simulate_flow(&layout, &data, None);
+            assert!(flow.issues.is_empty(), "{ore} flow issues: {:?}", flow.issues);
+            let out_items = flow.port_items.get("out").cloned().unwrap_or_default();
+            assert!(out_items.contains(&ore.to_string()), "{ore} missing on out port: got {out_items:?}");
+            let plate = if ore == "iron-ore" { "iron-plate" } else { "copper-plate" };
+            let smelt = super::super::production::smelting(super::super::production::Smelting {
+                product: plate.into(),
+                furnaces: 4,
+                furnace: "electric-furnace".into(),
+                fuel: "coal".into(),
+                modules: vec![],
+                beacons: false,
+                beacon_modules: vec![],
+                bus_inputs: true,
+                tiers: Tiers::default(),
+            }, &data).unwrap();
+            let smelt_placed = bus.add_module(&smelt, Some("p1:s2"), "smelting", None)
+                .unwrap_or_else(|e| panic!("{plate} downstream of {ore}: {e}"));
+            assert!(smelt_placed.report.ok(), "{plate} bus mount report: {:?}", smelt_placed.report);
+        }
     }
 }

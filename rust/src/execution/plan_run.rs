@@ -439,16 +439,28 @@ pub(crate) fn run_locked(
         }
     }
     let mut result = output(&plan, results, None);
+    let is_gleba = crate::rules::surface_ctx::canonical_planet(&surf) == "gleba";
     if mode != "ghost" && plan.steps.iter().any(|step| step.status == "waiting_research") {
+        let max_gap = if is_gleba { 512.0 } else { 400.0 };
         if plan.steps.iter().any(|step| step.status == "done" && super::power::is_generator_step(&step.kind)) {
-            result["power_link"] = super::power::link(ctx, mode, 400.0, false, true)?;
+            let first = super::power::link(ctx, mode, max_gap, false, true)?;
+            if is_gleba && !first.list_of("links").is_empty() {
+                let second = super::power::link(ctx, mode, max_gap, false, true)?;
+                result["power_link"] = if second.list_of("links").is_empty() { first } else { second };
+            } else {
+                result["power_link"] = first;
+            }
             super::power::shield_fulgora_logistics(ctx, mode, true)?;
         } else {
             let mut anchors: Vec<crate::core::Tile> = Vec::new();
             for step in plan
                 .steps
                 .iter()
-                .filter(|step| step.status == "done" && step.params.get("_power_for_research") == Some(&json!(true)))
+                .filter(|step| {
+                    step.status == "done"
+                        && (step.params.get("_power_for_research") == Some(&json!(true))
+                            || step.params.get("_field_outpost") == Some(&json!(true)))
+                })
             {
                 if let Some(raw) = step.params.get("_anchors") {
                     anchors.extend(serde_json::from_value::<Vec<crate::core::Tile>>(raw.clone())?);
@@ -465,9 +477,28 @@ pub(crate) fn run_locked(
             anchors.sort_unstable();
             anchors.dedup();
             if !anchors.is_empty() {
-                result["power_link"] = super::power::link_anchors(ctx, mode, 400.0, &anchors)?;
+                let first = super::power::link_anchors(ctx, mode, max_gap, &anchors)?;
+                if is_gleba && !first.list_of("links").is_empty() {
+                    let second = super::power::link_anchors(ctx, mode, max_gap, &anchors)?;
+                    result["power_link"] = if second.list_of("links").is_empty() { first } else { second };
+                } else {
+                    result["power_link"] = first;
+                }
             }
             super::power::shield_fulgora_logistics(ctx, mode, true)?;
+        }
+        // Gleba trigger techs (artificial-soil, bioflux-processing, bacteria-cultivation,
+        // agricultural-science-pack) require built biochambers to run during waiting_research.
+        if is_gleba
+            && plan.steps.iter().any(|step| {
+                step.status == "done"
+                    && matches!(step.kind.as_str(), "sa_biochamber" | "sa_bacteria_ore")
+            })
+        {
+            match gleba_kickstart(ctx, &plan) {
+                Ok(info) => result["gleba_kickstart"] = info,
+                Err(err) => result["gleba_kickstart"] = json!({"ok": false, "reason": err.to_string()}),
+            }
         }
     }
     if result["left"].as_array().is_some_and(Vec::is_empty) {
@@ -588,7 +619,11 @@ pub(crate) fn run_locked(
             {
                 result["aquilo_lithium"] = super::power::deliver_aquilo_starter_lithium(ctx, &plan)?;
             }
-            if is_gleba && plan.steps.iter().any(|step| step.kind == "sa_biochamber") {
+            if is_gleba
+                && plan.steps.iter().any(|step| {
+                    matches!(step.kind.as_str(), "sa_biochamber" | "sa_bacteria_ore")
+                })
+            {
                 match gleba_kickstart(ctx, &plan) {
                     Ok(info) => result["gleba_kickstart"] = info,
                     Err(err) => result["gleba_kickstart"] = json!({"ok": false, "reason": err.to_string()}),
@@ -904,7 +939,9 @@ fn gleba_kickstart(ctx: &LogisticsContext, plan: &Plan) -> Result<Json> {
     worker.idle()?;
 
     let needs_egg = plan.steps.iter().any(|step| {
-        step.kind == "sa_biochamber" && step.params.get("recipe") == Some(&json!("pentapod-egg"))
+        step.status == "done"
+            && step.kind == "sa_biochamber"
+            && step.params.get("recipe") == Some(&json!("pentapod-egg"))
     });
     let mut egg_seeded = false;
     let mut egg_note: Option<String> = None;
@@ -922,60 +959,107 @@ fn gleba_kickstart(ctx: &LogisticsContext, plan: &Plan) -> Result<Json> {
         }
     }
 
-    // 2) Walk back near bus, mine Gleba spoilage trees, hand-craft nutrients-from-spoilage, and refuel all biochambers.
+    // 2) Walk back near bus, mine Gleba spoilage trees, prime every electric nutrients-from-spoilage
+    // igniter with non-perishable spoilage (so fruit/bioflux biochambers self-ignite on demand even
+    // after long farm-belt transit), and hand-craft a small fresh batch to refuel non-igniter rows.
     let _ = worker.act("goto", json!({"position": point(center), "radius": 8}));
     let bio_count = bus.modules.iter()
         .flat_map(|m| m.entities.iter())
         .filter(|e| e.name == "biochamber")
         .count()
         .max(1) as i64;
-    let target_nutrients = (bio_count * 8 + 6).min(56);
-    let target_spoilage = target_nutrients * 10;
+    let mut igniters: Vec<_> = bus.modules.iter()
+        .flat_map(|m| m.entities.iter())
+        .filter(|e| {
+            e.name == "assembling-machine-2"
+                && e.recipe.as_deref() == Some("nutrients-from-spoilage")
+        })
+        .collect();
+    igniters.sort_by_key(|e| e.x);
+    let igniter_spoilage = (igniters.len() as i64) * 100;
+    let target_nutrients = (bio_count * 4 + 4).min(40);
     let inv = worker.inventory()?;
     let have_nut = inv.get("nutrients").copied().unwrap_or_default();
-    if have_nut < target_nutrients {
-        let need_spoilage = ((target_nutrients - have_nut) * 10).max(60);
+    let need_nut_spoilage = ((target_nutrients - have_nut).max(0) * 10).max(60);
+    let total_spoilage = igniter_spoilage + need_nut_spoilage;
+    let have_spoilage = inv.get("spoilage").copied().unwrap_or_default();
+    if have_spoilage < total_spoilage {
         let _ = worker.act("mine", json!({
             "entity_type": "tree",
             "position": point(center),
             "radius": 256,
             "until_item": "spoilage",
-            "until_count": need_spoilage.min(target_spoilage),
-            "count": 120,
+            "until_count": total_spoilage,
+            "count": 320,
             "exclude_areas": ctx.zones()?.1,
         }));
+    }
+    if !igniters.is_empty() {
+        let mut avail_sp = worker.inventory()?.get("spoilage").copied().unwrap_or_default();
+        for ig in igniters {
+            let share = avail_sp.min(100);
+            if share < 10 {
+                break;
+            }
+            if worker.act("put", json!({
+                "position": point(ig.center()),
+                "entity_name": "assembling-machine-2",
+                "slot": "input",
+                "items": {"spoilage": share},
+            })).is_ok() {
+                avail_sp -= share;
+            }
+        }
+    }
+    let have_nut = worker.inventory()?.get("nutrients").copied().unwrap_or_default();
+    if have_nut < target_nutrients {
         let _ = worker.act("craft", json!({
             "recipe": "nutrients-from-spoilage",
             "count": target_nutrients - have_nut,
             "allow_partial": true,
         }));
     }
+    let refuel_center = (((bus.x0 + bus.end_x) / 2) as f64, (bus.b + 12) as f64);
+    let refuel_radius = ((bus.end_x - bus.x0) / 2 + 128).max(256);
     let _ = worker.act("refuel", json!({
-        "position": point(center),
-        "radius": 160,
+        "position": point(refuel_center),
+        "radius": refuel_radius,
         "entity_names": ["biochamber"],
         "fuel": "nutrients",
-        "min": 5,
-        "amount": 8,
+        "min": 3,
+        "amount": 5,
         "ai_only": true,
     }));
 
-    // 3) Put harvested pentapod-eggs directly into the pentapod-egg biochamber input slot.
+    // 3) Put harvested pentapod-eggs directly into the pentapod-egg biochamber input slots
+    // (eastmost first so spawned eggs travel west past every downstream egg-return inserter).
     if needs_egg {
         let inv_after = worker.inventory()?;
-        let have_eggs = inv_after.get("pentapod-egg").copied().unwrap_or_default();
+        let mut have_eggs = inv_after.get("pentapod-egg").copied().unwrap_or_default();
         if have_eggs > 0 {
-            if let Some(egg_ent) = bus.modules.iter()
+            let mut egg_ents: Vec<_> = bus.modules.iter()
                 .flat_map(|m| m.entities.iter())
-                .find(|e| e.name == "biochamber" && e.recipe.as_deref() == Some("pentapod-egg"))
-            {
+                .filter(|e| e.name == "biochamber" && e.recipe.as_deref() == Some("pentapod-egg"))
+                .collect();
+            egg_ents.sort_by(|a, b| b.x.cmp(&a.x));
+            let n_egg = egg_ents.len() as i64;
+            for (idx, egg_ent) in egg_ents.into_iter().enumerate() {
+                if have_eggs <= 0 {
+                    break;
+                }
+                let share = if idx + 1 == n_egg as usize {
+                    have_eggs.min(3)
+                } else {
+                    (have_eggs - (n_egg - 1 - idx as i64)).clamp(1, 2)
+                };
                 let pos = egg_ent.center();
                 worker.act("put", json!({
                     "position": point(pos),
                     "entity_name": "biochamber",
                     "slot": "input",
-                    "items": {"pentapod-egg": have_eggs.min(3)},
+                    "items": {"pentapod-egg": share},
                 }))?;
+                have_eggs -= share;
                 egg_seeded = true;
             }
         }
@@ -988,6 +1072,576 @@ fn gleba_kickstart(ctx: &LogisticsContext, plan: &Plan) -> Result<Json> {
         "egg_seeded": egg_seeded,
         "egg_note": egg_note,
     }))
+}
+
+fn place_gleba_bootstrap_station(
+    ctx: &LogisticsContext,
+    surface: &str,
+    mode: &str,
+    protected: &[crate::logistics::base::Box4],
+    label: &str,
+    machine_name: &str,
+    recipe: Option<&str>,
+    anchor: (i64, i64),
+) -> Result<((f64, f64), (f64, f64))> {
+    use crate::geometry::templates::base::{Entity, N, W};
+    use crate::world::entities_to_asset_records;
+
+    let data = ctx.data();
+    let tech = ctx.tech();
+    let pole_name = ["medium-electric-pole", "small-electric-pole", "big-electric-pole"]
+        .into_iter()
+        .find(|p| data.poles.contains_key(*p) && tech.entity_enabled(p, &data))
+        .unwrap_or("small-electric-pole");
+    let (pw, ph) = data.size_of(pole_name).unwrap_or((1, 1));
+    let inserter_name = if tech.entity_enabled("fast-inserter", &data) {
+        "fast-inserter"
+    } else {
+        "inserter"
+    };
+    let chest_name = if tech.entity_enabled("steel-chest", &data) {
+        "steel-chest"
+    } else {
+        "iron-chest"
+    };
+    let hits_protected = |ents: &[Entity]| -> bool {
+        ents.iter().any(|e| {
+            let x1 = e.x as f64;
+            let y1 = e.y as f64;
+            let x2 = (e.x + e.w) as f64;
+            let y2 = (e.y + e.h) as f64;
+            protected.iter().any(|b| x1 < b.2 && x2 > b.0 && y1 < b.3 && y2 > b.1)
+        })
+    };
+
+    let bus_avoid = ctx
+        .bus_state(None)
+        .map(|bus| (bus.x0 - 4, bus.b - 22, bus.x0 + 256, bus.b + 48));
+    let hits_bus_avoid = |ents: &[Entity]| -> bool {
+        let Some((bx0, by0, bx1, by1)) = bus_avoid else {
+            return false;
+        };
+        ents.iter()
+            .any(|e| e.x < bx1 && e.x + e.w > bx0 && e.y < by1 && e.y + e.h > by0)
+    };
+    let wire_cap = data
+        .poles
+        .get(pole_name)
+        .map_or(7.5, |p| p.wire_distance)
+        .min(7.5)
+        - 1.0;
+
+    let mut ready_poles = super::power::ready_poles_near(ctx, anchor, 256.0).unwrap_or_default();
+    ready_poles.sort_by_key(|&(px, py)| {
+        let dx = px - anchor.0;
+        let dy = py - anchor.1;
+        dx * dx + dy * dy
+    });
+    ready_poles.truncate(24);
+
+    let mut seen_pos: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
+    let mut ordered_spots: Vec<(i64, i64, bool)> = Vec::new();
+    // Phase 1: Directly within copper-wire reach of a live powered pole, outside future bus lanes.
+    let mut near_ready: Vec<(i64, i64)> = Vec::new();
+    for &(px, py) in &ready_poles {
+        let p_cx = px as f64 + 0.5;
+        let p_cy = py as f64 + 0.5;
+        for dy in (-6..=6).step_by(2) {
+            for dx in (-9..=4).step_by(2) {
+                let mx = px + dx;
+                let my = py + dy;
+                let pole_cx = (mx + 3) as f64 + pw as f64 / 2.0;
+                let pole_cy = (my - (ph - 1)) as f64 + ph as f64 / 2.0;
+                let d2 = (pole_cx - p_cx).powi(2) + (pole_cy - p_cy).powi(2);
+                if d2 <= wire_cap * wire_cap {
+                    near_ready.push((mx, my));
+                }
+            }
+        }
+    }
+    near_ready.sort_by_key(|&(mx, my)| {
+        let dx = mx - anchor.0;
+        let dy = my - anchor.1;
+        dx * dx + dy * dy
+    });
+    for (mx, my) in near_ready.iter().copied() {
+        if seen_pos.insert((mx, my)) {
+            ordered_spots.push((mx, my, true));
+        }
+    }
+    // Phase 2: Directly within copper-wire reach of a live powered pole (even inside bus corridor).
+    for (mx, my) in near_ready {
+        ordered_spots.push((mx, my, false));
+    }
+    // Phase 3: Fallback grid around anchor when no live powered poles are reported yet.
+    let mut offsets: Vec<(i64, i64)> = Vec::new();
+    for dy in (-60..=60).step_by(6) {
+        for dx in (-60..=60).step_by(6) {
+            offsets.push((dx, dy));
+        }
+    }
+    offsets.sort_by_key(|&(dx, dy)| dx * dx + dy * dy);
+    for (dx, dy) in offsets {
+        let spot = (anchor.0 + dx, anchor.1 + dy);
+        if seen_pos.insert(spot) {
+            ordered_spots.push((spot.0, spot.1, false));
+        }
+    }
+
+    let store = district::store(ctx)?;
+    let _guard = store.lock_game_mutation(Some(surface))?;
+    let bridge = ctx.bridge();
+    let mut chosen: Option<(Vec<Entity>, (f64, f64), (f64, f64))> = None;
+    let mut checks = 0usize;
+    for (mx, my, avoid_bus) in ordered_spots {
+        if checks >= 120 {
+            break;
+        }
+        let mut mach = Entity::new(machine_name, mx, my, 3, 3, N);
+        if let Some(rec) = recipe {
+            mach.recipe = Some(rec.to_owned());
+        }
+        let ins = Entity::new(inserter_name, mx + 3, my + 1, 1, 1, W);
+        let chest = Entity::new(chest_name, mx + 4, my + 1, 1, 1, N);
+        let pole = Entity::new(pole_name, mx + 3, my - (ph - 1), pw, ph, N);
+        let cand = vec![mach, ins, chest, pole];
+        if hits_protected(&cand) || (avoid_bus && hits_bus_avoid(&cand)) {
+            continue;
+        }
+        checks += 1;
+        let check = bridge.call(
+            "check_placement",
+            json!({
+                "surface": surface,
+                "mode": mode,
+                "entities": ctx.to_specs(&cand),
+            }),
+        )?;
+        let conflict = check["preflight"]["conflict"].as_u64().unwrap_or(1);
+        let pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
+        if conflict == 0 && pblock == 0 {
+            chosen = Some((
+                cand,
+                (mx as f64 + 1.5, my as f64 + 1.5),
+                (mx as f64 + 4.5, my as f64 + 1.5),
+            ));
+            break;
+        }
+    }
+    let Some((ents, mach_center, chest_center)) = chosen else {
+        return Err(Error::Command(format!(
+            "格莱巴引导站 {label} 附近找不到空地部署 {machine_name}"
+        )));
+    };
+    let build = bridge.call(
+        "build",
+        json!({
+            "surface": surface,
+            "mode": mode,
+            "label": label,
+            "atomic": true,
+            "entities": ctx.to_specs(&ents),
+        }),
+    )?;
+    if build["accepted"] != true {
+        return Err(Error::Command(format!(
+            "格莱巴引导站 {label} 部署被拒: {build}"
+        )));
+    }
+    if let Some(job) = build["job"].as_i64() {
+        let status = ctx.wait_job(job, 60.0)?;
+        if !matches!(status["state"].as_str(), Some("done" | "gone")) {
+            return Err(Error::Command(format!(
+                "格莱巴引导站 {label} 未完工: {status}"
+            )));
+        }
+    }
+    let mut tx = WorldTransaction::new(label);
+    tx.upsert_assets = entities_to_asset_records(
+        &crate::logistics::base::entlikes(&ents),
+        "ai",
+        &ctx.active_district_id(),
+        label,
+        label,
+        false,
+    );
+    let _ = store.commit(&tx, Some(surface));
+    let _ = super::power::link(ctx, mode, 512.0, false, true);
+    Ok((mach_center, chest_center))
+}
+
+/// Pure-vanilla Gleba bootstrap for `biochamber` (`craft-item: nutrients x 10`) and
+/// `bioflux` (`craft-item: biochamber x 1`) triggers. Mines real Gleba spoilage trees,
+/// stromatolites, and pentapod egg rafts with an unarmed starter-free character, smelts
+/// real iron/copper plates in powered electric furnaces, and loads real assembling machines
+/// so Factorio's native engine trigger fires with zero cheats or free materials.
+pub(crate) fn gleba_bootstrap_craft_trigger(
+    ctx: &LogisticsContext,
+    surface: &str,
+    tech: &str,
+    protected: &[crate::logistics::base::Box4],
+) -> Result<Option<Json>> {
+    use super::character::{point, Character};
+    use std::time::{Duration, Instant};
+
+    if crate::rules::surface_ctx::canonical_planet(surface) != "gleba"
+        || !matches!(tech, "biochamber" | "bioflux")
+    {
+        return Ok(None);
+    }
+    let mode = ctx.perception.build_policy().0;
+    if mode == BuildMode::Ghost {
+        return Ok(None);
+    }
+    let mode_str = mode.as_str();
+    let did = ctx.active_district_id();
+    let surface_ctx = ctx.with_surface_and_district(surface, &did);
+    let anchor = surface_ctx
+        .bus_state(None)
+        .map_or((0, -24), |bus| (bus.x0, bus.b - 24));
+    let center = (anchor.0 as f64, anchor.1 as f64);
+    let (_, banned) = surface_ctx.zones()?;
+    let agent_id = format!("{}-gleba", surface_ctx.settings().agent_id);
+    let worker = Character::new(&surface_ctx, agent_id.clone(), 420.0);
+    worker.command(
+        "spawn",
+        json!({
+            "surface": surface,
+            "position": point(center),
+            "name": "Gleba Kickstart Engineer",
+            "no_starter_kit": true,
+        }),
+    )?;
+    worker.idle()?;
+
+    if tech == "biochamber" {
+        let (asm_pos, _) = place_gleba_bootstrap_station(
+            &surface_ctx,
+            surface,
+            mode_str,
+            protected,
+            "trigger-gleba:biochamber:nutrients",
+            "assembling-machine-2",
+            Some("nutrients-from-spoilage"),
+            anchor,
+        )?;
+        let inv = worker.inventory()?;
+        if inv.get("spoilage").copied().unwrap_or_default() < 120 {
+            worker.act(
+                "mine",
+                json!({
+                    "entity_type": "tree",
+                    "position": point(center),
+                    "radius": 256,
+                    "until_item": "spoilage",
+                    "until_count": 130,
+                    "count": 120,
+                    "exclude_areas": banned,
+                }),
+            )?;
+        }
+        worker.act(
+            "put",
+            json!({
+                "position": point(asm_pos),
+                "entity_name": "assembling-machine-2",
+                "slot": "input",
+                "items": {"spoilage": 120},
+            }),
+        )?;
+        return Ok(Some(json!({
+            "mode": "gleba_nutrients_bootstrap",
+            "agent": agent_id,
+            "assembler": [asm_pos.0, asm_pos.1],
+        })));
+    }
+
+    // tech == "bioflux" -> craft 1 real biochamber in a powered assembling-machine-2
+    // (also smelting enough native iron/copper plates to craft 1 real submachine-gun +
+    // 16 firearm-magazines so the unarmed character can legitimately crack a Gleba egg raft).
+    let (iron_f1, iron_c1) = place_gleba_bootstrap_station(
+        &surface_ctx,
+        surface,
+        mode_str,
+        protected,
+        "trigger-gleba:bioflux:iron-smelt-1",
+        "electric-furnace",
+        None,
+        anchor,
+    )?;
+    let (iron_f2, iron_c2) = place_gleba_bootstrap_station(
+        &surface_ctx,
+        surface,
+        mode_str,
+        protected,
+        "trigger-gleba:bioflux:iron-smelt-2",
+        "electric-furnace",
+        None,
+        (anchor.0 + 6, anchor.1),
+    )?;
+    let (iron_f3, iron_c3) = place_gleba_bootstrap_station(
+        &surface_ctx,
+        surface,
+        mode_str,
+        protected,
+        "trigger-gleba:bioflux:iron-smelt-3",
+        "electric-furnace",
+        None,
+        (anchor.0 + 12, anchor.1),
+    )?;
+    let (copper_furnace, copper_chest) = place_gleba_bootstrap_station(
+        &surface_ctx,
+        surface,
+        mode_str,
+        protected,
+        "trigger-gleba:bioflux:copper-smelt",
+        "electric-furnace",
+        None,
+        (anchor.0 + 18, anchor.1),
+    )?;
+    let (bio_asm, _) = place_gleba_bootstrap_station(
+        &surface_ctx,
+        surface,
+        mode_str,
+        protected,
+        "trigger-gleba:bioflux:biochamber",
+        "assembling-machine-2",
+        Some("biochamber"),
+        (anchor.0 + 24, anchor.1),
+    )?;
+
+    // 1) Mine native Gleba stromatolites for stone (50+ for landfill -> also yields 400+ iron),
+    // iron-bacteria/ore (135+), and copper-bacteria/ore (16+).
+    let inv = worker.inventory()?;
+    if inv.get("landfill").copied().unwrap_or_default() < 1
+        && inv.get("stone").copied().unwrap_or_default() < 50
+    {
+        worker.act(
+            "mine",
+            json!({
+                "resource": "iron-stromatolite",
+                "position": point(center),
+                "radius": 384,
+                "until_item": "stone",
+                "until_count": 55,
+                "count": 24,
+                "exclude_areas": banned,
+            }),
+        )?;
+    }
+    let inv = worker.inventory()?;
+    let iron_total = inv.get("iron-ore").copied().unwrap_or_default()
+        + inv.get("iron-bacteria").copied().unwrap_or_default();
+    if iron_total < 135 {
+        worker.act(
+            "mine",
+            json!({
+                "resource": "iron-stromatolite",
+                "position": point(center),
+                "radius": 384,
+                "until_item": "iron-bacteria",
+                "until_count": 140,
+                "count": 12,
+                "exclude_areas": banned,
+            }),
+        )?;
+    }
+    let inv = worker.inventory()?;
+    let copper_total = inv.get("copper-ore").copied().unwrap_or_default()
+        + inv.get("copper-bacteria").copied().unwrap_or_default();
+    if copper_total < 16 {
+        worker.act(
+            "mine",
+            json!({
+                "resource": "copper-stromatolite",
+                "position": point(center),
+                "radius": 384,
+                "until_item": "copper-bacteria",
+                "until_count": 20,
+                "count": 6,
+                "exclude_areas": banned,
+            }),
+        )?;
+    }
+
+    // 1b) Craft landfill and gather spoilage while freshly mined bacteria naturally spoil into ore (60 game-seconds).
+    let inv = worker.inventory()?;
+    if inv.get("landfill").copied().unwrap_or_default() < 1
+        && inv.get("stone").copied().unwrap_or_default() >= 50
+    {
+        worker.act("craft", json!({"recipe": "landfill", "count": 1}))?;
+    }
+    let inv = worker.inventory()?;
+    if inv.get("spoilage").copied().unwrap_or_default() < 70 {
+        worker.act(
+            "mine",
+            json!({
+                "entity_type": "tree",
+                "position": point(center),
+                "radius": 256,
+                "until_item": "spoilage",
+                "until_count": 80,
+                "count": 100,
+                "exclude_areas": banned,
+            }),
+        )?;
+    }
+    let _ = worker.act("goto", json!({"position": point(iron_f1), "radius": 6}));
+    let spoil_deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let cur = worker.inventory()?;
+        let fe_ore = cur.get("iron-ore").copied().unwrap_or_default();
+        let cu_ore = cur.get("copper-ore").copied().unwrap_or_default();
+        let fe_bac = cur.get("iron-bacteria").copied().unwrap_or_default();
+        let cu_bac = cur.get("copper-bacteria").copied().unwrap_or_default();
+        if (fe_ore >= 135 || fe_bac == 0) && (cu_ore >= 16 || cu_bac == 0) {
+            break;
+        }
+        if Instant::now() >= spoil_deadline {
+            break;
+        }
+        taskctl::checkpoint()?;
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    // 2) Load raw ore into powered electric furnaces (<=50 stack limit per furnace).
+    for iron_f in [iron_f1, iron_f2, iron_f3] {
+        worker.act(
+            "put",
+            json!({
+                "position": point(iron_f),
+                "entity_name": "electric-furnace",
+                "slot": "input",
+                "items": {"iron-ore": 45},
+            }),
+        )?;
+    }
+    worker.act(
+        "put",
+        json!({
+            "position": point(copper_furnace),
+            "entity_name": "electric-furnace",
+            "slot": "input",
+            "items": {"copper-ore": 16},
+        }),
+    )?;
+
+    // 3) Collect smelted iron-plate (122+) and copper-plate (15+) from furnace output chests.
+    let _ = worker.act("goto", json!({"position": point(iron_c1), "radius": 6}));
+    let smelt_deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let cur = worker.inventory()?;
+        let need_fe = 122 - cur.get("iron-plate").copied().unwrap_or_default();
+        let need_cu = 15 - cur.get("copper-plate").copied().unwrap_or_default();
+        if need_fe <= 0 && need_cu <= 0 {
+            break;
+        }
+        if need_fe > 0 {
+            for chest in [iron_c1, iron_c2, iron_c3] {
+                let _ = worker.act(
+                    "take",
+                    json!({
+                        "position": point(chest),
+                        "radius": 4,
+                        "items": {"iron-plate": 122},
+                    }),
+                );
+            }
+        }
+        if need_cu > 0 {
+            let _ = worker.act(
+                "take",
+                json!({
+                    "position": point(copper_chest),
+                    "radius": 4,
+                    "items": {"copper-plate": 15},
+                }),
+            );
+        }
+        let cur2 = worker.inventory()?;
+        if cur2.get("iron-plate").copied().unwrap_or_default() >= 122
+            && cur2.get("copper-plate").copied().unwrap_or_default() >= 15
+        {
+            break;
+        }
+        if Instant::now() >= smelt_deadline {
+            break;
+        }
+        taskctl::checkpoint()?;
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    // 4) Craft 1 real submachine-gun + 16 firearm-magazines + 5 electronic-circuit from native Gleba plates,
+    // then harvest a fresh pentapod-egg from a Gleba egg raft using the crafted weapon.
+    let cur = worker.inventory()?;
+    let have_gears = cur.get("iron-gear-wheel").copied().unwrap_or_default();
+    if have_gears < 10 {
+        let _ = worker.act("craft", json!({"recipe": "iron-gear-wheel", "count": 10 - have_gears, "allow_partial": true}));
+    }
+    let _ = worker.act("craft", json!({"recipe": "submachine-gun", "count": 1, "allow_partial": true}));
+    let _ = worker.act("craft", json!({"recipe": "firearm-magazine", "count": 16, "allow_partial": true}));
+    let cur = worker.inventory()?;
+    let have_ec = cur.get("electronic-circuit").copied().unwrap_or_default();
+    if have_ec < 5 {
+        let miss = 5 - have_ec;
+        let have_cable = cur.get("copper-cable").copied().unwrap_or_default();
+        if have_cable < miss * 3 {
+            let crafts = ((miss * 3 - have_cable) + 1) / 2;
+            let _ = worker.act("craft", json!({"recipe": "copper-cable", "count": crafts, "allow_partial": true}));
+        }
+        let _ = worker.act("craft", json!({"recipe": "electronic-circuit", "count": miss, "allow_partial": true}));
+    }
+    let inv = worker.inventory()?;
+    if inv.get("pentapod-egg").copied().unwrap_or_default() < 1 {
+        surface_ctx.ensure_chunks(
+            anchor.0 - 448,
+            anchor.1 - 448,
+            anchor.0 + 448,
+            anchor.1 + 448,
+        );
+        worker.act(
+            "harvest_egg_raft",
+            json!({
+                "position": point(center),
+                "radius": 512,
+                "until_count": 2,
+            }),
+        )?;
+    }
+
+    // 5) Walk right next to bio_asm, craft fresh nutrients (6), and immediately load all 5 ingredients.
+    let _ = worker.act("goto", json!({"position": point(bio_asm), "radius": 4}));
+    let cur = worker.inventory()?;
+    let have_nut = cur.get("nutrients").copied().unwrap_or_default();
+    if have_nut < 6 {
+        let _ = worker.act(
+            "craft",
+            json!({"recipe": "nutrients-from-spoilage", "count": 6 - have_nut, "allow_partial": true}),
+        );
+    }
+
+    // 6) Load all 5 ingredients into the powered biochamber assembling-machine-2.
+    worker.act(
+        "put",
+        json!({
+            "position": point(bio_asm),
+            "entity_name": "assembling-machine-2",
+            "slot": "input",
+            "items": {
+                "iron-plate": 20,
+                "electronic-circuit": 5,
+                "landfill": 1,
+                "nutrients": 6,
+                "pentapod-egg": 1,
+            },
+        }),
+    )?;
+
+    Ok(Some(json!({
+        "mode": "gleba_biochamber_bootstrap",
+        "agent": agent_id,
+        "assembler": [bio_asm.0, bio_asm.1],
+    })))
 }
 
 pub(crate) fn resume(ctx: &LogisticsContext, max_jobs: usize, timeout: f64) -> Result<Json> {
@@ -1046,7 +1700,7 @@ mod tests {
     }
 
     fn test_ctx(
-        bridge: Arc<SettleMockBridge>,
+        bridge: Arc<dyn Bridge>,
     ) -> (LogisticsContext, Arc<WorldStore>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "fai-plan-run-gate-test-{}-{}",
@@ -1358,6 +2012,99 @@ mod tests {
             })
             .unwrap();
         assert!(committed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn place_gleba_bootstrap_station_uses_preflight_and_accepts_gone_job() {
+        struct BootstrapBridge {
+            builds: AtomicUsize,
+        }
+        impl Bridge for BootstrapBridge {
+            fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+                match cmd {
+                    "check_placement" => Ok(json!({
+                        "preflight": {"conflict": 0, "player_block": 0, "exists": 0},
+                        "conflicts": []
+                    })),
+                    "build" => {
+                        self.builds.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"accepted": true, "job": 77}))
+                    }
+                    "job_status" => Ok(json!({"id": 77, "state": "gone"})),
+                    "pole_networks" => Ok(json!({"networks": []})),
+                    "zones" => Ok(json!({"protected": [], "banned": []})),
+                    other => panic!("unexpected bridge call: {other}"),
+                }
+            }
+        }
+
+        let bridge = Arc::new(BootstrapBridge { builds: AtomicUsize::new(0) });
+        let (ctx, _store, dir) = test_ctx(bridge.clone());
+        let gleba_ctx = ctx.with_surface_and_district("gleba", "bus-gleba-agriculture");
+        let (mach, chest) = place_gleba_bootstrap_station(
+            &gleba_ctx,
+            "gleba",
+            "instant",
+            &[],
+            "trigger-gleba:biochamber:nutrients",
+            "assembling-machine-2",
+            Some("nutrients-from-spoilage"),
+            (0, -24),
+        )
+        .unwrap();
+        assert_eq!(bridge.builds.load(Ordering::SeqCst), 1);
+        assert_eq!(mach, (1.5, -22.5));
+        assert_eq!(chest, (4.5, -22.5));
+        // Non-Gleba or non-bootstrap tech must return Ok(None) without calling bridge.
+        assert!(gleba_bootstrap_craft_trigger(&gleba_ctx, "nauvis", "biochamber", &[])
+            .unwrap()
+            .is_none());
+        assert!(gleba_bootstrap_craft_trigger(&gleba_ctx, "gleba", "agriculture", &[])
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn place_gleba_bootstrap_station_snaps_within_wire_reach_of_ready_pole() {
+        struct PoweredPoleBridge;
+        impl Bridge for PoweredPoleBridge {
+            fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+                match cmd {
+                    "pole_networks" => Ok(json!({
+                        "networks": [{"id": 1, "gen_ready": 8, "poles": [[-52.5, -5.5]]}]
+                    })),
+                    "check_placement" => Ok(json!({
+                        "preflight": {"conflict": 0, "player_block": 0, "exists": 0},
+                        "conflicts": []
+                    })),
+                    "build" => Ok(json!({"accepted": true, "job": 88})),
+                    "job_status" => Ok(json!({"id": 88, "state": "done"})),
+                    "zones" => Ok(json!({"protected": [], "banned": []})),
+                    other => panic!("unexpected bridge call: {other}"),
+                }
+            }
+        }
+
+        let (ctx, _store, dir) = test_ctx(Arc::new(PoweredPoleBridge));
+        let gleba_ctx = ctx.with_surface_and_district("gleba", "bus-gleba-agriculture");
+        let (mach, _chest) = place_gleba_bootstrap_station(
+            &gleba_ctx,
+            "gleba",
+            "instant",
+            &[],
+            "trigger-gleba:biochamber:nutrients",
+            "assembling-machine-2",
+            Some("nutrients-from-spoilage"),
+            (-40, -4),
+        )
+        .unwrap();
+        // Pole is at (mx + 3 + 0.5, my + 0.5) = (mach.0 + 2.0, mach.1 - 1.0); must sit within 6.5 tiles of (-52.5, -5.5).
+        let pole_cx = mach.0 + 2.0;
+        let pole_cy = mach.1 - 1.0;
+        let dist = ((pole_cx + 52.5).powi(2) + (pole_cy + 5.5).powi(2)).sqrt();
+        assert!(dist <= 6.51, "bootstrap pole must wire directly to live ready pole, got dist={dist}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
