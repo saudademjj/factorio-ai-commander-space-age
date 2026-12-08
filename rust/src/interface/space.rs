@@ -2088,6 +2088,7 @@ fn ensure_route_source_export(
     let mut linked_silos = 0usize;
     let mut linked_robonet = 0usize;
     let mut retrofitted_inlet_spoilage = 0usize;
+    let mut gleba_kickstart: Option<Json> = None;
     let mut robonet_link_ok = true;
     let load_ports = |store: &crate::world::WorldStore| -> Result<(Option<BusState>, Vec<Point>)> {
         store.with_snapshot(Some(src), |snap| {
@@ -2121,6 +2122,21 @@ fn ensure_route_source_export(
             )?;
             retrofitted_inlet_spoilage = added_purge;
             warnings.extend(purge_warns);
+            if planet == "gleba" {
+                let (ks, ks_warn) = ensure_gleba_biochambers_running(
+                    &src_ctx,
+                    src,
+                    &fresh_bus,
+                    items,
+                    mode,
+                    src,
+                    120,
+                );
+                gleba_kickstart = ks;
+                if let Some(w) = ks_warn {
+                    warnings.push(w);
+                }
+            }
         }
         let silo_bounds: Vec<FBox> = all_silo_bounds;
         let export_ids: Vec<String> = fresh_bus
@@ -2383,7 +2399,7 @@ fn ensure_route_source_export(
         }
     }
 
-    let summary = json!({
+    let mut summary = json!({
         "ok": true,
         "surface": src,
         "district": district_id,
@@ -2395,7 +2411,124 @@ fn ensure_route_source_export(
         "robonet_link_ok": robonet_link_ok,
         "silos": all_silos.len(),
     });
+    if let Some(ks) = gleba_kickstart {
+        summary["gleba_kickstart"] = ks;
+    }
     Ok((all_silos, summary, warnings))
+}
+
+fn gleba_kickstart_cooldowns(
+) -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
+    static COOLDOWNS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    COOLDOWNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Detects a cold-stalled Gleba biochamber bus (nutrients burned out or pentapod-egg seeds
+/// spoiled after an upstream clog) during `setup_route` and invokes pure-vanilla
+/// `plan_run::gleba_kickstart_bus` with a per-planet wall-clock cooldown.
+fn ensure_gleba_biochambers_running(
+    ctx: &LogisticsContext,
+    src: &str,
+    bus: &BusState,
+    items: &BTreeMap<String, i64>,
+    mode: BuildMode,
+    cooldown_key: &str,
+    cooldown_secs: u64,
+) -> (Option<Json>, Option<String>) {
+    if mode == BuildMode::Ghost || crate::rules::surface_ctx::canonical_planet(src) != "gleba" {
+        return (None, None);
+    }
+    let data = ctx.data();
+    let has_perishable = items.keys().any(|it| {
+        is_perishable_export(it) || data.items.get(it).is_some_and(|p| p.spoil_ticks > 0)
+    });
+    if !has_perishable {
+        return (None, None);
+    }
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    let mut has_bio = false;
+    for e in bus.modules.iter().flat_map(|m| m.entities.iter()) {
+        if e.name == "biochamber" {
+            has_bio = true;
+            min_x = min_x.min(e.x);
+            min_y = min_y.min(e.y);
+            max_x = max_x.max(e.x + e.w);
+            max_y = max_y.max(e.y + e.h);
+        }
+    }
+    if !has_bio {
+        return (None, None);
+    }
+    if cooldown_secs > 0 {
+        let map = gleba_kickstart_cooldowns()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(cooldown_key)
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(cooldown_secs))
+        {
+            return (None, None);
+        }
+    }
+    let audit = match ctx.bridge().call(
+        "audit_existing_factory",
+        json!({
+            "surface": src,
+            "area": [[min_x - 2, min_y - 2], [max_x + 2, max_y + 2]],
+        }),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                None,
+                Some(format!("{src} 生物室状态巡检失败：{err}")),
+            );
+        }
+    };
+    let rec_stat = |name: &str, key: &str| -> u64 {
+        audit["recipes"][name]["status"][key].as_u64().unwrap_or(0)
+    };
+    if rec_stat("agricultural-science-pack", "working") > 0
+        || rec_stat("agricultural-science-pack", "blocked") > 0
+    {
+        return (None, None);
+    }
+    let core_no_fuel = [
+        "yumako-processing",
+        "jellynut-processing",
+        "bioflux",
+        "nutrients-from-bioflux",
+        "nutrients-from-yumako-mash",
+        "agricultural-science-pack",
+    ]
+    .iter()
+    .any(|r| rec_stat(r, "other") > 0);
+    let egg_machines = audit["recipes"]["pentapod-egg"]["machines"]
+        .as_u64()
+        .unwrap_or(0);
+    let egg_dead = egg_machines > 0
+        && rec_stat("pentapod-egg", "working") == 0
+        && rec_stat("pentapod-egg", "blocked") == 0;
+    if !core_no_fuel && !egg_dead {
+        return (None, None);
+    }
+    if cooldown_secs > 0 {
+        gleba_kickstart_cooldowns()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cooldown_key.to_string(), std::time::Instant::now());
+    }
+    match plan_run::gleba_kickstart_bus(ctx, egg_dead) {
+        Ok(info) => (Some(info), None),
+        Err(err) => (
+            Some(json!({"ok": false, "reason": err.to_string()})),
+            Some(format!("{src} 生物室冷重启失败：{err}")),
+        ),
+    }
 }
 
 fn underground_for_belt(belt: &str) -> &'static str {
@@ -7503,6 +7636,194 @@ mod tests {
         assert_eq!(sum2["retrofitted_inlet_spoilage"], json!(0));
         assert_eq!(bridge.terraform_calls.lock().unwrap().len(), 1);
         assert_eq!(bridge.built.lock().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_gleba_biochambers_running_kickstarts_cold_stall_respects_cooldown_and_skips_healthy() {
+        use super::ensure_gleba_biochambers_running;
+        use crate::core::{Bridge, BuildMode, Error, Json, Result, Settings};
+        use crate::geometry::bus_layout::{BusState, ModuleRec};
+        use crate::geometry::templates::base::{Entity, N};
+        use crate::logistics::LogisticsContext;
+        use crate::perception::scanner::PerceptionEngine;
+        use crate::rules::TechState;
+        use crate::world::{WorldStore, WorldTransaction};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex, RwLock};
+
+        struct KickstartBridge {
+            audit: Mutex<Json>,
+            actions: Mutex<Vec<String>>,
+            inventory: Mutex<BTreeMap<String, i64>>,
+        }
+        impl Bridge for KickstartBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "audit_existing_factory" => Ok(self.audit.lock().unwrap().clone()),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "generate_chunks" => Ok(json!({"ok": true, "requested": 0})),
+                    "control_agent" => {
+                        let action = args["action"].as_str().unwrap_or("").to_string();
+                        if action == "status" {
+                            return Ok(json!({
+                                "ok": true,
+                                "alive": true,
+                                "surface": "gleba",
+                                "state": "IDLE",
+                                "queue": 0,
+                                "task": null,
+                            }));
+                        }
+                        if action == "inventory" {
+                            let inv = self.inventory.lock().unwrap().clone();
+                            return Ok(json!({"ok": true, "items": inv}));
+                        }
+                        self.actions.lock().unwrap().push(action.clone());
+                        let mut inv = self.inventory.lock().unwrap();
+                        match action.as_str() {
+                            "mine" => {
+                                *inv.entry("spoilage".into()).or_insert(0) += 400;
+                            }
+                            "craft" => {
+                                *inv.entry("nutrients".into()).or_insert(0) += 20;
+                            }
+                            "harvest_egg_raft" => {
+                                *inv.entry("pentapod-egg".into()).or_insert(0) += 3;
+                            }
+                            "put" => {
+                                if let Some(obj) = args["params"]["items"].as_object() {
+                                    for (k, v) in obj {
+                                        if let Some(n) = v.as_i64() {
+                                            let e = inv.entry(k.clone()).or_insert(0);
+                                            *e = (*e - n).max(0);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        Ok(json!({"ok": true}))
+                    }
+                    other => Err(Error::Command(format!("unexpected kickstart mock call: {other}"))),
+                }
+            }
+        }
+
+        let data = crate::rules::gamedata::bundled_space_age();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-gleba-route-kickstart-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "gleba");
+
+        let mut bio_yumako = Entity::new("biochamber", 20, 26, 3, 3, N);
+        bio_yumako.recipe = Some("yumako-processing".into());
+        let mut bio_egg = Entity::new("biochamber", 60, 26, 3, 3, N);
+        bio_egg.recipe = Some("pentapod-egg".into());
+        let mut bio_ag = Entity::new("biochamber", 90, 26, 3, 3, N);
+        bio_ag.recipe = Some("agricultural-science-pack".into());
+        let mut igniter = Entity::new("assembling-machine-2", 16, 26, 3, 3, N);
+        igniter.recipe = Some("nutrients-from-spoilage".into());
+
+        let mut bus = BusState::new(0, 0);
+        bus.end_x = 120;
+        bus.modules.push(ModuleRec {
+            id: "p3:s1-bio".into(),
+            name: "sa_biochamber".into(),
+            kind: "sa_biochamber".into(),
+            x: 16,
+            y: 26,
+            width: 80,
+            height: 6,
+            entities: vec![igniter, bio_yumako, bio_egg, bio_ag],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        });
+        let mut tx = WorldTransaction::new("seed-gleba-bio");
+        tx.district_data_updates.insert(
+            "bus-gleba-agriculture".into(),
+            json!({"bus_state": serde_json::to_value(&bus).unwrap()}),
+        );
+        store.commit(&tx, Some("gleba")).unwrap();
+
+        let bridge = Arc::new(KickstartBridge {
+            audit: Mutex::new(json!({
+                "recipes": {
+                    "agricultural-science-pack": {"machines": 1, "status": {"working": 1}},
+                    "yumako-processing": {"machines": 1, "status": {"working": 1}},
+                    "pentapod-egg": {"machines": 1, "status": {"working": 1}},
+                }
+            })),
+            actions: Mutex::new(Vec::new()),
+            inventory: Mutex::new(BTreeMap::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "gleba".into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(data),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store),
+            Some("bus-gleba-agriculture".into()),
+            None,
+        );
+        let items = BTreeMap::from([("agricultural-science-pack".to_string(), 1000)]);
+        let key = format!("gleba-test-{}", std::process::id());
+
+        // 1) Healthy running bus: 0 kickstarts triggered.
+        let (ks0, warn0) = ensure_gleba_biochambers_running(
+            &ctx, "gleba", &bus, &items, BuildMode::Instant, &key, 120,
+        );
+        assert!(ks0.is_none() && warn0.is_none());
+        assert!(bridge.actions.lock().unwrap().is_empty());
+
+        // 2) Cold-stalled bus (no_fuel -> status.other > 0, pentapod-egg dead):
+        //    must kickstart with fuel/refuel BEFORE harvest_egg_raft!
+        *bridge.audit.lock().unwrap() = json!({
+            "recipes": {
+                "agricultural-science-pack": {"machines": 1, "status": {"starved": 1}},
+                "yumako-processing": {"machines": 1, "status": {"other": 1}},
+                "pentapod-egg": {"machines": 1, "status": {"starved": 1}},
+            }
+        });
+        let (ks1, warn1) = ensure_gleba_biochambers_running(
+            &ctx, "gleba", &bus, &items, BuildMode::Instant, &key, 120,
+        );
+        assert!(warn1.is_none(), "unexpected kickstart warning: {warn1:?}");
+        let ks1 = ks1.expect("cold-stalled Gleba bus must trigger kickstart");
+        assert_eq!(ks1["ok"], true);
+        assert_eq!(ks1["egg_seeded"], true);
+        let acts = bridge.actions.lock().unwrap().clone();
+        let refuel_pos = acts.iter().position(|a| a == "refuel").expect("must refuel biochambers");
+        let egg_pos = acts.iter().position(|a| a == "harvest_egg_raft").expect("must harvest fresh eggs");
+        assert!(
+            refuel_pos < egg_pos,
+            "15x ordering: refuel must execute BEFORE harvest_egg_raft so eggs never spoil in inventory ({acts:?})"
+        );
+
+        // 3) Re-entering within 120s cooldown must NOT trigger a second kickstart.
+        let count_after_first = acts.len();
+        let (ks2, warn2) = ensure_gleba_biochambers_running(
+            &ctx, "gleba", &bus, &items, BuildMode::Instant, &key, 120,
+        );
+        assert!(ks2.is_none() && warn2.is_none());
+        assert_eq!(bridge.actions.lock().unwrap().len(), count_after_first);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
