@@ -3476,6 +3476,14 @@ pub fn build_export_depot(spec: &ExportDepotSpec, data: &GameData) -> Result<Lay
                 })?;
             }
             let bleed_x = x + 2 * stages;
+            // Purge spoiled packs off the inlet belt end (x, 1) before they deadlock the filtered input inserter at (x, 2).
+            lay.place_with(data, &spec.inserter, x + 1, 1, W, "spoilage", |e| {
+                e.filter = Some(super::landing::SPOILAGE.into());
+                e.spoil_priority = Some("spoiled-first".into());
+            })?;
+            let top_purge: Vec<(i64, i64)> = ((x + 2)..bleed_x).map(|bx| (bx, 1)).collect();
+            lay.belt_line(data, &spec.belt, &top_purge, E, "spoilage")?;
+            lay.belt_line(data, &spec.belt, &[(bleed_x, 1), (bleed_x, 2)], S, "spoilage")?;
             lay.place(data, "steel-chest", x, 5, N, "spoilage")?;
             lay.place(data, &spec.inserter, x + 1, 5, E, "spoilage")?;
             let collect: Vec<(i64, i64)> = ((x + 2)..=bleed_x).rev().map(|bx| (bx, 5)).collect();
@@ -3529,6 +3537,11 @@ pub fn build_export_depot(spec: &ExportDepotSpec, data: &GameData) -> Result<Lay
                         "stack_size": 1,
                     })));
                 })?;
+                lay.place_with(data, &spec.inserter, x + 1, 1, W, "spoilage", |e| {
+                    e.filter = Some(super::landing::SPOILAGE.into());
+                    e.spoil_priority = Some("spoiled-first".into());
+                })?;
+                lay.belt_line(data, &spec.belt, &[(x + 2, 1), (x + 2, 2)], S, "spoilage")?;
                 lay.belt_line(data, &spec.belt, &[(x + 2, 3), (x + 2, 4)], S, "spoilage")?;
                 lay.place(data, &spec.belt, x + 2, 5, W, "spoilage")?;
                 lay.place(data, &spec.inserter, x + 1, 5, E, "spoilage")?;
@@ -3568,6 +3581,8 @@ pub fn build_export_depot(spec: &ExportDepotSpec, data: &GameData) -> Result<Lay
     }
     if !lay.occupied((rx - 1, 2)) {
         lay.place(data, &spec.pole, rx - 1, 2, N, "power")?;
+    } else if rx >= 2 && !lay.occupied((rx - 2, 2)) {
+        lay.place(data, &spec.pole, rx - 2, 2, N, "power")?;
     }
     super::sa_machines::ensure_connected_power(&mut lay, data, &spec.pole)?;
     let power = super::base::check_power(&lay, data, &[]);
@@ -4287,6 +4302,15 @@ mod ground_supply_tests {
         assert!(gleba.entities.iter().any(|e| {
             e.x == 0 && e.y == 2 && e.filter.as_deref() == Some("agricultural-science-pack") && e.gate.is_none()
         }), "perishable ring-buffer input inserter must stay ungated so fresh packs rotate in");
+        assert!(gleba.entities.iter().any(|e| {
+            e.x == 1
+                && e.y == 1
+                && e.d == W
+                && e.filter.as_deref() == Some("spoilage")
+                && e.spoil_priority.as_deref() == Some("spoiled-first")
+        }), "single-chest perishable depot must purge spoilage off inlet belt (0,1)");
+        assert!(gleba.entities.iter().any(|e| e.x == 2 && e.y == 1 && e.d == S && e.role == "spoilage"));
+        assert!(gleba.entities.iter().any(|e| e.x == 2 && e.y == 2 && e.d == S && e.role == "spoilage"));
         assert!(super::super::base::check_power(&gleba, &data, &[]).ok());
         // Larger perishable request (e.g. 1000 packs -> 6-stage bar=1 FIFO cascade, 170/chest).
         let gleba_1000 = build_export_depot(&ExportDepotSpec {
@@ -4299,6 +4323,22 @@ mod ground_supply_tests {
         let g1000_chests: Vec<_> = gleba_1000.entities.iter().filter(|e| e.name == PROVIDER).collect();
         assert_eq!(g1000_chests.len(), 6, "1000 agri packs -> 6-stage FIFO cascade");
         assert!(g1000_chests.iter().all(|c| c.bar == Some(1)));
+        assert!(gleba_1000.entities.iter().any(|e| {
+            e.x == 1
+                && e.y == 1
+                && e.d == W
+                && e.filter.as_deref() == Some("spoilage")
+                && e.spoil_priority.as_deref() == Some("spoiled-first")
+        }), "multi-stage FIFO depot must purge spoilage off inlet belt (0,1)");
+        for bx in 2..=11 {
+            assert!(
+                gleba_1000.entities.iter().any(|e| e.x == bx && e.y == 1 && e.d == E && e.role == "spoilage"),
+                "expected east spoilage purge belt at ({bx}, 1)"
+            );
+        }
+        assert!(gleba_1000.entities.iter().any(|e| e.x == 12 && e.y == 1 && e.d == S && e.role == "spoilage"));
+        assert!(gleba_1000.entities.iter().any(|e| e.x == 12 && e.y == 2 && e.d == S && e.role == "spoilage"));
+        assert!(gleba_1000.entities.iter().any(|e| e.x == 11 && e.y == 2 && e.role == "power"));
         assert_eq!(
             gleba_1000.entities.iter().filter(|e| {
                 e.filter.as_deref() == Some("agricultural-science-pack")
@@ -4307,6 +4347,18 @@ mod ground_supply_tests {
             6,
         );
         assert!(gleba_1000.entities.iter().any(|e| e.name == "heating-tower" && e.role == "spoilage"));
+
+        // Multi-item depot mixing perishable + non-perishable must stay collision-free and powered.
+        let gleba_mixed = build_export_depot(&ExportDepotSpec {
+            items: vec!["agricultural-science-pack".into(), "carbon-fiber".into()],
+            limits: IndexMap::from([
+                ("agricultural-science-pack".into(), 1000),
+                ("carbon-fiber".into(), 200),
+            ]),
+            ..Default::default()
+        }, &data).unwrap();
+        assert!(gleba_mixed.collisions().is_empty());
+        assert!(super::super::base::check_power(&gleba_mixed, &data, &[]).ok());
 
         // 3) Aquilo cryogenic-science-pack export depot: heated with heat-pipes.
         fulgora_spec.items = vec!["cryogenic-science-pack".into()];

@@ -6,9 +6,13 @@ use crate::geometry::{
     routers::robonet_geom::{covers, linked, roboport_chain_ex, FBox},
     terrain_math::is_liquid_char,
     templates::{
-        base::{Entity, N, S},
+        base::{Entity, E, N, S, W},
         bus_tap::tap_structure,
-        platform::{stack_of, weight_kg, ROBOPORT, ROBOPORT_LINK, ROBOPORT_RANGE, ROCKET_KG, STARTER_PACK},
+        landing::{is_perishable_export, SPOILAGE},
+        platform::{
+            stack_of, weight_kg, PROVIDER, ROBOPORT, ROBOPORT_LINK, ROBOPORT_RANGE, ROCKET_KG,
+            STARTER_PACK,
+        },
     },
 };
 use crate::logistics::{
@@ -2083,6 +2087,7 @@ fn ensure_route_source_export(
     // to the landing-pad robonet feeder that holds logistic robots.
     let mut linked_silos = 0usize;
     let mut linked_robonet = 0usize;
+    let mut retrofitted_inlet_spoilage = 0usize;
     let mut robonet_link_ok = true;
     let load_ports = |store: &crate::world::WorldStore| -> Result<(Option<BusState>, Vec<Point>)> {
         store.with_snapshot(Some(src), |snap| {
@@ -2105,6 +2110,18 @@ fn ensure_route_source_export(
     };
 
     if let (Some(mut fresh_bus), mut asset_ports) = load_ports(store)? {
+        if mode != BuildMode::Ghost {
+            let (added_purge, purge_warns) = ensure_export_depot_inlet_spoilage_purge(
+                &src_ctx,
+                src,
+                &district_id,
+                &fresh_bus,
+                items,
+                mode,
+            )?;
+            retrofitted_inlet_spoilage = added_purge;
+            warnings.extend(purge_warns);
+        }
         let silo_bounds: Vec<FBox> = all_silo_bounds;
         let export_ids: Vec<String> = fresh_bus
             .modules
@@ -2374,10 +2391,268 @@ fn ensure_route_source_export(
         "plan": built_plan,
         "linked_silos": linked_silos,
         "linked_robonet": linked_robonet,
+        "retrofitted_inlet_spoilage": retrofitted_inlet_spoilage,
         "robonet_link_ok": robonet_link_ok,
         "silos": all_silos.len(),
     });
     Ok((all_silos, summary, warnings))
+}
+
+fn underground_for_belt(belt: &str) -> &'static str {
+    match belt {
+        "fast-transport-belt" => "fast-underground-belt",
+        "express-transport-belt" => "express-underground-belt",
+        "turbo-transport-belt" => "turbo-underground-belt",
+        _ => "underground-belt",
+    }
+}
+
+/// Retrofits legacy perishable `export_depot` modules that lack a `spoilage`-filtered purge
+/// inserter at inlet belt end `(ox, oy+1)`, preventing spoiled packs on the bus from deadlocking
+/// the filtered input inserter at `(ox, oy+2)`. Runs idempotently under the caller's surface lock.
+fn ensure_export_depot_inlet_spoilage_purge(
+    ctx: &LogisticsContext,
+    src: &str,
+    district_id: &str,
+    bus: &BusState,
+    items: &BTreeMap<String, i64>,
+    mode: BuildMode,
+) -> Result<(usize, Vec<String>)> {
+    if mode == BuildMode::Ghost {
+        return Ok((0, vec![]));
+    }
+    let data = ctx.data();
+    let is_perishable = |it: &str| {
+        is_perishable_export(it) || data.items.get(it).is_some_and(|p| p.spoil_ticks > 0)
+    };
+    if !items.keys().any(|it| is_perishable(it)) {
+        return Ok((0, vec![]));
+    }
+    let store = district::store(ctx)?;
+    let banned = ctx.zones()?.1;
+    let mut occupied_bus_tiles: HashSet<(i64, i64)> = HashSet::new();
+    for m in bus.modules.iter().chain(&bus.detached) {
+        for e in &m.entities {
+            occupied_bus_tiles.extend(e.tiles());
+        }
+    }
+    for e in &bus.poles {
+        occupied_bus_tiles.extend(e.tiles());
+    }
+    let mut retrofitted = 0usize;
+    let mut warnings = Vec::new();
+    for m in bus.modules.iter().filter(|m| m.kind == "export_depot") {
+        for p in &m.ports {
+            if p.kind != "in" || p.items.len() != 1 {
+                continue;
+            }
+            let item = &p.items[0];
+            if !items.contains_key(item) || !is_perishable(item) {
+                continue;
+            }
+            let (ox, oy) = (p.x, p.y);
+            if !m
+                .entities
+                .iter()
+                .any(|e| e.name == "steel-chest" && e.x == ox && e.y == oy + 5)
+            {
+                continue;
+            }
+            let has_inlet_purge_in_mod = m.entities.iter().any(|e| {
+                ((e.x == ox + 1 && e.y == oy + 1) || (e.x == ox - 1 && e.y == oy + 1))
+                    && e.filter.as_deref() == Some(SPOILAGE)
+            });
+            if has_inlet_purge_in_mod {
+                continue;
+            }
+            let plan_id = format!(
+                "export-inlet-spoilage-{src}-{}",
+                short_hash(&[src, district_id, &m.id, item])
+            );
+            let mut recorded =
+                store.with_snapshot(Some(src), |s| s.plans.get(&plan_id).cloned())?;
+            if recorded.as_ref().is_some_and(|r| {
+                r.status == "done"
+                    || (!r.plan.steps.is_empty()
+                        && r.plan.steps.iter().all(|s| s.status == "done"))
+            }) {
+                continue;
+            }
+            if recorded.as_ref().is_none_or(|r| r.status == "abandoned") {
+                let already_asset = store.with_snapshot(Some(src), |snap| {
+                    snap.assets.assets.values().any(|a| {
+                        a.owner == "ai"
+                            && data.inserters.contains_key(&a.name)
+                            && ((a.x == ox + 1 && a.y == oy + 1)
+                                || (a.x == ox - 1 && a.y == oy + 1))
+                    })
+                })?;
+                if already_asset {
+                    continue;
+                }
+                let mut stages = 0i64;
+                while m.entities.iter().any(|e| {
+                    e.name == PROVIDER && e.x == ox + 2 * stages && e.y == oy + 3
+                }) {
+                    stages += 1;
+                }
+                let belt_name = m
+                    .entities
+                    .iter()
+                    .find(|e| e.x == ox && e.y == oy + 1 && data.belts.contains_key(&e.name))
+                    .map(|e| e.name.clone())
+                    .unwrap_or_else(|| bus.belt_now());
+                let inserter_name = m
+                    .entities
+                    .iter()
+                    .find(|e| e.x == ox && e.y == oy + 2 && data.inserters.contains_key(&e.name))
+                    .map(|e| e.name.clone())
+                    .unwrap_or_else(|| ctx.tech().best("inserter", &data, None));
+                let pole_name = m
+                    .entities
+                    .iter()
+                    .find(|e| data.poles.contains_key(&e.name))
+                    .map(|e| e.name.clone())
+                    .unwrap_or_else(|| bus.pole.clone());
+                let preferred_ug = underground_for_belt(&belt_name);
+                let ug_name = if data.undergrounds.contains_key(preferred_ug)
+                    && ctx.tech().entity_enabled(preferred_ug, &data)
+                {
+                    Some(preferred_ug)
+                } else if data.undergrounds.contains_key("underground-belt")
+                    && ctx.tech().entity_enabled("underground-belt", &data)
+                {
+                    Some("underground-belt")
+                } else {
+                    None
+                };
+
+                let mut candidates: Vec<Vec<Entity>> = Vec::new();
+                // Candidate 1 (multi-stage FIFO): 5-entity internal underground drop under (ox+3, oy+3)
+                // into existing collect belt (ox+3, oy+5), avoiding the legacy pole at (ox+bleed_x, oy+2)
+                // and avoiding perpendicular side-loading into an underground belt hood.
+                if stages >= 2
+                    && m.entities.iter().any(|e| {
+                        e.x == ox + 3 && e.y == oy + 5 && data.belts.contains_key(&e.name)
+                    })
+                {
+                    if let Some(ug) = ug_name {
+                        let mut arm = Entity::new(&inserter_name, ox + 1, oy + 1, 1, 1, W)
+                            .role("spoilage");
+                        arm.filter = Some(SPOILAGE.into());
+                        arm.spoil_priority = Some("spoiled-first".into());
+                        candidates.push(vec![
+                            arm,
+                            Entity::new(&belt_name, ox + 2, oy + 1, 1, 1, E).role("spoilage"),
+                            Entity::new(&belt_name, ox + 3, oy + 1, 1, 1, S).role("spoilage"),
+                            Entity::new(ug, ox + 3, oy + 2, 1, 1, S)
+                                .ug_kind("input")
+                                .role("spoilage"),
+                            Entity::new(ug, ox + 3, oy + 4, 1, 1, S)
+                                .ug_kind("output")
+                                .role("spoilage"),
+                        ]);
+                    }
+                }
+                // Candidate 2 (single-chest or fallback): 8-entity west-side bypass directly into
+                // existing steel-chest (ox, oy+5) + dedicated pole at (ox-1, oy+3).
+                {
+                    let mut west_pick = Entity::new(&inserter_name, ox - 1, oy + 1, 1, 1, E)
+                        .role("spoilage");
+                    west_pick.filter = Some(SPOILAGE.into());
+                    west_pick.spoil_priority = Some("spoiled-first".into());
+                    let mut west_drop = Entity::new(&inserter_name, ox - 1, oy + 5, 1, 1, W)
+                        .role("spoilage");
+                    west_drop.filter = Some(SPOILAGE.into());
+                    west_drop.spoil_priority = Some("spoiled-first".into());
+                    let mut west = vec![west_pick];
+                    for dy in 1..=5 {
+                        west.push(Entity::new(&belt_name, ox - 2, oy + dy, 1, 1, S).role("spoilage"));
+                    }
+                    west.push(west_drop);
+                    west.push(Entity::new(&pole_name, ox - 1, oy + 3, 1, 1, N).role("power"));
+                    candidates.push(west);
+                }
+
+                let mut chosen: Option<Vec<Entity>> = None;
+                let mut already_live = false;
+                for cand in candidates {
+                    if cand.iter().any(|e| {
+                        e.tiles().any(|t| {
+                            occupied_bus_tiles.contains(&t)
+                                || crate::logistics::base::is_tile_in_boxes(t, &banned)
+                        })
+                    }) {
+                        continue;
+                    }
+                    let check = ctx.bridge().call(
+                        "check_placement",
+                        json!({
+                            "surface": src,
+                            "mode": mode.as_str(),
+                            "entities": ctx.to_specs(&cand),
+                        }),
+                    )?;
+                    let conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
+                    let pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
+                    let exists = check["preflight"]["exists"].as_u64().unwrap_or(0);
+                    if conflict == 0 && pblock == 0 {
+                        if exists as usize == cand.len() {
+                            already_live = true;
+                        } else {
+                            chosen = Some(cand);
+                        }
+                        break;
+                    }
+                }
+                if already_live {
+                    continue;
+                }
+                let Some(entities) = chosen else {
+                    warnings.push(format!(
+                        "{src} 出口站 {} 的 {item} 入料口补装排腐臂受阻（冲突或禁建区）",
+                        m.id
+                    ));
+                    continue;
+                };
+                for e in &entities {
+                    occupied_bus_tiles.extend(e.tiles());
+                }
+                let mut plan = Plan::new(&plan_id, &format!("export-inlet-spoilage:{src}"), 0.0);
+                plan.district_id = district_id.to_string();
+                let mut step = PlanStep::new(
+                    "purge",
+                    "standalone",
+                    &format!("为 {src} 出口站 {item} 入料口补装排腐臂"),
+                );
+                step.params
+                    .insert("entities".into(), serde_json::to_value(&entities)?);
+                step.params.insert("_skip_follow_up".into(), json!(true));
+                plan.steps.push(step);
+                let snap = store.save_plan(&plan, Some(src), "pending")?;
+                recorded = snap.plans.get(&plan_id).cloned();
+            }
+            let recorded = recorded
+                .ok_or_else(|| Error::Command("找不到已保存的出口站入料口排腐补装计划".into()))?;
+            let progress = plan_run::run_locked(
+                ctx,
+                recorded,
+                plan_run::Options {
+                    mode: Some(mode),
+                    max_steps: 1,
+                    wait: true,
+                    timeout: 120.0,
+                },
+            )?;
+            if !progress.list_of("left").is_empty() {
+                return Err(Error::Command(format!(
+                    "{src} 出口站入料口排腐补装未完成（{plan_id}）：{progress}"
+                )));
+            }
+            retrofitted += 1;
+        }
+    }
+    Ok((retrofitted, warnings))
 }
 
 fn collect_bus_roboports(bus: &BusState) -> Vec<Point> {
@@ -6694,6 +6969,264 @@ mod tests {
         assert_eq!(added2, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_route_source_export_retrofits_legacy_perishable_depots_idempotently() {
+        use super::ensure_route_source_export;
+        use crate::core::{Bridge, BuildMode, Error, Json, JsonExt, Result, Settings};
+        use crate::geometry::bus_layout::{BusState, ModuleRec};
+        use crate::geometry::templates::base::{Entity, E, N, S, W};
+        use crate::geometry::templates::landing::SPOILAGE;
+        use crate::geometry::templates::platform::{build_export_depot, ExportDepotSpec};
+        use crate::logistics::LogisticsContext;
+        use crate::perception::scanner::PerceptionEngine;
+        use crate::rules::TechState;
+        use crate::world::{Plan, PlanStep, WorldStore, WorldTransaction};
+        use indexmap::IndexMap;
+        use std::collections::{BTreeMap, HashSet};
+        use std::sync::{Arc, Mutex, RwLock};
+
+        struct RetrofitBridge {
+            built: Mutex<Vec<Vec<Json>>>,
+            jobs: Mutex<Vec<Json>>,
+            checks: Mutex<usize>,
+        }
+        impl Bridge for RetrofitBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "check_placement" => {
+                        *self.checks.lock().unwrap() += 1;
+                        let n = args.list_of("entities").len();
+                        Ok(json!({"preflight": {"conflict": 0, "player_block": 0, "exists": 0, "ok": n}, "conflicts": []}))
+                    }
+                    "build" => {
+                        let ents = args.list_of("entities").to_vec();
+                        let n = ents.len();
+                        self.built.lock().unwrap().push(ents);
+                        let mut jobs = self.jobs.lock().unwrap();
+                        let jid = (jobs.len() + 1) as u64;
+                        let label = args["label"].as_str().unwrap_or("").to_string();
+                        jobs.push(json!({
+                            "id": jid,
+                            "state": "done",
+                            "label": label,
+                            "mode": args["mode"].as_str().unwrap_or("instant"),
+                            "placed": n,
+                            "built": n,
+                            "failed": 0,
+                            "counts": {"ok": n, "exists": 0, "conflict": 0},
+                        }));
+                        Ok(json!({"ok": true, "accepted": true, "job": jid, "state": "done", "placed": n, "built": n}))
+                    }
+                    "job_status" => {
+                        let jobs = self.jobs.lock().unwrap();
+                        if let Some(id) = args["id"].as_u64() {
+                            Ok(jobs
+                                .iter()
+                                .find(|j| j["id"].as_u64() == Some(id))
+                                .cloned()
+                                .unwrap_or_else(|| json!({"id": id, "state": "gone"})))
+                        } else {
+                            Ok(json!(jobs.clone()))
+                        }
+                    }
+                    "ping" => Ok(json!({"ok": true, "tick": 100})),
+                    "export_prototypes" => Ok(json!({})),
+                    "set_config" => Ok(json!({"ok": true})),
+                    "get_config" => Ok(json!({
+                        "human_margin": 2,
+                        "build_mode": "instant",
+                        "build_mode_from_game": true,
+                        "free_materials": false,
+                        "auto_craft": false
+                    })),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "enemy_bases" => Ok(json!({"bases": [], "demolishers": []})),
+                    "platform_network" => Ok(json!([])),
+                    other => Err(Error::Command(format!("unexpected bridge call: {other}"))),
+                }
+            }
+        }
+
+        let data = crate::rules::gamedata::bundled_space_age();
+        let run_case = |limit: i64, ox: i64, oy: i64, strip_inlet_purge: bool| {
+            let dir = std::env::temp_dir().join(format!(
+                "fai-export-spoilage-retrofit-{limit}-{strip_inlet_purge}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = WorldStore::new(&dir, "gleba");
+            let mut lay = build_export_depot(
+                &ExportDepotSpec {
+                    items: vec!["agricultural-science-pack".into()],
+                    limits: IndexMap::from([("agricultural-science-pack".into(), limit)]),
+                    belt: "transport-belt".into(),
+                    inserter: "fast-inserter".into(),
+                    pole: "small-electric-pole".into(),
+                    ..Default::default()
+                },
+                &data,
+            )
+            .unwrap();
+            if strip_inlet_purge {
+                // Simulate legacy fixed-v95 export_depot: no (1,1) purge inserter/top belt,
+                // and a legacy pole sitting at (bleed_x, 2).
+                let bleed_x = if limit > 600 { 12 } else { 2 };
+                lay.entities.retain(|e| {
+                    !(e.y == 1 && e.x >= 1) && !(e.x == bleed_x && e.y == 2)
+                });
+                lay.entities.push(Entity::new("small-electric-pole", bleed_x, 2, 1, 1, N).role("power"));
+            }
+            let shifted = lay.moved(ox, oy);
+            let mut bus = BusState::new(0, 0);
+            bus.modules.push(ModuleRec {
+                id: "route-export-gleba:export".into(),
+                name: "export_depot".into(),
+                kind: "export_depot".into(),
+                x: ox,
+                y: oy,
+                width: 17,
+                height: 10,
+                entities: shifted.entities.clone(),
+                ports: shifted.ports.clone(),
+                external: vec![],
+                warnings: vec![],
+                info: crate::world::store::map_from(json!({
+                    "kind": "export_depot",
+                    "export_items": ["agricultural-science-pack"],
+                })),
+            });
+            // Place a rocket silo within roboport coverage so silo-linking is already satisfied.
+            bus.modules.push(ModuleRec {
+                id: "p4:s1-silo".into(),
+                name: "silo".into(),
+                kind: "silo".into(),
+                x: ox + 10,
+                y: oy + 12,
+                width: 9,
+                height: 9,
+                entities: vec![Entity::new("rocket-silo", ox + 10, oy + 12, 9, 9, 0)],
+                ports: vec![],
+                external: vec![],
+                warnings: vec![],
+                info: Default::default(),
+            });
+            let mut seed_tx = WorldTransaction::new("seed-legacy-export");
+            seed_tx.district_data_updates.insert(
+                "bus-gleba-agriculture".into(),
+                json!({"bus_state": serde_json::to_value(&bus).unwrap()}),
+            );
+            store.commit(&seed_tx, Some("gleba")).unwrap();
+            // Mark legacy route-export plan as already done.
+            let mut done_plan = Plan::new("route-export-gleba-legacy", "route-export:gleba", 0.0);
+            done_plan.district_id = "bus-gleba-agriculture".into();
+            let mut done_step = PlanStep::new("export", "export_depot", "legacy");
+            done_step.status = "done".into();
+            done_plan.steps.push(done_step);
+            store.save_plan(&done_plan, Some("gleba"), "done").unwrap();
+
+            let bridge = Arc::new(RetrofitBridge {
+                built: Mutex::new(Vec::new()),
+                jobs: Mutex::new(Vec::new()),
+                checks: Mutex::new(0),
+            });
+            let settings = Arc::new(RwLock::new(Settings {
+                surface: "gleba".into(),
+                ..Default::default()
+            }));
+            let perception = Arc::new(PerceptionEngine::new(
+                settings.clone(),
+                bridge.clone(),
+                Some(data.clone()),
+                Some(TechState::everything()),
+            ));
+            let ctx = LogisticsContext::new(
+                settings,
+                perception,
+                Some(store.clone()),
+                Some("bus-gleba-agriculture".into()),
+                None,
+            );
+            let items = BTreeMap::from([("agricultural-science-pack".to_string(), limit)]);
+            let (_silos, sum1, warns1) =
+                ensure_route_source_export(&ctx, "gleba", &items, BuildMode::Instant).unwrap();
+            let (_silos2, sum2, warns2) =
+                ensure_route_source_export(&ctx, "gleba", &items, BuildMode::Instant).unwrap();
+            let built = bridge.built.lock().unwrap().clone();
+            let checks = *bridge.checks.lock().unwrap();
+            let assets: Vec<_> = store
+                .with_snapshot(Some("gleba"), |snap| {
+                    snap.assets.assets.values().cloned().collect::<Vec<_>>()
+                })
+                .unwrap();
+            let mod_tiles: HashSet<(i64, i64)> =
+                shifted.entities.iter().flat_map(Entity::tiles).collect();
+            let _ = std::fs::remove_dir_all(&dir);
+            (sum1, warns1, sum2, warns2, built, checks, assets, mod_tiles)
+        };
+
+        // 1) Legacy 6-stage FIFO depot at live coordinates (428, 26) with pole at (440, 28):
+        //    must retrofit 5 internal entities (spoilage arm + 2 belts + 2 undergrounds), 0 overlaps,
+        //    recorded in assets, and 100% idempotent on pass 2.
+        let (sum1, warns1, sum2, warns2, built, _checks, assets, mod_tiles) =
+            run_case(1000, 428, 26, true);
+        assert!(warns1.is_empty(), "unexpected warnings: {warns1:?}");
+        assert!(warns2.is_empty(), "unexpected pass-2 warnings: {warns2:?}");
+        assert_eq!(sum1["retrofitted_inlet_spoilage"], json!(1));
+        assert_eq!(sum2["retrofitted_inlet_spoilage"], json!(0));
+        assert_eq!(built.len(), 1, "must build exactly once across 2 passes");
+        let specs = &built[0];
+        assert_eq!(specs.len(), 5);
+        assert!(specs.iter().any(|s| {
+            s["n"] == "fast-inserter"
+                && s["x"] == 429.5
+                && s["y"] == 27.5
+                && s["d"] == W
+                && s["f"] == SPOILAGE
+                && s["sp"] == "spoiled-first"
+        }));
+        assert!(specs.iter().any(|s| s["n"] == "transport-belt" && s["x"] == 430.5 && s["y"] == 27.5 && s["d"] == E));
+        assert!(specs.iter().any(|s| s["n"] == "transport-belt" && s["x"] == 431.5 && s["y"] == 27.5 && s["d"] == S));
+        assert!(specs.iter().any(|s| s["n"] == "underground-belt" && s["x"] == 431.5 && s["y"] == 28.5 && s["d"] == S && s["u"] == "input"));
+        assert!(specs.iter().any(|s| s["n"] == "underground-belt" && s["x"] == 431.5 && s["y"] == 30.5 && s["d"] == S && s["u"] == "output"));
+        for s in specs {
+            let tx = s["x"].as_f64().unwrap().floor() as i64;
+            let ty = s["y"].as_f64().unwrap().floor() as i64;
+            assert!(!mod_tiles.contains(&(tx, ty)), "retrofit entity overlaps legacy depot at ({tx},{ty})");
+        }
+        assert_eq!(assets.len(), 5, "all 5 retrofit entities must be recorded in asset ledger");
+
+        // 2) Legacy single-chest perishable depot (limit=500): falls back to 8-entity west bypass.
+        let (sum1, warns1, sum2, warns2, built, _checks, assets, mod_tiles) =
+            run_case(500, 100, 20, true);
+        assert!(warns1.is_empty(), "unexpected warnings: {warns1:?}");
+        assert!(warns2.is_empty());
+        assert_eq!(sum1["retrofitted_inlet_spoilage"], json!(1));
+        assert_eq!(sum2["retrofitted_inlet_spoilage"], json!(0));
+        assert_eq!(built.len(), 1);
+        assert_eq!(built[0].len(), 8);
+        assert!(built[0].iter().any(|s| s["n"] == "fast-inserter" && s["x"] == 99.5 && s["y"] == 21.5 && s["d"] == E && s["f"] == SPOILAGE));
+        assert!(built[0].iter().any(|s| s["n"] == "fast-inserter" && s["x"] == 99.5 && s["y"] == 25.5 && s["d"] == W && s["f"] == SPOILAGE));
+        assert!(built[0].iter().any(|s| s["n"] == "small-electric-pole" && s["x"] == 99.5 && s["y"] == 23.5));
+        for s in &built[0] {
+            let tx = s["x"].as_f64().unwrap().floor() as i64;
+            let ty = s["y"].as_f64().unwrap().floor() as i64;
+            assert!(!mod_tiles.contains(&(tx, ty)), "west bypass overlaps legacy depot at ({tx},{ty})");
+        }
+        assert_eq!(assets.len(), 8);
+
+        // 3) New build_export_depot already includes (ox+1, oy+1) spoilage inserter: 0 retrofits, 0 RPC checks.
+        let (sum1, warns1, _sum2, _warns2, built, checks, _assets, _mod_tiles) =
+            run_case(1000, 428, 26, false);
+        assert!(warns1.is_empty());
+        assert_eq!(sum1["retrofitted_inlet_spoilage"], json!(0));
+        assert!(built.is_empty());
+        assert_eq!(checks, 0);
     }
 }
 
