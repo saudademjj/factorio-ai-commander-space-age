@@ -13,14 +13,39 @@ use serde_json::json;
 use std::collections::HashSet;
 use super::character::{self, Character};
 
+/// Factorio caps copper wire connections on any electric pole at 5.
+/// A pole already at 5 copper wires cannot auto-connect to a newly placed pole
+/// even when within `wire_distance`.
+const MAX_POLE_COPPER_WIRES: i64 = 5;
+
+fn all_network_poles(net: &Json) -> Vec<(f64, f64)> {
+    net.list_of("poles")
+        .iter()
+        .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
+        .collect()
+}
+
+fn connectable_network_poles(net: &Json) -> Vec<(f64, f64)> {
+    let free: Vec<(f64, f64)> = net
+        .list_of("poles")
+        .iter()
+        .filter(|p| p.get(2).and_then(Json::as_i64).unwrap_or(0) < MAX_POLE_COPPER_WIRES)
+        .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
+        .collect();
+    if free.is_empty() {
+        all_network_poles(net)
+    } else {
+        free
+    }
+}
+
 pub(super) fn ready_poles_near(ctx: &LogisticsContext, target: Tile, radius: f64) -> Result<Vec<Tile>> {
     let view = ctx.bridge().call("pole_networks", json!({"surface":ctx.surface()}))?;
     let target = (target.0 as f64 + 0.5, target.1 as f64 + 0.5);
     let mut poles: Vec<_> = view.list_of("networks").iter()
         .filter(|n| n.i64_or("gen_ready", 0) > 0)
-        .flat_map(|n| n.list_of("poles"))
-        .filter_map(|p| {
-            let pt = (p[0].as_f64()?,p[1].as_f64()?);
+        .flat_map(connectable_network_poles)
+        .filter_map(|pt| {
             (dist_f(pt,target) <= radius).then_some((pt.0.floor() as i64,pt.1.floor() as i64))
         }).collect();
     poles.sort_unstable();
@@ -423,16 +448,10 @@ pub(super) fn plan_next_anchor_link(
         .bridge()
         .call("pole_networks", json!({"surface": surface}))?;
     let networks = view.list_of("networks");
-    let points = |net: &Json| -> Vec<(f64, f64)> {
-        net.list_of("poles")
-            .iter()
-            .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
-            .collect()
-    };
     let sources: Vec<_> = networks
         .iter()
         .filter(|n| n.i64_or("gen_ready", 0) > 0)
-        .map(|n| (n, points(n)))
+        .map(|n| (n, connectable_network_poles(n)))
         .filter(|(_, poles)| !poles.is_empty())
         .collect();
     if sources.is_empty() {
@@ -448,10 +467,11 @@ pub(super) fn plan_next_anchor_link(
         .iter()
         .filter(|n| n.i64_or("gen_ready", 0) <= 0 || n.i64_or("starved", 0) > 0)
     {
-        let from = points(net);
-        if !from.iter().any(|&p| anchor_set.contains(&tile(p))) {
+        let all_from = all_network_poles(net);
+        if !all_from.iter().any(|&p| anchor_set.contains(&tile(p))) {
             continue;
         }
+        let from = connectable_network_poles(net);
         let (nearest, candidate_pairs) = select_candidate_pairs(net, &from, &sources, max_gap, 4);
         let Some((gap, _, _, _)) = nearest else {
             last_reason = Some("找不到可支援的正常电网".into());
@@ -502,16 +522,10 @@ fn link_selected(
         .bridge()
         .call("pole_networks", json!({"surface":surface}))?;
     let networks = view.list_of("networks");
-    let points = |net: &Json| -> Vec<(f64, f64)> {
-        net.list_of("poles")
-            .iter()
-            .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
-            .collect()
-    };
     let sources: Vec<_> = networks
         .iter()
         .filter(|n| n.i64_or("gen_ready", 0) > 0)
-        .map(|n| (n, points(n)))
+        .map(|n| (n, connectable_network_poles(n)))
         .filter(|(_, poles)| !poles.is_empty())
         .collect();
     let summary:Vec<_>=networks.iter().map(|n|json!({"id":n["id"],"poles":n.list_of("poles").len(),
@@ -527,11 +541,12 @@ fn link_selected(
                 && n.i64_or("gen_ready", 0) == 0
                 && (anchors.is_some() || n.i64_or("gen_total", 0) == 0))
     }) {
-        let from = points(net);
+        let all_from = all_network_poles(net);
         let tile = |(x, y): (f64, f64)| -> Tile { (x.floor() as i64, y.floor() as i64) };
-        if anchors.is_some_and(|anchors| !from.iter().any(|&p| anchors.contains(&tile(p)))) {
+        if anchors.is_some_and(|anchors| !all_from.iter().any(|&p| anchors.contains(&tile(p)))) {
             continue;
         }
+        let from = connectable_network_poles(net);
         let (nearest, candidate_pairs) = select_candidate_pairs(net, &from, &sources, max_gap, 4);
         let Some((gap, a, id, b)) = nearest else {
             if net.i64_or("gen_ready", 0) == 0 {
@@ -635,7 +650,7 @@ fn link_selected(
             let (from, to) = (center("from"), center("to"));
             let connected = after.list_of("networks").iter().find(|net| {
                 if net.i64_or("gen_ready", 0) <= 0 { return false; }
-                let centers = points(net);
+                let centers = all_network_poles(net);
                 centers.iter().any(|&p| dist_f(p, from) < 0.25)
                     && centers.iter().any(|&p| dist_f(p, to) < 0.25)
             });
@@ -710,27 +725,22 @@ pub(super) fn merge_generator_grids(
         .bridge()
         .call("pole_networks", json!({"surface": surface}))?;
     let networks = view.list_of("networks");
-    let points = |net: &Json| -> Vec<(f64, f64)> {
-        net.list_of("poles")
-            .iter()
-            .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
-            .collect()
-    };
     let tile = |(x, y): (f64, f64)| -> Tile { (x.floor() as i64, y.floor() as i64) };
     let mut target_sources: Vec<(&Json, Vec<(f64, f64)>)> = Vec::new();
     let mut gen_nets: Vec<(&Json, Vec<(f64, f64)>)> = Vec::new();
     for net in networks {
-        let poles = points(net);
-        if poles.is_empty() {
+        let all_poles = all_network_poles(net);
+        if all_poles.is_empty() {
             continue;
         }
-        let touches_gen = poles.iter().any(|&p| gen_anchor_set.contains(&tile(p)));
-        let touches_dist = poles.iter().any(|&p| district_anchors.contains(&tile(p)));
+        let touches_gen = all_poles.iter().any(|&p| gen_anchor_set.contains(&tile(p)));
+        let touches_dist = all_poles.iter().any(|&p| district_anchors.contains(&tile(p)));
+        let connectable = connectable_network_poles(net);
         if touches_dist {
-            target_sources.push((net, poles.clone()));
+            target_sources.push((net, connectable.clone()));
         }
         if touches_gen && !touches_dist {
-            gen_nets.push((net, poles));
+            gen_nets.push((net, connectable));
         }
     }
     if gen_nets.is_empty() || target_sources.is_empty() {
@@ -2268,5 +2278,53 @@ mod tests {
         let res = link(&ctx, "instant", 256.0, false, true).unwrap();
         assert_eq!(res["ok"], true, "sole daytime Fulgora lightning grid must pass power_link: {res}");
         assert_eq!(res["power_state"], "no_isolated_power_network");
+    }
+
+    #[test]
+    fn power_link_and_ready_poles_skip_five_wire_saturated_poles() {
+        // Reproduces Stage 14 Nauvis p14 stone mine isolation: (-341.5,-18.5) on net 567 sat
+        // 7.0 tiles from (-341.5,-11.5) on net 1, but (-341.5,-11.5) already had 5 copper wires
+        // (Factorio's hard max). Both ready_poles_near and power::link must target the 4-wire
+        // pole at (-339.5,-9.5) instead of the 5-wire saturated edge pole.
+        let data = crate::rules::gamedata::bundled_space_age();
+        let nets = json!({
+            "networks": [
+                {
+                    "id": 1,
+                    "poles": [[-341.5, -11.5, 5], [-346.5, -11.5, 5], [-339.5, -9.5, 4]],
+                    "gen_ready": 40,
+                    "gen_total": 40,
+                    "consumers": 200,
+                    "starved": 0
+                },
+                {
+                    "id": 567,
+                    "poles": [[-341.5, -18.5, 1], [-341.5, -20.5, 2]],
+                    "gen_ready": 0,
+                    "gen_total": 0,
+                    "consumers": 8,
+                    "starved": 8
+                }
+            ]
+        });
+        let bridge = Arc::new(RelayMockBridge::new(HashMap::new(), HashSet::new(), nets));
+        let settings = Arc::new(RwLock::new(Settings { surface: "nauvis".into(), ..Settings::default() }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(data),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, None, Some("bus-nauvis-late-science".into()), None);
+
+        let nearby = ready_poles_near(&ctx, (-342, -19), 32.0).unwrap();
+        assert_eq!(nearby, vec![(-340, -10)], "must exclude 5-wire saturated poles");
+
+        let res = link(&ctx, "instant", 256.0, false, true).unwrap();
+        assert_eq!(res["ok"], true, "power_link failed: {res}");
+        assert_eq!(res.list_of("links").len(), 1);
+        assert_eq!(res["links"][0]["to"], json!([-339.5, -9.5]));
+        assert_eq!(res["links"][0]["state"], "done");
+        assert!(!bridge.built.lock().unwrap().is_empty(), "must place at least one relay pole");
     }
 }
