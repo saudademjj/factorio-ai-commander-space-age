@@ -3132,64 +3132,93 @@ impl Supplier {
             let res: Result<(Layout, Tile, Vec<Entity>, Option<crate::geometry::templates::base::Port>, Vec<Entity>, Tile, bool)> = (|| {
                 let own: TS = self.built_entities().iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
                 let mut chosen: Option<(Layout, Tile, Vec<Entity>, Option<crate::geometry::templates::base::Port>, HashSet<Tile>, bool)> = None;
+                let max_sites = if crate::rules::surface_ctx::canonical_planet(&self.c.surface()) == "fulgora" { 12 } else { MINE_SITES };
+                let min_drills = if spec.drill == BIG_DRILL || spec.resource == "scrap" { 1 } else { SPLIT_MIN };
+                let drill_tiers = repair_drill_tiers(spec.drills, min_drills);
                 let try_phase = |phase_goals: &[(Tile, i64)], is_bypass: bool, tried: &mut TS, errs: &mut Vec<String>| -> Result<Option<(Layout, Tile, Vec<Entity>, Option<crate::geometry::templates::base::Port>, HashSet<Tile>, bool)>> {
                     if phase_goals.is_empty() {
                         return Ok(None);
                     }
-                    for _site in 0..MINE_SITES {
-                        let mut av = avoid.clone();
-                        av.extend(tried.iter().copied());
-                        av.extend(own.iter().copied());
-                        let mine = match self.fit_mine_opt(&spec, rec.target, &av, supplemental) {
-                            Ok(m) => m,
-                            Err(ex) if is_supply_err(&ex) => {
-                                errs.push(trunc_chars(&ex.to_string(), 120));
-                                break;
-                            }
-                            Err(ex) => return Err(ex),
-                        };
-                        let port = mine.ports.iter().find(|p| p.kind == "out").cloned().ok_or_else(|| supply_err("矿场布局缺出口"))?;
-                        let fport = mine.ports.iter().find(|p| p.kind == "in" && p.external).cloned();
-                        let f_keep: HashSet<Tile> = fport.as_ref().map(|f| [f.outside(), (2 * f.outside().0 - f.x, 2 * f.outside().1 - f.y)].into_iter().collect()).unwrap_or_default();
-                        let st = port.outside();
-                        let pool: Vec<(Tile, i64)> = phase_goals.iter().copied().filter(|g| !avoid.contains(&g.0)).collect();
-                        let near = select_spaced_join_goals(&pool, st, max_goal_tries, JOIN_GOAL_SPACING);
-                        let mt: TS = mine.entities.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
-                        let mut disconnected = false;
-                        for (goal, gdir) in near {
-                            // 不把旧送料腿两侧全部备选格都塞进 av2（obstacles 已保护既有带不误插），
-                            // 否则会把旧带封成 3 格宽实心墙导致平行接近或跨带全部失败。
-                            let mut av2 = mt.clone();
-                            av2.extend(avoid.iter().copied());
-                            av2.extend(f_keep.iter().copied());
-                            let routed = if is_bypass {
-                                self.route_smart_with_access(
-                                    belt, st, port.d, goal, gdir, &mine.entities, &av2, None, true, port_access.as_ref(),
-                                )
-                            } else {
-                                self.mine_leg(belt, st, port.d, goal, gdir, &mine.entities, &av2, port_access.as_ref())
-                            };
-                            match routed {
-                                Ok(path) => {
-                                    return Ok(Some((mine.clone(), goal, path, fport.clone(), f_keep.clone(), is_bypass)));
-                                }
+                    let mut any_disconnected = false;
+                    for (tier_idx, &tier_drills) in drill_tiers.iter().enumerate() {
+                        if tier_idx > 0 && !any_disconnected {
+                            break;
+                        }
+                        let mut tier_spec = spec.clone();
+                        tier_spec.drills = tier_drills;
+                        let site_budget = if tier_idx == 0 { max_sites } else { MINE_SITES };
+                        for _site in 0..site_budget {
+                            let mut av = avoid.clone();
+                            av.extend(tried.iter().copied());
+                            av.extend(own.iter().copied());
+                            let mine = match self.fit_mine_opt(&tier_spec, rec.target, &av, supplemental) {
+                                Ok(m) => m,
                                 Err(ex) if is_supply_err(&ex) => {
-                                    let msg = ex.to_string();
-                                    if msg.contains("不连通") {
-                                        disconnected = true;
-                                    }
-                                    errs.push(trunc_chars(&msg, 120));
+                                    errs.push(trunc_chars(&ex.to_string(), 120));
+                                    break;
                                 }
                                 Err(ex) => return Err(ex),
+                            };
+                            let port = mine.ports.iter().find(|p| p.kind == "out").cloned().ok_or_else(|| supply_err("矿场布局缺出口"))?;
+                            let fport = mine.ports.iter().find(|p| p.kind == "in" && p.external).cloned();
+                            let f_keep: HashSet<Tile> = fport.as_ref().map(|f| [f.outside(), (2 * f.outside().0 - f.x, 2 * f.outside().1 - f.y)].into_iter().collect()).unwrap_or_default();
+                            let st = port.outside();
+                            let pool: Vec<(Tile, i64)> = phase_goals.iter().copied().filter(|g| !avoid.contains(&g.0)).collect();
+                            let near = select_spaced_join_goals(&pool, st, max_goal_tries, JOIN_GOAL_SPACING);
+                            let mt: TS = mine.entities.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+                            let mut disconnected = false;
+                            let mut blacklist_cluster = false;
+                            for (goal, gdir) in near {
+                                // 不把旧送料腿两侧全部备选格都塞进 av2（obstacles 已保护既有带不误插），
+                                // 否则会把旧带封成 3 格宽实心墙导致平行接近或跨带全部失败。
+                                let mut av2 = mt.clone();
+                                av2.extend(avoid.iter().copied());
+                                av2.extend(f_keep.iter().copied());
+                                let routed = if is_bypass {
+                                    self.route_smart_with_access(
+                                        belt, st, port.d, goal, gdir, &mine.entities, &av2, None, true, port_access.as_ref(),
+                                    )
+                                } else {
+                                    self.mine_leg(belt, st, port.d, goal, gdir, &mine.entities, &av2, port_access.as_ref())
+                                };
+                                match routed {
+                                    Ok(path) => {
+                                        return Ok(Some((mine.clone(), goal, path, fport.clone(), f_keep.clone(), is_bypass)));
+                                    }
+                                    Err(ex) if is_supply_err(&ex) => {
+                                        let msg = ex.to_string();
+                                        if msg.contains("不连通") {
+                                            disconnected = true;
+                                            any_disconnected = true;
+                                        }
+                                        if should_blacklist_mine_cluster(&msg) {
+                                            blacklist_cluster = true;
+                                        }
+                                        errs.push(trunc_chars(&msg, 120));
+                                    }
+                                    Err(ex) => return Err(ex),
+                                }
                             }
-                        }
-                        tried.extend(mt.iter().copied());
-                        tried.insert(st);
-                        if disconnected {
-                            // 与 supply() 一致：不连通时整片排除 TRIED_PAD，迫使下一轮换到其他矿簇而不是原地平移。
-                            for x in (st.0 - TRIED_PAD)..=(st.0 + TRIED_PAD) {
-                                for y in (st.1 - TRIED_PAD)..=(st.1 + TRIED_PAD) {
-                                    tried.insert((x, y));
+                            tried.extend(mt.iter().copied());
+                            tried.insert(st);
+                            if disconnected || blacklist_cluster {
+                                // 与 supply() 一致：不连通/寻路失败时整簇排除 cluster_box + TRIED_PAD，
+                                // 迫使下一轮换到其他矿簇（并让 cluster_box_avoided 省出细扫名额）。
+                                if let Some(b) = mine.info.get("cluster_box").and_then(|v| v.as_array()) {
+                                    let bx0 = b.first().and_then(as_i64).unwrap_or(0);
+                                    let by0 = b.get(1).and_then(as_i64).unwrap_or(0);
+                                    let bx1 = b.get(2).and_then(as_i64).unwrap_or(0);
+                                    let by1 = b.get(3).and_then(as_i64).unwrap_or(0);
+                                    for x in (bx0 - 4)..=(bx1 + 4) {
+                                        for y in (by0 - 4)..=(by1 + 4) {
+                                            tried.insert((x, y));
+                                        }
+                                    }
+                                }
+                                for x in (st.0 - TRIED_PAD)..=(st.0 + TRIED_PAD) {
+                                    for y in (st.1 - TRIED_PAD)..=(st.1 + TRIED_PAD) {
+                                        tried.insert((x, y));
+                                    }
                                 }
                             }
                         }
@@ -3205,7 +3234,7 @@ impl Supplier {
                     }
                 }
                 let Some((mine, goal, path, fport, f_keep, used_bypass)) = chosen else {
-                    return Err(supply_err(format!("{} 处新矿场都接不回旧送料腿（含旁路兜底）：{}", MINE_SITES, errs.iter().take(3).cloned().collect::<Vec<_>>().join("；"))));
+                    return Err(supply_err(format!("{} 处新矿场都接不回旧送料腿（含旁路兜底）：{}", max_sites, errs.iter().take(3).cloned().collect::<Vec<_>>().join("；"))));
                 };
                 let st = mine.ports.iter().find(|p| p.kind == "out").unwrap().outside();
                 let mut planned: Vec<Entity> = mine.entities.iter().cloned().chain(path.iter().cloned()).collect();
@@ -3914,4 +3943,34 @@ fn select_diverse_tap_candidates(
 
 fn should_blacklist_mine_cluster(err: &str) -> bool {
     err.contains("不连通") || err.contains("找不到路线")
+}
+
+/// Ordered drill-count fallback tiers for `repair_mine` when all full-size candidate patches
+/// sit across unbridgeable terrain (e.g. Fulgora deep oil ocean), allowing smaller dry-island
+/// patches on the same landmass to be mined cleanly.
+fn repair_drill_tiers(requested: i64, min_drills: i64) -> Vec<i64> {
+    let mut tiers = vec![requested.max(1)];
+    let mut n = requested.max(1);
+    while n > min_drills {
+        let next = min_drills.max((2 * n).div_euclid(3));
+        if next >= n {
+            break;
+        }
+        tiers.push(next);
+        n = next;
+    }
+    tiers
+}
+
+#[cfg(test)]
+mod repair_mine_fallback_tests {
+    use super::repair_drill_tiers;
+
+    #[test]
+    fn repair_drill_tiers_steps_down_big_scrap_mines_to_same_island_sizes() {
+        assert_eq!(repair_drill_tiers(4, 1), vec![4, 2, 1]);
+        assert_eq!(repair_drill_tiers(6, 1), vec![6, 4, 2, 1]);
+        assert_eq!(repair_drill_tiers(2, 1), vec![2, 1]);
+        assert_eq!(repair_drill_tiers(1, 1), vec![1]);
+    }
 }
