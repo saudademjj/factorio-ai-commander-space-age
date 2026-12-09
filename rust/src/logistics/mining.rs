@@ -4172,7 +4172,7 @@ mod repair_mine_fallback_tests {
         assert_eq!(relaxed[0].2, lease.x1.max(end + 8));
         // Built bus + lease (266..476) stay protected; east island patch (555,167) and leg (543,175) are unblocked.
         assert!(relaxed[0].0 <= 475 && 475 < relaxed[0].2);
-        assert!(relaxed[0].2 <= 543 && relaxed[0].2 <= 555);
+        assert!(relaxed[0].2 <= 543);
     }
 
     #[test]
