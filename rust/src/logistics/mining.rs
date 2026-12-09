@@ -53,8 +53,8 @@ pub const TAP_DETOUR: (f64, f64) = (1.5, 20.0);
 pub const NEST_CLUSTERS: usize = 6;
 /// 每次选址最多对前 N 个按绕障距离排序的矿簇做 RCON 细扫（含无敌人模式，防止失败路径扫描爆炸）。
 pub const MAX_SCAN_CLUSTERS: usize = 6;
-/// Fulgora 群岛地图最近若干矿簇常落在隔海岛屿上，需与 max_sites=12 匹配的细扫预算才能触及同岛矿点。
-pub const FULGORA_SCAN_CLUSTERS: usize = 12;
+/// Fulgora 群岛地图最近若干矿簇常落在隔海岛屿上，需与 max_sites=16 匹配的细扫预算才能触及同岛矿点。
+pub const FULGORA_SCAN_CLUSTERS: usize = 16;
 /// 选址评分中单座矿场的固定路线开销（防止极小远矿压过正常规模矿场，并支持分支限界早停）。
 pub const SITE_ROUTE_OVERHEAD: f64 = 60.0;
 /// 缩减钻机台数或补充矿场时，拒绝“过远且低产”的劣质小矿点（如 2 台钻机拉 733 格带）。
@@ -563,6 +563,8 @@ pub struct Supplier {
     pub recs: IndexMap<String, SupplyRec>,
     pub notes: Vec<String>,
     pub(crate) pending_bus_area: Option<crate::core::BoxI>,
+    relax_east_bus_reserve: bool,
+    skip_full_footprint_first: bool,
 }
 
 fn clamp_i(v: i64, lo: i64, hi: i64) -> i64 {
@@ -596,7 +598,14 @@ pub(super) fn detour_bounds(
 
 impl Supplier {
     pub fn new(c: LogisticsContext) -> Result<Supplier> {
-        let mut s = Supplier { c, recs: IndexMap::new(), notes: vec![], pending_bus_area: None };
+        let mut s = Supplier {
+            c,
+            recs: IndexMap::new(),
+            notes: vec![],
+            pending_bus_area: None,
+            relax_east_bus_reserve: false,
+            skip_full_footprint_first: false,
+        };
         s.load();
         Ok(s)
     }
@@ -682,7 +691,7 @@ impl Supplier {
         };
         let end = BusManager::new(st.clone(), self.data()).next_slot_x(&st, 0);
         let east = self.pending_bus_area.unwrap_or(b);
-        let mut v = bus_keepout_boxes(&st, b, east, end).to_vec();
+        let mut v = bus_keepout_boxes_with_reserve(&st, b, east, end, self.relax_east_bus_reserve).to_vec();
         v.extend(other);
         v
     }
@@ -1068,6 +1077,9 @@ impl Supplier {
     }
 
     fn find_mine_in_radius(&self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64) -> Result<Layout> {
+        if self.skip_full_footprint_first {
+            return self.find_mine_with_coverage(spec, near, avoid, radius, false);
+        }
         match self.find_mine_with_coverage(spec, near, avoid, radius, true) {
             Err(error) if mine_does_not_fit(&error) => {
                 self.find_mine_with_coverage(spec, near, avoid, radius, false)
@@ -3083,7 +3095,6 @@ impl Supplier {
     }
 
     fn extend_inner(&mut self, sid: &str, item: &str, anchors: &[Tile], mode: &str, belt: &str, pole: &str, drill: &str, rate: Option<f64>, attempts: usize, goal_tries: usize, add_: bool, supplemental: bool) -> Result<Json> {
-        let data = self.data();
         let (rec, feed) = match self.recs.get(sid) {
             Some(r) => match r.feeds.get(item) {
                 Some(f) => (r.clone(), f.clone()),
@@ -3094,6 +3105,81 @@ impl Supplier {
         if feed.parent.is_some() {
             return Err(supply_err(format!("{} 的 {} 是从别的线分接来的，要修上游那条", sid, item)));
         }
+        let first = self.extend_inner_pass(
+            sid, item, &rec, &feed, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, supplemental, false,
+        );
+        let should_fallback = match &first {
+            Ok(v) => v.get("ok").and_then(Value::as_bool) != Some(true)
+                && !v.get("reason").and_then(Value::as_str).unwrap_or("").starts_with("游戏拒绝施工"),
+            Err(e) => is_supply_err(e),
+        };
+        if !should_fallback {
+            return first;
+        }
+        // Fallback when normal keepout / full-footprint search cannot reach any patch
+        // (e.g. finite Fulgora dry island where speculative +192 east bus growth reserve
+        // covers the island's remaining sparse scrap patches and existing leg join points).
+        let fallback = self.extend_inner_pass(
+            sid, item, &rec, &feed, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, supplemental, true,
+        );
+        match (&first, &fallback) {
+            (_, Ok(v)) if v.get("ok").and_then(Value::as_bool) == Some(true) => fallback,
+            (Ok(_), Err(e)) if is_supply_err(e) => first,
+            _ => fallback,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extend_inner_pass(
+        &mut self,
+        sid: &str,
+        item: &str,
+        rec: &SupplyRec,
+        feed: &Feed,
+        anchors: &[Tile],
+        mode: &str,
+        belt: &str,
+        pole: &str,
+        drill: &str,
+        rate: Option<f64>,
+        attempts: usize,
+        goal_tries: usize,
+        add_: bool,
+        supplemental: bool,
+        fallback_relaxed: bool,
+    ) -> Result<Json> {
+        let prev_relax = self.relax_east_bus_reserve;
+        let prev_skip = self.skip_full_footprint_first;
+        self.relax_east_bus_reserve = fallback_relaxed;
+        self.skip_full_footprint_first = fallback_relaxed;
+        let res = self.extend_inner_pass_body(
+            sid, item, rec, feed, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, supplemental, fallback_relaxed,
+        );
+        self.relax_east_bus_reserve = prev_relax;
+        self.skip_full_footprint_first = prev_skip;
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extend_inner_pass_body(
+        &mut self,
+        sid: &str,
+        item: &str,
+        rec: &SupplyRec,
+        feed: &Feed,
+        anchors: &[Tile],
+        mode: &str,
+        belt: &str,
+        pole: &str,
+        drill: &str,
+        rate: Option<f64>,
+        attempts: usize,
+        goal_tries: usize,
+        add_: bool,
+        supplemental: bool,
+        fallback_relaxed: bool,
+    ) -> Result<Json> {
+        let data = self.data();
         let need = rate.unwrap_or(feed.load);
         let use_drill = self.drill_for(item, drill);
         let n = self.drills_for(item, need, &use_drill)?;
@@ -3114,15 +3200,20 @@ impl Supplier {
             )?;
             Ok(raw.into_iter().filter(|g| !fb.contains(&g.0)).collect())
         };
-        let goals = filter_goals(self.join_goals(&rec, item))?;
+        let goals = filter_goals(self.join_goals(rec, item))?;
         let taken_built: HashSet<Tile> = self.built_entities().iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
-        let bypass_goals: Vec<(Tile, i64)> = filter_goals(bypass_join_goals(&rec, item, &taken_built))?
+        let bypass_goals: Vec<(Tile, i64)> = filter_goals(bypass_join_goals(rec, item, &taken_built))?
             .into_iter()
             .filter(|g| !goals.contains(g))
             .collect();
         if goals.is_empty() && bypass_goals.is_empty() {
             return Err(supply_err(format!("{} 的 {} 送料腿旁边与末端旁路均没有空格可以并进去", sid, item)));
         }
+        let search_near = if fallback_relaxed {
+            extend_fallback_search_near(rec, item, &goals, &bypass_goals)
+        } else {
+            rec.target
+        };
         let max_goal_tries = goal_tries.max(6);
         let mut avoid: TS = TS::default();
         let mut last_err = String::new();
@@ -3132,7 +3223,11 @@ impl Supplier {
             let res: Result<(Layout, Tile, Vec<Entity>, Option<crate::geometry::templates::base::Port>, Vec<Entity>, Tile, bool)> = (|| {
                 let own: TS = self.built_entities().iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
                 let mut chosen: Option<(Layout, Tile, Vec<Entity>, Option<crate::geometry::templates::base::Port>, HashSet<Tile>, bool)> = None;
-                let max_sites = if crate::rules::surface_ctx::canonical_planet(&self.c.surface()) == "fulgora" { 12 } else { MINE_SITES };
+                let max_sites = if crate::rules::surface_ctx::canonical_planet(&self.c.surface()) == "fulgora" {
+                    FULGORA_SCAN_CLUSTERS
+                } else {
+                    MINE_SITES
+                };
                 let min_drills = if spec.drill == BIG_DRILL || spec.resource == "scrap" { 1 } else { SPLIT_MIN };
                 let drill_tiers = repair_drill_tiers(spec.drills, min_drills);
                 let try_phase = |phase_goals: &[(Tile, i64)], is_bypass: bool, tried: &mut TS, errs: &mut Vec<String>| -> Result<Option<(Layout, Tile, Vec<Entity>, Option<crate::geometry::templates::base::Port>, HashSet<Tile>, bool)>> {
@@ -3140,7 +3235,7 @@ impl Supplier {
                         return Ok(None);
                     }
                     let mut any_disconnected = false;
-                    for (tier_idx, &tier_drills) in drill_tiers.iter().enumerate() {
+                    'tiers: for (tier_idx, &tier_drills) in drill_tiers.iter().enumerate() {
                         if tier_idx > 0 && !any_disconnected {
                             break;
                         }
@@ -3151,10 +3246,13 @@ impl Supplier {
                             let mut av = avoid.clone();
                             av.extend(tried.iter().copied());
                             av.extend(own.iter().copied());
-                            let mine = match self.fit_mine_opt(&tier_spec, rec.target, &av, supplemental) {
+                            let mine = match self.fit_mine_opt(&tier_spec, search_near, &av, supplemental) {
                                 Ok(m) => m,
                                 Err(ex) if is_supply_err(&ex) => {
                                     errs.push(trunc_chars(&ex.to_string(), 120));
+                                    if mine_does_not_fit(&ex) {
+                                        break 'tiers;
+                                    }
                                     break;
                                 }
                                 Err(ex) => return Err(ex),
@@ -3465,25 +3563,86 @@ fn bus_cross_pole_access(st: &BusState, path: &[Entity], base: Option<&TS>) -> O
     Some(access)
 }
 
+#[cfg(test)]
 fn bus_keepout_boxes(
     st: &crate::geometry::bus_layout::BusState,
     b: crate::core::BoxI,
     east: crate::core::BoxI,
     end: i64,
 ) -> [(i64, i64, i64, i64); 3] {
+    bus_keepout_boxes_with_reserve(st, b, east, end, false)
+}
+
+fn bus_keepout_boxes_with_reserve(
+    st: &crate::geometry::bus_layout::BusState,
+    b: crate::core::BoxI,
+    east: crate::core::BoxI,
+    end: i64,
+    relax_east_reserve: bool,
+) -> [(i64, i64, i64, i64); 3] {
     let g = st.geom();
     let compact = b.x1 - b.x0 <= 128;
     // Reserve northward lane-growth headroom and an eastward growth buffer past `end` even
     // after the bus outgrows its initial lease bounds, so pipes and mining belts coming from
     // northern/eastern patches route clear of future bus lanes and module slots.
+    // When `relax_east_reserve` is enabled during mine-repair fallback, trim only the
+    // speculative eastward growth buffer past `(end + 8).max(b.x1).max(east.x1)` while
+    // still protecting the entire built bus, its district lease, and pending bus area.
     let north_lanes = if compact { 8 } else { 16 };
     let bus_y0 = b.y0.min(g.north_edge(st.rows() + north_lanes) - 2);
-    let east_reserve = if compact { 48 } else { 192 };
+    let east_reserve = if relax_east_reserve {
+        8
+    } else if compact {
+        48
+    } else {
+        192
+    };
     [
         (end, bus_y0.min(east.y0), (end + east_reserve).max(b.x1).max(east.x1), b.y1.max(east.y1)),
         (b.x0, bus_y0, st.x0 + 1, g.b + 1),
         (st.x0, bus_y0, (st.x0 + 1).max(end), g.slot_y()),
     ]
+}
+
+/// Choose a safe search anchor for mine-repair fallback: pick the valid join goal closest
+/// to the depleted mine leg (so finite-island repairs rank adjacent same-island patches
+/// ahead of off-island clusters and keep `belt_estimator` starting on an unblocked tile).
+fn extend_fallback_search_near(
+    rec: &SupplyRec,
+    item: &str,
+    goals: &[(Tile, i64)],
+    bypass_goals: &[(Tile, i64)],
+) -> Tile {
+    let mut drill_xs = 0i64;
+    let mut drill_ys = 0i64;
+    let mut drill_n = 0i64;
+    for (leg_item, drills) in Supplier::legs(rec) {
+        if leg_item != item {
+            continue;
+        }
+        for d in drills {
+            drill_xs += d.x + d.w / 2;
+            drill_ys += d.y + d.h / 2;
+            drill_n += 1;
+        }
+    }
+    let anchor = if drill_n > 0 {
+        (drill_xs / drill_n, drill_ys / drill_n)
+    } else if let Some(feed) = rec.feeds.get(item) {
+        feed.tiles
+            .iter()
+            .copied()
+            .max_by_key(|t| (t.0 - rec.target.0).abs() + (t.1 - rec.target.1).abs())
+            .unwrap_or(rec.target)
+    } else {
+        rec.target
+    };
+    goals
+        .iter()
+        .chain(bypass_goals.iter())
+        .map(|&(t, _)| t)
+        .min_by_key(|t| ((t.0 - anchor.0).abs() + (t.1 - anchor.1).abs(), *t))
+        .unwrap_or(rec.target)
 }
 
 #[cfg(test)]
@@ -3964,7 +4123,15 @@ fn repair_drill_tiers(requested: i64, min_drills: i64) -> Vec<i64> {
 
 #[cfg(test)]
 mod repair_mine_fallback_tests {
-    use super::repair_drill_tiers;
+    use super::{
+        bus_keepout_boxes, bus_keepout_boxes_with_reserve, extend_fallback_search_near,
+        repair_drill_tiers, Feed, SupplyRec, FULGORA_SCAN_CLUSTERS,
+    };
+    use crate::core::BoxI;
+    use crate::geometry::bus_layout::{BusState, Lane};
+    use crate::geometry::templates::base::{Entity, E, N, W};
+    use indexmap::IndexMap;
+    use serde_json::json;
 
     #[test]
     fn repair_drill_tiers_steps_down_big_scrap_mines_to_same_island_sizes() {
@@ -3972,5 +4139,81 @@ mod repair_mine_fallback_tests {
         assert_eq!(repair_drill_tiers(6, 1), vec![6, 4, 2, 1]);
         assert_eq!(repair_drill_tiers(2, 1), vec![2, 1]);
         assert_eq!(repair_drill_tiers(1, 1), vec![1]);
+        assert_eq!(FULGORA_SCAN_CLUSTERS, 16);
+    }
+
+    #[test]
+    fn bus_keepout_relax_east_reserve_keeps_built_bus_protected_and_unblocks_island_patches() {
+        let mut st = BusState::new(272, 174);
+        for idx in 0..16 {
+            st.lanes.push(Lane {
+                index: idx,
+                item: format!("item-{idx}"),
+                fc: 280 + idx * 3,
+                from_west: false,
+                supply: 1.0,
+                demand: 0.5,
+                key: None,
+                to_end: false,
+                quota: false,
+            });
+        }
+        let lease = BoxI::new(266, 148, 476, 202);
+        let end = 466;
+        let normal = bus_keepout_boxes(&st, lease, lease, end);
+        assert_eq!(normal[0].2, end + 192);
+        // Speculative +192 east buffer swallowed both same-island scrap patches (482,149) and (555,167).
+        assert!(normal[0].0 <= 555 && 555 < normal[0].2 && normal[0].1 <= 167 && 167 < normal[0].3);
+
+        let relaxed = bus_keepout_boxes_with_reserve(&st, lease, lease, end, true);
+        assert_eq!(relaxed[1], normal[1], "west bus margin must remain protected");
+        assert_eq!(relaxed[2], normal[2], "built bus lanes and headroom must remain protected");
+        assert_eq!(relaxed[0].0, end);
+        assert_eq!(relaxed[0].2, lease.x1.max(end + 8));
+        // Built bus + lease (266..476) stay protected; east island patch (555,167) and leg (543,175) are unblocked.
+        assert!(relaxed[0].0 <= 475 && 475 < relaxed[0].2);
+        assert!(relaxed[0].2 <= 543 && relaxed[0].2 <= 555);
+    }
+
+    #[test]
+    fn extend_fallback_search_near_prefers_goal_near_depleted_mine_end() {
+        let mut feeds = IndexMap::new();
+        feeds.insert(
+            "scrap".into(),
+            Feed {
+                tiles: vec![(543, 172), (543, 196), (277, 196)],
+                cap: 20.0,
+                load: 19.5,
+                parent: None,
+                tappable: true,
+            },
+        );
+        let mut drills = Vec::new();
+        for y in [170, 176, 182, 188] {
+            let mut d = Entity::new("big-mining-drill", 544, y, 5, 5, W);
+            d.role = "drill".into();
+            drills.push(d);
+        }
+        let rec = SupplyRec {
+            id: "p2:s1-recycle:in".into(),
+            items: vec!["scrap".into()],
+            target: (276, 196),
+            d: N,
+            entities: drills,
+            job: Some(1),
+            mines: vec![json!({"item": "scrap", "drills": 4})],
+            feeds,
+            fluid: None,
+        };
+        let goals = vec![((280, 208), N), ((513, 208), N), ((542, 181), E)];
+        let bypass = vec![((276, 197), N)];
+        assert_eq!(
+            extend_fallback_search_near(&rec, "scrap", &goals, &bypass),
+            (542, 181)
+        );
+        assert_eq!(
+            extend_fallback_search_near(&rec, "scrap", &[], &[]),
+            (276, 196)
+        );
     }
 }
