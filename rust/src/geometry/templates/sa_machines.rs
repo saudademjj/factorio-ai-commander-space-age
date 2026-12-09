@@ -1297,6 +1297,20 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
                     e.filter = Some("spoilage".into());
                     e.spoil_priority = Some("spoiled-first".into());
                 })?;
+                // On 2-input biochambers (e.g. rocket-fuel-from-jelly, bioplastic) whose in_b
+                // drop runs vertically along (sp_x - 1, y_in_belt - 1) right beside the west face
+                // of the heating-tower, add a parallel pre-merge spoilage purge inserter so long
+                // perishable belts (jelly 4m / yumako-mash 3m) never overwhelm a single drain arm.
+                if so_in.len() == 2
+                    && sp_x == x_entry + 2
+                    && !so_in.iter().any(|(it, _)| it == "spoilage")
+                    && !lay.occupied((sp_x, y_in_belt - 1))
+                {
+                    lay.place_with(data, &spec.inserter, sp_x, y_in_belt - 1, W, "spoilage", |e| {
+                        e.filter = Some("spoilage".into());
+                        e.spoil_priority = Some("spoiled-first".into());
+                    })?;
+                }
                 let ht_y = (y_in_belt - 2).max(0);
                 lay.place(data, HEATING_TOWER, sp_x + 1, ht_y, N, "spoilage")?;
                 top_ht_right = Some(sp_x + 3);
@@ -2422,6 +2436,12 @@ mod tests {
         assert!(check_sa_fluids(&rf_lay.entities, &data, false).ok(), "rocket-fuel fluids");
         assert!(simulate_flow(&rf_lay, &data, None).issues.is_empty(), "rocket-fuel flow");
         assert!(rf_lay.entities.iter().any(|e| e.recipe.as_deref() == Some("nutrients-from-spoilage")));
+        let rf_in_spoil_arms = rf_lay
+            .entities
+            .iter()
+            .filter(|e| e.role == "spoilage" && e.filter.as_deref() == Some("spoilage") && e.x == 4 && e.y <= 2)
+            .count();
+        assert_eq!(rf_in_spoil_arms, 2, "rocket-fuel-from-jelly must place 2 input spoilage purge inserters");
         // 2-biochamber yumako-processing must return seeds from BOTH machines to out_seed and expose 12.0/s cap.
         for pole in ["small-electric-pole", "medium-electric-pole"] {
             let mut y2_spec = SaSpec::new("yumako-processing");

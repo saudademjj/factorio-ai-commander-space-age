@@ -2217,6 +2217,7 @@ fn ensure_route_source_export(
     let mut linked_robonet = 0usize;
     let mut retrofitted_inlet_spoilage = 0usize;
     let mut retrofitted_seed_burners = 0usize;
+    let mut retrofitted_spoilage_drains = 0usize;
     let mut gleba_kickstart: Option<Json> = None;
     let mut robonet_link_ok = true;
     let load_ports = |store: &crate::world::WorldStore| -> Result<(Option<BusState>, Vec<Point>)> {
@@ -2261,6 +2262,15 @@ fn ensure_route_source_export(
                 )?;
                 retrofitted_seed_burners = added_burners;
                 warnings.extend(burner_warns);
+                let (added_drains, drain_warns) = ensure_gleba_input_spoilage_drain_throughput(
+                    &src_ctx,
+                    src,
+                    &district_id,
+                    &fresh_bus,
+                    mode,
+                )?;
+                retrofitted_spoilage_drains = added_drains;
+                warnings.extend(drain_warns);
                 let (ks, ks_warn) = ensure_gleba_biochambers_running(
                     &src_ctx,
                     src,
@@ -2547,6 +2557,7 @@ fn ensure_route_source_export(
         "linked_robonet": linked_robonet,
         "retrofitted_inlet_spoilage": retrofitted_inlet_spoilage,
         "retrofitted_seed_burners": retrofitted_seed_burners,
+        "retrofitted_spoilage_drains": retrofitted_spoilage_drains,
         "robonet_link_ok": robonet_link_ok,
         "silos": all_silos.len(),
     });
@@ -2922,6 +2933,397 @@ fn ensure_gleba_farm_seed_overflow_burner(
             )));
         }
         retrofitted += 1;
+    }
+    Ok((retrofitted, warnings))
+}
+
+/// Retrofits legacy Gleba biochamber / bacteria modules whose perishable input belt runs south
+/// along `(hx - 2, hy..=hy+2)` beside a 3x3 spoilage `heating-tower` at `(hx, hy)` with only a
+/// single drain inserter at `(hx - 1, hy + 2)`. Long perishable belts (e.g. 340-tile `jelly` at
+/// 4 min shelf life = ~11.3 spoilage/s) overwhelm one `fast-inserter` (~4.6/s) and permanently
+/// deadlock downstream `rocket-fuel-from-jelly` / bacteria / plastic. Adds high-throughput
+/// `spoilage`-filtered inserters (`bulk-inserter` when unlocked) at `(hx - 1, hy)` and
+/// `(hx - 1, hy + 1)` (plus a grid-connected pole if uncovered), skipping modules that intentionally
+/// consume `spoilage` as an ingredient (e.g. `biosulfur`). Idempotent and non-fatal.
+fn ensure_gleba_input_spoilage_drain_throughput(
+    ctx: &LogisticsContext,
+    src: &str,
+    district_id: &str,
+    bus: &BusState,
+    mode: BuildMode,
+) -> Result<(usize, Vec<String>)> {
+    if mode == BuildMode::Ghost || crate::rules::surface_ctx::canonical_planet(src) != "gleba" {
+        return Ok((0, vec![]));
+    }
+    let data = ctx.data();
+    if !data.sizes.contains_key("heating-tower") {
+        return Ok((0, vec![]));
+    }
+    let drain_inserter = if data.inserters.contains_key("bulk-inserter")
+        && ctx.tech().entity_enabled("bulk-inserter", &data)
+    {
+        "bulk-inserter".to_string()
+    } else {
+        ctx.tech().best("inserter", &data, None)
+    };
+    let pole_name = if data.poles.contains_key(&bus.pole) {
+        bus.pole.clone()
+    } else {
+        "small-electric-pole".to_string()
+    };
+    let pole_proto = data.poles.get(&pole_name).cloned();
+
+    #[derive(Clone, Copy)]
+    struct PoleCov {
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        supply: f64,
+        wire: f64,
+    }
+    let make_cov = |name: &str, x: i64, y: i64| -> Option<PoleCov> {
+        let p = data.poles.get(name)?;
+        Some(PoleCov {
+            x,
+            y,
+            w: p.size.0.max(1),
+            h: p.size.1.max(1),
+            supply: p.supply_distance,
+            wire: p.wire_distance,
+        })
+    };
+    let tile_covered = |t: (i64, i64), poles: &[PoleCov]| -> bool {
+        let tx = t.0 as f64 + 0.5;
+        let ty = t.1 as f64 + 0.5;
+        poles.iter().any(|p| {
+            let cx = p.x as f64 + p.w as f64 / 2.0;
+            let cy = p.y as f64 + p.h as f64 / 2.0;
+            (tx - cx).abs() <= p.supply + 1e-6 && (ty - cy).abs() <= p.supply + 1e-6
+        })
+    };
+    let wire_reaches_any = |cand: PoleCov, poles: &[PoleCov]| -> bool {
+        let ax = cand.x as f64 + cand.w as f64 / 2.0;
+        let ay = cand.y as f64 + cand.h as f64 / 2.0;
+        poles.iter().any(|p| {
+            let bx = p.x as f64 + p.w as f64 / 2.0;
+            let by = p.y as f64 + p.h as f64 / 2.0;
+            (ax - bx).hypot(ay - by) <= cand.wire.min(p.wire) + 1e-6
+        })
+    };
+
+    let store = district::store(ctx)?;
+    let (mut asset_inserters, mut asset_tiles, mut all_poles) =
+        store.with_snapshot(Some(src), |snap| {
+            let mut ins: HashSet<(i64, i64)> = HashSet::new();
+            let mut tiles: HashSet<(i64, i64)> = HashSet::new();
+            let mut poles: Vec<PoleCov> = Vec::new();
+            for a in snap.assets.assets.values() {
+                if a.owner != "ai" {
+                    continue;
+                }
+                for dx in 0..a.w.max(1) {
+                    for dy in 0..a.h.max(1) {
+                        tiles.insert((a.x + dx, a.y + dy));
+                    }
+                }
+                if data.inserters.contains_key(&a.name) {
+                    ins.insert((a.x, a.y));
+                }
+                if let Some(cov) = make_cov(&a.name, a.x, a.y) {
+                    poles.push(cov);
+                }
+            }
+            (ins, tiles, poles)
+        })?;
+
+    let banned = ctx.zones()?.1;
+    let mut occupied_bus_tiles: HashSet<(i64, i64)> = HashSet::new();
+    for m in bus.modules.iter().chain(&bus.detached) {
+        for e in &m.entities {
+            occupied_bus_tiles.extend(e.tiles());
+            if let Some(cov) = make_cov(&e.name, e.x, e.y) {
+                all_poles.push(cov);
+            }
+        }
+    }
+    for e in &bus.poles {
+        occupied_bus_tiles.extend(e.tiles());
+        if let Some(cov) = make_cov(&e.name, e.x, e.y) {
+            all_poles.push(cov);
+        }
+    }
+
+    let is_perishable = |it: &str| {
+        it != SPOILAGE
+            && (is_perishable_export(it) || data.items.get(it).is_some_and(|p| p.spoil_ticks > 0))
+    };
+
+    let mut retrofitted = 0usize;
+    let mut warnings = Vec::new();
+
+    for m in &bus.modules {
+        if !m.entities.iter().any(|e| e.name == "biochamber") {
+            continue;
+        }
+        // Never drain spoilage off input lanes of recipes that intentionally consume spoilage.
+        if m.ports
+            .iter()
+            .any(|p| p.kind == "in" && p.items.iter().any(|it| it == SPOILAGE))
+        {
+            continue;
+        }
+        for ht in m
+            .entities
+            .iter()
+            .filter(|e| e.name == "heating-tower" && e.role == "spoilage")
+        {
+            let (hx, hy) = (ht.x, ht.y);
+            let has_perishable_drop_port = m.ports.iter().any(|p| {
+                p.kind == "in"
+                    && p.x == hx - 2
+                    && p.y == hy
+                    && p.items.iter().any(|it| is_perishable(it))
+            });
+            if !has_perishable_drop_port {
+                continue;
+            }
+            let has_belt_at = |x: i64, y: i64| {
+                m.entities
+                    .iter()
+                    .any(|e| e.x == x && e.y == y && e.role == "in" && data.belts.contains_key(&e.name))
+            };
+            let has_ins_at = |x: i64, y: i64, asset_ins: &HashSet<(i64, i64)>| {
+                asset_ins.contains(&(x, y))
+                    || m.entities
+                        .iter()
+                        .any(|e| e.x == x && e.y == y && data.inserters.contains_key(&e.name))
+            };
+            if !has_belt_at(hx - 2, hy)
+                || !has_belt_at(hx - 2, hy + 1)
+                || !has_belt_at(hx - 2, hy + 2)
+                || !has_ins_at(hx - 1, hy + 2, &asset_inserters)
+            {
+                continue;
+            }
+            let slot_top = (hx - 1, hy);
+            let slot_mid = (hx - 1, hy + 1);
+            let need_top = !has_ins_at(slot_top.0, slot_top.1, &asset_inserters);
+            let need_mid = !has_ins_at(slot_mid.0, slot_mid.1, &asset_inserters);
+            if !need_top && !need_mid {
+                continue;
+            }
+
+            let plan_id = format!(
+                "gleba-spoilage-drain-{src}-{}",
+                short_hash(&[src, district_id, &m.id, &hx.to_string(), &hy.to_string()])
+            );
+            let mut recorded =
+                store.with_snapshot(Some(src), |s| s.plans.get(&plan_id).cloned())?;
+            if recorded.as_ref().is_some_and(|r| {
+                r.status == "done"
+                    || (!r.plan.steps.is_empty() && r.plan.steps.iter().all(|s| s.status == "done"))
+            }) {
+                continue;
+            }
+
+            if recorded.as_ref().is_none_or(|r| r.status == "abandoned") {
+                let make_ins = |(ix, iy): (i64, i64)| {
+                    let mut e = Entity::new(&drain_inserter, ix, iy, 1, 1, W).role("spoilage");
+                    e.filter = Some(SPOILAGE.into());
+                    e.spoil_priority = Some("spoiled-first".into());
+                    e
+                };
+                let mut candidates: Vec<Vec<Entity>> = Vec::new();
+                let mut push_slots = |slots: &[(i64, i64)]| {
+                    if slots.is_empty() {
+                        return;
+                    }
+                    let uncovered: Vec<(i64, i64)> = slots
+                        .iter()
+                        .copied()
+                        .filter(|&s| !tile_covered(s, &all_poles))
+                        .collect();
+                    if uncovered.is_empty() {
+                        candidates.push(slots.iter().copied().map(make_ins).collect());
+                    } else if let Some(ref pp) = pole_proto {
+                        let pw = pp.size.0.max(1);
+                        let ph = pp.size.1.max(1);
+                        let pole_spots = [
+                            (hx - 1, hy - ph),
+                            (hx, hy - ph),
+                            (hx + 1, hy - ph),
+                            (hx - 1, hy + 3),
+                            (hx, hy + 3),
+                        ];
+                        for (px, py) in pole_spots {
+                            let cov = PoleCov {
+                                x: px,
+                                y: py,
+                                w: pw,
+                                h: ph,
+                                supply: pp.supply_distance,
+                                wire: pp.wire_distance,
+                            };
+                            if !uncovered.iter().all(|&s| tile_covered(s, &[cov])) {
+                                continue;
+                            }
+                            if !all_poles.is_empty() && !wire_reaches_any(cov, &all_poles) {
+                                continue;
+                            }
+                            let mut batch: Vec<Entity> = slots.iter().copied().map(make_ins).collect();
+                            batch.push(Entity::new(&pole_name, px, py, pw, ph, N).role("power"));
+                            candidates.push(batch);
+                        }
+                    }
+                };
+
+                let mut full_slots = Vec::new();
+                if need_top {
+                    full_slots.push(slot_top);
+                }
+                if need_mid {
+                    full_slots.push(slot_mid);
+                }
+                push_slots(&full_slots);
+                if need_top && need_mid {
+                    push_slots(&[slot_mid]);
+                }
+
+                let mut chosen: Option<Vec<Entity>> = None;
+                let mut already_live = false;
+                for cand in candidates {
+                    if cand.iter().any(|e| {
+                        e.tiles().any(|t| {
+                            occupied_bus_tiles.contains(&t)
+                                || asset_tiles.contains(&t)
+                                || crate::logistics::base::is_tile_in_boxes(t, &banned)
+                        })
+                    }) {
+                        continue;
+                    }
+                    let mut check = ctx.bridge().call(
+                        "check_placement",
+                        json!({
+                            "surface": src,
+                            "mode": mode.as_str(),
+                            "entities": ctx.to_specs(&cand),
+                        }),
+                    )?;
+                    let mut conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
+                    let mut pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
+                    let mut exists = check["preflight"]["exists"].as_u64().unwrap_or(0);
+                    let has_water = check.list_of("conflicts").iter().any(|row| {
+                        matches!(row["reason"].as_str(), Some("water" | "meltable"))
+                    });
+                    if mode == BuildMode::Instant && conflict > 0 && pblock == 0 && has_water {
+                        let mut diff = crate::geometry::bus_layout::Diff {
+                            add: cand.clone(),
+                            remove: vec![],
+                        };
+                        if crate::execution::terrain::fill_blocking_water(
+                            ctx,
+                            &plan_id,
+                            &mut check,
+                            &mut diff,
+                            false,
+                        )? {
+                            check = ctx.bridge().call(
+                                "check_placement",
+                                json!({
+                                    "surface": src,
+                                    "mode": mode.as_str(),
+                                    "entities": ctx.to_specs(&cand),
+                                }),
+                            )?;
+                            conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
+                            pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
+                            exists = check["preflight"]["exists"].as_u64().unwrap_or(0);
+                        }
+                    }
+                    if conflict == 0 && pblock == 0 {
+                        if exists as usize == cand.len() {
+                            already_live = true;
+                        } else {
+                            chosen = Some(cand);
+                        }
+                        break;
+                    }
+                }
+                if already_live {
+                    continue;
+                }
+                let Some(entities) = chosen else {
+                    warnings.push(format!(
+                        "{src} 模块 {} 焚烧塔 ({hx},{hy}) 加装高吞吐排腐臂受阻（冲突或供电不足）",
+                        m.id
+                    ));
+                    continue;
+                };
+                let mut plan = Plan::new(&plan_id, &format!("gleba-spoilage-drain:{src}"), 0.0);
+                plan.district_id = district_id.to_string();
+                let mut step = PlanStep::new(
+                    "drain",
+                    "standalone",
+                    &format!("为 {src} 模块 {} 焚烧塔 ({hx},{hy}) 加装高吞吐排腐臂", m.id),
+                );
+                step.params
+                    .insert("entities".into(), serde_json::to_value(&entities)?);
+                step.params.insert("_skip_follow_up".into(), json!(true));
+                plan.steps.push(step);
+                let snap = store.save_plan(&plan, Some(src), "pending")?;
+                recorded = snap.plans.get(&plan_id).cloned();
+            }
+
+            let Some(rec) = recorded else {
+                continue;
+            };
+            let placed_entities: Vec<Entity> = rec
+                .plan
+                .steps
+                .first()
+                .and_then(|s| s.params.get("entities"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            match plan_run::run_locked(
+                ctx,
+                rec.clone(),
+                plan_run::Options {
+                    mode: Some(mode),
+                    max_steps: 1,
+                    wait: true,
+                    timeout: 120.0,
+                },
+            ) {
+                Ok(progress) if progress.list_of("left").is_empty() => {
+                    for e in &placed_entities {
+                        occupied_bus_tiles.extend(e.tiles());
+                        asset_tiles.extend(e.tiles());
+                        if data.inserters.contains_key(&e.name) {
+                            asset_inserters.insert((e.x, e.y));
+                        }
+                        if let Some(cov) = make_cov(&e.name, e.x, e.y) {
+                            all_poles.push(cov);
+                        }
+                    }
+                    retrofitted += 1;
+                }
+                Ok(progress) => {
+                    let _ = store.save_plan(&rec.plan, Some(src), "abandoned");
+                    warnings.push(format!(
+                        "{src} 模块 {} 高吞吐排腐臂补装未完成（{plan_id}）：{progress}",
+                        m.id
+                    ));
+                }
+                Err(err) => {
+                    let _ = store.save_plan(&rec.plan, Some(src), "abandoned");
+                    warnings.push(format!(
+                        "{src} 模块 {} 高吞吐排腐臂补装失败（{plan_id}）：{err}",
+                        m.id
+                    ));
+                }
+            }
+        }
     }
     Ok((retrofitted, warnings))
 }
@@ -8694,6 +9096,217 @@ mod tests {
         assert_eq!(added2, 0);
         assert_eq!(bridge.terraform_calls.lock().unwrap().len(), 1);
         assert_eq!(bridge.built.lock().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_gleba_input_spoilage_drain_throughput_retrofits_rocket_fuel_skips_biosulfur_and_is_idempotent() {
+        use super::ensure_gleba_input_spoilage_drain_throughput;
+        use crate::core::{Bridge, BuildMode, Error, Json, Result, Settings};
+        use crate::geometry::bus_layout::{BusState, ModuleRec};
+        use crate::geometry::templates::base::{Entity, Port, E, N, S, W};
+        use crate::logistics::LogisticsContext;
+        use crate::perception::scanner::PerceptionEngine;
+        use crate::rules::TechState;
+        use crate::world::{WorldStore, WorldTransaction};
+        use std::sync::{Arc, Mutex, RwLock};
+
+        struct DrainBridge {
+            built: Mutex<Vec<Vec<Json>>>,
+            jobs: Mutex<Vec<Json>>,
+        }
+        impl Bridge for DrainBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "export_prototypes" => match args["kind"].as_str() {
+                        Some("recipes") => Ok(json!({
+                            "heating-tower": {"e": true},
+                            "bulk-inserter": {"e": true},
+                            "fast-inserter": {"e": true},
+                            "small-electric-pole": {"e": true},
+                        })),
+                        Some("technologies") => Ok(json!({
+                            "bulk-inserter": {"r": true},
+                            "heating-tower": {"r": true},
+                        })),
+                        _ => Ok(json!({})),
+                    },
+                    "set_config" => Ok(json!({"ok": true})),
+                    "get_config" => Ok(json!({
+                        "human_margin": 2,
+                        "build_mode": "instant",
+                        "build_mode_from_game": true,
+                        "free_materials": false,
+                        "auto_craft": false
+                    })),
+                    "generate_chunks" => Ok(json!({"ok": true, "requested": 0})),
+                    "pole_networks" => Ok(json!({"networks": []})),
+                    "check_placement" => {
+                        let ents = args["entities"].as_array().cloned().unwrap_or_default();
+                        Ok(json!({
+                            "preflight": {
+                                "conflict": 0,
+                                "player_block": 0,
+                                "self_block": 0,
+                                "exists": 0,
+                                "ok": ents.len(),
+                            },
+                            "conflicts": [],
+                        }))
+                    }
+                    "build" => {
+                        let ents = args["entities"].as_array().cloned().unwrap_or_default();
+                        let n = ents.len();
+                        self.built.lock().unwrap().push(ents);
+                        let mut jobs = self.jobs.lock().unwrap();
+                        let jid = (jobs.len() + 1) as u64;
+                        let label = args["label"].as_str().unwrap_or("").to_string();
+                        jobs.push(json!({
+                            "id": jid,
+                            "state": "done",
+                            "label": label,
+                            "mode": args["mode"].as_str().unwrap_or("instant"),
+                            "placed": n,
+                            "built": n,
+                            "failed": 0,
+                            "counts": {"ok": n, "exists": 0, "conflict": 0},
+                        }));
+                        Ok(json!({"ok": true, "accepted": true, "job": jid, "state": "done", "built": n, "placed": n}))
+                    }
+                    "job_status" => {
+                        let jobs = self.jobs.lock().unwrap();
+                        if let Some(id) = args["id"].as_u64() {
+                            Ok(jobs
+                                .iter()
+                                .find(|j| j["id"].as_u64() == Some(id))
+                                .cloned()
+                                .unwrap_or_else(|| json!({"id": id, "state": "gone"})))
+                        } else {
+                            Ok(json!(jobs.clone()))
+                        }
+                    }
+                    other => Err(Error::Command(format!("unexpected spoilage drain mock call: {other}"))),
+                }
+            }
+        }
+
+        let data = crate::rules::gamedata::bundled_space_age();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-gleba-spoilage-drain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "gleba");
+
+        let rf_mod = ModuleRec {
+            id: "p4:s11-rocket-fuel".into(),
+            name: "rocket-fuel-from-jelly".into(),
+            kind: "sa_biochamber".into(),
+            x: 326,
+            y: 26,
+            width: 16,
+            height: 12,
+            entities: vec![
+                Entity::new("biochamber", 328, 31, 3, 3, N).role("sa-biochamber"),
+                Entity::new("heating-tower", 331, 26, 3, 3, N).role("spoilage"),
+                Entity::new("fast-transport-belt", 329, 26, 1, 1, S).role("in"),
+                Entity::new("fast-transport-belt", 329, 27, 1, 1, W).role("in"),
+                Entity::new("fast-transport-belt", 329, 28, 1, 1, E).role("in"),
+                Entity::new("fast-inserter", 330, 28, 1, 1, W).role("spoilage"),
+                Entity::new("small-electric-pole", 332, 29, 1, 1, N).role("power"),
+            ],
+            ports: vec![
+                Port { kind: "in".into(), name: "in_a".into(), items: vec!["bioflux".into()], x: 327, y: 26, d: S, rate: 0.2, split: Default::default(), external: false },
+                Port { kind: "in".into(), name: "in_b".into(), items: vec!["jelly".into()], x: 329, y: 26, d: S, rate: 3.0, split: Default::default(), external: false },
+            ],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        };
+        let sulfur_mod = ModuleRec {
+            id: "p4:s7-sulfur".into(),
+            name: "biosulfur".into(),
+            kind: "sa_biochamber".into(),
+            x: 265,
+            y: 26,
+            width: 16,
+            height: 12,
+            entities: vec![
+                Entity::new("biochamber", 267, 31, 3, 3, N).role("sa-biochamber"),
+                Entity::new("heating-tower", 270, 26, 3, 3, N).role("spoilage"),
+                Entity::new("fast-transport-belt", 268, 26, 1, 1, S).role("in"),
+                Entity::new("fast-transport-belt", 268, 27, 1, 1, W).role("in"),
+                Entity::new("fast-transport-belt", 268, 28, 1, 1, E).role("in"),
+                Entity::new("fast-inserter", 269, 28, 1, 1, W).role("spoilage"),
+                Entity::new("small-electric-pole", 271, 29, 1, 1, N).role("power"),
+            ],
+            ports: vec![
+                Port { kind: "in".into(), name: "in_a".into(), items: vec!["spoilage".into()], x: 266, y: 26, d: S, rate: 2.5, split: Default::default(), external: false },
+                Port { kind: "in".into(), name: "in_b".into(), items: vec!["bioflux".into()], x: 268, y: 26, d: S, rate: 0.5, split: Default::default(), external: false },
+            ],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        };
+
+        let mut bus = BusState::new(0, 0);
+        bus.modules = vec![rf_mod, sulfur_mod];
+        let mut tx = WorldTransaction::new("seed-gleba-spoilage-drain");
+        tx.district_data_updates.insert(
+            "bus-gleba-agriculture".into(),
+            json!({"bus_state": serde_json::to_value(&bus).unwrap()}),
+        );
+        store.commit(&tx, Some("gleba")).unwrap();
+
+        let bridge = Arc::new(DrainBridge {
+            built: Mutex::new(Vec::new()),
+            jobs: Mutex::new(Vec::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "gleba".into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(data),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store),
+            Some("bus-gleba-agriculture".into()),
+            None,
+        );
+
+        let (added1, warns1) = ensure_gleba_input_spoilage_drain_throughput(
+            &ctx, "gleba", "bus-gleba-agriculture", &bus, BuildMode::Instant,
+        )
+        .unwrap();
+        assert!(warns1.is_empty(), "unexpected drain retrofit warnings: {warns1:?}");
+        assert_eq!(added1, 1, "must retrofit rocket-fuel-from-jelly and skip biosulfur");
+        let built = bridge.built.lock().unwrap().clone();
+        assert_eq!(built.len(), 1);
+        let batch = &built[0];
+        let bulks: Vec<_> = batch.iter().filter(|e| e["n"] == "bulk-inserter").collect();
+        assert_eq!(bulks.len(), 2, "expected 2 bulk-inserter spoilage drains at (330,26) and (330,27), got {batch:?}");
+        assert!(batch.iter().any(|e| e["n"] == "small-electric-pole"), "expected pole to cover (330,26)");
+
+        // Pass 2: strictly idempotent (0 new builds).
+        let (added2, warns2) = ensure_gleba_input_spoilage_drain_throughput(
+            &ctx, "gleba", "bus-gleba-agriculture", &bus, BuildMode::Instant,
+        )
+        .unwrap();
+        assert!(warns2.is_empty());
+        assert_eq!(added2, 0);
+        assert_eq!(bridge.built.lock().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
