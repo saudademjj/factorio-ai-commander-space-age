@@ -160,6 +160,34 @@ impl InterplanetaryLogistics {
         local_ai_pads: &[Vec<f64>],
         src_ai_silos: &[Vec<f64>],
     ) -> Result<Json> {
+        self.setup_interplanetary_route_with_robot_replenish(
+            name,
+            from_planet,
+            to_planet,
+            items,
+            layout_hint,
+            wait_ticks,
+            paused,
+            local_ai_pads,
+            src_ai_silos,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn setup_interplanetary_route_with_robot_replenish(
+        &self,
+        name: &str,
+        from_planet: &str,
+        to_planet: &str,
+        items: &Json,
+        layout_hint: Option<&str>,
+        wait_ticks: i64,
+        paused: bool,
+        local_ai_pads: &[Vec<f64>],
+        src_ai_silos: &[Vec<f64>],
+        replenish_src_logistic_robots: i64,
+    ) -> Result<Json> {
         if name.trim().is_empty() {
             return Err(Error::Command("平台名不能为空".into()));
         }
@@ -250,6 +278,34 @@ impl InterplanetaryLogistics {
             req_args["silos"] = json!(src_ai_silos);
         }
         let requests = obj_or_empty(self.c.bridge().call("platform_requests", req_args)?);
+        let replenish_bots = if hub_ready && src != "nauvis" && dst == "nauvis" {
+            replenish_src_logistic_robots.max(0)
+        } else {
+            0
+        };
+        if hub_ready && src != "nauvis" && dst == "nauvis" {
+            let bot_req = if replenish_bots > 0 {
+                json!({
+                    "name": name,
+                    "planet": dst,
+                    "items": {"logistic-robot": replenish_bots},
+                    "clear_group": "fai:silo_robots",
+                    "auto_min_delivery": true,
+                    "preserve_matching": true,
+                })
+            } else {
+                json!({
+                    "name": name,
+                    "planet": dst,
+                    "items": {},
+                    "clear_group": "fai:silo_robots",
+                    "remove_if_empty": true,
+                })
+            };
+            if let Err(err) = self.c.bridge().call("platform_requests", bot_req) {
+                warnings.push(format!("平台 {} 同步源星补机请求失败：{}", name, err));
+            }
+        }
         let pads_raw = obj_or_empty(self.c.bridge().call("landing_pads", json!({"surface": dst}))?);
         let all_pads: Vec<Json> = lua_list(pads_raw.get("pads").unwrap_or(&Value::Null)).to_vec();
         let ai_pads: Vec<&Json> = all_pads.iter().filter(|p| p.is_object() && p.get("ai").map(truthy).unwrap_or(false)).collect();
@@ -304,7 +360,40 @@ impl InterplanetaryLogistics {
                 }
             }
         }
-        let schedule = json!([{"station": src, "wait_conditions": load}, {"station": dst, "wait_conditions": unload}]);
+        if replenish_bots > 0 {
+            let bot_cond = json!({
+                "type": "item_count",
+                "compare_type": "and",
+                "condition": {
+                    "first_signal": {"type": "item", "name": "logistic-robot"},
+                    "comparator": ">=",
+                    "constant": replenish_bots,
+                }
+            });
+            let mut merged_unload = Vec::with_capacity(unload.len() + sorted.len() + 1);
+            for (idx, cond) in unload.into_iter().enumerate() {
+                if idx > 0 && cond.get("compare_type").and_then(Value::as_str) == Some("or") {
+                    merged_unload.push(bot_cond.clone());
+                }
+                merged_unload.push(cond);
+            }
+            merged_unload.push(bot_cond);
+            unload = merged_unload;
+        }
+        let hub_bots = st
+            .get("hub_items")
+            .and_then(|v| v.get("logistic-robot"))
+            .and_then(as_i64)
+            .unwrap_or(0);
+        let schedule = if replenish_bots > 0 && hub_bots < replenish_bots {
+            // Put `dst` ("nauvis") first while the freighter still needs to pick up
+            // replacement logistic robots, because `set_records` resets Factorio's
+            // active stop to #1 (preventing immediate empty departure from Nauvis or
+            // stranding at the bot-depleted remote planet).
+            json!([{"station": dst, "wait_conditions": unload}, {"station": src, "wait_conditions": load}])
+        } else {
+            json!([{"station": src, "wait_conditions": load}, {"station": dst, "wait_conditions": unload}])
+        };
         let resolved_layout = st
             .get("layout")
             .and_then(Value::as_str)
@@ -388,8 +477,10 @@ mod tests {
 
     struct RouteScheduleBridge {
         status_layout: Mutex<Option<String>>,
+        hub_items: Mutex<Json>,
         schedule_reply: Mutex<Json>,
         schedule_args: Mutex<Vec<Json>>,
+        request_args: Mutex<Vec<Json>>,
     }
 
     impl Bridge for RouteScheduleBridge {
@@ -400,14 +491,18 @@ mod tests {
                         "exists": true,
                         "hub": true,
                         "thrusters": 2,
-                        "turrets": {"gun": 6}
+                        "turrets": {"gun": 6},
+                        "hub_items": self.hub_items.lock().unwrap().clone(),
                     });
                     if let Some(lay) = self.status_layout.lock().unwrap().as_ref() {
                         st["layout"] = json!(lay);
                     }
                     Ok(st)
                 }
-                "platform_requests" => Ok(json!({"ok": true})),
+                "platform_requests" => {
+                    self.request_args.lock().unwrap().push(args);
+                    Ok(json!({"ok": true}))
+                }
                 "landing_pads" => Ok(json!({"pads": [{"x": 10.0, "y": 20.0, "ai": true}]})),
                 "landing_request" => Ok(json!({"ok": true})),
                 "platform_schedule" => {
@@ -423,6 +518,7 @@ mod tests {
     fn setup_route_surfaces_prepare_departure_stage_for_polling() {
         let bridge = Arc::new(RouteScheduleBridge {
             status_layout: Mutex::new(None),
+            hub_items: Mutex::new(json!({})),
             schedule_reply: Mutex::new(json!({
                 "ok": true,
                 "stage": "prepare_departure",
@@ -430,6 +526,7 @@ mod tests {
                 "departure": {"ready": false, "reason": "awaiting_propellant"}
             })),
             schedule_args: Mutex::new(Vec::new()),
+            request_args: Mutex::new(Vec::new()),
         });
         let settings = Arc::new(RwLock::new(Settings {
             surface: "vulcanus".into(),
@@ -543,12 +640,14 @@ mod tests {
     fn setup_route_multi_item_unload_adds_per_item_partial_branches() {
         let bridge = Arc::new(RouteScheduleBridge {
             status_layout: Mutex::new(None),
+            hub_items: Mutex::new(json!({})),
             schedule_reply: Mutex::new(json!({
                 "ok": true,
                 "paused": false,
                 "records_set": 2
             })),
             schedule_args: Mutex::new(Vec::new()),
+            request_args: Mutex::new(Vec::new()),
         });
         let settings = Arc::new(RwLock::new(Settings {
             surface: "fulgora".into(),
@@ -603,6 +702,135 @@ mod tests {
             or_items,
             vec!["electromagnetic-science-pack", "holmium-plate"],
             "each cargo item must have a partial-unload DNF escape branch: {dst_waits:?}"
+        );
+    }
+
+    #[test]
+    fn setup_route_with_source_robot_replenish_sets_and_clears_silo_robots_group_and_dst_waits() {
+        let bridge = Arc::new(RouteScheduleBridge {
+            status_layout: Mutex::new(Some("inner_freighter".into())),
+            hub_items: Mutex::new(json!({})),
+            schedule_reply: Mutex::new(json!({
+                "ok": true,
+                "paused": false,
+                "records_set": 2
+            })),
+            schedule_args: Mutex::new(Vec::new()),
+            request_args: Mutex::new(Vec::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "fulgora".into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, None, None, None);
+        let logi = InterplanetaryLogistics::new(ctx);
+
+        let res = logi
+            .setup_interplanetary_route_with_robot_replenish(
+                "Fulgora freighter",
+                "fulgora",
+                "nauvis",
+                &json!({"electromagnetic-science-pack": 500, "holmium-plate": 200}),
+                Some("inner_freighter"),
+                1800,
+                false,
+                &[],
+                &[],
+                20,
+            )
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        let reqs = bridge.request_args.lock().unwrap().clone();
+        let bot_req = reqs
+            .iter()
+            .find(|r| r["clear_group"] == "fai:silo_robots")
+            .expect("must emit fai:silo_robots platform_requests");
+        assert_eq!(bot_req["planet"], "nauvis");
+        assert_eq!(bot_req["items"]["logistic-robot"], 20);
+        assert_eq!(bot_req["auto_min_delivery"], true);
+
+        // Hub currently holds 0 logistic-robots (< 20): nauvis must be stop #0 so
+        // `set_records` waits at Nauvis (or recalls from Fulgora) to load all 20 robots first.
+        assert_eq!(res["schedule"]["records"][0]["station"], "nauvis");
+        assert_eq!(res["schedule"]["records"][1]["station"], "fulgora");
+        let dst_waits = res["schedule"]["records"][0]["wait_conditions"]
+            .as_array()
+            .unwrap();
+        let bot_conds = dst_waits
+            .iter()
+            .filter(|w| {
+                w["type"] == "item_count"
+                    && w["compare_type"] == "and"
+                    && w["condition"]["first_signal"]["name"] == "logistic-robot"
+                    && w["condition"]["comparator"] == ">="
+                    && w["condition"]["constant"] == 20
+            })
+            .count();
+        assert_eq!(
+            bot_conds, 3,
+            "logistic-robot >= 20 must guard all 3 DNF OR branches on nauvis stop: {dst_waits:?}"
+        );
+
+        // Once the freighter already carries >= 20 logistic-robots, keep [fulgora, nauvis]
+        // so it flies straight to drop them off at Fulgora without detouring back to Nauvis.
+        *bridge.hub_items.lock().unwrap() = json!({"logistic-robot": 20});
+        let loaded = logi
+            .setup_interplanetary_route_with_robot_replenish(
+                "Fulgora freighter",
+                "fulgora",
+                "nauvis",
+                &json!({"electromagnetic-science-pack": 500, "holmium-plate": 200}),
+                Some("inner_freighter"),
+                1800,
+                false,
+                &[],
+                &[],
+                20,
+            )
+            .unwrap();
+        assert_eq!(loaded["ok"], true);
+        assert_eq!(loaded["schedule"]["records"][0]["station"], "fulgora");
+        assert_eq!(loaded["schedule"]["records"][1]["station"], "nauvis");
+
+        // When source robots are healthy (0 replenish), clear fai:silo_robots and omit wait condition.
+        *bridge.hub_items.lock().unwrap() = json!({});
+        bridge.request_args.lock().unwrap().clear();
+        let healthy = logi
+            .setup_interplanetary_route_with_robot_replenish(
+                "Fulgora freighter",
+                "fulgora",
+                "nauvis",
+                &json!({"electromagnetic-science-pack": 500, "holmium-plate": 200}),
+                Some("inner_freighter"),
+                1800,
+                false,
+                &[],
+                &[],
+                0,
+            )
+            .unwrap();
+        assert_eq!(healthy["ok"], true);
+        assert_eq!(healthy["schedule"]["records"][0]["station"], "fulgora");
+        assert_eq!(healthy["schedule"]["records"][1]["station"], "nauvis");
+        let reqs2 = bridge.request_args.lock().unwrap().clone();
+        let clear_req = reqs2
+            .iter()
+            .find(|r| r["clear_group"] == "fai:silo_robots")
+            .expect("must clear fai:silo_robots when healthy");
+        assert_eq!(clear_req["remove_if_empty"], true);
+        assert!(clear_req["items"].as_object().unwrap().is_empty());
+        let dst_waits2 = healthy["schedule"]["records"][1]["wait_conditions"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !dst_waits2.iter().any(|w| w["condition"]["first_signal"]["name"] == "logistic-robot"),
+            "healthy route must not wait for logistic-robot: {dst_waits2:?}"
         );
     }
 }

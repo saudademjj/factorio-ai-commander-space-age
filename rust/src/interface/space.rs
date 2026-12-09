@@ -353,6 +353,8 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 && wait_ticks >= 0;
             let mut src_silos = Vec::new();
             let mut source_export = None;
+            let mut source_robot_replenish = None;
+            let mut replenish_src_robots = 0i64;
             let mut landing_unloaders = None;
             let mut replaced_stranded = None;
             let mut extra_warnings: Vec<String> = Vec::new();
@@ -372,6 +374,11 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 src_silos = silos;
                 extra_warnings.extend(src_warns);
                 source_export = Some(src_summary);
+                let (rep_bots, rep_summary, rep_warns) =
+                    ensure_source_silo_logistic_robots(ctx, &src, &dst, &src_silos)?;
+                replenish_src_robots = rep_bots;
+                source_robot_replenish = rep_summary;
+                extra_warnings.extend(rep_warns);
                 let (dst_summary, dst_warns) =
                     ensure_route_landing_unloaders(ctx, &dst, &route_items, mode)?;
                 extra_warnings.extend(dst_warns);
@@ -400,7 +407,7 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 }
                 out
             })?;
-            let mut result = logistics.setup_interplanetary_route(
+            let mut result = logistics.setup_interplanetary_route_with_robot_replenish(
                 name,
                 from,
                 to,
@@ -410,6 +417,7 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 args.p("paused") == true,
                 &pads,
                 &src_silos,
+                replenish_src_robots,
             )?;
             sync_prepare_departure_hull_repair(
                 ctx,
@@ -429,6 +437,9 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
             }
             if let Some(src_summary) = source_export {
                 result["source_export"] = src_summary;
+            }
+            if let Some(rep_summary) = source_robot_replenish {
+                result["source_robot_replenish"] = rep_summary;
             }
             if let Some(dst_summary) = landing_unloaders {
                 result["landing_unloaders"] = dst_summary;
@@ -5552,6 +5563,249 @@ fn sync_prepare_departure_hull_repair(
     }
 }
 
+const MIN_SILO_LOGISTIC_ROBOTS: i64 = 10;
+const SILO_LOGISTIC_ROBOT_REPLENISH_TARGET: i64 = 20;
+const SILO_LOGISTIC_ROBOT_REPLENISH_MIN_HOME: i64 = 5;
+
+fn collect_surface_roboports_and_silos(
+    ctx: &LogisticsContext,
+    surface: &str,
+) -> Result<(Vec<Point>, Vec<Point>)> {
+    let store = district::store(ctx)?;
+    store.with_snapshot(Some(surface), |snap| {
+        let mut ports = Vec::new();
+        let mut silos = Vec::new();
+        let push_unique = |list: &mut Vec<Point>, pt: Point| {
+            if !list.iter().any(|&p| near_point(p, pt)) {
+                list.push(pt);
+            }
+        };
+        for asset in snap.assets.assets.values() {
+            if asset.owner != "ai" {
+                continue;
+            }
+            let pt = (
+                asset.x as f64 + asset.w.max(1) as f64 / 2.0,
+                asset.y as f64 + asset.h.max(1) as f64 / 2.0,
+            );
+            if asset.name == ROBOPORT {
+                push_unique(&mut ports, pt);
+            } else if asset.name == "rocket-silo" {
+                push_unique(&mut silos, pt);
+            }
+        }
+        for blob in snap.district_data.values() {
+            let Some(bus) = blob.get("bus_state") else { continue };
+            for key in ["modules", "detached"] {
+                let Some(mods) = bus.get(key).and_then(Json::as_array) else { continue };
+                for m in mods {
+                    let Some(ents) = m.get("entities").and_then(Json::as_array) else { continue };
+                    for e in ents {
+                        let Some(en) = e.get("name").and_then(Json::as_str) else { continue };
+                        if en != ROBOPORT && en != "rocket-silo" {
+                            continue;
+                        }
+                        if let Some(c) = json_entity_center(e) {
+                            if c.len() == 2 {
+                                let pt = (c[0], c[1]);
+                                if en == ROBOPORT {
+                                    push_unique(&mut ports, pt);
+                                } else {
+                                    push_unique(&mut silos, pt);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (ports, silos)
+    })
+}
+
+fn pick_silo_covering_roboports(ports: &[Point], silos: &[Point]) -> Vec<Point> {
+    let reach = ROBOPORT_RANGE as f64 + 6.0;
+    let near: Vec<Point> = ports
+        .iter()
+        .copied()
+        .filter(|&(px, py)| {
+            silos
+                .iter()
+                .any(|&(sx, sy)| (px - sx).abs() <= reach && (py - sy).abs() <= reach)
+        })
+        .collect();
+    if near.is_empty() {
+        ports.to_vec()
+    } else {
+        near
+    }
+}
+
+/// Detect off-world export silo logistic networks depleted of logistic robots (e.g. Fulgora
+/// lightning attrition across inter-island corridors) and schedule pure-vanilla replacement
+/// delivery from `dst` (`nauvis`) via the route's freighter and source AI landing pad.
+fn ensure_source_silo_logistic_robots(
+    ctx: &LogisticsContext,
+    src: &str,
+    dst: &str,
+    src_silos: &[Vec<f64>],
+) -> Result<(i64, Option<Json>, Vec<String>)> {
+    if src == "nauvis" || dst != "nauvis" || src_silos.is_empty() {
+        return Ok((0, None, Vec::new()));
+    }
+    let mut warnings = Vec::new();
+    let (src_ports, stored_src_silos) = collect_surface_roboports_and_silos(ctx, src)?;
+    let mut silo_pts: Vec<Point> = src_silos
+        .iter()
+        .filter(|s| s.len() >= 2)
+        .map(|s| (s[0], s[1]))
+        .collect();
+    if silo_pts.is_empty() {
+        silo_pts = stored_src_silos;
+    }
+    let src_probe = pick_silo_covering_roboports(&src_ports, &silo_pts);
+    if src_probe.is_empty() {
+        return Ok((0, None, warnings));
+    }
+    let src_coords: Vec<[f64; 2]> = src_probe.iter().map(|&(x, y)| [x, y]).collect();
+    let src_net_val = match ctx
+        .bridge()
+        .call("platform_network", json!({"surface": src, "roboports": src_coords}))
+    {
+        Ok(v) => v,
+        Err(err) => {
+            warnings.push(format!("{src} 发射井物流机器人巡检失败：{err}"));
+            return Ok((0, None, warnings));
+        }
+    };
+    let mut min_src_robots: Option<i64> = None;
+    for row in crate::core::utils::lua_list(&src_net_val) {
+        if row["missing"] == true || row["no_network"] == true {
+            continue;
+        }
+        if let Some(n) = row["robots"].as_i64() {
+            min_src_robots = Some(min_src_robots.map_or(n, |cur| cur.min(n)));
+        }
+    }
+    let Some(src_robots) = min_src_robots else {
+        return Ok((0, None, warnings));
+    };
+    if src_robots >= MIN_SILO_LOGISTIC_ROBOTS {
+        return Ok((
+            0,
+            Some(json!({"needed": false, "src_robots": src_robots})),
+            warnings,
+        ));
+    }
+    let pads_val = match ctx.bridge().call("landing_pads", json!({"surface": src})) {
+        Ok(v) => v,
+        Err(err) => {
+            warnings.push(format!("{src} 查着陆台失败，跳过自动补机：{err}"));
+            return Ok((
+                0,
+                Some(json!({"needed": true, "src_robots": src_robots, "skipped": "landing_pads_error"})),
+                warnings,
+            ));
+        }
+    };
+    let src_pad_coords: Vec<Vec<f64>> = crate::core::utils::lua_list(
+        pads_val.get("pads").unwrap_or(&Json::Null),
+    )
+    .iter()
+    .filter(|p| p["ai"] == true)
+    .filter_map(|p| Some(vec![p["x"].as_f64()?, p["y"].as_f64()?]))
+    .collect();
+    if src_pad_coords.is_empty() {
+        warnings.push(format!(
+            "{src} 发射井物流网仅剩 {src_robots} 台物流机器人，但未找到 AI 货运着陆台，无法自动跨星补机"
+        ));
+        return Ok((
+            0,
+            Some(json!({"needed": true, "src_robots": src_robots, "skipped": "no_ai_landing_pad"})),
+            warnings,
+        ));
+    }
+    let (dst_ports, dst_silos) = collect_surface_roboports_and_silos(ctx, dst)?;
+    let dst_probe = pick_silo_covering_roboports(&dst_ports, &dst_silos);
+    if dst_probe.is_empty() {
+        return Ok((
+            0,
+            Some(json!({"needed": true, "src_robots": src_robots, "home_available": 0, "replenish": 0})),
+            warnings,
+        ));
+    }
+    let dst_coords: Vec<[f64; 2]> = dst_probe.iter().map(|&(x, y)| [x, y]).collect();
+    let dst_net_val = match ctx
+        .bridge()
+        .call("platform_network", json!({"surface": dst, "roboports": dst_coords}))
+    {
+        Ok(v) => v,
+        Err(err) => {
+            warnings.push(format!("{dst} 发射井物流网库存巡检失败，跳过自动补机：{err}"));
+            return Ok((
+                0,
+                Some(json!({"needed": true, "src_robots": src_robots, "skipped": "home_network_error"})),
+                warnings,
+            ));
+        }
+    };
+    let mut home_available = 0i64;
+    for row in crate::core::utils::lua_list(&dst_net_val) {
+        if row["missing"] == true || row["no_network"] == true {
+            continue;
+        }
+        let n = row["items"]["logistic-robot"].as_i64().unwrap_or(0);
+        if n > home_available {
+            home_available = n;
+        }
+    }
+    let replenish = if home_available >= SILO_LOGISTIC_ROBOT_REPLENISH_MIN_HOME {
+        home_available.min(SILO_LOGISTIC_ROBOT_REPLENISH_TARGET)
+    } else {
+        0
+    };
+    if replenish == 0 {
+        warnings.push(format!(
+            "{src} 发射井物流网仅剩 {src_robots} 台物流机器人，但 {dst} 发射井物流网可用库存仅 {home_available}，暂跳过自动补机"
+        ));
+        return Ok((
+            0,
+            Some(json!({"needed": true, "src_robots": src_robots, "home_available": home_available, "replenish": 0})),
+            warnings,
+        ));
+    }
+    if let Err(err) = ctx.bridge().call(
+        "landing_request",
+        json!({
+            "surface": src,
+            "pads": src_pad_coords,
+            "planet": src,
+            "items": {"logistic-robot": replenish},
+        }),
+    ) {
+        warnings.push(format!("{src} 着陆台设置补机请求失败：{err}"));
+        return Ok((
+            0,
+            Some(json!({"needed": true, "src_robots": src_robots, "home_available": home_available, "replenish": 0})),
+            warnings,
+        ));
+    }
+    warnings.push(format!(
+        "{src} 发射井物流网仅剩 {src_robots} 台物流机器人，已自动挂接货船从 {dst} 补运 {replenish} 台 logistic-robot"
+    ));
+    Ok((
+        replenish,
+        Some(json!({
+            "needed": true,
+            "src_robots": src_robots,
+            "home_available": home_available,
+            "replenish": replenish,
+            "pads": src_pad_coords.len(),
+        })),
+        warnings,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -9949,6 +10203,162 @@ mod tests {
         let dry = super::depot_link_conflict_tiles(&cand, &probe, false);
         assert!(dry.contains(&(4343, -229)));
         assert!(dry.contains(&(4151, -209)));
+    }
+
+    #[test]
+    fn ensure_source_silo_logistic_robots_replenishes_depleted_fulgora_and_skips_healthy_or_empty_home() {
+        use super::ensure_source_silo_logistic_robots;
+        use crate::core::{Bridge, Error, Json, Result, Settings};
+        use crate::logistics::LogisticsContext;
+        use crate::perception::PerceptionEngine;
+        use crate::rules::{gamedata::bundled_space_age, TechState};
+        use crate::world::{AssetRecord, WorldStore, WorldTransaction};
+        use std::sync::{Arc, Mutex, RwLock};
+
+        struct RobotReplenishBridge {
+            fg_robots: Mutex<i64>,
+            nau_stock: Mutex<i64>,
+            landing_reqs: Mutex<Vec<Json>>,
+        }
+        impl Bridge for RobotReplenishBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "platform_network" => {
+                        let surf = args["surface"].as_str().unwrap_or("");
+                        if surf == "fulgora" {
+                            let r = *self.fg_robots.lock().unwrap();
+                            Ok(json!([{"x": 383.0, "y": 46.0, "robots": r, "idle": r, "cells": 8, "items": {"electromagnetic-science-pack": 771}}]))
+                        } else if surf == "nauvis" {
+                            let stock = *self.nau_stock.lock().unwrap();
+                            Ok(json!([
+                                {"x": 296.0, "y": -232.0, "robots": 20, "idle": 20, "cells": 22, "items": {}},
+                                {"x": 3233.0, "y": -233.0, "robots": 20, "idle": 20, "cells": 3, "items": {"logistic-robot": stock}}
+                            ]))
+                        } else {
+                            Ok(json!([]))
+                        }
+                    }
+                    "landing_pads" => Ok(json!({"pads": [{"x": 270.0, "y": 186.0, "ai": true}]})),
+                    "landing_request" => {
+                        self.landing_reqs.lock().unwrap().push(args);
+                        Ok(json!({"pads": [{"x": 270.0, "y": 186.0, "ai": true}]}))
+                    }
+                    other => Err(Error::Command(format!("unexpected cmd: {other}"))),
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "fai_silo_robot_replenish_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk_asset = |id: &str, name: &str, x: i64, y: i64, w: i64, h: i64, dist: &str| AssetRecord {
+            asset_id: id.into(),
+            name: name.into(),
+            x,
+            y,
+            w,
+            h,
+            owner: "ai".into(),
+            district_id: dist.into(),
+            module_id: "silo".into(),
+            tier: String::new(),
+            modules: Vec::new(),
+            meter_config: None,
+            tap_authorized: false,
+        };
+        let store = WorldStore::new(&dir, "fulgora");
+        store
+            .commit(
+                &WorldTransaction {
+                    upsert_assets: vec![mk_asset("fg-rp-silo", "roboport", 381, 44, 4, 4, "bus-fulgora-launch")],
+                    ..Default::default()
+                },
+                Some("fulgora"),
+            )
+            .unwrap();
+        store
+            .commit(
+                &WorldTransaction {
+                    upsert_assets: vec![
+                        mk_asset("nau-silo", "rocket-silo", 3242, -237, 9, 9, "bus-nauvis-orbit"),
+                        mk_asset("nau-rp", "roboport", 3231, -235, 4, 4, "bus-nauvis-orbit"),
+                    ],
+                    ..Default::default()
+                },
+                Some("nauvis"),
+            )
+            .unwrap();
+
+        let bridge = Arc::new(RobotReplenishBridge {
+            fg_robots: Mutex::new(0),
+            nau_stock: Mutex::new(50),
+            landing_reqs: Mutex::new(Vec::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            state_file: dir.join("world_state.json"),
+            surface: "fulgora".into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), None, None);
+
+        // Case 1: Fulgora silo network depleted (0 robots), Nauvis has 50 -> replenish 20 & set landing pad request.
+        let (rep, summary, warns) = ensure_source_silo_logistic_robots(
+            &ctx,
+            "fulgora",
+            "nauvis",
+            &[vec![389.5, 46.5]],
+        )
+        .unwrap();
+        assert_eq!(rep, 20);
+        assert_eq!(summary.as_ref().unwrap()["replenish"], 20);
+        assert_eq!(warns.len(), 1);
+        let lreqs = bridge.landing_reqs.lock().unwrap().clone();
+        assert_eq!(lreqs.len(), 1);
+        assert_eq!(lreqs[0]["surface"], "fulgora");
+        assert_eq!(lreqs[0]["items"]["logistic-robot"], 20);
+
+        // Case 2: Fulgora silo network healthy (20 robots) -> replenish 0, no landing_request call.
+        *bridge.fg_robots.lock().unwrap() = 20;
+        let (rep2, summary2, warns2) = ensure_source_silo_logistic_robots(
+            &ctx,
+            "fulgora",
+            "nauvis",
+            &[vec![389.5, 46.5]],
+        )
+        .unwrap();
+        assert_eq!(rep2, 0);
+        assert_eq!(summary2.as_ref().unwrap()["needed"], false);
+        assert!(warns2.is_empty());
+        assert_eq!(bridge.landing_reqs.lock().unwrap().len(), 1);
+
+        // Case 3: Fulgora depleted (0 robots), Nauvis stock empty (0) -> replenish 0 with warning (no deadlock).
+        *bridge.fg_robots.lock().unwrap() = 0;
+        *bridge.nau_stock.lock().unwrap() = 0;
+        let (rep3, summary3, warns3) = ensure_source_silo_logistic_robots(
+            &ctx,
+            "fulgora",
+            "nauvis",
+            &[vec![389.5, 46.5]],
+        )
+        .unwrap();
+        assert_eq!(rep3, 0);
+        assert_eq!(summary3.as_ref().unwrap()["home_available"], 0);
+        assert_eq!(warns3.len(), 1);
+        assert_eq!(bridge.landing_reqs.lock().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
