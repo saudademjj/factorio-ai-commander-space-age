@@ -1019,6 +1019,8 @@ mod tests {
                 beacons: false,
                 beacon_modules: vec![],
                 bus_inputs: true,
+                shared_inlet: false,
+                one_side: false,
                 tiers: Tiers::default(),
             }, &data).unwrap();
             let smelt_placed = bus.add_module(&smelt, Some("p1:s2"), "smelting", None)

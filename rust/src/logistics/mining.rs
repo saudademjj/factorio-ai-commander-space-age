@@ -464,6 +464,58 @@ fn yes() -> bool {
     true
 }
 
+fn add_load(recs: &mut IndexMap<String, SupplyRec>, key: &(String, String), need: f64) {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut cur = Some(key.clone());
+    while let Some(k) = cur {
+        if !seen.insert(k.clone()) {
+            break;
+        }
+        let Some(f) = recs.get_mut(&k.0).and_then(|r| r.feeds.get_mut(&k.1)) else { return };
+        f.load = (f.load + need).max(0.0);
+        cur = f.parent.clone();
+    }
+}
+
+pub(crate) fn tapped_by(recs: &IndexMap<String, SupplyRec>, sid: &str) -> Vec<String> {
+    recs.iter()
+        .filter(|(k, r)| k.as_str() != sid && r.feeds.values().any(|f| f.parent.as_ref().is_some_and(|p| p.0 == sid)))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+fn forget(recs: &mut IndexMap<String, SupplyRec>, sid: &str) -> Option<SupplyRec> {
+    let rec = recs.shift_remove(sid)?;
+    for f in rec.feeds.values() {
+        if let Some(k) = &f.parent {
+            add_load(recs, k, -f.load);
+        }
+    }
+    Some(rec)
+}
+
+fn rename(recs: &mut IndexMap<String, SupplyRec>, from: &str, to: &str) -> bool {
+    if recs.contains_key(to) {
+        return false;
+    }
+    let Some(mut rec) = recs.shift_remove(from) else { return false };
+    rec.id = to.into();
+    recs.insert(to.into(), rec);
+    for r in recs.values_mut() {
+        for f in r.feeds.values_mut() {
+            if let Some(p) = f.parent.as_mut().filter(|p| p.0 == from) {
+                p.0 = to.into();
+            }
+        }
+        for m in &mut r.mines {
+            if m.get("tap").and_then(Value::as_str) == Some(from) {
+                m["tap"] = json!(to);
+            }
+        }
+    }
+    true
+}
+
 /// 流体管线的管网记录：新开油田/抽水机的那条是根，接上来的支线记 root。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct FluidNet {
@@ -565,6 +617,23 @@ pub struct Supplier {
     pub(crate) pending_bus_area: Option<crate::core::BoxI>,
     relax_east_bus_reserve: bool,
     skip_full_footprint_first: bool,
+    /// The inlet pocket of the port `supply` is routing to, which its own legs may use.
+    port_exempt: HashSet<Tile>,
+}
+
+/// Tiles a belt-fed external inlet needs kept clear: the tile in front of it and the one
+/// past it, and for an ore+coal inlet also the two side tiles its legs merge from plus the
+/// row past all three. Without them another supply belt, pole or mine could run along a
+/// dense row of furnace columns and seal an inlet before its own supply was built.
+pub(crate) fn inlet_pocket(outside: Tile, d: i64, mixed: bool) -> Vec<Tile> {
+    let out = opposite(d);
+    let front = if mixed {
+        vec![outside, add(outside, left_of(d), 1), add(outside, right_of(d), 1)]
+    } else {
+        vec![outside]
+    };
+    let past: Vec<Tile> = front.iter().map(|&t| add(t, out, 1)).collect();
+    front.into_iter().chain(past).collect()
 }
 
 fn clamp_i(v: i64, lo: i64, hi: i64) -> i64 {
@@ -605,6 +674,7 @@ impl Supplier {
             pending_bus_area: None,
             relax_east_bus_reserve: false,
             skip_full_footprint_first: false,
+            port_exempt: HashSet::new(),
         };
         s.load();
         Ok(s)
@@ -638,7 +708,7 @@ impl Supplier {
         self.recs = recs;
     }
 
-    fn recs_json(&self) -> Json {
+    pub(crate) fn recs_json(&self) -> Json {
         let mut m = Map::new();
         for (k, v) in &self.recs {
             m.insert(k.clone(), serde_json::to_value(v).unwrap_or(Value::Null));
@@ -700,17 +770,26 @@ impl Supplier {
         self.keepout_boxes(true)
     }
 
-    /// 各模块流体外部口外的两格：管线从这里出来，采矿场、送料带和电线杆不能占。
+    /// 各模块流体外部口外的两格，以及还没送上料的外部进料口门前的空位（见 `inlet_pocket`）：
+    /// 采矿场、送料带和电线杆都不能占，正在接的那个口除外。
     pub fn port_reserve(&self) -> HashSet<Tile> {
         let data = self.data();
         let mut out = HashSet::new();
         if let Some(st) = self.c.bus_state(None) {
+            let fed: HashSet<Tile> = self.recs.values().map(|r| r.target).collect();
             for m in st.modules.iter().chain(st.detached.iter()) {
                 for p in &m.ports {
-                    if m.external.contains(&p.name) && !p.items.is_empty() && data.is_fluid(&p.items[0]) {
-                        let o = p.outside();
-                        out.insert(o);
-                        out.insert((2 * o.0 - p.x, 2 * o.1 - p.y));
+                    if p.items.is_empty() {
+                        continue;
+                    }
+                    let o = p.outside();
+                    if data.is_fluid(&p.items[0]) {
+                        if m.external.contains(&p.name) {
+                            out.insert(o);
+                            out.insert((2 * o.0 - p.x, 2 * o.1 - p.y));
+                        }
+                    } else if p.kind == "in" && (p.external || m.external.contains(&p.name)) && !fed.contains(&o) {
+                        out.extend(inlet_pocket(o, p.d, p.items.len() > 1).into_iter().filter(|t| !self.port_exempt.contains(t)));
                     }
                 }
             }
@@ -2209,16 +2288,17 @@ impl Supplier {
     }
 
     fn add_load(&mut self, key: &(String, String), need: f64) {
-        let mut seen: HashSet<(String, String)> = HashSet::new();
-        let mut cur = Some(key.clone());
-        while let Some(k) = cur {
-            if !seen.insert(k.clone()) {
-                break;
-            }
-            let Some(f) = self.recs.get_mut(&k.0).and_then(|r| r.feeds.get_mut(&k.1)) else { return };
-            f.load += need;
-            cur = f.parent.clone();
-        }
+        add_load(&mut self.recs, key, need);
+    }
+
+    /// Take a record off the books; the lines it tapped get their load back.
+    pub(crate) fn forget(&mut self, sid: &str) -> Option<SupplyRec> {
+        forget(&mut self.recs, sid)
+    }
+
+    /// Move a record to a new key; the taps hanging off it follow.
+    pub(crate) fn rename(&mut self, from: &str, to: &str) -> bool {
+        rename(&mut self.recs, from, to)
     }
 
     pub fn tap_cap(&self, inserter: &str) -> f64 {
@@ -2636,6 +2716,14 @@ impl Supplier {
 
     /// 给一个输入口送料。target 是口外那一格（送料带最后一节放这里，朝 d 流进口）。
     pub fn supply(&mut self, sid: &str, items: &[String], target: Tile, d: i64, rate: f64, split: Option<&IndexMap<String, f64>>, anchors: &[Tile], mode: &str, belt: &str, pole: &str, opt: SupplyOpts) -> Result<Json> {
+        let own: HashSet<Tile> = inlet_pocket(target, d, items.len() > 1).into_iter().collect();
+        let saved = std::mem::replace(&mut self.port_exempt, own);
+        let out = self.supply_to(sid, items, target, d, rate, split, anchors, mode, belt, pole, opt);
+        self.port_exempt = saved;
+        out
+    }
+
+    fn supply_to(&mut self, sid: &str, items: &[String], target: Tile, d: i64, rate: f64, split: Option<&IndexMap<String, f64>>, anchors: &[Tile], mode: &str, belt: &str, pole: &str, opt: SupplyOpts) -> Result<Json> {
         if self.recs.contains_key(sid) {
             return Ok(json!({"ok": true, "id": sid, "skipped": "已建过"}));
         }
@@ -3648,6 +3736,52 @@ fn extend_fallback_search_near(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_a_tapping_line_gives_the_load_back_and_renaming_keeps_the_taps() {
+        let rec = |id: &str, feeds: Vec<(&str, Feed)>| SupplyRec {
+            id: id.into(), items: vec!["coal".into()], target: (0, 0), d: N, entities: vec![], job: None,
+            mines: vec![], feeds: feeds.into_iter().map(|(k, f)| (k.to_string(), f)).collect(), fluid: None,
+        };
+        let trunk = Feed { tiles: vec![(0, 1)], cap: 15.0, load: 3.0, parent: None, tappable: true };
+        let tap = Feed { tiles: vec![(1, 1)], cap: 0.8, load: 0.5, parent: Some(("p1:s1:in_a".into(), "coal".into())), tappable: true };
+        let mut recs: IndexMap<String, SupplyRec> = IndexMap::new();
+        recs.insert("p1:s1:in_a".into(), rec("p1:s1:in_a", vec![("coal", trunk)]));
+        let mut user = rec("p2:s1:in", vec![("coal", tap)]);
+        user.mines.push(json!({"item": "coal", "tap": "p1:s1:in_a"}));
+        recs.insert("p2:s1:in".into(), user);
+
+        assert_eq!(tapped_by(&recs, "p1:s1:in_a"), vec!["p2:s1:in".to_string()]);
+        assert!(tapped_by(&recs, "p2:s1:in").is_empty());
+        assert!(rename(&mut recs, "p1:s1:in_a", "p1:s1:in_a~burner"));
+        assert!(!rename(&mut recs, "nope", "x"));
+        assert_eq!(recs["p1:s1:in_a~burner"].id, "p1:s1:in_a~burner");
+        assert_eq!(recs["p2:s1:in"].feeds["coal"].parent.as_ref().unwrap().0, "p1:s1:in_a~burner");
+        assert_eq!(recs["p2:s1:in"].mines[0]["tap"], "p1:s1:in_a~burner");
+        assert_eq!(tapped_by(&recs, "p1:s1:in_a~burner"), vec!["p2:s1:in".to_string()]);
+
+        let gone = forget(&mut recs, "p2:s1:in").unwrap();
+        assert_eq!(gone.id, "p2:s1:in");
+        assert_eq!(recs["p1:s1:in_a~burner"].feeds["coal"].load, 2.5);
+        assert!(tapped_by(&recs, "p1:s1:in_a~burner").is_empty());
+        assert!(forget(&mut recs, "p2:s1:in").is_none());
+    }
+
+    #[test]
+    fn inlet_pocket_keeps_the_merge_row_and_the_row_past_it_clear() {
+        // An inlet at (5,9) taking items northward: its supply arrives on (5,10).
+        let mut single = inlet_pocket((5, 10), N, false);
+        single.sort_unstable();
+        assert_eq!(single, vec![(5, 10), (5, 11)]);
+        // Ore and coal legs merge from both sides, so their tiles and the row past stay free.
+        let mut mixed = inlet_pocket((5, 10), N, true);
+        mixed.sort_unstable();
+        assert_eq!(mixed, vec![(4, 10), (4, 11), (5, 10), (5, 11), (6, 10), (6, 11)]);
+        // Facing east the pocket turns with it.
+        let mut east = inlet_pocket((10, 3), E, true);
+        east.sort_unstable();
+        assert_eq!(east, vec![(9, 2), (9, 3), (9, 4), (10, 2), (10, 3), (10, 4)]);
+    }
 
     #[test]
     fn s1_fuel_branch_cannot_act_as_another_mine() {

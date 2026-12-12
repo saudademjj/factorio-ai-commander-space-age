@@ -46,6 +46,14 @@ pub struct Smelting {
     pub beacon_modules: Vec<String>,
     #[serde(default)]
     pub bus_inputs: bool,
+    /// Feed both furnace columns from one external inlet through a splitter below the
+    /// module, so one mine serves the whole module. Ignored where the layout cannot take it.
+    #[serde(default)]
+    pub shared_inlet: bool,
+    /// Put every furnace in the west column. Narrow enough (7 tiles for 3x3 furnaces) to
+    /// replace a two-column 2x2-furnace module in its own bus slot.
+    #[serde(default)]
+    pub one_side: bool,
     #[serde(flatten)]
     pub tiers: Tiers,
 }
@@ -69,7 +77,7 @@ fn smelting_ex(spec: Smelting, data: &GameData, aquilo_heat: bool) -> Result<Lay
     let ore = &recipe.ingredients[0];
     let product = &recipe.products[0];
     let size = machine.size.0;
-    let [na, nb] = [(spec.furnaces + 1) / 2, spec.furnaces / 2];
+    let [na, nb] = if spec.one_side { [spec.furnaces, 0] } else { [(spec.furnaces + 1) / 2, spec.furnaces / 2] };
     let burner = machine.energy == "burner";
     let beacon = spec.beacons && !spec.beacon_modules.is_empty() && data.can_beacon(&spec.furnace);
     let separate = burner && spec.bus_inputs;
@@ -116,6 +124,16 @@ fn smelting_ex(spec: Smelting, data: &GameData, aquilo_heat: bool) -> Result<Lay
         .max(3 + bb.last().copied().unwrap_or(-3));
     let mut lay = Layout::default();
     lay.name = format!("smelting:{}", spec.product);
+    let belt_cap = data.belts.get(&tiers.belt).map(|b| b.items_per_s).unwrap_or_default();
+    let shared = spec.shared_inlet
+        && !spec.bus_inputs
+        && !heated_rows
+        && !beacon
+        && nb > 0
+        && spec.furnaces as f64 * (ore_rate + coal) <= belt_cap - 1e-9;
+    let mut shared_items: Vec<String> = Vec::new();
+    let mut shared_split: IndexMap<String, f64> = IndexMap::new();
+    let mut shared_x: Vec<i64> = Vec::new();
     let out_end = if heated_rows {
         1 + (na - 1) * pitch + size
     } else {
@@ -229,6 +247,14 @@ fn smelting_ex(spec: Smelting, data: &GameData, aquilo_heat: bool) -> Result<Lay
             items.push(spec.fuel.clone());
             split.insert(spec.fuel.clone(), n as f64 * coal);
         }
+        if shared {
+            shared_items = items;
+            for (item, rate) in split {
+                *shared_split.entry(item).or_default() += rate;
+            }
+            shared_x.push(inlet);
+            continue;
+        }
         let mut port = Port::new(
             "in",
             name,
@@ -240,6 +266,30 @@ fn smelting_ex(spec: Smelting, data: &GameData, aquilo_heat: bool) -> Result<Lay
         )
         .external();
         port.split = split;
+        lay.ports.push(port);
+    }
+    if shared {
+        // Below the furnace columns: one inlet runs north into a splitter whose halves turn
+        // west and east along `row` and up into the two inlet columns. Splitters and curves
+        // keep both lanes, so a mixed ore+coal belt reaches every furnace.
+        let (xa, xb) = (shared_x[0], shared_x[1]);
+        let m = (xa + xb) / 2;
+        let row = bottom + 2;
+        let belt = &tiers.belt;
+        for x in [xa, xb] {
+            lay.place(data, belt, x, bottom + 1, N, "in")?;
+            lay.place(data, belt, x, row, N, "in")?;
+        }
+        for x in xa + 1..=m {
+            lay.place(data, belt, x, row, W, "in")?;
+        }
+        for x in m + 1..xb {
+            lay.place(data, belt, x, row, E, "in")?;
+        }
+        lay.place(data, &data.splitter_for(belt)?, m, row + 1, N, "in")?;
+        lay.place(data, belt, m, row + 2, N, "in")?;
+        let mut port = Port::new("in", "in", shared_items, m, row + 2, N, spec.furnaces as f64 * (ore_rate + coal)).external();
+        port.split = shared_split;
         lay.ports.push(port);
     }
     lay.ports.push(Port::new(
@@ -974,4 +1024,94 @@ fn rail_receiver(kind: &str, spec: &RailReceiver, data: &GameData) -> Result<Lay
         }
     }
     Ok(layout)
+}
+
+#[cfg(test)]
+mod shared_inlet_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn spec(furnace: &str, furnaces: i64, shared: bool) -> Smelting {
+        Smelting {
+            product: "iron-plate".into(),
+            furnaces,
+            furnace: furnace.into(),
+            fuel: "coal".into(),
+            modules: vec![],
+            beacons: false,
+            beacon_modules: vec![],
+            bus_inputs: false,
+            shared_inlet: shared,
+            one_side: false,
+            tiers: Tiers::default(),
+        }
+    }
+
+    fn inlets(lay: &Layout) -> Vec<&Port> {
+        lay.ports.iter().filter(|p| p.kind == "in").collect()
+    }
+
+    #[test]
+    fn one_inlet_feeds_both_furnace_columns_through_a_splitter() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let two = smelting(spec("stone-furnace", 6, false), &data).unwrap();
+        let one = smelting(spec("stone-furnace", 6, true), &data).unwrap();
+        let (a, b) = (inlets(&two)[0].clone(), inlets(&two)[1].clone());
+        let ins = inlets(&one);
+        assert_eq!(ins.len(), 1, "{:?}", one.ports);
+        let port = ins[0];
+        assert!(port.external);
+        assert_eq!(port.items, vec!["iron-ore".to_string(), "coal".to_string()]);
+        assert!((port.rate - (a.rate + b.rate)).abs() < 1e-9);
+        assert!((port.split["coal"] - (a.split["coal"] + b.split["coal"])).abs() < 1e-9);
+        assert_eq!((port.x, port.y, port.d), ((a.x + b.x) / 2, a.y + 4, N));
+        let mut seen = HashSet::new();
+        for e in &one.entities {
+            for t in e.tiles() {
+                assert!(seen.insert(t), "two entities on {t:?}");
+            }
+        }
+        let at = |x: i64, y: i64| one.entities.iter().find(|e| e.tiles().any(|t| t == (x, y))).map(|e| (e.name.as_str(), e.d));
+        let splitters: Vec<_> = one.entities.iter().filter(|e| e.name == "splitter").collect();
+        assert_eq!(splitters.len(), 1);
+        assert_eq!((splitters[0].x, splitters[0].y, splitters[0].d), (port.x, port.y - 1, N));
+        let row = a.y + 2;
+        assert_eq!(at(port.x, row), Some(("transport-belt", W)));
+        assert_eq!(at(port.x + 1, row), Some(("transport-belt", E)));
+        for x in [a.x, b.x] {
+            for y in a.y..=row {
+                assert_eq!(at(x, y), Some(("transport-belt", N)), "inlet column {x} row {y}");
+            }
+        }
+        for x in a.x + 1..b.x {
+            let want = if x <= port.x { W } else { E };
+            assert_eq!(at(x, row), Some(("transport-belt", want)), "manifold {x}");
+        }
+    }
+
+    #[test]
+    fn a_belt_too_slow_for_the_whole_module_keeps_two_inlets() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let big = smelting(spec("electric-furnace", 30, true), &data).unwrap();
+        assert_eq!(inlets(&big).len(), 2);
+        let one_side = smelting(spec("stone-furnace", 1, true), &data).unwrap();
+        assert_eq!(inlets(&one_side).len(), 1);
+        assert_eq!(inlets(&one_side)[0].name, "in_a");
+    }
+
+    #[test]
+    fn one_sided_electric_module_fits_the_slot_of_a_two_column_steel_module() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let steel = smelting(spec("steel-furnace", 5, true), &data).unwrap();
+        let mut one = spec("electric-furnace", 5, false);
+        one.one_side = true;
+        let electric = smelting(one, &data).unwrap();
+        let width = |lay: &Layout| lay.entities.iter().map(|e| e.x + e.w).max().unwrap() - lay.entities.iter().map(|e| e.x).min().unwrap();
+        assert!(width(&electric) <= width(&steel), "{} > {}", width(&electric), width(&steel));
+        assert_eq!(electric.entities.iter().filter(|e| e.name == "electric-furnace").count(), 5);
+        let ins = inlets(&electric);
+        assert_eq!(ins.len(), 1);
+        assert_eq!(ins[0].items, vec!["iron-ore".to_string()]);
+        assert!(ins[0].external);
+    }
 }

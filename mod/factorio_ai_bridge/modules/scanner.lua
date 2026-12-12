@@ -987,14 +987,17 @@ function S.power(args)
   end
   -- 锅炉缺燃料时再加电站没用，单独报出来（只看燃煤锅炉，不算核电热交换器）
   -- 后台周期供电巡检传 skip_boilers=true，避免无谓消耗；RCON 查询复用随建/拆即时失效的缓存锅炉列表
-  local boilers, unfueled = 0, 0
+  local boilers, unfueled, dry_at = 0, 0, nil
   if not args.skip_boilers then
     local blist = ps.boilers or {}
     for i = 1, #blist do
       local b = blist[i]
       if b.valid then
         boilers = boilers + 1
-        if b.status == st.no_fuel then unfueled = unfueled + 1 end
+        if b.status == st.no_fuel then
+          unfueled = unfueled + 1
+          dry_at = dry_at or { x = b.position.x, y = b.position.y }
+        end
       end
     end
   end
@@ -1004,6 +1007,7 @@ function S.power(args)
     networks = networks,
     boilers = boilers,
     boilers_no_fuel = unfueled,
+    boilers_no_fuel_at = dry_at,
   }
 end
 

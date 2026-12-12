@@ -5597,7 +5597,8 @@
        "plan_beacons",
        "add_beacons",
        "add_gas_sink",
-       "add_meters"
+       "add_meters",
+       "electrify_smelting"
       ]
      },
      "constraints": {},
@@ -5650,7 +5651,8 @@
      "plan_beacons": "EvolvePlanBeaconsSpec",
      "add_beacons": "EvolveAddBeaconsSpec",
      "add_gas_sink": "EvolveModuleRetrofitSpec",
-     "add_meters": "EvolveModuleRetrofitSpec"
+     "add_meters": "EvolveModuleRetrofitSpec",
+     "electrify_smelting": "EvolveModuleRetrofitSpec"
     }
    }
   },

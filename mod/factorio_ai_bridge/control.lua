@@ -97,38 +97,10 @@ local function research_now(args)
   return { researched = done }
 end
 
-local function set_research(args)
-  local force = util.force()
-  local name = args.tech
-  local tech = force.technologies[name]
-  if not tech then error("不存在的科技 " .. tostring(name)) end
-  if tech.researched then
-    -- 已完成的科技不是错误：计划生成后科技可能已研究完，直接返回当前研究状态
-    local state = S.research()
-    state.already_researched = name
-    return state
-  end
-  if not tech.enabled then error("科技不可研究: " .. name) end
-  local trigger = util.try_get(tech.prototype, "research_trigger")
-  if trigger then
-    local message = "科技 " .. name .. " 需要游戏动作触发（" .. trigger.type .. "）"
-    if name == "oil-processing" and trigger.type == "mine-entity" then
-      message = message .. "。请规划原油产线（product=crude-oil, mine=true），建抽油机并完成首次采油。"
-    end
-    error(message)
-  end
+local RESEARCH_QUEUE_MAX = 7
 
-  local MAX_QUEUE = 7
-  local cur_q = force.research_queue or {}
-  local in_queue = {}
-  for _, t in ipairs(cur_q) do in_queue[t.name] = true end
-
-  local mode = args.mode or "replace"
-  if mode == "append" and in_queue[name] then
-    return S.research()
-  end
-
-  -- 拓扑序收集未完成前置：触发型/禁用前置报错，普通前置可按依赖顺序自动补队
+-- 拓扑序收集 name 未完成的前置（不含 name 本身）；触发型/禁用前置单独列出
+local function research_chain(force, name)
   local visited, chain, trigger_prereqs, disabled_prereqs = {}, {}, {}, {}
   local function collect(t)
     if visited[t.name] or t.researched then return end
@@ -153,20 +125,112 @@ local function set_research(args)
       end
     end
   end
-  collect(tech)
+  collect(force.technologies[name])
+  return chain, trigger_prereqs, disabled_prereqs
+end
+
+-- 研究目标：队列（上限 7）放不下整条前置链时记下目标，每完成一项科技再按依赖顺序补队
+local function remember_research_goal(name, first)
+  local goals = {}
+  if first then goals[1] = name end
+  for _, g in ipairs(storage.research_goals or {}) do
+    if g ~= name then goals[#goals + 1] = g end
+  end
+  if not first then goals[#goals + 1] = name end
+  storage.research_goals = goals
+end
+
+local function top_up_research_goals(force)
+  local goals = storage.research_goals
+  if not goals or #goals == 0 then return end
+  local queued, n = {}, 0
+  for _, t in pairs(force.research_queue or {}) do
+    if not t.researched then
+      queued[t.name] = true
+      n = n + 1
+    end
+  end
+  local keep = {}
+  for _, name in ipairs(goals) do
+    local tech = force.technologies[name]
+    if tech and tech.enabled and not tech.researched then
+      local chain, trig, disabled = research_chain(force, name)
+      if #trig == 0 and #disabled == 0 then
+        keep[#keep + 1] = name
+        chain[#chain + 1] = name
+        for _, tn in ipairs(chain) do
+          if n >= RESEARCH_QUEUE_MAX then break end
+          if not queued[tn] and force.add_research(tn) then
+            queued[tn] = true
+            n = n + 1
+          end
+        end
+      end
+    end
+  end
+  storage.research_goals = keep
+end
+
+-- 研究状态附带尚未排进队列的研究目标（研究目标由本文件独占读写）
+local function research_state()
+  local state = S.research()
+  local goals = storage.research_goals
+  if goals and #goals > 0 then
+    local copy = {}
+    for i, g in ipairs(goals) do copy[i] = g end
+    state.goals = copy
+  end
+  return state
+end
+
+local function set_research(args)
+  local force = util.force()
+  local name = args.tech
+  local tech = force.technologies[name]
+  if not tech then error("不存在的科技 " .. tostring(name)) end
+  if tech.researched then
+    -- 已完成的科技不是错误：计划生成后科技可能已研究完，直接返回当前研究状态
+    local state = research_state()
+    state.already_researched = name
+    return state
+  end
+  if not tech.enabled then error("科技不可研究: " .. name) end
+  local trigger = util.try_get(tech.prototype, "research_trigger")
+  if trigger then
+    local message = "科技 " .. name .. " 需要游戏动作触发（" .. trigger.type .. "）"
+    if name == "oil-processing" and trigger.type == "mine-entity" then
+      message = message .. "。请规划原油产线（product=crude-oil, mine=true），建抽油机并完成首次采油。"
+    end
+    error(message)
+  end
+
+  local MAX_QUEUE = RESEARCH_QUEUE_MAX
+  local cur_q = force.research_queue or {}
+  local in_queue = {}
+  for _, t in ipairs(cur_q) do in_queue[t.name] = true end
+
+  local mode = args.mode or "replace"
+  if mode == "append" and in_queue[name] then
+    return research_state()
+  end
+
+  local chain, trigger_prereqs, disabled_prereqs = research_chain(force, name)
 
   local best_effort = args.best_effort == true
   if #disabled_prereqs > 0 then
-    if best_effort then return S.research() end
+    if best_effort then return research_state() end
     error("科技 " .. name .. " 存在不可研究的前置科技：" .. table.concat(disabled_prereqs, ", "))
   end
   if #trigger_prereqs > 0 then
-    if best_effort then return S.research() end
+    if best_effort then return research_state() end
     error("科技 " .. name .. " 的前置科技需要先完成游戏动作触发：" .. table.concat(trigger_prereqs, ", "))
   end
 
-  local auto_prereqs = {}
+  -- 放不下的部分记成研究目标，研究完成事件里自动补队，不再报队列已满
+  local auto_prereqs, deferred = {}, false
   if mode == "replace" then
+    -- 换掉整个队列时，之前记下的研究目标也一并作废
+    storage.research_goals = {}
     local q = {}
     for _, pn in ipairs(chain) do
       q[#q + 1] = pn
@@ -174,10 +238,8 @@ local function set_research(args)
     end
     q[#q + 1] = name
     if #q > MAX_QUEUE then
-      error(string.format(
-        "科技 %s 连同 %d 项未完成前置共 %d 项，超过研究队列上限 %d（缺失前置：%s）；请先研究前置科技",
-        name, #auto_prereqs, #q, MAX_QUEUE, table.concat(auto_prereqs, ", ")
-      ))
+      deferred = true
+      for i = #q, MAX_QUEUE + 1, -1 do q[i] = nil end
     end
     force.research_queue = q
   elseif mode == "front" then
@@ -190,17 +252,22 @@ local function set_research(args)
     front[#front + 1] = name
     front_set[name] = true
     if #front > MAX_QUEUE then
-      error(string.format(
-        "科技 %s 连同 %d 项未完成前置共 %d 项，超过研究队列上限 %d（未完成前置：%s）；请先研究前置科技",
-        name, #chain, #front, MAX_QUEUE, table.concat(chain, ", ")
-      ))
+      deferred = true
+      for i = #front, MAX_QUEUE + 1, -1 do front[i] = nil end
     end
+    local pushed_out = {}
     for _, t in ipairs(cur_q) do
-      if not front_set[t.name] and #front < MAX_QUEUE then
-        front[#front + 1] = t.name
+      if not front_set[t.name] then
+        if #front < MAX_QUEUE then
+          front[#front + 1] = t.name
+        else
+          pushed_out[#pushed_out + 1] = t.name
+        end
       end
     end
     force.research_queue = front
+    -- 被挤出队列的科技记成研究目标，之后补回队列，不会丢
+    for _, tn in ipairs(pushed_out) do remember_research_goal(tn, false) end
   else
     local to_add = {}
     for _, pn in ipairs(chain) do
@@ -210,28 +277,29 @@ local function set_research(args)
       end
     end
     to_add[#to_add + 1] = name
-    local cur_len = #cur_q
-    if cur_len >= MAX_QUEUE then
-      if best_effort then return S.research() end
-      error(string.format(
-        "研究队列已满（%d/%d），无法追加 %s；请等待当前研究完成，或改用 mode=front / mode=replace",
-        cur_len, MAX_QUEUE, name
-      ))
-    end
-    if cur_len + #to_add > MAX_QUEUE then
-      if best_effort then return S.research() end
-      error(string.format(
-        "研究队列空位不足（当前 %d/%d，仅余 %d 位），无法连同 %d 项缺失前置一并追加 %s（缺失前置：%s）；请等队列腾空或先单独排队前置",
-        cur_len, MAX_QUEUE, MAX_QUEUE - cur_len, #auto_prereqs, name, table.concat(auto_prereqs, ", ")
-      ))
-    end
-    for _, tn in ipairs(to_add) do
+    local room = MAX_QUEUE - #cur_q
+    if #to_add > room then deferred = true end
+    for i, tn in ipairs(to_add) do
+      if i > room then break end
       force.add_research(tn)
     end
   end
-  local state = S.research()
+  if deferred then
+    remember_research_goal(name, mode ~= "append")
+    -- 只报这次真正排进队列的前置，其余的留给研究目标补队
+    local now, kept = {}, {}
+    for _, t in pairs(force.research_queue or {}) do now[t.name] = true end
+    for _, pn in ipairs(auto_prereqs) do
+      if now[pn] then kept[#kept + 1] = pn end
+    end
+    auto_prereqs = kept
+  end
+  local state = research_state()
   if #auto_prereqs > 0 then
     state.auto_queued_prerequisites = auto_prereqs
+  end
+  if deferred then
+    state.goal_pending = name
   end
   return state
 end
@@ -335,7 +403,7 @@ local handlers = {
   machine_flow = S.machine_flow,
   production = S.production,
   belt_saturation = function(a) return S.belt_saturation(a) end,
-  research_status = function() return S.research() end,
+  research_status = function() return research_state() end,
   research_supply = S.research_supply,
   satisfy_research_trigger = RT.mine_with_robots,
   harvest_rocks = RT.harvest_rocks,
@@ -821,7 +889,13 @@ if script.active_mods["space-age"] then
   damage_filters[#damage_filters + 1] = { filter = "type", type = "asteroid", invert = true, mode = "and" }
 end
 
-script.on_event(defines.events.on_research_finished, Q.on_research_finished)
+script.on_event(defines.events.on_research_finished, function(e)
+  -- 先补队，事件里报的就是补队后的队列
+  if e.research and e.research.valid and e.research.force.name == util.cfg().force then
+    top_up_research_goals(e.research.force)
+  end
+  Q.on_research_finished(e)
+end)
 script.on_event(defines.events.on_entity_damaged, function(e)
   local ent = e.entity
   if not (ent and ent.valid) then return end

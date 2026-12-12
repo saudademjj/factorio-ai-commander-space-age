@@ -1693,7 +1693,7 @@ fn preflight_fluid_ports(
     Ok(Some(response))
 }
 
-fn preflight(
+pub(crate) fn preflight(
     ctx: &LogisticsContext,
     diff: &mut Diff,
     surface: &str,
@@ -2123,7 +2123,7 @@ pub(super) fn move_blocking_poles(
     Ok(changed)
 }
 
-fn translate_refs(lay: &mut Layout, plan: &Plan, step: &PlanStep) {
+pub(crate) fn translate_refs(lay: &mut Layout, plan: &Plan, step: &PlanStep) {
     for (key, value) in &step.params {
         let Some(field) = key.strip_prefix('_') else {
             continue;
@@ -2184,7 +2184,7 @@ fn adjust_shared_depot_robot_gate(
     }
 }
 
-fn collect_ports(
+pub(crate) fn collect_ports(
     step: &mut PlanStep,
     ports: &[crate::geometry::templates::base::Port],
     entities: &[Entity],
