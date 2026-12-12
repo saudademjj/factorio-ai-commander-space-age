@@ -901,8 +901,11 @@ fn output(plan: &Plan, results: Vec<Json>, progress: Option<Json>) -> Json {
     response
 }
 
+/// Queued now, or kept as a research goal the Mod queues as soon as the 7-slot queue has room.
 pub(crate) fn research_queued(state: &Json, name: &str) -> bool {
-    state["current"] == name || state.list_of("queue").iter().any(|queued| queued == name)
+    state["current"] == name
+        || state.list_of("queue").iter().any(|queued| queued == name)
+        || state.list_of("goals").iter().any(|goal| goal == name)
 }
 
 /// The bridge answers set_research on a finished tech with the current
@@ -2860,5 +2863,20 @@ mod tests {
         let calls = bridge.seen_best_effort.lock().unwrap();
         assert!(!calls.is_empty());
         assert!(calls.iter().all(|(_, be)| *be), "all batch set_research calls must set best_effort=true: {calls:?}");
+    }
+}
+
+#[cfg(test)]
+mod research_goal_tests {
+    use super::*;
+
+    #[test]
+    fn a_research_goal_counts_as_queued_until_the_mod_tops_the_queue_up() {
+        let state = json!({"current": "automation", "queue": ["automation", "logistics"], "goals": ["electronics"]});
+        assert!(research_queued(&state, "automation"));
+        assert!(research_queued(&state, "logistics"));
+        assert!(research_queued(&state, "electronics"));
+        assert!(!research_queued(&state, "steel-processing"));
+        assert!(!research_queued(&json!({"queue": []}), "electronics"));
     }
 }

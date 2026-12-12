@@ -546,7 +546,8 @@ pub(super) struct WetSlotSpan {
     pub reason: String,
 }
 
-/// Half-open column spans of terrain that placement cannot fill in the module rows.
+/// Half-open column spans of terrain that placement cannot fill or clear in the module rows:
+/// water and lava it cannot fill, and cliffs while cliff explosives are locked.
 pub(super) fn wet_slot_spans(ctx: &LogisticsContext, bus: &BusState, x0: i64, x1: i64, depth: i64) -> Result<Vec<WetSlotSpan>> {
     let y0 = bus.geom().slot_y();
     if x1 <= x0 || depth <= 0 || x1 - x0 > LOOK_MAX {
@@ -555,7 +556,36 @@ pub(super) fn wet_slot_spans(ctx: &LogisticsContext, bus: &BusState, x0: i64, x1
     let area = BoxI::new(x0, y0, x1, y0 + depth);
     let grid = ctx.scan_grid(area.x0, area.y0, area.x1, area.y1)?;
     let tech = ctx.tech();
-    Ok(unfillable_spans(&grid, area, &ctx.surface(), |item| tech.recipe_enabled(item)))
+    let mut spans = unfillable_spans(&grid, area, &ctx.surface(), |item| tech.recipe_enabled(item));
+    if !tech.recipe_enabled("cliff-explosives") {
+        spans.extend(cliff_spans(&grid, area));
+        spans.sort_by_key(|span| span.columns);
+    }
+    Ok(spans)
+}
+
+/// Half-open column spans with a cliff in the module rows. Modules cannot stand on a cliff
+/// that cannot be blown up, so the bus has to go around it; counting these up front lets a
+/// cliff-ridden district read as full and the plan move to open ground, instead of squeezing
+/// modules into the gaps between cliffs where their supply belts then have no way in.
+pub(super) fn cliff_spans(grid: &Grid, area: BoxI) -> Vec<WetSlotSpan> {
+    let mut spans = Vec::new();
+    let mut start: Option<i64> = None;
+    for x in area.x0..=area.x1 {
+        let cliff = x < area.x1 && (area.y0..area.y1).any(|y| grid.at_char((x, y)) == 'X');
+        match (cliff, start) {
+            (true, None) => start = Some(x),
+            (false, Some(a)) => {
+                spans.push(WetSlotSpan {
+                    columns: (a, x),
+                    reason: format!("x={a} 起有悬崖（悬崖炸药未解锁，模块只能绕开）"),
+                });
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    spans
 }
 
 pub(super) fn unfillable_spans(grid: &Grid, area: BoxI, surface: &str, enabled: impl Fn(&str) -> bool) -> Vec<WetSlotSpan> {
@@ -3785,5 +3815,29 @@ mod tests {
             gaps,
             std::collections::BTreeMap::from([(1, vec![(20, 22), (82, 82)])])
         );
+    }
+}
+
+#[cfg(test)]
+mod cliff_span_tests {
+    use super::cliff_spans;
+    use crate::core::BoxI;
+    use crate::perception::scanner::Grid;
+
+    #[test]
+    fn cliffs_in_the_module_rows_become_column_spans() {
+        let mut grid = Grid::new(0, 0, 20, 6);
+        grid.cells.fill(b'.');
+        let mut cliff = |x: i64, y: i64| grid.cells[(y * 20 + x) as usize] = b'X';
+        cliff(3, 1);
+        cliff(4, 4);
+        cliff(5, 2);
+        cliff(12, 5);
+        cliff(19, 0);
+        let spans: Vec<_> = cliff_spans(&grid, BoxI::new(0, 0, 20, 6)).into_iter().map(|s| s.columns).collect();
+        assert_eq!(spans, vec![(3, 6), (12, 13), (19, 20)]);
+        // Rows outside the module depth do not count.
+        let shallow: Vec<_> = cliff_spans(&grid, BoxI::new(0, 0, 20, 2)).into_iter().map(|s| s.columns).collect();
+        assert_eq!(shallow, vec![(3, 4), (19, 20)]);
     }
 }

@@ -21,10 +21,23 @@ pub(crate) fn run(
     wait: bool,
     timeout: f64,
 ) -> Result<Json> {
+    let store = super::district::store(ctx)?;
+    let _lock = store.lock_game_mutation(Some(&ctx.surface()))?;
+    run_locked(ctx, id, mode, run, wait, timeout)
+}
+
+/// `run` for a caller that already holds the game mutation lock.
+pub(crate) fn run_locked(
+    ctx: &crate::logistics::LogisticsContext,
+    id: &str,
+    mode: Option<&str>,
+    run: bool,
+    wait: bool,
+    timeout: f64,
+) -> Result<Json> {
     use crate::{core::BuildMode, logistics::mining::Supplier};
     let surf = ctx.surface();
     let store = super::district::store(ctx)?;
-    let _lock = store.lock_game_mutation(Some(&surf))?;
     let mut original = super::plan_run::record(ctx, id)?;
     if original.status == "abandoned" {
         return Err(crate::core::Error::Command(format!("计划 {id} 已放弃")));
