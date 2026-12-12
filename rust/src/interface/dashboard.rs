@@ -575,7 +575,10 @@ fn cached_power_budget(ctx: &crate::logistics::LogisticsContext, surface: &str) 
         }
     }
     let budget = ctx.perception.power_budget(Some(surface));
-    *cache = Some((Instant::now(), surface.to_string(), budget.clone()));
+    // A failed reading is not kept, so the next dashboard asks again.
+    if budget.as_object().is_some_and(|b| !b.is_empty()) {
+        *cache = Some((Instant::now(), surface.to_string(), budget.clone()));
+    }
     budget
 }
 

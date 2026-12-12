@@ -7,14 +7,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- `evolve_factory(action='electrify_smelting')` rebuilds a burner smelting line as a one-column electric line in its own bus slot. The module keeps its id, x, bus taps and feeds, so no lane or other module moves. The line's own mines and belts come down unless another line still taps them; in that case only the part in the new module's way is removed. A new ore mine is then built for the new inlet: right away in instant mode, otherwise the reply names the follow-up call. Belts and inserters that stay where the old module had them are rebuilt empty in instant mode, so leftover coal cannot block the ore. Call it without `module_id` to list candidates; pass `apply=false` to preview. It checks power headroom, district bounds and registered corridors first.
+- `evolve_factory(action='electrify_smelting')` rebuilds a burner smelting line as a one-column electric line in its own bus slot. The module keeps its id, x, bus taps and feeds, so no lane or other module moves. The line's own mines and belts come down unless another line still taps them; in that case only the part in the new module's way is removed. A new ore mine is then built for the new inlet: right away in instant mode, otherwise the reply names the follow-up call. Belts and inserters that stay where the old module had them are rebuilt empty in instant mode, so leftover coal cannot block the ore. Call it without `module_id` to list candidates; pass `apply=false` to preview. The new line starts without modules or beacons, as the burner line had. It checks power headroom, district bounds and registered corridors first.
 - The `plan_upgrade` / `upgrade_factory` report lists smelting lines that still burn coal once electric furnaces are researched (`electrify`).
 - Dashboard: `unfed` lists built lines whose ore or coal inlets have no supply; `blocked` lists lines whose output nobody takes. `pwr` reports `spare_mw` at full load, dry boilers (`nofuel`, `nofuel_at`), and a `pwr_fix` hint naming the tool calls that fix them.
-- `set_research` no longer fails when a prerequisite chain does not fit the queue. It queues what fits, keeps the target as a research goal, and tops up the queue as research finishes. `research_status` reports `goals`.
+- `set_research` no longer fails when a prerequisite chain does not fit the queue. It queues what fits, keeps the target as a research goal, and tops up the queue as research finishes. Techs that a `front` request pushes out of the queue become goals too. `research_status` reports `goals`.
 
 ### Changed
 
-- Smelting plans use electric furnaces by default once they are researched and the grid has headroom for them. The tech state is refreshed before planning.
+- Smelting plans use electric furnaces by default once they are researched and the grid has headroom for them, counting requested modules and beacons. The plan warns when its electric furnaces need more power than is spare. The tech state is refreshed before planning.
 - Both furnace columns of a smelting module can take ore and coal from one external inlet through a splitter, so one mine serves the module. Modules with beacons, heated rows, bus inputs, one column, or more input than one belt carries keep two inlets.
 - Mining supply keeps a pocket in front of every unfed external inlet, so poles, belts and drills no longer block the inlets of neighbouring lines.
 - While cliff explosives are locked, columns with cliffs count as taken when checking bus room.

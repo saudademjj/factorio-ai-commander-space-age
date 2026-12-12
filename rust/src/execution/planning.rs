@@ -1439,6 +1439,7 @@ fn plan_locked(
     let meters = tech.researched("circuit-network") || instant_research;
     let has_landing_pad = surface_has_landing_pad(store, &surf);
     let furnace_choice = default_electric_furnace(&owner, &tech, &data, &surf, goal, &product, rate, spec);
+    let picked_electric = furnace_choice == Ok(true);
     let spec_eff = if furnace_choice == Ok(true) {
         let mut eff = spec.clone();
         eff["furnace"] = json!(ELECTRIC_FURNACE);
@@ -1701,6 +1702,11 @@ fn plan_locked(
     }
     if matches!(goal,"smelting"|"module") {
         compiler.single_module(&product,head.as_ref())?;
+    }
+    if picked_electric {
+        if let Some(why) = electric_furnace_shortfall(&owner, &compiler.data, &surf, &compiler.plan) {
+            compiler.plan.warnings.push(why);
+        }
     }
     if !matches!(goal, "power" | "nuclear" | "smelting" | "module") {
         let budget = owner.perception.power_budget(None);
@@ -2016,9 +2022,11 @@ fn default_electric_furnace(
         None
     } else {
         let belt = data.belts.get(&tech.best("belt", data, None)).map_or(15.0, |b| b.items_per_s);
+        let module_items: Vec<String> = data.modules.keys().filter(|item| tech.recipe_enabled(item)).cloned().collect();
         solver::calculate_production(
             product, rate, Assembler::Name(tech.best("assembler", data, None)), belt, &[], ELECTRIC_FURNACE,
-            data, "none", &[], 0, Some(surf), false,
+            data, spec["modules"].as_str().unwrap_or("none"), &module_items, i64::from(spec["beacons"] == true),
+            Some(surf), false,
         ).ok().map(|solved| {
             solved.steps.iter().filter(|step| step.machine == ELECTRIC_FURNACE).map(|step| step.power_kw * 1000.0).sum()
         })
@@ -2026,12 +2034,9 @@ fn default_electric_furnace(
     if need_w <= 0.0 {
         return Ok(true);
     }
-    let budget = ctx.perception.power_budget(Some(surf));
-    let capacity = if budget.is_object() { power_capacity_w(&budget, data, Some(surf)) } else { 0.0 };
-    if capacity <= 0.0 {
+    let Some(spare) = spare_power_w(ctx, data, surf) else {
         return Ok(false);
-    }
-    let spare = capacity * POWER_HEADROOM - budget["use_w"].as_f64().unwrap_or_default();
+    };
     if spare >= need_w {
         return Ok(true);
     }
@@ -2039,6 +2044,33 @@ fn default_electric_furnace(
         "已研究 electric-furnace，但电力余量 {:.1} MW 不够这批电炉（约 {:.1} MW），本计划仍用 {}；扩建电力后再规划即可改用电炉，不用再拉煤带",
         spare.max(0.0) / 1e6, need_w / 1e6, tech.best("furnace", data, None)
     ))
+}
+
+/// Spare grid power at full load, by the same rule as the other power checks; None without a grid.
+fn spare_power_w(ctx: &LogisticsContext, data: &GameData, surf: &str) -> Option<f64> {
+    let budget = ctx.perception.power_budget(Some(surf));
+    let capacity = if budget.is_object() { power_capacity_w(&budget, data, Some(surf)) } else { 0.0 };
+    (capacity > 0.0).then(|| capacity * POWER_HEADROOM - budget["use_w"].as_f64().unwrap_or_default())
+}
+
+/// The electric furnaces the compiled plan really asks for, against spare power. The pick
+/// above only estimates them, and guesses the count for research plans.
+fn electric_furnace_shortfall(ctx: &LogisticsContext, data: &GameData, surf: &str, plan: &Plan) -> Option<String> {
+    let need_w: f64 = plan
+        .steps
+        .iter()
+        .filter(|s| s.params.get("furnace").and_then(Json::as_str) == Some(ELECTRIC_FURNACE))
+        .map(|s| s.power_kw * 1000.0)
+        .sum();
+    let spare = spare_power_w(ctx, data, surf)?;
+    (need_w > spare).then(|| {
+        format!(
+            "本计划的电炉约 {:.1} MW，电力余量只有 {:.1} MW：先 plan_factory(goal_type='power', spec={{'target_mw': {}}}) 再执行本计划",
+            need_w / 1e6,
+            spare.max(0.0) / 1e6,
+            ((need_w - spare) / 1e6).ceil().max(1.0)
+        )
+    })
 }
 
 struct Compiler {
@@ -7474,6 +7506,23 @@ mod furnace_default_tests {
         assert!(why.contains("steel-furnace"), "{why}");
         // No reading of the grid: keep the burner furnace without a warning.
         assert_eq!(pick(&with_budget(json!({})), &tech, "production", json!({})), Ok(false));
+    }
+
+    #[test]
+    fn a_compiled_plan_whose_electric_furnaces_outgrow_spare_power_says_so() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut plan = Plan::new("p1", "iron-plate", 30.0);
+        let mut furnaces = crate::world::PlanStep::new("s1-iron-plate", "smelting", "");
+        furnaces.params.insert("furnace".into(), json!(ELECTRIC_FURNACE));
+        furnaces.power_kw = 4_000.0;
+        let mut burners = crate::world::PlanStep::new("s2-copper-plate", "smelting", "");
+        burners.params.insert("furnace".into(), json!("steel-furnace"));
+        burners.power_kw = 50_000.0;
+        plan.steps = vec![furnaces, burners];
+        // 20 boilers give 36 MW; with 0.95 headroom and 31.8 MW in use, 2.4 MW is spare.
+        let why = electric_furnace_shortfall(&with_budget(steam(31.8e6)), &data, "nauvis", &plan).unwrap();
+        assert!(why.contains("4.0 MW") && why.contains("'target_mw': 2"), "{why}");
+        assert_eq!(electric_furnace_shortfall(&with_budget(steam(1e6)), &data, "nauvis", &plan), None);
     }
 }
 

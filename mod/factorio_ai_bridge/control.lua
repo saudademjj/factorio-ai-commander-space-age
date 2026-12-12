@@ -255,12 +255,19 @@ local function set_research(args)
       deferred = true
       for i = #front, MAX_QUEUE + 1, -1 do front[i] = nil end
     end
+    local pushed_out = {}
     for _, t in ipairs(cur_q) do
-      if not front_set[t.name] and #front < MAX_QUEUE then
-        front[#front + 1] = t.name
+      if not front_set[t.name] then
+        if #front < MAX_QUEUE then
+          front[#front + 1] = t.name
+        else
+          pushed_out[#pushed_out + 1] = t.name
+        end
       end
     end
     force.research_queue = front
+    -- 被挤出队列的科技记成研究目标，之后补回队列，不会丢
+    for _, tn in ipairs(pushed_out) do remember_research_goal(tn, false) end
   else
     local to_add = {}
     for _, pn in ipairs(chain) do
@@ -883,10 +890,11 @@ if script.active_mods["space-age"] then
 end
 
 script.on_event(defines.events.on_research_finished, function(e)
-  Q.on_research_finished(e)
+  -- 先补队，事件里报的就是补队后的队列
   if e.research and e.research.valid and e.research.force.name == util.cfg().force then
     top_up_research_goals(e.research.force)
   end
+  Q.on_research_finished(e)
 end)
 script.on_event(defines.events.on_entity_damaged, function(e)
   local ent = e.entity

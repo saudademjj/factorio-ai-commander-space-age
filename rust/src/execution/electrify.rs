@@ -22,7 +22,7 @@ use crate::logistics::{
     LogisticsContext,
 };
 use crate::rules::gamedata::GameData;
-use crate::world::{ledgers::entities_to_asset_records, Plan, WorldTransaction};
+use crate::world::{ledgers::entities_to_asset_records, Plan, WorldStore, WorldTransaction};
 use indexmap::IndexMap;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -176,6 +176,11 @@ pub(crate) fn run_locked(ctx: &LogisticsContext, spec: &Json, wait: bool) -> Res
     let mut params = step.params.clone();
     params.insert("furnace".into(), json!(ELECTRIC));
     params.insert("one_side".into(), json!(true));
+    // Burner furnaces take no modules and no beacon effect, so the old line had none; the new
+    // one starts the same, which keeps the power check exact. fill_modules / add_beacons add them.
+    params.insert("modules".into(), json!([]));
+    params.insert("beacons".into(), json!(false));
+    params.insert("beacon_modules".into(), json!([]));
     let mut layout = production::layout("smelting", &json!(params), &data)?;
     placement::translate_refs(&mut layout, &record.plan, &step);
     let furnaces = layout.entities.iter().filter(|e| e.name == ELECTRIC).count();
@@ -332,16 +337,6 @@ pub(crate) fn run_locked(ctx: &LogisticsContext, spec: &Json, wait: bool) -> Res
     delta.lease_corridors = leases;
     delta.district_data_updates.insert(supplier.store_key(), supplier.recs_json());
 
-    let reply = ctx.bridge().call("build", placement::request(ctx, &diff, &surf, &label, mode.as_str()))?;
-    if reply["accepted"] != true {
-        return Err(Error::Command(format!(
-            "游戏拒绝改建 {mid}：{}",
-            reply.get("reason").unwrap_or(&reply["conflicts"])
-        )));
-    }
-    out["job"] = reply["job"].clone();
-    store.commit(&delta, Some(&surf))?;
-
     let mut plan = record.plan.clone();
     if let Some(s) = plan.step_mut(step_id) {
         // Electric furnaces burn nothing: the fuel is no longer an input of this step.
@@ -356,7 +351,21 @@ pub(crate) fn run_locked(ctx: &LogisticsContext, spec: &Json, wait: bool) -> Res
         s.warnings.push(format!("已原地改建为 {furnaces} 台电炉"));
     }
     out["retired_mining_steps"] = json!(retire_mining_steps(&mut plan, step_id));
-    store.replace_plan(&record, &plan, Some(&surf))?;
+    WorldStore::stage_plan_update(&mut delta, &record, &plan);
+
+    // The game may still refuse the build, so it goes first; the ledger, supply records and
+    // plan then change in one transaction.
+    let reply = ctx.bridge().call("build", placement::request(ctx, &diff, &surf, &label, mode.as_str()))?;
+    if reply["accepted"] != true {
+        return Err(Error::Command(format!(
+            "游戏拒绝改建 {mid}：{}",
+            reply.get("reason").unwrap_or(&reply["conflicts"])
+        )));
+    }
+    out["job"] = reply["job"].clone();
+    store.commit(&delta, Some(&surf)).map_err(|e| {
+        Error::Command(format!("游戏已接下改建任务 {}，但记录没写进去：{e}", reply["job"]))
+    })?;
 
     if mode != BuildMode::Instant {
         out["next"] = json!(format!(
