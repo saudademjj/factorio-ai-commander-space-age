@@ -356,6 +356,15 @@ pub struct RemoveResult {
 }
 
 #[derive(Debug, Clone)]
+pub struct ReplaceResult {
+    pub old: ModuleRec,
+    pub module: ModuleRec,
+    pub diff: Diff,
+    pub report: BusReport,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct AddResult {
     pub module: ModuleRec,
     pub diff: Diff,
@@ -1655,6 +1664,171 @@ impl BusManager {
         Ok(RemoveResult { module, diff, report, taps, feeds, dropped_lanes })
     }
 
+    /// Rebuild one module in its own slot: same id, same x, the same bus taps and feeds.
+    /// Only the short routes between the module's ports and those tap and feed structures
+    /// are drawn again, so no lane, lane start or other module moves. Each tap and feed needs
+    /// a port of the same name and item on the new module.
+    pub fn replace_module(&mut self, mid: &str, module: &Layout) -> Result<ReplaceResult> {
+        let mut st = self.state.clone();
+        let Some(ri) = st.modules.iter().position(|m| m.id == mid) else {
+            let detached = st.detached.iter().any(|m| m.id == mid);
+            return Err(bus_err(if detached {
+                format!("{mid} 不在总线槽位上，不能原地改建")
+            } else {
+                format!("总线上没有产线 {mid}")
+            }));
+        };
+        let old = st.modules[ri].clone();
+        if old.info.get("quota").is_some_and(|v| !v.is_null()) {
+            return Err(bus_err(format!("{mid} 带定额放行，暂不支持原地改建")));
+        }
+        let before = self.full_layout_of(&st, false)?;
+        let was_ok = self.validate(&st).ok();
+        let m0 = normalize(module);
+        let (mut w, h) = m0.size();
+        for p in &m0.ports {
+            w = w.max(p.x + 1);
+        }
+        let placed = m0.moved(old.x, old.y);
+        let port_for = |name: &str, kind: &str, item: &str| {
+            placed.ports.iter().find(|p| p.name == name && p.kind == kind && !p.external && p.items.len() == 1 && p.items[0] == item).cloned()
+        };
+        let lane_item = |st: &BusState, lane: i64| st.lane_idx(lane).map(|i| st.lanes[i].item.clone()).unwrap_or_default();
+        // A tap without a port on the new module (the fuel of a burner line) comes off the bus.
+        let mut taps = Vec::new();
+        let mut dropped = Vec::new();
+        for (ti, t) in st.taps.iter().enumerate().filter(|(_, t)| t.module == mid) {
+            let item = lane_item(&st, t.lane);
+            match port_for(&t.port, "in", &item) {
+                Some(p) => taps.push((ti, p)),
+                None => dropped.push((t.clone(), item)),
+            }
+        }
+        let mut feeds = Vec::new();
+        for (fi, f) in st.feeds.iter().enumerate().filter(|(_, f)| f.module == mid) {
+            let item = lane_item(&st, f.lane);
+            let p = port_for(&f.port, "out", &item).ok_or_else(|| bus_err(format!("新的 {mid} 没有汇入 {item} 车道的输出口 {}", f.port)))?;
+            feeds.push((fi, p));
+        }
+        // A meter took (feed rate - metered rate) off its lane's supply; give that back
+        // before the new module's meter takes its own share.
+        let mut metered: HashMap<String, f64> = HashMap::new();
+        match (old.info.get("meters"), old.info.get("meter")) {
+            (Some(Value::Object(ms)), _) => {
+                for (port, m) in ms {
+                    metered.insert(port.clone(), info_f64(m.as_object().unwrap_or(&Map::new()), "rate"));
+                }
+            }
+            (_, Some(Value::Object(m))) => {
+                metered.insert(m.get("port").map(crate::core::utils::as_str_lossy).unwrap_or_default(), info_f64(m, "rate"));
+            }
+            _ => {}
+        }
+        for (ti, p) in &taps {
+            let t = &mut st.taps[*ti];
+            let delta = p.rate - t.rate;
+            t.rate = p.rate;
+            let lane = t.lane;
+            if let Some(i) = st.lane_idx(lane) {
+                st.lanes[i].demand = (st.lanes[i].demand + delta).max(0.0);
+            }
+        }
+        let taps: Vec<(TapRec, Port)> = taps.into_iter().map(|(ti, p)| (st.taps[ti].clone(), p)).collect();
+        let mut warnings = Vec::new();
+        for (t, item) in &dropped {
+            if let Some(i) = st.lane_idx(t.lane) {
+                st.lanes[i].demand = (st.lanes[i].demand - t.rate).max(0.0);
+            }
+            warnings.push(format!("{mid} 不再从车道 {}（{item}）取料，拆掉第 {} 列的取料口", t.lane, t.x));
+        }
+        st.taps.retain(|t| !(t.module == mid && dropped.iter().any(|(d, _)| d.port == t.port)));
+        for (fi, p) in &feeds {
+            let f = st.feeds[*fi].clone();
+            let mut delta = p.rate - f.rate;
+            if let Some(mr) = metered.get(&f.port) {
+                delta += (f.rate - mr).max(0.0);
+            }
+            st.feeds[*fi].rate = p.rate;
+            if let Some(i) = st.lane_idx(f.lane) {
+                st.lanes[i].supply = (st.lanes[i].supply + delta).max(0.0);
+            }
+        }
+        let mut info = m0.info.clone();
+        info.shift_remove("spec");
+        for key in ["meter_rate", "meter_rates"] {
+            if let (Some(v), false) = (old.info.get(key), info.contains_key(key)) {
+                info.insert(key.into(), v.clone());
+            }
+        }
+        let linked: HashSet<&str> = taps.iter().map(|(_, p)| p.name.as_str()).chain(feeds.iter().map(|(_, p)| p.name.as_str())).collect();
+        let external = placed.ports.iter().filter(|p| !linked.contains(p.name.as_str())).map(|p| p.name.clone()).collect();
+        st.routes.retain(|r| r.module != mid);
+        st.modules[ri] = ModuleRec {
+            id: old.id.clone(),
+            name: m0.name.clone(),
+            kind: old.kind.clone(),
+            x: old.x,
+            y: old.y,
+            width: w,
+            height: h,
+            entities: placed.entities.clone(),
+            ports: placed.ports.clone(),
+            external,
+            warnings: m0.warnings.clone(),
+            info,
+        };
+        let pending: Vec<Tile> = placed.ports.iter().map(|p| p.outside()).collect();
+        let window = |a: i64, b: i64| (a.min(b) - SEARCH_SPAN - 24, a.max(b) + SEARCH_SPAN + 24);
+        for (t, p) in &taps {
+            let lg = self.lane_geom(&st.geom(), &lane_item(&st, t.lane));
+            let s = tap_structure(&lg, &self.data, t.lane, t.x)?;
+            let reserved: Vec<Tile> = pending.iter().copied().filter(|o| *o != p.outside()).collect();
+            let (lo, hi) = window(t.x, p.x);
+            let res = self
+                .try_structure_window(&st, lo, hi)
+                .and_then(|base| self.route(&st, &base, s.corridor_tile, S, p.outside(), S, &reserved))
+                .ok_or_else(|| bus_err(format!("新的 {mid} 输入口 {} 接不回第 {} 列原来的取料口", p.name, t.x)))?;
+            st.routes.push(RouteRec { module: mid.into(), port: p.name.clone(), entities: res.entities });
+        }
+        for (fi, p) in &feeds {
+            let f = st.feeds[*fi].clone();
+            let lg = self.lane_geom(&st.geom(), &lane_item(&st, f.lane));
+            let s = feed_structure(&lg, &self.data, f.lane, f.c)?;
+            let reserved: Vec<Tile> = pending.iter().copied().filter(|o| *o != p.outside()).collect();
+            let (lo, hi) = window(f.c, p.x);
+            let res = self
+                .try_structure_window(&st, lo, hi)
+                .and_then(|base| self.route(&st, &base, p.outside(), N, s.corridor_tile, N, &reserved))
+                .ok_or_else(|| bus_err(format!("新的 {mid} 输出口 {} 接不回第 {} 列原来的汇入口", p.name, f.c)))?;
+            st.routes.push(RouteRec { module: mid.into(), port: p.name.clone(), entities: res.entities });
+        }
+        for (_, p) in feeds.iter().filter(|(_, p)| metered.contains_key(&p.name)) {
+            if let Some(w) = self.add_meter(&mut st, ri, p, None, None)? {
+                warnings.push(w);
+            }
+        }
+        self.extend_spine(&mut st)?;
+        let rep = self.validate(&st);
+        if was_ok && !rep.ok() {
+            return Err(bus_err(format!(
+                "原地改建 {} 后校验不通过：碰撞 {}，问题 {}，未供电 {}，电网分量 {}",
+                mid,
+                rep.fmt_collisions(3),
+                rep.fmt_issues(5),
+                rep.fmt_unpowered(5),
+                rep.power.components
+            )));
+        }
+        let after = self.full_layout_of(&st, false)?;
+        let structs = self.structures(&st)?;
+        st.end_x = self.end(&st, &structs);
+        let diff = layout_diff(&before, &after);
+        let module = st.modules[ri].clone();
+        warnings.extend(module.warnings.iter().cloned());
+        self.state = st;
+        Ok(ReplaceResult { old, module, diff, report: rep, warnings })
+    }
+
     /// 模块里定额放行要管的机械臂：(全部机械臂, 其中把 item 从机器放上传送带的出料机械臂)。
     pub fn quota_inserters(&self, rec: &ModuleRec, item: &str) -> (Vec<Entity>, Vec<Entity>) {
         let ins: Vec<Entity> = rec.entities.iter().filter(|e| self.data.inserter_of(&e.name).is_some() && e.gate.is_none() && e.role != "meter").cloned().collect();
@@ -2782,6 +2956,54 @@ mod demolish_tests {
             assert!(diff.add.is_empty() && diff.remove.is_empty(), "{victim}: {diff:?}");
             assert_eq!(rates(&bus.state), lanes, "{victim}");
         }
+    }
+
+    /// A burner smelter that starts its lane while a later module takes from that lane cannot
+    /// be demolished, but it can be rebuilt as a one-column electric smelter in its own slot
+    /// without moving the lane or touching the other module. A burner line that takes from
+    /// the bus loses its fuel taps.
+    #[test]
+    fn burner_lane_head_is_rebuilt_electric_in_its_own_slot() {
+        let data = crate::rules::gamedata::bundled();
+        let items = ["coal".to_string()];
+        let supply = indexmap::IndexMap::from([("coal".to_string(), 6.0)]);
+        let mut bus = BusManager::create(0, 0, &items, "transport-belt", 6, 4, "small-electric-pole", &supply, data.clone(), true).unwrap();
+        let smelt = |product: &str, furnace: &str, n: i64, bus_inputs: bool, one_side: bool| {
+            production::layout("smelting", &json!({
+                "product": product, "furnaces": n, "furnace": furnace, "fuel": "coal", "modules": [],
+                "beacons": false, "beacon_modules": [], "bus_inputs": bus_inputs, "one_side": one_side
+            }), &data).unwrap()
+        };
+        bus.add_module(&smelt("iron-plate", "steel-furnace", 6, false, false), Some("iron"), "smelting", None).unwrap();
+        bus.add_module(&smelt("steel-plate", "stone-furnace", 4, true, false), Some("steel"), "smelting", None).unwrap();
+        assert!(BusManager::new(bus.state.clone(), data.clone()).remove_module("iron").is_err(), "the lane head with a user cannot simply come off");
+        let fcs = |st: &BusState| st.lanes.iter().map(|l| (l.index, l.item.clone(), l.fc)).collect::<Vec<_>>();
+        let (lanes0, feeds0) = (fcs(&bus.state), bus.state.feeds.clone());
+        let steel0 = (bus.state.module("steel").unwrap().clone(), bus.state.taps.iter().filter(|t| t.module == "steel").cloned().collect::<Vec<_>>());
+        let steel_routes: Vec<_> = bus.state.routes.iter().filter(|r| r.module == "steel").cloned().collect();
+
+        let r = bus.replace_module("iron", &smelt("iron-plate", "electric-furnace", 6, false, true)).unwrap();
+        assert_eq!((r.module.id.as_str(), r.module.x, r.module.y), ("iron", r.old.x, r.old.y));
+        assert!(r.module.width <= r.old.width, "{} > {}", r.module.width, r.old.width);
+        assert_eq!(fcs(&bus.state), lanes0);
+        assert_eq!(bus.state.feeds, feeds0);
+        assert_eq!(bus.state.module("steel").unwrap(), &steel0.0);
+        assert_eq!(bus.state.taps.iter().filter(|t| t.module == "steel").cloned().collect::<Vec<_>>(), steel0.1);
+        assert_eq!(bus.state.routes.iter().filter(|r| r.module == "steel").cloned().collect::<Vec<_>>(), steel_routes);
+        let count = |es: &[Entity], name: &str| es.iter().filter(|e| e.name == name).count();
+        assert_eq!((count(&r.diff.remove, "steel-furnace"), count(&r.diff.add, "electric-furnace")), (6, 6));
+        let s = &steel0.0;
+        assert!(r.diff.remove.iter().all(|e| !(s.x <= e.x && e.x < s.x + s.width && s.y <= e.y && e.y < s.y + s.height)));
+        assert!(bus.validate(&bus.state).ok());
+        assert_eq!(bus.state.module("iron").unwrap().external, vec!["in_a".to_string()]);
+
+        let coal_taps = |st: &BusState| st.taps.iter().filter(|t| t.module == "steel" && st.lanes.iter().any(|l| l.index == t.lane && l.item == "coal")).count();
+        assert_eq!(coal_taps(&bus.state), 2);
+        let r = bus.replace_module("steel", &smelt("steel-plate", "electric-furnace", 4, true, true)).unwrap();
+        assert_eq!(coal_taps(&bus.state), 0);
+        assert_eq!(bus.state.taps.iter().filter(|t| t.module == "steel").map(|t| t.port.as_str()).collect::<Vec<_>>(), vec!["in_a"]);
+        assert_eq!(r.warnings.iter().filter(|w| w.contains("不再从车道")).count(), 3, "{:?}", r.warnings);
+        assert!(bus.validate(&bus.state).ok());
     }
 
     #[test]

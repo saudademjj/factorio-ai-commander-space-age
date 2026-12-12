@@ -316,6 +316,9 @@ pub struct PerceptionEngine {
     bridge: RwLock<Arc<dyn Bridge>>,
     data: RwLock<Arc<GameData>>,
     tech: RwLock<Arc<TechState>>,
+    /// When the tech state was last read from the game; a pinned state (`set_tech`) is never re-read.
+    tech_synced_at: Mutex<Option<f64>>,
+    tech_pinned: AtomicBool,
     live: RwLock<bool>,
     margin: Mutex<MarginCache>,
     mode: Mutex<Option<(Instant, BuildMode, bool)>>,
@@ -345,6 +348,8 @@ impl PerceptionEngine {
             bridge: RwLock::new(bridge),
             data: RwLock::new(data.unwrap_or_else(bundled)),
             tech: RwLock::new(Arc::new(tech.unwrap_or_else(TechState::everything))),
+            tech_synced_at: Mutex::new(None),
+            tech_pinned: AtomicBool::new(false),
             live: RwLock::new(false),
             margin: Mutex::new(MarginCache { value: None, ts: 0.0 }),
             margin_ttl_s: MARGIN_CACHE_TTL_S,
@@ -378,6 +383,30 @@ impl PerceptionEngine {
     }
     pub fn set_tech(&self, t: TechState) {
         *self.tech.write().unwrap() = Arc::new(t);
+        self.tech_pinned.store(true, Ordering::Relaxed);
+    }
+    fn store_synced_tech(&self, t: TechState) {
+        *self.tech.write().unwrap() = Arc::new(t);
+        self.tech_pinned.store(false, Ordering::Relaxed);
+        *self.tech_synced_at.lock().unwrap() = Some(mono());
+    }
+    /// Re-read research from the game when the cached state is older than `max_age_s`.
+    /// Research finishes between tool calls, and a plan compiled from the old state kept
+    /// picking stone furnaces long after steel and electric furnaces were researched.
+    pub fn refresh_tech_if_stale(&self, max_age_s: f64) -> Result<()> {
+        if !self.is_live() {
+            return self.refresh_game_data().map(|_| ());
+        }
+        if self.tech_pinned.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let fresh = self.tech_synced_at.lock().unwrap().is_some_and(|at| mono() - at <= max_age_s);
+        if !fresh {
+            if let Err(e) = self.refresh_game_data() {
+                crate::log_debug!("fai.perception", "刷新科技状态失败，沿用旧状态：{}", e);
+            }
+        }
+        Ok(())
     }
     pub fn is_live(&self) -> bool {
         *self.live.read().unwrap()
@@ -556,7 +585,7 @@ impl PerceptionEngine {
             "surfaces": d.surfaces.len(),
         });
         self.set_data(Arc::new(d));
-        self.set_tech(t);
+        self.store_synced_tech(t);
         *self.live.write().unwrap() = true;
         Ok(out)
     }
@@ -1269,6 +1298,31 @@ mod tests {
         let res = engine.refresh_game_data().unwrap();
         assert_eq!(res["recipes"], 1);
         assert_eq!(res["researched"], 1);
+    }
+
+    #[test]
+    fn stale_research_is_reread_before_planning_unless_a_test_pinned_it() {
+        let bridge = Arc::new(SyncMockBridge {
+            sig: "v1".into(),
+            tech_researched: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+            support_sync: false,
+            gen_calls: AtomicUsize::new(0),
+        });
+        let engine = PerceptionEngine::new(Arc::new(RwLock::new(Settings::default())), bridge.clone(), None, None);
+        engine.refresh_tech_if_stale(600.0).unwrap();
+        assert!(!engine.tech().researched("steel-processing"));
+        bridge.tech_researched.store(true, Ordering::SeqCst);
+        // Read moments ago: the cached state stands.
+        engine.refresh_tech_if_stale(600.0).unwrap();
+        assert!(!engine.tech().researched("steel-processing"));
+        // Older than allowed: research finished since, so it is read again.
+        engine.refresh_tech_if_stale(-1.0).unwrap();
+        assert!(engine.tech().researched("steel-processing"));
+        // A state a test sets by hand is never overwritten.
+        engine.set_tech(TechState::default());
+        engine.refresh_tech_if_stale(-1.0).unwrap();
+        assert!(!engine.tech().researched("steel-processing"));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::geometry::{
         sa_power::SpacePower,
         solar::{solar_spec_for_kw, SUBSTATION},
     },
-    upgrade_math::power_capacity_w,
+    upgrade_math::{power_capacity_w, POWER_HEADROOM},
 };
 use crate::logistics::LogisticsContext;
 use crate::rules::{GameData, TechState};
@@ -650,6 +650,17 @@ fn evaluate_research_lab_guard(
         return ScienceGuardDecision::Allow;
     }
     let research = report.research.as_deref().unwrap_or("当前研究");
+    // The spare lane may not cover the old labs' gap and still feed every new lab in full:
+    // those labs will not stand idle, so only say what is still missing.
+    let per_lab = bp_row.need_per_s / report.active_labs.max(1) as f64;
+    let new_need = per_lab * planned_labs as f64;
+    if tech_uses_bottleneck && local_bus_spare > 1e-4 && new_need > 1e-6 && local_bus_spare + 1e-9 >= new_need {
+        return ScienceGuardDecision::Warn(format!(
+            "{research} 的旧实验室仍缺 {bp}（{}/{} 台缺料，差 {:.2}/s）；新增 {planned_labs} 台实验室约用 {new_need:.2}/s，\
+             由总线上没人取料的 {bp} 余量 {local_bus_spare:.2}/s 供应，不会空转；旧实验室要另接 {bp}",
+            bp_row.missing_labs, report.active_labs, bp_row.deficit_per_s
+        ));
+    }
     let gap = if bp_row.deficit_per_s > 1e-4 {
         format!(
             "差 {:.2}/s（产能 {:.2}/s，需求 {:.2}/s）",
@@ -1177,8 +1188,11 @@ pub(super) fn append_power(ctx: &LogisticsContext, plan: &mut Plan, mw: f64, sou
     Ok(())
 }
 
+/// How old the cached research state may be when a plan is compiled.
+const TECH_MAX_AGE_S: f64 = 5.0;
+
 pub(crate) fn plan(ctx: &LogisticsContext, goal: &str, spec: &Json) -> Result<Json> {
-    ctx.perception.ensure_live()?;
+    ctx.perception.refresh_tech_if_stale(TECH_MAX_AGE_S)?;
     let surf = ctx.surface();
     let store = district::store(ctx)?;
     let _lease = store.lock_game_mutation(Some(&surf))?;
@@ -1424,6 +1438,15 @@ fn plan_locked(
     let plan = new_plan(&owner, &product, rate, &existing);
     let meters = tech.researched("circuit-network") || instant_research;
     let has_landing_pad = surface_has_landing_pad(store, &surf);
+    let furnace_choice = default_electric_furnace(&owner, &tech, &data, &surf, goal, &product, rate, spec);
+    let picked_electric = furnace_choice == Ok(true);
+    let spec_eff = if furnace_choice == Ok(true) {
+        let mut eff = spec.clone();
+        eff["furnace"] = json!(ELECTRIC_FURNACE);
+        eff
+    } else {
+        spec.clone()
+    };
     let mut compiler = Compiler {
         data,
         tech,
@@ -1443,7 +1466,10 @@ fn plan_locked(
         instant_research,
         has_landing_pad,
     };
-    compiler.configure(spec, &owner, reuse)?;
+    compiler.configure(&spec_eff, &owner, reuse)?;
+    if let Err(why) = furnace_choice {
+        compiler.plan.warnings.push(why);
+    }
     if let (true, Some(tech_data), Some(bus)) = (reuse, lab_tech.as_ref(), compiler.bus.as_ref()) {
         let closure_techs = research_closure_techs(&compiler.tech, tech_data);
         reclaim_incompatible_lab_supply_for_techs(
@@ -1676,6 +1702,11 @@ fn plan_locked(
     }
     if matches!(goal,"smelting"|"module") {
         compiler.single_module(&product,head.as_ref())?;
+    }
+    if picked_electric {
+        if let Some(why) = electric_furnace_shortfall(&owner, &compiler.data, &surf, &compiler.plan) {
+            compiler.plan.warnings.push(why);
+        }
     }
     if !matches!(goal, "power" | "nuclear" | "smelting" | "module") {
         let budget = owner.perception.power_budget(None);
@@ -1965,6 +1996,81 @@ pub(super) fn add_layout(ctx: &LogisticsContext, plan: &mut Plan, kind: &str, ti
     step.warnings = layout.warnings;
     plan.steps.push(step);
     Ok(())
+}
+
+const ELECTRIC_FURNACE: &str = "electric-furnace";
+
+/// Furnaces assumed for a plan whose furnace count the solver cannot estimate up front.
+const UNSIZED_FURNACES: f64 = 8.0;
+
+/// Whether a plan that names no furnace should use electric furnaces. They burn no coal,
+/// so a smelting column needs no fuel belt from its own coal mine; those belts were what
+/// boxed dense layouts in. `Err` says why the burner furnace stays: spare power is short.
+fn default_electric_furnace(
+    ctx: &LogisticsContext, tech: &TechState, data: &GameData, surf: &str, goal: &str, product: &str, rate: f64, spec: &Json,
+) -> std::result::Result<bool, String> {
+    let named = |key: &str| spec[key].as_str().is_some_and(|name| name != "auto");
+    if named("furnace") || named("furnace_tier")
+        || !matches!(goal, "production" | "research" | "smelting" | "module")
+        || !data.machines.contains_key(ELECTRIC_FURNACE)
+        || !tech.entity_enabled(ELECTRIC_FURNACE, data)
+    {
+        return Ok(false);
+    }
+    let per_furnace_w = data.machine_of(ELECTRIC_FURNACE).and_then(|m| m.power_w).unwrap_or(180_000.0);
+    let need_w = if goal == "research" || rate <= 0.0 {
+        None
+    } else {
+        let belt = data.belts.get(&tech.best("belt", data, None)).map_or(15.0, |b| b.items_per_s);
+        let module_items: Vec<String> = data.modules.keys().filter(|item| tech.recipe_enabled(item)).cloned().collect();
+        solver::calculate_production(
+            product, rate, Assembler::Name(tech.best("assembler", data, None)), belt, &[], ELECTRIC_FURNACE,
+            data, spec["modules"].as_str().unwrap_or("none"), &module_items, i64::from(spec["beacons"] == true),
+            Some(surf), false,
+        ).ok().map(|solved| {
+            solved.steps.iter().filter(|step| step.machine == ELECTRIC_FURNACE).map(|step| step.power_kw * 1000.0).sum()
+        })
+    }.unwrap_or(per_furnace_w * UNSIZED_FURNACES);
+    if need_w <= 0.0 {
+        return Ok(true);
+    }
+    let Some(spare) = spare_power_w(ctx, data, surf) else {
+        return Ok(false);
+    };
+    if spare >= need_w {
+        return Ok(true);
+    }
+    Err(format!(
+        "已研究 electric-furnace，但电力余量 {:.1} MW 不够这批电炉（约 {:.1} MW），本计划仍用 {}；扩建电力后再规划即可改用电炉，不用再拉煤带",
+        spare.max(0.0) / 1e6, need_w / 1e6, tech.best("furnace", data, None)
+    ))
+}
+
+/// Spare grid power at full load, by the same rule as the other power checks; None without a grid.
+fn spare_power_w(ctx: &LogisticsContext, data: &GameData, surf: &str) -> Option<f64> {
+    let budget = ctx.perception.power_budget(Some(surf));
+    let capacity = if budget.is_object() { power_capacity_w(&budget, data, Some(surf)) } else { 0.0 };
+    (capacity > 0.0).then(|| capacity * POWER_HEADROOM - budget["use_w"].as_f64().unwrap_or_default())
+}
+
+/// The electric furnaces the compiled plan really asks for, against spare power. The pick
+/// above only estimates them, and guesses the count for research plans.
+fn electric_furnace_shortfall(ctx: &LogisticsContext, data: &GameData, surf: &str, plan: &Plan) -> Option<String> {
+    let need_w: f64 = plan
+        .steps
+        .iter()
+        .filter(|s| s.params.get("furnace").and_then(Json::as_str) == Some(ELECTRIC_FURNACE))
+        .map(|s| s.power_kw * 1000.0)
+        .sum();
+    let spare = spare_power_w(ctx, data, surf)?;
+    (need_w > spare).then(|| {
+        format!(
+            "本计划的电炉约 {:.1} MW，电力余量只有 {:.1} MW：先 plan_factory(goal_type='power', spec={{'target_mw': {}}}) 再执行本计划",
+            need_w / 1e6,
+            spare.max(0.0) / 1e6,
+            ((need_w - spare) / 1e6).ceil().max(1.0)
+        )
+    })
 }
 
 struct Compiler {
@@ -3915,6 +4021,8 @@ impl Compiler {
                     beacons: self.beacons,
                     beacon_modules: s.beacon_modules.clone(),
                     bus_inputs: recipe.ingredients.first().is_some_and(|a| !raw.contains(&a.name)),
+                    shared_inlet: !is_aquilo,
+                    one_side: false,
                     tiers: self.tier.clone()
                 });
                 if is_aquilo {
@@ -7346,5 +7454,104 @@ mod research_bottleneck_guard_tests {
         for sm in smelters {
             assert_eq!(sm.params.get("bus_inputs"), Some(&json!(true)), "Gleba smelter {} must take ore from bus", sm.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod furnace_default_tests {
+    use super::*;
+    use crate::core::Settings;
+    use std::sync::RwLock;
+
+    struct BudgetBridge(Json);
+
+    impl crate::core::Bridge for BudgetBridge {
+        fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+            Ok(if cmd == "power_budget" { self.0.clone() } else { json!({}) })
+        }
+    }
+
+    fn with_budget(budget: Json) -> LogisticsContext {
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let perception = Arc::new(crate::perception::PerceptionEngine::new(
+            settings.clone(), Arc::new(BudgetBridge(budget)),
+            Some(crate::rules::gamedata::bundled_space_age()), Some(TechState::everything()),
+        ));
+        LogisticsContext::new(settings, perception, None, None, None)
+    }
+
+    fn steam(use_w: f64) -> Json {
+        json!({"use_w": use_w, "boilers": 20, "generators": {"steam-engine": {"n": 40, "w": 36e6}}})
+    }
+
+    #[test]
+    fn researched_electric_furnaces_replace_burners_while_spare_power_runs_them() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let tech = TechState::everything();
+        let roomy = with_budget(steam(1e6));
+        let pick = |ctx: &LogisticsContext, tech: &TechState, goal: &str, spec: Json| {
+            default_electric_furnace(ctx, tech, &data, "nauvis", goal, "iron-plate", 5.0, &spec)
+        };
+        assert_eq!(pick(&roomy, &tech, "production", json!({})), Ok(true));
+        assert_eq!(pick(&roomy, &tech, "smelting", json!({"furnace": "auto"})), Ok(true));
+        assert_eq!(pick(&roomy, &tech, "research", json!({})), Ok(true));
+        // A furnace the caller names, or a goal that smelts nothing, is left alone.
+        assert_eq!(pick(&roomy, &tech, "production", json!({"furnace": "steel-furnace"})), Ok(false));
+        assert_eq!(pick(&roomy, &tech, "power", json!({})), Ok(false));
+        // Not researched yet.
+        assert_eq!(pick(&roomy, &TechState::default(), "production", json!({})), Ok(false));
+        // Eight furnaces need about 1.4 MW; 0.7 MW spare keeps the burner furnace and says why.
+        let tight = with_budget(steam(33.5e6));
+        let why = pick(&tight, &tech, "production", json!({})).unwrap_err();
+        assert!(why.contains("steel-furnace"), "{why}");
+        // No reading of the grid: keep the burner furnace without a warning.
+        assert_eq!(pick(&with_budget(json!({})), &tech, "production", json!({})), Ok(false));
+    }
+
+    #[test]
+    fn a_compiled_plan_whose_electric_furnaces_outgrow_spare_power_says_so() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut plan = Plan::new("p1", "iron-plate", 30.0);
+        let mut furnaces = crate::world::PlanStep::new("s1-iron-plate", "smelting", "");
+        furnaces.params.insert("furnace".into(), json!(ELECTRIC_FURNACE));
+        furnaces.power_kw = 4_000.0;
+        let mut burners = crate::world::PlanStep::new("s2-copper-plate", "smelting", "");
+        burners.params.insert("furnace".into(), json!("steel-furnace"));
+        burners.power_kw = 50_000.0;
+        plan.steps = vec![furnaces, burners];
+        // 20 boilers give 36 MW; with 0.95 headroom and 31.8 MW in use, 2.4 MW is spare.
+        let why = electric_furnace_shortfall(&with_budget(steam(31.8e6)), &data, "nauvis", &plan).unwrap();
+        assert!(why.contains("4.0 MW") && why.contains("'target_mw': 2"), "{why}");
+        assert_eq!(electric_furnace_shortfall(&with_budget(steam(1e6)), &data, "nauvis", &plan), None);
+    }
+}
+
+
+#[cfg(test)]
+mod lab_guard_partial_spare_tests {
+    use super::*;
+
+    #[test]
+    fn new_labs_fed_in_full_by_a_spare_lane_pass_even_if_old_labs_still_starve() {
+        let report = analyze_research_bottleneck(
+            &json!({
+                "surface": "nauvis", "research": "logistics-2", "progress": 0.0,
+                "labs": 6, "compatible_labs": 6, "unpowered_labs": 0, "missing_pack_labs": 6,
+                "packs": {
+                    "automation-science-pack": {"amount": 1, "made_per_s": 0.5, "used_per_s": 0.0, "need_per_s": 0.4, "shortfall_per_s": 0.0, "missing_labs": 0},
+                    "logistic-science-pack": {"amount": 1, "made_per_s": 0.0, "used_per_s": 0.0, "need_per_s": 0.4, "shortfall_per_s": 0.4, "missing_labs": 6}
+                }
+            }),
+            &TechState::default(),
+            "nauvis",
+        );
+        match evaluate_research_lab_guard(&report, "logistics-2", true, 2, false, true, 0.3, false) {
+            ScienceGuardDecision::Warn(msg) => assert!(msg.contains("不会空转"), "{msg}"),
+            other => panic!("expected a warning, got {other:?}"),
+        }
+        assert!(matches!(
+            evaluate_research_lab_guard(&report, "logistics-2", true, 6, false, true, 0.3, false),
+            ScienceGuardDecision::Reject(_)
+        ));
     }
 }

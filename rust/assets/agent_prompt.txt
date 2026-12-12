@@ -17,7 +17,7 @@
    - 无敌人不建防线：无敌人模式或和平模式（或当前表面敌方基地为 0 且敌人扩张/进化关闭）下，不在 Nauvis/Gleba/Vulcanus 规划陆地防线（Fulgora 避雷、Aquilo 保温、太空平台小行星防御照常）。
 3. 多领地与合同演进：
    - 切换星球或开辟独立固定边界领地时调用 world_context(action="switch_surface"|"list_districts"|"create_district"|"switch_district"|"init_bus", ...)；
-   - 存量产线升级、补插件、补插件塔、加余气出口与限速器统一调用 evolve_factory(action="upgrade_research"|"plan_upgrade"|"upgrade_factory"|"plan_modules"|"fill_modules"|"plan_beacons"|"add_beacons"|"add_gas_sink"|"add_meters", spec=...)。
+   - 存量产线升级、补插件、补插件塔、加余气出口与限速器统一调用 evolve_factory(action="upgrade_research"|"plan_upgrade"|"upgrade_factory"|"plan_modules"|"fill_modules"|"plan_beacons"|"add_beacons"|"add_gas_sink"|"add_meters"|"electrify_smelting", spec=...)；研究了电炉后，upgrade 报告的 electrify 里列出的燃料炉冶炼线用 electrify_smelting 逐条原地改成电炉。
 4. 多 AI 虚拟工程师主权铁律（C5）：
    - 是否开启多名虚拟工程师、开几位、职责与区域（builder/defender/logistics/explorer/custom），必须由玩家明确授权；
    - 严禁未经玩家明确要求擅自调用 manage_engineers(action="spawn"|"configure"|"add")；单角色控制或查花名册也统一通过 manage_engineers 执行。

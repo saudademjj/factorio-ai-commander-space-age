@@ -6,6 +6,7 @@ mod chemical_network;
 pub(crate) mod defense;
 pub(crate) mod demolish;
 pub(crate) mod district;
+pub(crate) mod electrify;
 pub(crate) mod evolution;
 pub(crate) mod fluid_step;
 pub(crate) mod gas_sink;

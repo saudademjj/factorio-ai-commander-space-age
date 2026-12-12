@@ -150,6 +150,7 @@ impl Tasks {
             || (name == "evolve_factory" && match parsed.get("action").as_str() {
                 Some("add_beacons" | "upgrade_factory" | "fill_modules") => true,
                 Some("add_meters" | "add_gas_sink") => parsed.p("apply") == true,
+                Some("electrify_smelting") => parsed.p("apply") != false && !parsed.p("module_id").is_null(),
                 _ => false,
             });
         let priority = name == "plan_defense"

@@ -103,7 +103,7 @@ Change existing builds through the contract ledger: research and factory upgrade
 
 | Parameter | Type | Required | Values |
 |---|---|---|---|
-| `action` | string | yes | `upgrade_research`, `plan_upgrade`, `upgrade_factory`, `plan_modules`, `fill_modules`, `plan_beacons`, `add_beacons`, `add_gas_sink`, `add_meters` |
+| `action` | string | yes | `upgrade_research`, `plan_upgrade`, `upgrade_factory`, `plan_modules`, `fill_modules`, `plan_beacons`, `add_beacons`, `add_gas_sink`, `add_meters`, `electrify_smelting` |
 | `spec` | null / object |  |  |
 
 ## `space_ops`

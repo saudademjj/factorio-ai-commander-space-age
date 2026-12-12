@@ -1630,7 +1630,7 @@
   },
   {
    "name": "evolve_factory",
-   "description": "合同账本驱动的存量工厂演进事务：action 可选 upgrade_research / plan_upgrade / upgrade_factory / plan_modules / fill_modules / plan_beacons / add_beacons / add_gas_sink / add_meters（自动校验电网与限速器，严禁动玩家建筑；spec 按 action 强校验）。",
+   "description": "合同账本驱动的存量工厂演进事务：action 可选 upgrade_research / plan_upgrade / upgrade_factory / plan_modules / fill_modules / plan_beacons / add_beacons / add_gas_sink / add_meters / electrify_smelting（electrify_smelting 把一条燃料炉冶炼线原地改建成单列电炉，旧矿和煤带一并拆除再给新进料口建矿；自动校验电网与限速器，严禁动玩家建筑；spec 按 action 强校验）。",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -1645,7 +1645,8 @@
        "plan_beacons",
        "add_beacons",
        "add_gas_sink",
-       "add_meters"
+       "add_meters",
+       "electrify_smelting"
       ],
       "type": "string"
      },
@@ -1657,7 +1658,7 @@
         "properties": {
          "apply": {
           "type": "boolean",
-          "description": "[upgrade_research] 是否将建议的升级科技直接加入研究队列; [add_gas_sink/add_meters] True 立即执行施工，False 仅预览方案"
+          "description": "[upgrade_research] 是否将建议的升级科技直接加入研究队列; [add_gas_sink/add_meters/electrify_smelting] True 立即执行施工，False 仅预览方案"
          },
          "kinds": {
           "anyOf": [
@@ -1693,7 +1694,7 @@
             "type": "null"
            }
           ],
-          "description": "[upgrade_factory/fill_modules/add_beacons/add_gas_sink/add_meters] 施工模式 ghost/character/instant；一般留空用玩家设定的全局模式，instant 只在全局模式就是 instant 时可用"
+          "description": "[upgrade_factory/fill_modules/add_beacons/add_gas_sink/add_meters/electrify_smelting] 施工模式 ghost/character/instant；一般留空用玩家设定的全局模式，instant 只在全局模式就是 instant 时可用"
          },
          "policy": {
           "type": "string",
@@ -1762,7 +1763,7 @@
             "type": "null"
            }
           ],
-          "description": "[add_gas_sink/add_meters] 指定目标模块 ID（留空处理全部符合条件的模块）"
+          "description": "[add_gas_sink/add_meters/electrify_smelting] 指定目标模块 ID（留空处理全部符合条件的模块；electrify_smelting 留空只列出可改建的燃料炉冶炼线）"
          }
         }
        },

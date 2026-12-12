@@ -2,9 +2,13 @@ use crate::core::utils::{py_round, py_round0, truthy};
 use crate::core::{BoxI, Json, JsonExt, Map, Result};
 use crate::execution::{lane_selection, Runtime};
 use crate::geometry::bus_layout::BusState;
+use crate::geometry::upgrade_math::{power_capacity_w, POWER_HEADROOM};
+use crate::rules::gamedata::GameData;
 use crate::world::{Plan, WorldSnapshot};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 fn short(item: &str) -> &str {
     match item {
@@ -298,6 +302,46 @@ fn lab_supply_gaps(st: &Json, snapshot: &WorldSnapshot) -> Vec<Json> {
     }).collect()
 }
 
+/// Ore and coal inlets of finished plan steps that no supply route feeds and no pending
+/// mining step is about to: the machines behind them stand idle until `supply_ports` runs.
+/// Rows are `[plan, step, port, items]`.
+fn unfed_inlets(snapshot: &WorldSnapshot, raw: &BTreeSet<String>) -> Vec<Json> {
+    let mut out = Vec::new();
+    for record in snapshot.plans.values().filter(|r| r.status != "abandoned") {
+        let plan = &record.plan;
+        let supplied: HashSet<&str> = snapshot.district_data
+            .get(&format!("_logistics_supply:{}", plan.district_id))
+            .and_then(Json::as_object)
+            .map(|recs| recs.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let mining_status = |step_id: &str, port: &str| plan.steps.iter().find(|s| {
+            s.kind == "mining"
+                && s.params.get("for").and_then(Json::as_str) == Some(step_id)
+                && s.params.get("ports").and_then(Json::as_array)
+                    .is_some_and(|ports| ports.iter().any(|p| p.as_str() == Some(port)))
+        }).map(|s| s.status.as_str());
+        for step in plan.steps.iter().filter(|s| matches!(s.status.as_str(), "done" | "submitted")) {
+            let Some(ports) = step.params.get("_ports").and_then(Json::as_array) else { continue };
+            for entry in ports {
+                let (Some(port), Some(items)) = (entry["port"].as_str(), entry["items"].as_array()) else { continue };
+                let names: Vec<&str> = items.iter().filter_map(Json::as_str).collect();
+                if names.is_empty() || names.len() != items.len() || !names.iter().all(|i| raw.contains(*i))
+                    || entry["at"].is_null()
+                {
+                    continue;
+                }
+                let sid = format!("{}:{}:{port}", plan.id, step.id);
+                let pending = mining_status(&step.id, port).is_some_and(|st| st != "failed" && st != "done");
+                if supplied.contains(sid.as_str()) || pending {
+                    continue;
+                }
+                out.push(json!([record.plan_id, step.id, port, names.join("+")]));
+            }
+        }
+    }
+    out
+}
+
 fn compress(st: Json, bus: Option<&BusState>, ev: Json, plans: Vec<Json>, budget: usize) -> Json {
     let minutes = st["tick"].as_i64().unwrap_or(0).div_euclid(3600);
     let mut o = json!({"t":format!("{}h{:02}",minutes.div_euclid(60),minutes.rem_euclid(60))});
@@ -350,8 +394,16 @@ fn compress(st: Json, bus: Option<&BusState>, ev: Json, plans: Vec<Json>, budget
     o["pwr"] = if nets.is_empty() {
         json!("none")
     } else {
-        json!({"sat":py_round0(at(pw,"satisfaction",1.0)*100.0),
-        "nets":nets.len(),"low":nets.iter().filter(|n|at(n,"satisfaction",1.0)<0.85).count()})
+        let mut row = json!({"sat":py_round0(at(pw,"satisfaction",1.0)*100.0),
+        "nets":nets.len(),"low":nets.iter().filter(|n|at(n,"satisfaction",1.0)<0.85).count()});
+        if let Some(n) = pw["boilers_no_fuel"].as_i64().filter(|n| *n > 0) {
+            row["nofuel"] = json!(n);
+            let at = &pw["boilers_no_fuel_at"];
+            if let (Some(x), Some(y)) = (at["x"].as_f64(), at["y"].as_f64()) {
+                row["nofuel_at"] = json!([x.floor() as i64, y.floor() as i64]);
+            }
+        }
+        row
     };
     let jobs = st.list_of("jobs");
     if !jobs.is_empty() {
@@ -459,6 +511,111 @@ fn compress(st: Json, bus: Option<&BusState>, ev: Json, plans: Vec<Json>, budget
     fit(o, budget)
 }
 
+/// Bus modules whose output lanes no module of this district takes from: no tap on the lane
+/// and no keyed consumer. A plan's product lane is carried to the bus end (`to_end`) whether
+/// or not anything picks it up there, so that alone does not count. Returns (id, products, box).
+fn unconsumed_modules(bus: &BusState) -> Vec<(String, Vec<String>, [i64; 4])> {
+    let consumed = |lane: i64| {
+        bus.taps.iter().any(|t| t.lane == lane) || bus.lanes.iter().any(|l| l.index == lane && l.has_key())
+    };
+    let mut out = Vec::new();
+    for m in &bus.modules {
+        let fed: Vec<&crate::geometry::bus_layout::FeedRec> = bus.feeds.iter().filter(|f| f.module == m.id).collect();
+        if fed.is_empty() || fed.iter().any(|f| consumed(f.lane)) {
+            continue;
+        }
+        let mut items: Vec<String> = fed.iter()
+            .filter_map(|f| bus.lanes.iter().find(|l| l.index == f.lane).map(|l| l.item.clone()))
+            .collect();
+        items.sort();
+        items.dedup();
+        out.push((m.id.clone(), items, [m.x, m.y, m.x + m.width, m.y + m.height]));
+    }
+    out
+}
+
+/// Of the unconsumed modules, the ones the game shows standing still with full outputs:
+/// rows of [module, products, percent of capacity blocked].
+fn blocked_modules(ctx: &crate::logistics::LogisticsContext, surface: &str, bus: &BusState) -> Vec<Json> {
+    let idle = unconsumed_modules(bus);
+    if idle.is_empty() {
+        return vec![];
+    }
+    let boxes: Vec<_> = idle.iter().map(|(_, _, b)| json!(b)).collect();
+    let Ok(flow) = ctx.bridge().call("machine_flow", json!({"surface": surface, "boxes": boxes})) else {
+        return vec![];
+    };
+    blocked_rows(&idle, &flow).into_iter().take(6).collect()
+}
+
+fn blocked_rows(idle: &[(String, Vec<String>, [i64; 4])], flow: &Json) -> Vec<Json> {
+    let boxes = flow.list_of("boxes");
+    let mut rows = Vec::new();
+    for (i, (id, items, _)) in idle.iter().enumerate() {
+        let Some(per_item) = boxes.get(i).and_then(Json::as_object) else { continue };
+        let (cap, blocked) = per_item.values().fold((0.0, 0.0), |(c, b), v| {
+            (c + v["cap"].as_f64().unwrap_or_default(), b + v["b"].as_f64().unwrap_or_default())
+        });
+        if cap > 0.0 && blocked / cap >= 0.9 {
+            rows.push(json!([id, items.join("+"), py_round0(blocked / cap * 100.0)]));
+        }
+    }
+    rows
+}
+
+/// The power budget walks every consumer (about 0.4 s on a large base), so the dashboard
+/// reuses one reading for a short while.
+fn cached_power_budget(ctx: &crate::logistics::LogisticsContext, surface: &str) -> Json {
+    static CACHE: Mutex<Option<(Instant, String, Json)>> = Mutex::new(None);
+    const TTL: Duration = Duration::from_secs(30);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((at, surf, budget)) = cache.as_ref() {
+        if surf == surface && at.elapsed() < TTL {
+            return budget.clone();
+        }
+    }
+    let budget = ctx.perception.power_budget(Some(surface));
+    // A failed reading is not kept, so the next dashboard asks again.
+    if budget.as_object().is_some_and(|b| !b.is_empty()) {
+        *cache = Some((Instant::now(), surface.to_string(), budget.clone()));
+    }
+    budget
+}
+
+/// Spare power in MW (the planner's own headroom rule) and, when it is nearly gone or
+/// boilers have run dry, what to do about it. None when the budget has no generators.
+fn power_hint(pwr: &Json, budget: &Json, data: &GameData, surface: &str) -> Option<(f64, Option<String>)> {
+    let cap = power_capacity_w(budget, data, Some(surface));
+    if cap <= 0.0 {
+        return None;
+    }
+    let spare = (cap * POWER_HEADROOM - budget["use_w"].as_f64().unwrap_or_default()) / 1e6;
+    let spare = py_round(spare, 1);
+    let nofuel = pwr["nofuel"].as_i64().unwrap_or(0);
+    let mut parts = Vec::new();
+    if nofuel > 0 {
+        let at = pwr["nofuel_at"].as_array()
+            .map(|p| format!("（如 ({}, {})）", p[0], p[1]))
+            .unwrap_or_default();
+        parts.push(format!(
+            "{nofuel} 台锅炉没有燃料{at}：先 plan_logistics(kind='check_mines', spec={{'repair': true}}) 重开挖空的矿；\
+             开局电站这类不在补给记录里的锅炉，用 plan_logistics(kind='mining', spec={{'items': ['coal'], 'x': 锅炉煤带起点 x, 'y': 起点 y, 'rate': 每台 0.45/s}}) 拉新煤线"
+        ));
+    }
+    if spare < 1.0 {
+        let short = if spare < 0.0 {
+            format!("满载用电比发电能力多 {} MW", -spare)
+        } else {
+            format!("电力余量只剩 {spare} MW")
+        };
+        let target = (-spare + 0.2 * cap / 1e6).max(10.0).ceil();
+        parts.push(format!(
+            "{short}，新产线会被迫用燃料炉、机器一齐开工时会缺电：先 plan_factory(goal_type='power', spec={{'target_mw': {target}}})"
+        ));
+    }
+    Some((spare, (!parts.is_empty()).then(|| parts.join("；"))))
+}
+
 pub(super) fn run(rt: &Runtime) -> Result<Json> {
     let ctx = &rt.logistics;
     let surface = ctx.surface();
@@ -466,7 +623,12 @@ pub(super) fn run(rt: &Runtime) -> Result<Json> {
         let s = ctx.s.read().unwrap();
         (s.key_items.clone(), s.dashboard_token_budget as usize)
     };
-    let (bus, plans, starved, labs) =
+    // Ore and coal only, the same set `supply_ports` feeds: fluid inlets have their own supply.
+    let raw: BTreeSet<String> = {
+        let data = ctx.data();
+        data.resources.keys().filter(|item| !data.is_fluid(item)).cloned().collect()
+    };
+    let (bus, plans, starved, labs, unfed) =
         ctx.store
             .as_ref()
             .unwrap()
@@ -485,7 +647,8 @@ pub(super) fn run(rt: &Runtime) -> Result<Json> {
                     .take(6)
                     .map(|l| json!([l.district_id, l.lane, l.item]))
                     .collect();
-                (bus, plans, starved, lab_areas(snap))
+                let unfed: Vec<_> = unfed_inlets(snap, &raw).into_iter().take(6).collect();
+                (bus, plans, starved, lab_areas(snap), unfed)
             })?;
     let mut args = json!({"surface":surface,"items":items});
     if !labs.is_empty() {
@@ -535,6 +698,26 @@ pub(super) fn run(rt: &Runtime) -> Result<Json> {
         res["starved"] = json!(starved);
         res["starved_fix"]=json!("这些车道西端没人送料：plan_logistics(kind='supply_ports', spec={'plan_id': 用到它的计划})");
     }
+    if !unfed.is_empty() {
+        res["unfed"] = json!(unfed);
+        res["unfed_fix"] = json!("这些产线的外部进料口没接上矿，机器会空转：plan_logistics(kind='supply_ports', spec={'plan_id': 行首的计划})");
+    }
+    if let Some(b) = bus.as_ref() {
+        let blocked = blocked_modules(ctx, &surface, b);
+        if !blocked.is_empty() {
+            res["blocked"] = json!(blocked);
+            res["blocked_fix"] = json!("这些产线出口堵满停着，本工业区总线上没有产线取它的产物：总线末端也没接到别处的话，规划用到它的产线（plan_factory 带 reuse=true），或 execute_plan(action='demolish_module', module_id=行首的模块) 拆掉");
+        }
+    }
+    if res["pwr"].is_object() {
+        let budget = cached_power_budget(ctx, &surface);
+        if let Some((spare, hint)) = power_hint(&res["pwr"], &budget, &ctx.data(), &surface) {
+            res["pwr"]["spare_mw"] = json!(spare);
+            if let Some(hint) = hint {
+                res["pwr_fix"] = json!(hint);
+            }
+        }
+    }
     let (mode, free) = ctx.perception.build_policy();
     res["build_mode"] = json!(if mode.as_str() == "character" && free {
         "character_free"
@@ -547,6 +730,34 @@ pub(super) fn run(rt: &Runtime) -> Result<Json> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfed_inlets_lists_ore_inlets_no_supply_feeds_and_none_is_coming_to() {
+        let mut snap = WorldSnapshot::default();
+        let ports = json!([
+            {"port": "in_a", "items": ["iron-ore", "coal"], "at": [10, 20]},
+            {"port": "in_b", "items": ["iron-ore", "coal"], "at": [14, 20]},
+            {"port": "in_c", "items": ["stone"], "at": [18, 20]},
+            {"port": "acid", "items": ["sulfuric-acid"], "at": [22, 20]},
+        ]);
+        let record: crate::world::PlanRecord = serde_json::from_value(json!({
+            "plan_id": "p4", "product": "iron-plate", "status": "done",
+            "plan": {"id": "p4", "product": "iron-plate", "rate": 2.0, "district_id": "bus-main", "steps": [
+                {"id": "s1", "kind": "module", "title": "smelt", "status": "done", "params": {"_ports": ports}},
+                {"id": "s1-mine-b", "kind": "mining", "title": "mine", "status": "pending",
+                 "params": {"for": "s1", "ports": ["in_b"]}},
+                {"id": "s1-mine-c", "kind": "mining", "title": "mine", "status": "failed",
+                 "params": {"for": "s1", "ports": ["in_c"]}},
+            ]},
+        })).unwrap();
+        snap.plans.insert("p4".into(), record);
+        snap.district_data.insert("_logistics_supply:bus-main".into(), json!({"p4:s1:in_a": {}}));
+        let raw: BTreeSet<String> = ["iron-ore", "coal", "stone"].iter().map(|s| s.to_string()).collect();
+        // in_a is fed, in_b is about to be, the acid inlet is not ore: only the failed stone inlet idles.
+        assert_eq!(unfed_inlets(&snap, &raw), vec![json!(["p4", "s1", "in_c", "stone"])]);
+        snap.plans.get_mut("p4").unwrap().status = "abandoned".into();
+        assert!(unfed_inlets(&snap, &raw).is_empty());
+    }
 
     #[test]
     fn dashboard_identifies_the_existing_lab_group_missing_the_fewest_packs() {
@@ -586,5 +797,60 @@ mod tests {
         let compact = compress(st, None, json!({"pending":3}), vec![], 15);
         assert_eq!(compact, json!({"t":"1h01","surf":"vulcanus","trim":1}));
         assert!(tokens(&compact) <= 15);
+    }
+
+    #[test]
+    fn power_row_reports_dry_boilers_and_spare_power_with_a_fix() {
+        let st = json!({"tick": 60,
+            "power": {"satisfaction": 1.0, "networks": [{"satisfaction": 1.0}], "boilers": 21, "boilers_no_fuel": 4}});
+        let full = compress(st, None, json!({}), vec![], 10_000);
+        assert_eq!(full["pwr"], json!({"sat": 100, "nets": 1, "low": 0, "nofuel": 4}));
+        let dry = json!({"tick": 60, "power": {"satisfaction": 1.0, "networks": [{"satisfaction": 1.0}],
+            "boilers": 21, "boilers_no_fuel": 4, "boilers_no_fuel_at": {"x": 47.5, "y": 0.5}}});
+        let located = compress(dry, None, json!({}), vec![], 10_000);
+        assert_eq!(located["pwr"]["nofuel_at"], json!([47, 0]));
+        let data = crate::rules::gamedata::bundled_space_age();
+        let budget = |use_w: f64| json!({"use_w": use_w, "boilers": 21,
+            "generators": {"steam-engine": {"n": 42, "w": 37.8e6}}});
+        let cap = power_capacity_w(&budget(0.0), &data, Some("nauvis"));
+        let (spare, hint) = power_hint(&full["pwr"], &budget(cap * POWER_HEADROOM - 0.5e6), &data, "nauvis").unwrap();
+        assert_eq!(spare, 0.5);
+        let hint = hint.unwrap();
+        assert!(hint.contains("4 台锅炉没有燃料") && hint.contains("check_mines") && hint.contains("goal_type='power'"), "{hint}");
+        let (_, located_hint) = power_hint(&located["pwr"], &budget(0.0), &data, "nauvis").unwrap();
+        assert!(located_hint.unwrap().contains("（如 (47, 0)）"));
+        let roomy = json!({"sat": 100, "nets": 1, "low": 0});
+        let (spare, hint) = power_hint(&roomy, &budget(cap * POWER_HEADROOM - 20e6), &data, "nauvis").unwrap();
+        assert_eq!((spare, hint), (20.0, None));
+        assert!(power_hint(&roomy, &json!({}), &data, "nauvis").is_none());
+        let (spare, hint) = power_hint(&roomy, &budget(cap * POWER_HEADROOM + 37.3e6), &data, "nauvis").unwrap();
+        assert_eq!(spare, -37.3);
+        let hint = hint.unwrap();
+        let want = format!("'target_mw': {}", (37.3 + 0.2 * cap / 1e6).max(10.0).ceil());
+        assert!(hint.contains("满载用电比发电能力多 37.3 MW") && hint.contains(&want), "{hint}");
+    }
+
+    #[test]
+    fn modules_feeding_lanes_nobody_taps_are_reported_once_the_game_shows_them_stalled() {
+        use crate::geometry::bus_layout::{FeedRec, Lane, ModuleRec, TapRec};
+        let mut bus = BusState::new(0, 0);
+        let lane = |index: i64, item: &str| Lane { index, item: item.into(), fc: 0, from_west: false,
+            supply: 1.0, demand: 0.0, key: None, to_end: false, quota: false };
+        bus.lanes = vec![lane(0, "iron-plate"), lane(1, "steel-plate"), lane(2, "copper-plate")];
+        bus.lanes[0].to_end = true;
+        bus.lanes[1].to_end = true;
+        bus.lanes[2].key = Some("silo".into());
+        let module = |id: &str, x: i64| ModuleRec { id: id.into(), name: format!("smelting:{id}"), kind: "smelting".into(),
+            x, y: 4, width: 11, height: 10, entities: vec![], ports: vec![], external: vec![], warnings: vec![], info: Map::new() };
+        bus.modules = vec![module("fe", 0), module("steel", 12), module("cu", 24)];
+        let feed = |lane: i64, module: &str| FeedRec { lane, c: 1, module: module.into(), port: "out".into(), rate: 1.0 };
+        bus.feeds = vec![feed(0, "fe"), feed(1, "steel"), feed(2, "cu")];
+        bus.taps = vec![TapRec { lane: 0, x: 40, module: "gears".into(), port: "in".into(), rate: 1.0, share_output: false }];
+        let idle = unconsumed_modules(&bus);
+        assert_eq!(idle, vec![("steel".to_string(), vec!["steel-plate".to_string()], [12, 4, 23, 14])]);
+        let stalled = json!({"boxes": [{"steel-plate": {"cap": 0.4, "w": 0.0, "b": 0.4, "s": 0.0, "o": 0.0, "n": 5}}]});
+        assert_eq!(blocked_rows(&idle, &stalled), vec![json!(["steel", "steel-plate", 100])]);
+        let moving = json!({"boxes": [{"steel-plate": {"cap": 0.4, "w": 0.3, "b": 0.1, "s": 0.0, "o": 0.0, "n": 5}}]});
+        assert!(blocked_rows(&idle, &moving).is_empty());
     }
 }

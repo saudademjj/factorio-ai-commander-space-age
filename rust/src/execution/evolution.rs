@@ -1,12 +1,13 @@
 use super::{district, placement::Proposal, plan_run, planning};
 use crate::core::{taskctl, BuildMode, Error, Json, JsonExt, Result};
 use crate::geometry::{
-    bus_layout::BusManager,
+    bus_layout::{BusManager, ModuleRec},
     module_fit,
     templates::base::Entity,
     upgrade_math::{self, UPGRADE_KINDS},
 };
 use crate::logistics::{mining::Supplier, LogisticsContext};
+use crate::rules::{gamedata::GameData, tech::TechState};
 use crate::world::{ledgers::json_entities_to_asset_records, Plan, PlanStep, WorldTransaction};
 use indexmap::IndexMap;
 use serde_json::json;
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const ACTIONS: &[&str] = &[
     "upgrade_research", "plan_upgrade", "upgrade_factory", "plan_modules", "fill_modules",
-    "plan_beacons", "add_beacons", "add_gas_sink", "add_meters",
+    "plan_beacons", "add_beacons", "add_gas_sink", "add_meters", "electrify_smelting",
 ];
 
 pub(crate) fn run(ctx: &LogisticsContext, action: &str, spec: &Json, wait: bool) -> Result<Json> {
@@ -32,6 +33,9 @@ pub(crate) fn run(ctx: &LogisticsContext, action: &str, spec: &Json, wait: bool)
     }
     if action == "add_gas_sink" {
         return super::gas_sink::run_locked(ctx,spec,wait);
+    }
+    if action == "electrify_smelting" {
+        return super::electrify::run_locked(ctx, spec, wait);
     }
     if action == "upgrade_research" {
         return research(ctx, spec["apply"] == true);
@@ -112,9 +116,12 @@ fn upgrade(ctx: &LogisticsContext, spec: &Json, plan: &mut Plan) -> Result<Json>
     let map = upgrade_math::tier_map(&ctx.tech(), &data, kinds);
     let pairs = upgrade_math::upgrade_items(&current(ctx)?, &map);
     let best: BTreeMap<_,_> = kinds.iter().map(|k| (*k,upgrade_math::best_upgrade_tier(k,&ctx.tech(),&data))).collect();
+    let electrify = ctx.bus_state(None).and_then(|bus| burner_smelting(&bus.modules, &ctx.tech(), &data));
     if pairs.is_empty() {
         let suggestions = ctx.tech().upgrade_suggestions(&data);
-        return Ok(json!({"best":best,"suggest":suggestions,"reason":"没有可升档的 AI 建筑"}));
+        let mut out = json!({"best":best,"suggest":suggestions,"reason":"没有可升档的 AI 建筑"});
+        if let Some(e) = electrify { out["electrify"] = e; }
+        return Ok(out);
     }
     let summary = upgrade_math::summarize(&pairs,&data);
     let specs: Vec<_> = pairs.iter().map(|(old,new)| {
@@ -124,7 +131,45 @@ fn upgrade(ctx: &LogisticsContext, spec: &Json, plan: &mut Plan) -> Result<Json>
     }).collect();
     plan.tiers = serde_json::from_value(json!(best))?;
     add_steps(plan,"upgrade",specs,summary["delta_kw"].as_f64().unwrap_or_default(),Some(&map))?;
-    Ok(json!({"upgrade":summary["groups"],"delta_mw":plan.power_kw / 1000.0}))
+    let mut out = json!({"upgrade":summary["groups"],"delta_mw":plan.power_kw / 1000.0});
+    if let Some(e) = electrify { out["electrify"] = e; }
+    Ok(out)
+}
+
+/// Burner smelting lines that could run on electric furnaces once those are researched.
+/// An electric furnace is 3x3 where stone and steel furnaces are 2x2, so the tier swap above
+/// cannot change them in place; this tells the agent which lines still burn coal and what
+/// power the electric equivalent would need.
+fn burner_smelting(modules: &[ModuleRec], tech: &TechState, data: &GameData) -> Option<Json> {
+    const ELECTRIC: &str = "electric-furnace";
+    let electric = data.machine_of(ELECTRIC)?;
+    if !tech.entity_enabled(ELECTRIC, data) {
+        return None;
+    }
+    let per_w = electric.power_w.unwrap_or_default();
+    let mut rows = Vec::new();
+    let mut furnaces_total = 0i64;
+    for rec in modules {
+        let burners = rec.entities.iter()
+            .filter(|e| data.machine_of(&e.name).is_some_and(|m| m.energy == "burner" && e.name.contains("furnace")))
+            .count() as i64;
+        if burners == 0 {
+            continue;
+        }
+        let product = rec.name.strip_prefix("smelting:").unwrap_or(&rec.name);
+        let coal = rec.info.get("fuel_per_s").and_then(Json::as_f64).unwrap_or_default();
+        rows.push(json!([rec.id, product, burners, (coal * 100.0).round() / 100.0]));
+        furnaces_total += burners;
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "lines": rows,
+        "columns": ["module", "product", "burner_furnaces", "coal_per_s"],
+        "electric_mw": (furnaces_total as f64 * per_w / 1e6 * 100.0).round() / 100.0,
+        "note": "这些冶炼线还在烧煤。用 evolve_factory(action='electrify_smelting', spec={'module_id': ...}) 原地改建成单列电炉（apply=false 先预览）：车道和其他产线不动，没人分料的旧矿和煤带一起拆掉，再给新进料口建矿；电力余量要够这批电炉",
+    }))
 }
 
 fn modules(ctx: &LogisticsContext, spec: &Json, plan: &mut Plan) -> Result<Json> {
@@ -259,4 +304,37 @@ pub(super) fn placement(ctx: &LogisticsContext, step: &PlanStep, label: &str, mo
     }
     let request = json!({"entities":entities,"remove_ai":[],"mode":mode,"surface":surface,"label":label,"atomic":true});
     Ok(Proposal { step:step.clone(),delta,request })
+}
+
+#[cfg(test)]
+mod burner_smelting_tests {
+    use super::*;
+
+    fn module(id: &str, name: &str, furnace: &str, n: i64, fuel: f64) -> ModuleRec {
+        let entities = (0..n).map(|i| Entity::new(furnace, 0, 2 * i, 2, 2, 0)).collect();
+        ModuleRec {
+            id: id.into(), name: name.into(), kind: "smelting".into(), x: 0, y: 0, width: 11, height: 2 * n,
+            entities, ports: vec![], external: vec![], warnings: vec![],
+            info: json!({"kind": "smelting", "fuel_per_s": fuel}).as_object().unwrap().clone(),
+        }
+    }
+
+    #[test]
+    fn burner_lines_are_listed_once_electric_furnaces_are_researched() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mods = vec![
+            module("m1", "smelting:iron-plate", "stone-furnace", 6, 0.54),
+            module("m2", "smelting:copper-plate", "electric-furnace", 4, 0.0),
+            module("m3", "smelting:steel-plate", "steel-furnace", 2, 0.18),
+        ];
+        let report = burner_smelting(&mods, &TechState::everything(), &data).expect("burner lines");
+        let lines = report["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], json!(["m1", "iron-plate", 6, 0.54]));
+        assert_eq!(lines[1], json!(["m3", "steel-plate", 2, 0.18]));
+        let per_w = data.machine_of("electric-furnace").unwrap().power_w.unwrap();
+        assert!((report["electric_mw"].as_f64().unwrap() - 8.0 * per_w / 1e6).abs() < 0.01);
+        assert!(burner_smelting(&mods, &TechState::default(), &data).is_none());
+        assert!(burner_smelting(&mods[1..2], &TechState::everything(), &data).is_none());
+    }
 }
