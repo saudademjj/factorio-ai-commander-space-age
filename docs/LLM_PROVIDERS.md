@@ -2,6 +2,8 @@
 
 Use `fai setup` to create `server/config.toml` if you have not already configured a server. Choose **one** provider example. If `server/config.toml` has no `[agent]` table, add the whole block. If it already has one, copy only the fields into that table; do not add a second `[agent]` header. Alternatively, use the shell example before running `fai agent`. With a cloud provider, replace the example secret with a key for that provider. Do not commit keys to the repository. Set `model` or `FAI_LLM_MODEL` if you want to override the built-in default.
 
+When you switch providers, first remove any old `base_url`, `api_key`, and `model` from `[agent]`, and unset any `FAI_LLM_*` variables set for the old provider. A configured `api_key` takes priority over provider variables such as `DEEPSEEK_API_KEY`, so an old key can be sent to the new provider.
+
 The shell snippets use POSIX syntax. In PowerShell, for example, use `$env:FAI_LLM_PROVIDER = "deepseek"` rather than `export FAI_LLM_PROVIDER=deepseek`. Supply provider keys in your own local environment even when the provider itself is configured in TOML.
 
 ## DeepSeek
