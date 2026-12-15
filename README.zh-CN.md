@@ -165,6 +165,8 @@ claude mcp add factorio --env FAI_RCON_PASSWORD_FILE=/path/to/server/rcon.pw -- 
 | OpenCode Go | `opencode-go` | `OPENCODE_API_KEY` |
 | 兼容 OpenAI 的接口 | `openai` 搭配接口地址 | `FAI_LLM_API_KEY`，或 `--api-key` |
 
+各供应商的配置示例及 token 限额设置见 [LLM 供应商配置指南（英文）](docs/LLM_PROVIDERS.md)。
+
 用自定义接口时，地址和 key 要用同一种方式填：
 - 都用环境变量：`FAI_LLM_BASE_URL` 和 `FAI_LLM_API_KEY`；
 - 都写在 `config.toml` 里；
