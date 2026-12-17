@@ -437,6 +437,11 @@ impl<'a> FluidSupplier<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn route_oriented(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>, branch_from_source: bool) -> Result<Vec<Entity>> {
+        super::reserve::route(&self.c,avoid,|av| self.route_oriented_inner(fluid,start,goals,world,planned,av,first,branch_from_source))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_oriented_inner(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>, branch_from_source: bool) -> Result<Vec<Entity>> {
         let pts: Vec<Tile> = std::iter::once(start).chain(goals.iter().copied()).collect();
         let occ: HashSet<Tile> = world.iter().chain(planned.iter()).filter(|e| is_sa_fluid_entity(&e.name)).flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
         let back: Vec<i64> = [N, E, S, W].into_iter().filter(|d| occ.contains(&add(start, opposite(*d), 1))).collect();

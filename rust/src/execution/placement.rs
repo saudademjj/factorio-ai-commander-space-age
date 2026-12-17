@@ -2313,8 +2313,10 @@ fn place_power(
     let ocean_modes: &[bool] = if can_pave_ocean { &[false, true] } else { &[false] };
     let mut best: Option<((bool, i64, usize), Layout)> = None;
     let mut checked = HashSet::new();
+    let mut soft = vec![];
     let grid_link = if steam && crate::rules::surface_ctx::canonical_planet(&surface) == "nauvis"
         && layouts[0].ports.iter().any(|p| p.name == "fuel" && p.items == ["coal"]) {
+        soft = crate::logistics::reserve::areas(ctx,None);
         let link = super::power_site::GridLink::new(ctx,(x,y),step)?;
         let mut blocked = districts.clone();
         blocked.extend(factory);
@@ -2343,7 +2345,7 @@ fn place_power(
                         if factory.is_some_and(|area| area.overlaps(&footprint.expanded(1))) {
                             continue;
                         }
-                        let in_production_area = districts.iter().any(|district| district.overlaps(&footprint))
+                        let in_production_area = soft.iter().chain(&districts).any(|district| district.overlaps(&footprint))
                             || bus_corridor.is_some_and(|corridor| corridor.overlaps(&footprint));
                         let score = (in_production_area, dx * dx + dy * dy, rotation);
                         let candidate = (score, at);
@@ -2407,6 +2409,9 @@ fn place_power(
         Error::Command(format!("({x},{y}) 附近找不到可施工的发电位置{note}"))
     })?;
     if let Some(link) = moved.info.get("grid_link") {
+        if moved.entities.iter().any(|e|soft.iter().any(|b|b.contains_tile(e.tile()))) {
+            next.warnings.push("无可用的区外优先位置或接线需经过东侧预留，保留已通过接网预检的方案".into());
+        }
         next.params.insert("_grid_link".into(),link.clone());
     }
     collect_ports(next, &moved.ports, &moved.entities, ctx);

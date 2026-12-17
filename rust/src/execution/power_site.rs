@@ -182,6 +182,7 @@ impl<'a> GridLink<'a> {
         let sup = Supplier::new(ctx.clone())?;
         let fields = sup.clusters("coal", origin, 768)?;
         let mut heap = BinaryHeap::new();
+        let reserved=crate::logistics::reserve::areas(ctx,None);
         let mut eligible = 0;
         for field in fields {
             let Some([a, b, c, d]) = serde_json::from_value::<[i64; 4]>(field["box"].clone()).ok()
@@ -294,7 +295,8 @@ impl<'a> GridLink<'a> {
                         distance(worker, at),
                         trips,
                     );
-                    heap.push((cost, at, idx, [a, b, c, d]));
+                    let overlap=reserved.iter().any(|b|b.overlaps(&area));
+                    heap.push((overlap,cost, at, idx, [a, b, c, d]));
                     if heap.len() > 48 {
                         heap.pop();
                     }
@@ -304,7 +306,7 @@ impl<'a> GridLink<'a> {
                 break;
             }
         }
-        for (cost, at, i, [a, b, c, d]) in heap.into_sorted_vec() {
+        for (_, cost, at, i, [a, b, c, d]) in heap.into_sorted_vec() {
             if let Some(l) = self.connected(layouts[i].moved(at.0, at.1), mode)? {
                 next.params
                     .insert("_coal_site".into(), json!(BoxI::new(a, b, c, d)));

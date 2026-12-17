@@ -78,6 +78,9 @@ pub(crate) fn lease_in(
         metadata.insert("origin".into(), json!([s.x0, s.b]));
         metadata.insert("belt".into(), json!(s.belt_now()));
         metadata.insert("lanes".into(), json!(s.lanes.len()));
+        if canonical_planet(&surface) == "nauvis" && (existing.is_none() || metadata.contains_key("east_reserve")) {
+            crate::logistics::reserve::update(&mut metadata, existing.is_none(),bounds,s.x0,&east_obstacles(snapshot,&id));
+        }
         Ok(DistrictLease {
             district_id: id,
             kind: "bus".into(),
@@ -508,6 +511,9 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
                 nearest_site(&grid, center, (w, n, s), &obstacles, lease_w)
             };
             if let Some(at) = found {
+                let at = if planet == "nauvis" {
+                    crate::logistics::reserve::nearby(at,&grid,(w,n,s),allow_ore,&obstacles,is_nauvis_main)
+                } else { at };
                 if rank == 0 || !prefer_full_rank {
                     return Ok(at);
                 }

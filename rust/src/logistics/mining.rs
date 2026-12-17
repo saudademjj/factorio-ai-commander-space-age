@@ -2361,6 +2361,27 @@ impl Supplier {
         port_access: Option<&TS>,
         allow_ocean: bool,
     ) -> Result<Vec<Entity>> {
+        super::reserve::route(&self.c,avoid,|av| self.route_with_ocean_inner(belt,start,d_in,goal,goal_dir,planned,av,wide,narrow,relax_tiles,ignore_west_keepout,allow_tiles,port_access,allow_ocean))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_with_ocean_inner(
+        &self,
+        belt: &str,
+        start: Tile,
+        d_in: i64,
+        goal: Tile,
+        goal_dir: i64,
+        planned: &[Entity],
+        avoid: &TS,
+        wide: bool,
+        narrow: bool,
+        relax_tiles: Option<&HashSet<Tile>>,
+        ignore_west_keepout: bool,
+        allow_tiles: Option<&HashSet<Tile>>,
+        port_access: Option<&TS>,
+        allow_ocean: bool,
+    ) -> Result<Vec<Entity>> {
         let data = self.data();
         let mut reason = "没有可试的寻路范围".to_string();
         let boxes = self.route_boxes(start, goal);

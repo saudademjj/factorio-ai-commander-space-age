@@ -57,6 +57,9 @@ pub(crate) fn abandon(ctx: &LogisticsContext, id: &str) -> Result<Json> {
         abandoned.pending_hooks.clear();
         abandoned.plan.pending_hooks.clear();
         tx.expected_plans.insert(id.into(), Some(current));
+        if let Some(lease) = world.with_snapshot(Some(&surface),|s| {
+            crate::logistics::reserve::release_if_idle(s,&abandoned.plan.district_id,id)
+        })? { tx.lease_districts.push(lease); }
         tx.upsert_plans.push(abandoned);
         world.commit_tx(&tx, Some(&surface))?;
     }
