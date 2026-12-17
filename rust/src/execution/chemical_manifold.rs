@@ -10,7 +10,7 @@ use crate::geometry::{
 use crate::logistics::{base::{is_tile_in_boxes, offshore_intake_tiles}, LogisticsContext};
 use crate::perception::scanner::Grid;
 use crate::rules::GameData;
-use crate::world::{Plan, PlanStep};
+use crate::world::{Plan, PlanStep, WorldSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -618,6 +618,52 @@ impl Topology {
     }
 }
 
+/// Pipes of finished manifolds that led only to ports which are gone once `module` is:
+/// each dead end back to the first junction, supply or port still in use. Left standing,
+/// the pipe at an old port touches the port of the next cell built in that bay.
+pub(super) fn dead_ends(snap: &WorldSnapshot, data: &GameData, module: &str) -> Vec<Entity> {
+    let pipes: BTreeMap<Tile, (&str, &str)> = snap.assets.assets.values()
+        .filter(|a| a.owner == "ai" && matches!(a.name.as_str(), PIPE | PTG | PUMP))
+        .map(|a| ((a.x, a.y), (a.name.as_str(), a.module_id.as_str())))
+        .collect();
+    let mut out = Vec::new();
+    for record in snap.plans.values() {
+        for step in record.plan.steps.iter().filter(|s| {
+            s.status == "done" && matches!(s.kind.as_str(), "chemical_manifold" | "chemical_raw")
+        }) {
+            let Some(topology) = step.params.get("_chemical_topology").cloned()
+                .and_then(|v| serde_json::from_value::<Topology>(v).ok()) else { continue };
+            let owner = |tile: &Tile| pipes.get(tile).map_or("", |(_, module)| module);
+            if !topology.roots.iter().any(|r| owner(&r.stub.pipe) == module) {
+                continue;
+            }
+            let cells = format!("{}:", record.plan_id);
+            let manifold = format!("{cells}{}", step.id);
+            let mut parts: Vec<_> = topology.roots.iter().map(|r| r.stub.pipe)
+                .filter(|tile| owner(tile) != module && owner(tile).starts_with(&cells))
+                .map(|(x, y)| Entity::new(PIPE, x, y, 1, 1, N)).collect();
+            let ports = parts.len();
+            parts.extend(topology.added.iter()
+                .filter(|e| pipes.get(&e.tile()) == Some(&(e.name.as_str(), manifold.as_str()))).cloned());
+            let Ok(graph) = network(&parts, data) else { continue };
+            let kept = |i: usize| i < ports || topology.supplied.iter().any(|s| s.pipe == parts[i].tile());
+            let mut gone = vec![false; parts.len()];
+            let mut pending: Vec<_> = (ports..parts.len()).collect();
+            while let Some(i) = pending.pop() {
+                let mut links = graph.edges[i].iter().copied().filter(|&j| !gone[j]);
+                let (next, junction) = (links.next(), links.next().is_some());
+                if gone[i] || kept(i) || junction {
+                    continue;
+                }
+                gone[i] = true;
+                pending.extend(next);
+            }
+            out.extend(parts.into_iter().zip(gone).filter_map(|(part, gone)| gone.then_some(part)));
+        }
+    }
+    out
+}
+
 fn verify(topology: &Topology, parts: &[Entity], rows: &[Json], job: i64, data: &GameData) -> Result<Vec<u64>> {
     let graph = network(parts, data)?;
     let pipe_indices: Vec<_> = graph.segments.iter().enumerate().filter_map(|(i, group)| group.map(|g| (i, g))).collect();
@@ -793,6 +839,64 @@ mod tests {
         assert_eq!((long.width(), long.height()), (543, 35));
         assert!(build_window(&[stub(0, 0), stub(350, 350)], lease).is_err());
         assert!(build_window(&[stub(-21, 0), stub(30, 0)], lease).is_err());
+    }
+
+    #[test]
+    fn demolishing_a_cell_clears_only_the_pipes_that_led_to_it() {
+        use crate::world::{AssetRecord, PlanRecord};
+        let data = crate::rules::gamedata::bundled_space_age();
+        let root = |x: i64, side: &str| OwnedRoot {
+            stub: PlacedStub {
+                port: side.into(), fluid: "sulfuric-acid".into(), rate: 0.2, kind: side.into(), pipe: (x, 1),
+                outward: N, machine: "assembling-machine-2".into(), machine_center: (x as f64 + 0.5, 3.5),
+                recipe: "processing-unit".into(),
+            },
+            unit: 1, job: 1, original_job: None, machine_unit: 2, machine_job: None,
+            machine_original_job: None, module: String::new(),
+        };
+        // maker at x=0, users at x=11 and x=24, one acid line above all three.
+        let added = vec![
+            Entity::new(PIPE, 0, 0, 1, 1, N), Entity::new(PTG, 1, 0, 1, 1, W), Entity::new(PTG, 10, 0, 1, 1, E),
+            Entity::new(PIPE, 11, 0, 1, 1, N), Entity::new(PIPE, 12, 0, 1, 1, N),
+            Entity::new(PTG, 13, 0, 1, 1, W), Entity::new(PTG, 23, 0, 1, 1, E), Entity::new(PIPE, 24, 0, 1, 1, N),
+        ];
+        let mut snap = WorldSnapshot::default();
+        let mut own = |name: &str, (x, y): Tile, module: &str| {
+            let row: AssetRecord = serde_json::from_value(
+                json!({"asset_id":format!("{module}:{x}:{y}"),"name":name,"x":x,"y":y,"module_id":module})).unwrap();
+            snap.assets.assets.insert(row.asset_id.clone(), row);
+        };
+        for (x, cell) in [(0, "p8:maker"), (11, "p8:middle"), (24, "p8:end")] { own(PIPE, (x, 1), cell); }
+        for pipe in &added { own(&pipe.name, pipe.tile(), "p8:acid"); }
+        let mut step = PlanStep::new("acid", "chemical_manifold", "");
+        step.status = "done".into();
+        step.params.insert("_chemical_topology".into(), serde_json::to_value(Topology {
+            roots: vec![root(0, "out"), root(11, "in"), root(24, "in")], added, supplied: vec![], power_extension: vec![],
+        }).unwrap());
+        let mut plan = Plan::new("p8", "rocket-part", 0.0);
+        plan.steps.push(step);
+        snap.plans.insert("p8".into(), PlanRecord {
+            plan_id: "p8".into(), product: plan.product.clone(), rate: 0.0, status: "done".into(), plan, pending_hooks: vec![],
+        });
+        let cleared = |snap: &WorldSnapshot, cell: &str| {
+            let mut xs: Vec<_> = dead_ends(snap, &data, cell).iter().map(|e| e.x).collect();
+            xs.sort_unstable();
+            xs
+        };
+        assert_eq!(cleared(&snap, "p8:end"), [12, 13, 23, 24]);
+        assert!(cleared(&snap, "p8:middle").is_empty(), "the line still runs through to the last user");
+        assert!(cleared(&snap, "p9:other").is_empty());
+        snap.assets.assets.shift_remove("p8:middle:11:1");
+        assert_eq!(cleared(&snap, "p8:end"), [0, 1, 10, 11, 12, 13, 23, 24]);
+        // A player's record on a cleared tile stays on the ledger.
+        let players: AssetRecord = serde_json::from_value(
+            json!({"asset_id":"theirs","name":"iron-chest","x":12,"y":0,"owner":"player"})).unwrap();
+        snap.assets.assets.insert(players.asset_id.clone(), players);
+        assert_eq!(snap.asset_ledger().ai_asset_ids_at_tiles(&[(12, 0)]), ["p8:acid:12:0"]);
+        // Once a branch is off the ledger, what is left is worked out without it.
+        for x in [12, 13, 23, 24] { snap.assets.assets.shift_remove(&format!("p8:acid:{x}:0")); }
+        assert_eq!(cleared(&snap, "p8:maker"), [0, 1, 10, 11]);
+        assert_eq!(snap.asset_ledger().standing_pipes().iter().filter(|(_, module)| *module == "p8:acid").count(), 4);
     }
 
     #[test]

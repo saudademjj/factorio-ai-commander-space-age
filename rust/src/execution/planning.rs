@@ -1023,22 +1023,34 @@ fn apply_science_guard(
     }
 }
 
+const ROOM_ADVICE: &str = "请先用 world_context 新建一个工业区（不指定原点会自动找一块空地）再规划，或把计划拆小；\
+    确认只建得下的前半段可加 allow_partial=true";
+/// A ground supply station loads the silo in its own district, so it cannot overflow
+/// into an empty one. It is refused only when the lease itself cannot reach far enough.
+const PLATFORM_ROOM_ADVICE: &str = "补给站要和发射井在同一个工业区：请先清掉挡路的建筑，\
+    或用 world_context 新建一个工业区、在那里建好发射井，再规划平台";
+
 /// Refuse a plan whose bus modules cannot all fit before the district runs into a
 /// neighbour. Placement used to find out only at the module that no longer fit,
 /// after the ones before it were built, and that half chain was then abandoned.
-fn check_room(owner: &LogisticsContext, did: &str, bus: &BusState, plan: &Plan, data: &GameData) -> Result<()> {
+fn check_room(
+    owner: &LogisticsContext, did: &str, bus: &BusState, plan: &Plan, data: &GameData, platform: bool,
+) -> Result<()> {
     let sizes: Vec<_> = bus_module_layouts(plan, data).map(|layout| bus_module_size(&layout)).collect();
     if sizes.is_empty() {
         return Ok(());
     }
     let widths: Vec<i64> = sizes.iter().map(|s| s.0).collect();
     let depth = sizes.iter().map(|s| s.1).max().unwrap_or(0);
-    match district::room_east(owner, did, bus, &widths, depth)? {
+    let (room, advice) = if platform {
+        (district::lease_east(owner, did, bus, &widths)?, PLATFORM_ROOM_ADVICE)
+    } else {
+        (district::room_east(owner, did, bus, &widths, depth)?, ROOM_ADVICE)
+    };
+    match room {
         Ok(()) => Ok(()),
         Err(why) => Err(Error::Command(format!(
-            "工业区 {did} 放不下这个计划的 {} 个总线模块：{why}。\
-             请先用 world_context 新建一个工业区（不指定原点会自动找一块空地）再规划，或把计划拆小；\
-             确认只建得下的前半段可加 allow_partial=true",
+            "工业区 {did} 放不下这个计划的 {} 个总线模块：{why}。{advice}",
             widths.len()
         ))),
     }
@@ -2108,9 +2120,9 @@ fn plan_locked(
             .insert("techs".into(), json!(compiler.plan.research.techs));
         compiler.plan.steps.insert(0, step);
     }
-    if matches!(goal, "production" | "research") && !macro_goal && spec["allow_partial"] != true {
+    if matches!(goal, "production" | "research" | "platform") && spec["allow_partial"] != true {
         if let Some(bus) = &compiler.bus {
-            if let Err(room_err) = check_room(&owner, &did, bus, &compiler.plan, &compiler.data) {
+            if let Err(room_err) = check_room(&owner, &did, bus, &compiler.plan, &compiler.data, platform.is_some()) {
                 let can_overflow = overflow_from.is_none()
                     && goal == "production"
                     && compiler.mine
@@ -7989,6 +8001,35 @@ mod research_bottleneck_guard_tests {
         assert_eq!(ctx_lava.active_district_id(), "bus-vulcanus-bootstrap");
         assert!(ctx_lava.bus_state(Some("bus-vulcanus-bootstrap-2")).is_none());
         let _ = std::fs::remove_dir_all(&dir_lava);
+    }
+
+    #[test]
+    fn a_platform_plan_without_room_is_refused_before_anything_is_built() {
+        let (ctx, dir) = setup_overflow_ctx(false, true);
+        let did = "bus-vulcanus-bootstrap";
+        let owner = ctx.with_district(did);
+        let mut bm = crate::geometry::bus_layout::BusManager::new(ctx.bus_state(Some(did)).unwrap(), ctx.data());
+        let silo = &mut bm.state.modules[0];
+        silo.kind = "silo".into();
+        silo.entities = vec![crate::geometry::templates::base::Entity::new("rocket-silo", 4, silo.y, 9, 9, 0)];
+        let lease = district::lease_in(&owner, did, &bm, None).unwrap();
+        let edge = lease.bounds;
+        let mut tx = WorldTransaction::new("seed-silo");
+        tx.lease_districts.push(crate::world::DistrictLease {
+            district_id: "bus-neighbour".into(), kind: "bus".into(),
+            bounds: crate::core::BoxI::new(edge.x1, edge.y0, edge.x1 + 200, edge.y1),
+            ports: vec![], allow_internal_traversal: true, metadata: Default::default(),
+        });
+        district::bus_delta(&owner, &bm, lease, &mut tx).unwrap();
+        let store = district::store(&owner).unwrap();
+        store.commit(&tx, Some("vulcanus")).unwrap();
+
+        let err = plan(&ctx, "platform", &json!({"layout": "basic"})).unwrap_err().to_string();
+        assert!(err.contains("放不下") && err.contains("发射井"), "{err}");
+        assert!(!err.contains("allow_partial"), "{err}");
+        assert!(store.plans(Some("vulcanus")).unwrap().is_empty());
+        assert!(ctx.bus_state(Some("bus-vulcanus-bootstrap-2")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

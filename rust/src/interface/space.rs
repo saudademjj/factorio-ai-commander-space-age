@@ -1054,6 +1054,20 @@ fn depot_link_conflict_tiles(
     out
 }
 
+/// Whether a depot link was built and all of it is still on record. One that then leaves
+/// the silo out of reach stops short of it, so another link carries on from its end.
+fn link_stands(plan: &Plan, all: &[Point]) -> bool {
+    plan.steps.first().is_some_and(|step| {
+        step.status == "done"
+            && step.params.get("entities").cloned()
+                .and_then(|chain| serde_json::from_value::<Vec<Entity>>(chain).ok())
+                .is_some_and(|chain| {
+                    let mut ports = chain.iter().filter(|e| e.name == ROBOPORT).map(Entity::center).peekable();
+                    ports.peek().is_some() && ports.all(|p| all.iter().any(|&q| near_point(p, q)))
+                })
+    })
+}
+
 fn connect_depot(
     ctx: &LogisticsContext,
     depot: &str,
@@ -1071,8 +1085,17 @@ fn connect_depot(
     let district_id = ctx.active_district_id();
     let store = district::store(ctx)?;
     let key = serde_json::to_vec(&(&district_id, depot))?;
-    let id = format!("depot-link-{:x}", Sha256::digest(key));
-    let mut recorded = store.with_snapshot(Some(&surface), |s| s.plans.get(&id).cloned())?;
+    let first = format!("depot-link-{:x}", Sha256::digest(key));
+    let (id, mut recorded) = store.with_snapshot(Some(&surface), |s| {
+        let mut id = first.clone();
+        let mut n = 2;
+        while s.plans.get(&id).is_some_and(|record| link_stands(&record.plan, all)) {
+            id = format!("{first}-{n}");
+            n += 1;
+        }
+        let record = s.plans.get(&id).cloned();
+        (id, record)
+    })?;
     if let Some(plan) = &recorded {
         let step = plan
             .plan
@@ -5613,9 +5636,9 @@ fn ensure_source_silo_logistic_robots(
 #[cfg(test)]
 mod tests {
     use super::{
-        depot_intake, depot_link_anchors, depot_reaches_silo, one_live_network,
+        depot_intake, depot_link_anchors, depot_reaches_silo, link_stands, one_live_network,
         plan_construction_tail_sync, quota_shared_taps, starter_steel_taps, BusState, Entity,
-        TailSync, ROBOPORT, STARTER_PACK,
+        Plan, PlanStep, TailSync, ROBOPORT, STARTER_PACK,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -6228,6 +6251,20 @@ mod tests {
             depot_link_anchors(&new_depot, &[], &[silo]),
             Some((new_depot[0], (1601.5, 492.5), silo)),
         );
+    }
+
+    #[test]
+    fn a_finished_depot_link_on_record_can_be_carried_on() {
+        let port = Entity { name: ROBOPORT.into(), x: -618, y: 386, w: 4, h: 4, ..Entity::default() };
+        let mut plan = Plan::new("depot-link-1", "depot-link", 0.0);
+        let mut step = PlanStep::new("link", "robonet", "");
+        step.params.insert("entities".into(), json!([port]));
+        plan.steps.push(step);
+        let on_record = [(-616.0, 388.0)];
+        assert!(!link_stands(&plan, &on_record), "an unfinished link is resumed");
+        plan.steps[0].status = "done".into();
+        assert!(link_stands(&plan, &on_record));
+        assert!(!link_stands(&plan, &[(-568.0, 360.0)]), "a link missing from the ledger needs a check first");
     }
 
     #[test]
