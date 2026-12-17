@@ -23,8 +23,10 @@ fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
+/// Whether a roboport at `c` takes the entity filling `b` into its logistic network. The
+/// game goes by the entity's center: a silo whose edge alone is in range stays outside.
 pub fn covers(c: (f64, f64), b: FBox, rng: f64) -> bool {
-    b.0 < c.0 + rng && b.2 > c.0 - rng && b.1 < c.1 + rng && b.3 > c.1 - rng
+    ((b.0 + b.2) / 2.0 - c.0).abs() < rng && ((b.1 + b.3) / 2.0 - c.1).abs() < rng
 }
 
 pub fn linked(a: (f64, f64), b: (f64, f64), link: f64) -> bool {
@@ -2153,6 +2155,17 @@ pub fn _unused(_: Json) {}
 #[cfg(test)]
 mod depot_chain_tests {
     use super::*;
+
+    #[test]
+    fn a_silo_joins_a_network_by_its_center_not_its_edge() {
+        let rng = ROBOPORT_RANGE as f64;
+        let silo = (-645.0, 412.0, -636.0, 421.0);
+        assert!(!covers((-616.0, 388.0), silo, rng), "the edge is in range, the center is not");
+        assert!(covers((-631.0, 399.0), silo, rng));
+        let chest = |x: f64| (x, 0.0, x + 1.0, 1.0);
+        assert!(covers((0.0, 0.0), chest(24.0), rng) && covers((0.0, 0.0), chest(-25.0), rng));
+        assert!(!covers((0.0, 0.0), chest(25.0), rng) && !covers((0.0, 0.0), chest(-26.0), rng));
+    }
 
     #[test]
     fn a_relay_pole_can_reach_the_existing_grid() {

@@ -1,5 +1,5 @@
 use super::{district, placement::Proposal, plan_run, planning};
-use crate::core::{taskctl, BuildMode, Error, Json, JsonExt, Result};
+use crate::core::{taskctl, BuildMode, Error, Json, JsonExt, Result, Tile};
 use crate::geometry::{
     bus_layout::{BusManager, ModuleRec},
     module_fit,
@@ -8,10 +8,10 @@ use crate::geometry::{
 };
 use crate::logistics::{mining::Supplier, LogisticsContext};
 use crate::rules::{gamedata::GameData, tech::TechState};
-use crate::world::{ledgers::json_entities_to_asset_records, Plan, PlanStep, WorldTransaction};
+use crate::world::{ledgers::json_entities_to_asset_records, AssetRecord, Plan, PlanStep, WorldTransaction};
 use indexmap::IndexMap;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 pub(crate) const ACTIONS: &[&str] = &[
@@ -106,7 +106,21 @@ fn current(ctx: &LogisticsContext) -> Result<Vec<Entity>> {
     let map = bus.tier_map.clone();
     let mut entities = BusManager::new(bus, ctx.data()).full_layout()?.entities;
     entities.extend(upgrade_math::retier(&Supplier::new(ctx.clone())?.built_entities(), &map));
+    let known: HashSet<_> = entities.iter().map(Entity::tile).collect();
+    let data = ctx.data();
+    let district = ctx.active_district_id();
+    entities.extend(ctx.with_snap(|snap| {
+        snap.assets.assets.values().filter(|a| a.district_id == district).cloned().collect::<Vec<_>>()
+    }).unwrap_or_default().iter().filter_map(|asset| ledger_belt(asset, &known, &data)));
     Ok(entities)
+}
+
+/// A belt that only the ledger knows: the coal feeds of power stations and of the first
+/// base belong to neither the bus nor a mine. The game keeps the heading of what it
+/// replaces, so the tile and the name are enough to upgrade one.
+fn ledger_belt(asset: &AssetRecord, known: &HashSet<Tile>, data: &GameData) -> Option<Entity> {
+    (asset.owner == "ai" && upgrade_math::kind_of(&asset.name, data) == "belt" && !known.contains(&(asset.x, asset.y)))
+        .then(|| Entity::new(&asset.name, asset.x, asset.y, asset.w, asset.h, 0))
 }
 
 fn upgrade(ctx: &LogisticsContext, spec: &Json, plan: &mut Plan) -> Result<Json> {
@@ -317,6 +331,21 @@ mod burner_smelting_tests {
             entities, ports: vec![], external: vec![], warnings: vec![],
             info: json!({"kind": "smelting", "fuel_per_s": fuel}).as_object().unwrap().clone(),
         }
+    }
+
+    #[test]
+    fn belts_only_the_ledger_knows_are_upgraded_with_the_rest() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let row = |name: &str, x: i64, owner: &str| -> AssetRecord {
+            serde_json::from_value(json!({"asset_id":format!("{name}:{x}"),"name":name,"x":x,"y":287,"owner":owner,"module_id":"p9:s1-power"})).unwrap()
+        };
+        let known = HashSet::from([(-323, 287)]);
+        let rows = [row("transport-belt", -324, "ai"), row("transport-belt", -323, "ai"), row("underground-belt", -322, "ai"),
+            row("transport-belt", -321, "player"), row("boiler", -320, "ai"), row("inserter", -319, "ai")];
+        let found: Vec<_> = rows.iter().filter_map(|a| ledger_belt(a, &known, &data)).collect();
+        assert_eq!(found.iter().map(Entity::tile).collect::<Vec<_>>(), [(-324, 287), (-322, 287)]);
+        let map = upgrade_math::tier_map(&TechState::everything(), &data, &["belt"]);
+        assert_eq!(upgrade_math::upgrade_items(&found, &map).len(), 2);
     }
 
     #[test]

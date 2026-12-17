@@ -468,6 +468,14 @@ impl<'a> AssetLedger<'a> {
         }
         self.state.assets.iter().filter(|(_, r)| r.tiles().iter().any(|t| wanted.contains(t))).map(|(k, _)| k.clone()).collect()
     }
+    /// Each AI pipe on record as its tile and module. A branch cleared with a demolished
+    /// cell is gone from here while its manifold's saved topology still lists it.
+    pub fn standing_pipes(&self) -> HashSet<(Tile, &'a str)> {
+        self.state.assets.values()
+            .filter(|r| r.owner == "ai" && matches!(r.name.as_str(), "pipe" | "pipe-to-ground" | "pump"))
+            .map(|r| ((r.x, r.y), r.module_id.as_str()))
+            .collect()
+    }
     pub fn player_tile_set(&self) -> HashSet<Tile> {
         let mut out: HashSet<Tile> = self.state.player_tiles.iter().copied().collect();
         for r in self.state.assets.values() {

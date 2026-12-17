@@ -99,13 +99,17 @@ impl<'a> FluidSupplier<'a> {
         v.extend(self.c.bus_entities(None));
         let district = self.c.active_district_id();
         let manifolds = self.c.with_snap(|snapshot| {
-            snapshot.plans.values().filter(|p| p.plan.district_id == district)
-                .flat_map(|p| p.plan.steps.iter())
-                .filter(|step| step.status == "done")
-                .filter_map(|step| step.params.get("_chemical_topology")?["added"].as_array())
-                .flatten()
-                .filter_map(|pipe| serde_json::from_value(pipe.clone()).ok())
-                .collect::<Vec<Entity>>()
+            let standing = snapshot.asset_ledger().standing_pipes();
+            let mut out: Vec<Entity> = Vec::new();
+            for record in snapshot.plans.values().filter(|p| p.plan.district_id == district) {
+                for step in record.plan.steps.iter().filter(|step| step.status == "done") {
+                    let Some(added) = step.params.get("_chemical_topology").and_then(|t| t["added"].as_array()) else { continue };
+                    let module = format!("{}:{}", record.plan_id, step.id);
+                    out.extend(added.iter().filter_map(|pipe| serde_json::from_value::<Entity>(pipe.clone()).ok())
+                        .filter(|pipe| standing.contains(&(pipe.tile(), module.as_str()))));
+                }
+            }
+            out
         }).unwrap_or_default();
         v.extend(manifolds);
         v

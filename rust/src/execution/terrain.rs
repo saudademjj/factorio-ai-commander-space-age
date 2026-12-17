@@ -456,7 +456,7 @@ pub(crate) fn fill_blocking_water(
             .values()
             .filter(|corridor| {
                 super::district::is_managed_belt(corridor)
-                    || (traversable && super::district::is_managed_pipe(corridor, &district))
+                    || (traversable && super::district::is_managed_pipe(corridor))
             })
             .map(|corridor| corridor.corridor_id.clone())
             .collect();
@@ -1402,13 +1402,12 @@ pub(super) fn pipe_lane_gaps(
     pending: &Diff,
     conflicts: &Json,
 ) -> BTreeMap<i64, Vec<(i64, i64)>> {
-    let district = ctx.active_district_id();
     let reach = bridge_width(ctx, &bus.state).unwrap_or(4);
     let (managed, pole_corridors) = ctx.with_snap(|snapshot| {
         let mut narrow = Vec::new();
         let mut wide = Vec::new();
         for lease in snapshot.spatial.corridors.values().filter(|lease| {
-            super::district::is_managed_pipe(lease, &district)
+            super::district::is_managed_pipe(lease)
                 || super::district::is_managed_belt(lease)
         }) {
             let is_belt = super::district::is_managed_belt(lease);
@@ -2945,12 +2944,11 @@ pub(super) fn slot_after_belt_trunks(ctx: &LogisticsContext, x: i64, preflight: 
         let proposed_x = row["x"].as_f64()?.floor() as i64;
         Some(((tx, ty), proposed_x))
     }).collect::<Option<_>>()?;
-    let did = ctx.active_district_id();
     let shift = ctx.with_snap(|snapshot| {
         let corridors: Vec<_> = snapshot.spatial.corridors.values()
             .filter(|lease| {
                 super::district::is_managed_belt(lease)
-                    || super::district::is_managed_pipe(lease, &did)
+                    || super::district::is_managed_pipe(lease)
             })
             .collect();
         belt_trunk_shift(&blockers, &corridors)
