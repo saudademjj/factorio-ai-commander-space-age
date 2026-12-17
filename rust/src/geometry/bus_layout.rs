@@ -183,6 +183,11 @@ pub struct BusState {
     pub lane_detours: BTreeMap<i64, Vec<LaneDetour>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lane_caps: BTreeMap<i64, i64>,
+    /// Per-lane belt tier override (lane index -> transport-belt name) written by
+    /// perishable-feed repairs. Unlike `tier_map`, this retiers only the selected lane
+    /// and its generated feed/tap structures.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lane_belts: BTreeMap<i64, String>,
     #[serde(default)]
     pub tier_map: indexmap::IndexMap<String, String>,
     #[serde(default)]
@@ -219,6 +224,7 @@ impl BusState {
             lane_gaps: BTreeMap::new(),
             lane_detours: BTreeMap::new(),
             lane_caps: BTreeMap::new(),
+            lane_belts: BTreeMap::new(),
             tier_map: Default::default(),
             trim_shared: false,
             meter_out: true,
@@ -481,10 +487,14 @@ impl BusManager {
         dumps_indent(&self.to_value(), 1)
     }
 
-    fn lane_geom(&self, g: &BusGeom, item: &str) -> BusGeom {
+    fn lane_geom_with(&self, g: &BusGeom, item: &str, lane_belt: Option<&str>) -> BusGeom {
         let mut lg = g.clone();
-        // Perishable science packs (agricultural-science-pack) lose ~38% freshness traversing
-        // 2,500-tile yellow Nauvis buses; upgrade that single lane + feed/tap to red belt.
+        if let Some(tier) = lane_belt.filter(|t| self.data.belts.contains_key(*t)) {
+            lg.belt = tier.to_string();
+            return lg;
+        }
+        // Legacy agricultural-science-pack lane upgrade for worlds built before the
+        // general perishable-feed repair persisted per-lane tiers.
         if item == "agricultural-science-pack"
             && lg.belt == "transport-belt"
             && self.data.belts.contains_key("fast-transport-belt")
@@ -492,6 +502,13 @@ impl BusManager {
             lg.belt = "fast-transport-belt".into();
         }
         lg
+    }
+
+    fn lane_geom_for(&self, g: &BusGeom, st: &BusState, lane_index: i64) -> BusGeom {
+        let lane = st.lanes.iter().find(|l| l.index == lane_index);
+        let item = lane.map(|l| l.item.as_str()).unwrap_or("");
+        let tier = st.lane_belts.get(&lane_index).map(String::as_str);
+        self.lane_geom_with(g, item, tier)
     }
 
     fn end_x_of(st: &BusState) -> i64 {
@@ -552,6 +569,15 @@ impl BusManager {
                     .map(|r| (m.id.as_str(), r))
             })
             .collect();
+        let old_lane_taps: HashSet<&str> = st
+            .modules
+            .iter()
+            .chain(&st.detached)
+            .filter(|m| {
+                m.info.get("tap_priority").and_then(Json::as_str) == Some("old")
+            })
+            .map(|m| m.id.as_str())
+            .collect();
         let in_win = |col: i64| match col_win {
             Some((c0, c1)) => col + 2 >= c0 && col <= c1 + 2,
             None => true,
@@ -561,7 +587,7 @@ impl BusManager {
                 continue;
             }
             let lane_item = lane_items.get(&t.lane).copied().unwrap_or("");
-            let lg = self.lane_geom(&g, lane_item);
+            let lg = self.lane_geom_for(&g, st, t.lane);
             let has_east_tap = max_tap_x.get(&t.lane).is_some_and(|&mx| mx > t.x);
             if let Some(&groups) = north_groups.get(t.module.as_str()) {
                 let mut structure = north_tap_structure(&lg, &self.data, t.lane, t.x, groups)?;
@@ -569,6 +595,9 @@ impl BusManager {
                     structure.entities[0].out_prio = Some("right".into());
                 } else if t.share_output {
                     structure.entities[0].out_prio = None;
+                }
+                if old_lane_taps.contains(t.module.as_str()) {
+                    structure.entities[0].out_prio = Some("left".into());
                 }
                 out.push(structure);
                 continue;
@@ -591,13 +620,16 @@ impl BusManager {
             if t.share_output || (has_bio_bus && has_segment_east_tap && !keep_prio) {
                 structure.entities[0].out_prio = None;
             }
+            if old_lane_taps.contains(t.module.as_str()) {
+                structure.entities[0].out_prio = Some("left".into());
+            }
             out.push(structure);
         }
         for f in &st.feeds {
             if !in_win(f.c) {
                 continue;
             }
-            let lg = self.lane_geom(&g, lane_items.get(&f.lane).copied().unwrap_or(""));
+            let lg = self.lane_geom_for(&g, st, f.lane);
             out.push(feed_structure(&lg, &self.data, f.lane, f.c)?);
         }
         Ok(out)
@@ -763,7 +795,7 @@ impl BusManager {
                 .iter()
                 .map(|dt| (dt.x0 + 1, dt.x1 - 1))
                 .collect();
-            let lg = self.lane_geom(&g, &ln.item);
+            let lg = self.lane_geom_for(&g, st, ln.index);
             let lane_ents = lane_entities_window(
                 &lg,
                 d,
@@ -1780,7 +1812,7 @@ impl BusManager {
         let pending: Vec<Tile> = placed.ports.iter().map(|p| p.outside()).collect();
         let window = |a: i64, b: i64| (a.min(b) - SEARCH_SPAN - 24, a.max(b) + SEARCH_SPAN + 24);
         for (t, p) in &taps {
-            let lg = self.lane_geom(&st.geom(), &lane_item(&st, t.lane));
+            let lg = self.lane_geom_for(&st.geom(), &st, t.lane);
             let s = tap_structure(&lg, &self.data, t.lane, t.x)?;
             let reserved: Vec<Tile> = pending.iter().copied().filter(|o| *o != p.outside()).collect();
             let (lo, hi) = window(t.x, p.x);
@@ -1792,7 +1824,7 @@ impl BusManager {
         }
         for (fi, p) in &feeds {
             let f = st.feeds[*fi].clone();
-            let lg = self.lane_geom(&st.geom(), &lane_item(&st, f.lane));
+            let lg = self.lane_geom_for(&st.geom(), &st, f.lane);
             let s = feed_structure(&lg, &self.data, f.lane, f.c)?;
             let reserved: Vec<Tile> = pending.iter().copied().filter(|o| *o != p.outside()).collect();
             let (lo, hi) = window(f.c, p.x);
@@ -2296,7 +2328,7 @@ impl BusManager {
             {
                 continue;
             }
-            let lg = self.lane_geom(&st.geom(), &lane.item);
+            let lg = self.lane_geom_for(&st.geom(), &st, lane.index);
             let s = tap_structure(&lg, &self.data, lane.index, x)?;
             if !blocked_tiles.is_empty()
                 && s.entities
@@ -2425,7 +2457,7 @@ impl BusManager {
             let win_lo = c.min(px) - SEARCH_SPAN - 24;
             let win_hi = c.max(px) + SEARCH_SPAN + 24;
             if let Some(base) = self.try_structure_window(st, win_lo, win_hi) {
-                let lg = self.lane_geom(&st.geom(), &item);
+                let lg = self.lane_geom_for(&st.geom(), &st, tindex);
                 let s = feed_structure(&lg, &self.data, tindex, c)?;
                 if let Some(res) = self.route(st, &base, p.outside(), N, s.corridor_tile, N, reserved) {
                     st.routes.push(RouteRec { module: rid.clone(), port: p.name.clone(), entities: res.entities });

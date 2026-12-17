@@ -663,6 +663,9 @@ remote.add_interface(MOD_NAME, {
   version = function()
     return PROTOCOL
   end,
+  trip_reports = function()
+    return PF.trip_reports()
+  end,
 })
 
 commands.add_command("fai", "Factorio AI Bridge：/fai <JSON 请求>（仅管理员 / RCON）", function(cmd)
@@ -844,6 +847,7 @@ end)
 
 script.on_nth_tick(60, function(e)
   pcall(PF.maintain_platform_store_holds)
+  pcall(PF.maintain_platform_propellant_holds)
   pcall(PF.migrate_home_store_conditions)
   local cfg = util.cfg()
   local interval = tonumber(cfg and cfg.power_check_interval) or 0

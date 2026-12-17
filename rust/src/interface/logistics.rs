@@ -23,6 +23,7 @@ enum Kind {
     RailSegment,
     RailDispatch,
     Robonet,
+    PerishableFeed,
     TrainsStatus,
     RailNetworkStatus,
 }
@@ -202,6 +203,7 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
             !rt.agent_mode,
         ),
         Kind::Robonet => robonet(rt, args),
+        Kind::PerishableFeed => crate::execution::perishable_feed::inspect_home(ctx),
         Kind::RailNetworkStatus => network().status(int("low_fuel_threshold")),
         Kind::RailStation => network().build_station(
             string("kind"),

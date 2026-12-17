@@ -1512,7 +1512,7 @@ fn try_overflow_to_new_district(
     Ok(None)
 }
 
-fn plan_locked(
+pub(crate) fn plan_locked(
     ctx: &LogisticsContext,
     goal: &str,
     spec: &Json,
@@ -1836,7 +1836,7 @@ fn plan_locked(
                 .plan
                 .steps
                 .get(lab_idx)
-                .and_then(|s| production::layout(&s.kind, &json!(s.params), &compiler.data).ok())
+                .and_then(|s| production::layout_with_tech(&s.kind, &json!(s.params), &compiler.data, &compiler.tech).ok())
                 .map(|lay| bus_module_size(&crate::geometry::bus_layout::normalize(&lay)).0)
                 .unwrap_or(i64::MAX);
             let retire_id = compiler.bus.as_ref().and_then(|bus| {
@@ -1994,7 +1994,7 @@ fn plan_locked(
                         .filter(|s| s.outputs.contains_key("solid-fuel"))
                         .map(|s| s.id.clone())
                         .collect();
-                    let export_lay = production::layout("bus_export", &fuel_spec, &compiler.data)?;
+                    let export_lay = production::layout_with_tech("bus_export", &fuel_spec, &compiler.data, &compiler.tech)?;
                     compiler.add(export, export_lay, &[]);
                     // Use yellow transport-belt (15/s >> 2.2/s) so zero-power burner-inserters
                     // on distributed Aquilo bus boosters reliably grab moving solid-fuel.
@@ -2046,7 +2046,7 @@ fn plan_locked(
                     .filter(|s| s.outputs.contains_key("solid-fuel"))
                     .map(|s| s.id.clone())
                     .collect();
-                let export_lay = production::layout("bus_export", &fuel_spec, &compiler.data)?;
+                let export_lay = production::layout_with_tech("bus_export", &fuel_spec, &compiler.data, &compiler.tech)?;
                 compiler.add(export, export_lay, &[]);
                 let fuel_line_belt = if compiler.data.belts.contains_key("transport-belt") {
                     "transport-belt"
@@ -2707,7 +2707,7 @@ impl Compiler {
             let mut inlet = PlanStep::new(&format!("s{}-bioflux",self.plan.steps.len()+1),"raw_lane","接收格莱巴生物通量");
             inlet.params = district::map(p.clone());
             inlet.outputs.insert(item.into(),flux);
-            self.add(inlet,production::layout("raw_lane",&p,&self.data)?,&[]);
+            self.add(inlet,production::layout_with_tech("raw_lane",&p,&self.data,&self.tech)?,&[]);
         }
         let spec = Captive {count:count as i64,tiers:self.tier.clone(),turrets_per_spawner:2,
             egg_burner:self.data.recipes.contains_key("heating-tower")};
@@ -2781,7 +2781,9 @@ impl Compiler {
             let spec = ScrapSort { recyclers:count,input_item:item.into(),in_rate:Some(flow),
                 outputs:selected.iter().map(|(name,_)| (*name).into()).collect(),tiers:self.tier.clone(),
                 void_recyclers,modules:vec![],aquilo_heat:false };
-            let lay = planetary::recycler(&spec,&self.data)?;
+            let data = self.data.clone();
+            let tech = self.tech.clone();
+            let lay = planetary::recycler_with_enabled(&spec,&data,&|name| tech.entity_enabled(name,&data))?;
             let mut step = PlanStep::new(&format!("s{}-recycle",self.plan.steps.len()+1),"sa_scrap_recycler",&format!("回收并分拣 {item}"));
             step.params=district::map(json!(spec));
             if item != planetary::SCRAP { step.inputs.insert(item.into(),flow); }
@@ -2841,7 +2843,7 @@ impl Compiler {
                 let id = format!("s{}-fluid-product", self.plan.steps.len() + 1);
                 let mut tank = PlanStep::new(&id, "rail_tank", &format!("{fluid} 成品储罐"));
                 tank.params = district::map(params.clone());
-                self.add(tank, production::layout("rail_tank", &params, &self.data)?, &[]);
+                self.add(tank, production::layout_with_tech("rail_tank", &params, &self.data, &self.tech)?, &[]);
                 let mut feed = fluid_step_for(&id, &["in"]);
                 feed.params.insert("from".into(), json!([source]));
                 feed.needs.push(source.step.clone());
@@ -2893,7 +2895,7 @@ impl Compiler {
     fn crude_oil_source(&mut self, rate: f64, primer: bool) -> Result<()> {
         let id = format!("s{}-crude-oil-buffer", self.plan.steps.len() + 1);
         let params = json!({"item":"crude-oil","rate":rate,"belt":self.tier.belt,"pole":self.tier.pole});
-        let layout = production::layout("rail_tank", &params, &self.data)?;
+        let layout = production::layout_with_tech("rail_tank", &params, &self.data, &self.tech)?;
         let mut tank = PlanStep::new(&id, "rail_tank", "建设原油储罐");
         tank.params = district::map(params);
         self.add(tank, layout, &[]);
@@ -2915,7 +2917,7 @@ impl Compiler {
         let mut tiers = self.tier.clone();
         tiers.inserter = "burner-inserter".into();
         let params = json!(Steam { boilers, fuel: "coal".into(), tiers });
-        let layout = production::layout("steam_source", &params, &self.data)?;
+        let layout = production::layout_with_tech("steam_source", &params, &self.data, &self.tech)?;
         let capacity = layout.ports.iter().find(|p| p.name == "steam").unwrap().rate;
         let id = format!("s{}-steam-source", self.plan.steps.len()+1);
         let mut source = PlanStep::new(&id, "steam_source", "建设煤液化蒸汽锅炉");
@@ -3402,7 +3404,7 @@ impl Compiler {
             params["_tap_keys"] = json!(active_tap_keys);
             params["_protect_quota_inputs"] = json!(true);
         }
-        let lay = production::layout("silo", &params, &self.data)?;
+        let lay = production::layout_with_tech("silo", &params, &self.data, &self.tech)?;
         let mut step = PlanStep::new(
             &format!("s{}-silo", self.plan.steps.len() + 1),
             "silo",
@@ -3610,7 +3612,7 @@ impl Compiler {
             let mut supply = 0.0;
             let mut sources = Vec::new();
             for (i, step) in self.plan.steps.iter().enumerate().filter(|(_, s)| s.outputs.contains_key(item)) {
-                let lay = production::layout(&step.kind, &json!(step.params), &self.data)?;
+                let lay = production::layout_with_tech(&step.kind, &json!(step.params), &self.data, &self.tech)?;
                 let mut ports = lay.ports.iter().filter(|p| p.kind == "out" && !p.external && p.items.len() == 1);
                 if let Some(port) = ports.find(|p| p.items[0] == *item) {
                     if !port.rate.is_finite() {
@@ -3746,7 +3748,7 @@ impl Compiler {
             if crate::rules::surface_ctx::canonical_planet(&self.surface) == "aquilo" {
                 params["aquilo_heat"] = json!(true);
             }
-            let lay = production::layout("silo", &params, &self.data)?;
+            let lay = production::layout_with_tech("silo", &params, &self.data, &self.tech)?;
             let mut step = PlanStep::new(
                 &format!("s{}-silo", self.plan.steps.len() + 1),
                 "silo", &format!("火箭发射井（{target} {rate:.3}/s）"),
@@ -3841,7 +3843,7 @@ impl Compiler {
             .iter()
             .rposition(|s| s.outputs.contains_key("stone") || s.inputs.contains_key("stone"))
             .map(|idx| idx + 1);
-        let lay = production::layout("byproduct_buffer", &params, &self.data)?;
+        let lay = production::layout_with_tech("byproduct_buffer", &params, &self.data, &self.tech)?;
         self.add(step, lay, &[]);
         if let Some(pos) = insert_pos {
             if pos < self.plan.steps.len().saturating_sub(1) {
@@ -3867,7 +3869,7 @@ impl Compiler {
             step.params.insert("_rock_harvest".into(), json!(true));
         }
         step.outputs.insert(item.into(), rate);
-        self.add(step, production::layout("raw_lane", &params, &self.data)?, &[]);
+        self.add(step, production::layout_with_tech("raw_lane", &params, &self.data, &self.tech)?, &[]);
         if vulcanus_rock_tungsten {
             let unload_id = format!("{raw_id}-rock-unload");
             let mut unload = PlanStep::new(
@@ -4058,7 +4060,7 @@ impl Compiler {
             if let Some(gate) = &fluid_gate {
                 params["fluid_gate"] = json!(gate);
             }
-            let lay = production::layout("chemical_cell", &params, &self.data)?;
+            let lay = production::layout_with_tech("chemical_cell", &params, &self.data, &self.tech)?;
             let mut step = PlanStep::new(
                 &format!("s{}-chemical", self.plan.steps.len() + 1),
                 "chemical_cell", &format!("{} 化工单元", s.recipe),
@@ -4367,7 +4369,7 @@ impl Compiler {
                 spec.aquilo_heat = is_aquilo;
                 json!(spec)
             };
-            let planned = production::layout(kind, &params, &self.data)?;
+            let planned = production::layout_with_tech(kind, &params, &self.data, &self.tech)?;
             let fuel_rate = if is_smelt && params["bus_inputs"] == true {
                 planned.ports.iter().filter(|p| p.kind == "in" && p.name.ends_with(":fuel"))
                     .map(|p| p.rate).sum()
@@ -4529,7 +4531,7 @@ impl Compiler {
                 labs, packs, rates: rates.clone(), chain_inserter: chain, tiers,
             }))
         };
-        let layout = production::layout(kind, &params, &self.data)?;
+        let layout = production::layout_with_tech(kind, &params, &self.data, &self.tech)?;
         let mut step = PlanStep::new(
             &format!("s{}-labs", self.plan.steps.len() + 1),
             kind,
@@ -4717,7 +4719,7 @@ impl Compiler {
         export.inputs.insert(nuclear::FUEL.into(), fuel_rate);
         export.needs = self.plan.steps.iter().filter(|step| step.item.as_deref() == Some(nuclear::FUEL))
             .map(|step| step.id.clone()).collect();
-        self.add(export, production::layout("bus_export", &fuel, &self.data)?, &[]);
+        self.add(export, production::layout_with_tech("bus_export", &fuel, &self.data, &self.tech)?, &[]);
 
         let layout = nuclear::build(&spec, &self.data)?;
         let mut plant = PlanStep::new("nuclear-plant","nuclear",&format!("建造 {mw} MW 核电站"));
@@ -4737,7 +4739,7 @@ impl Compiler {
             let mut intake = PlanStep::new("nuclear-u238-return","raw_lane","接收回收的 U-238");
             intake.params = district::map(reclaim.clone());
             intake.outputs.insert("uranium-238".into(),fuel_rate * 0.6);
-            self.add(intake, production::layout("raw_lane",&reclaim,&self.data)?, &[]);
+            self.add(intake, production::layout_with_tech("raw_lane",&reclaim,&self.data,&self.tech)?, &[]);
             self.plan.steps.push(belt_link_for("nuclear-reprocess-return","nuclear-plant","out_u238",
                 "nuclear-u238-return","in",&self.tier.belt));
         }
@@ -4922,7 +4924,7 @@ impl Compiler {
                     fuel: "coal".into(),
                     tiers: tiers.clone(),
                 });
-                let layout = production::layout("power", &params, &self.data)?;
+                let layout = production::layout_with_tech("power", &params, &self.data, &self.tech)?;
                 let mut step = PlanStep::new(
                     &format!("s{}-power", self.plan.steps.len() + 1),
                     "power",
@@ -4961,7 +4963,7 @@ impl Compiler {
             }
             _ => return Err(Error::Command(format!("发电模板 {kind} 尚未接入"))),
         };
-        let layout = production::layout(step_kind, &params, &self.data)?;
+        let layout = production::layout_with_tech(step_kind, &params, &self.data, &self.tech)?;
         let mut step = PlanStep::new(
             &format!("s{}-{step_kind}", self.plan.steps.len() + 1),
             step_kind,
@@ -7212,7 +7214,7 @@ mod research_bottleneck_guard_tests {
 
         // 1) aquilo_cruiser fails clearly without carbon-fiber, then compiles cleanly with it.
         let cruiser_supply = prepare_ground_supply("aquilo_cruiser", 1800.0, 20, "nauvis", &data).unwrap();
-        assert_eq!(cruiser_supply.bill["uranium-fuel-cell"], 20);
+        assert_eq!(cruiser_supply.bill["uranium-fuel-cell"], 30);
         assert!(cruiser_supply.bill["rocket"] >= 3000);
         assert!(cruiser_supply.bill["piercing-rounds-magazine"] >= 1000);
         assert!(cruiser_supply.bill["repair-pack"] >= 100);

@@ -57,6 +57,12 @@ impl Default for GridOpts {
     }
 }
 
+fn add_layout_counts(bom: &mut BTreeMap<String, i64>, layout: &Layout) {
+    for (name, cnt) in layout.count() {
+        *bom.entry(name).or_insert(0) += cnt;
+    }
+}
+
 impl RoboLogistics {
     pub fn new(c: LogisticsContext) -> Self {
         RoboLogistics { c }
@@ -328,6 +334,9 @@ impl RoboLogistics {
                     warnings = res.warnings.clone();
                     effective_ok = true;
                     bom = t_lay.count();
+                    if let Some(ref f_lay) = t_feeder {
+                        add_layout_counts(&mut bom, f_lay);
+                    }
                     layout = t_lay;
                     feeder = t_feeder;
                     feeder_kind = t_kind;
@@ -923,5 +932,41 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod bom_tests {
+    use super::*;
+
+    #[test]
+    fn feeder_layout_entities_including_aquilo_cargo_bay_fold_into_bom() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let feeder = build_landing_robot_feeder(
+            (0, 0),
+            &data,
+            200,
+            100,
+            "long-handed-inserter",
+            "medium-electric-pole",
+            N,
+            true,
+        )
+        .unwrap();
+        assert!(
+            feeder.entities.iter().any(|e| e.name == "cargo-bay" && e.role == "landing-cargo-bay"),
+            "Aquilo feeder must include its cargo bay"
+        );
+        let mut bom: BTreeMap<String, i64> = BTreeMap::new();
+        let main = Layout { name: "main".into(), ..Default::default() };
+        for (name, cnt) in main.count() {
+            bom.insert(name, cnt);
+        }
+        add_layout_counts(&mut bom, &feeder);
+        assert_eq!(bom.get("cargo-bay").copied(), Some(1));
+        assert_eq!(bom.get("cargo-landing-pad").copied(), Some(1));
+        assert!(bom.get("long-handed-inserter").copied().unwrap_or(0) >= 2);
+        assert!(bom.get("heat-pipe").copied().unwrap_or(0) >= 1);
     }
 }

@@ -631,6 +631,10 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
     let mut lightning_shields: Vec<Json> = Vec::new();
     let mut power_repairs: Vec<Json> = Vec::new();
     let mut byproduct_repairs: Vec<Json> = Vec::new();
+    let mut export_freshness_repairs: Vec<Json> = Vec::new();
+    let mut export_freshness_ms = 0.0f64;
+    let mut perishable_feed_repairs: Vec<Json> = Vec::new();
+    let mut perishable_feed_ms = 0.0f64;
     let mut power_link_failed: HashSet<String> = HashSet::new();
     let mut inspect_ms = 0.0f64;
     let mut shield_existing_ms = 0.0f64;
@@ -717,6 +721,47 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
                 }
                 byproduct_repairs.push(report);
             }
+            if repair && mode != "ghost" {
+                let t = Instant::now();
+                let report = match super::perishable_feed::repair_district(&scoped, did, mode) {
+                    Ok(report) => report,
+                    Err(ex) => json!({
+                        "ok": false,
+                        "surface": scoped.surface(),
+                        "district": did,
+                        "items": [],
+                        "repaired": [],
+                        "error": ex.to_string(),
+                    }),
+                };
+                perishable_feed_ms += elapsed_ms(t);
+                perishable_feed_repairs.push(report);
+            }
+            if repair
+                && mode != "ghost"
+                && crate::rules::surface_ctx::canonical_planet(&scoped.surface()) == "gleba"
+            {
+                let t = Instant::now();
+                let report = match super::export_freshness::repair_district(&scoped, did, mode) {
+                    Ok(report) => report,
+                    Err(ex) => json!({
+                        "ok": false,
+                        "surface": scoped.surface(),
+                        "district": did,
+                        "modules": [],
+                        "repaired": [],
+                        "already_fresh": [],
+                        "blocked": [],
+                        "warnings": [],
+                        "error": ex.to_string(),
+                    }),
+                };
+                export_freshness_ms += elapsed_ms(t);
+                if report["repaired"].as_array().is_some_and(|rows| !rows.is_empty()) {
+                    clear_supplier_caches(&suppliers);
+                }
+                export_freshness_repairs.push(report);
+            }
             damage.extend(tag_district(district_damage, did));
             inspected_districts.push(did.clone());
         } else {
@@ -746,6 +791,14 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
     }
     if !byproduct_repairs.is_empty() {
         result["byproduct_repairs"] = json!(byproduct_repairs);
+    }
+    if !export_freshness_repairs.is_empty() {
+        result["export_freshness_repairs"] = json!(export_freshness_repairs);
+        result["export_freshness_ms"] = json!(export_freshness_ms);
+    }
+    if !perishable_feed_repairs.is_empty() {
+        result["perishable_feed_repairs"] = json!(perishable_feed_repairs);
+        result["perishable_feed_ms"] = json!(perishable_feed_ms);
     }
     if !repair {
         if let Some(rows) = result["short_lived"].as_array_mut() {
@@ -919,6 +972,7 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
         "life_reports_ms": life_reports_ms,
         "repair_ms": repair_ms,
         "recycler_repair_ms": recycler_repair_ms,
+        "perishable_feed_ms": perishable_feed_ms,
     });
     crate::log_info!(
         "fai.mining",

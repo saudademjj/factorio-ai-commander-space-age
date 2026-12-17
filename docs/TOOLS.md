@@ -74,7 +74,7 @@ Logistics between districts: mining, mine checks, power links, supply ports, dir
 
 | Parameter | Type | Required | Values |
 |---|---|---|---|
-| `kind` | string | yes | `mining`, `check_mines`, `power_link`, `supply_ports`, `rail_direct`, `rail_station`, `rail_segment`, `rail_dispatch`, `robonet`, `trains_status`, `rail_network_status` |
+| `kind` | string | yes | `mining`, `check_mines`, `perishable_feed`, `power_link`, `supply_ports`, `rail_direct`, `rail_station`, `rail_segment`, `rail_dispatch`, `robonet`, `trains_status`, `rail_network_status` |
 | `spec` | null / object |  |  |
 
 ## `plan_terrain`

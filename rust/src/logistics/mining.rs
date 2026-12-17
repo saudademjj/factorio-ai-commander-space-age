@@ -1606,10 +1606,21 @@ impl Supplier {
         let root = self.c.store.as_ref().map(|s| s.state_root.to_string_lossy().to_string()).unwrap_or_default();
         let (alen, ahash) = avoid_fingerprint(avoid);
         let strict = !self.relax_east_bus_reserve && !self.skip_full_footprint_first;
+        // The cached layout also contains belt/pole tier entities and reserve/short-lived
+        // annotations derived from the current electromagnetic research scrap need.
+        let research_key = if spec.resource == "scrap" {
+            self.research_scrap_need()
+        } else {
+            None
+        };
+        let nest_clear = self.c.s.read().unwrap().nest_clear;
+        let margin = self.c.s_margin();
         let lookup_key = format!(
-            "{root}|{}|{}|{}|{}|{},{}|{:?}|{}|{}",
+            "{root}|{}|{}|{}|{}|{}|{}|{},{}|{:?}|{}|{}|{:?}|{}|{}",
             self.c.surface(), spec.resource, spec.drill, spec.drills,
-            near.0, near.1, spec.target_rate.map(f64::to_bits), alen, ahash
+            spec.belt, spec.pole,
+            near.0, near.1, spec.target_rate.map(f64::to_bits), alen, ahash,
+            research_key.map(f64::to_bits), nest_clear, margin
         );
         {
             let mut cache = site_search_cache().lock().unwrap();
@@ -2451,7 +2462,9 @@ impl Supplier {
                     let route = router.route(start, d_in, goal, goal_dir, expansion_budget);
                     timing::add("route_build", router.stats.build_s);
                     timing::add("route_precheck", router.stats.precheck_s);
-                    timing::add("route_astar", router.stats.astar_s);
+                    timing::add_with_count("route_reach", router.stats.reach_s, router.stats.reach_calls);
+                    timing::add_with_count("route_count", router.stats.count_s, router.stats.count_calls);
+                    timing::add_with_count("route_astar", router.stats.astar_s, router.stats.astar_calls);
                     match route {
                         Ok(rr) => {
                             if pass == 1 { crate::log_warn!("fai.logistics", "送料带 {:?} → {:?} 绕不开虫巢，贴着虫巢走", start, goal); }
@@ -5585,6 +5598,7 @@ mod fulgora_scrap_lifetime_tests {
         clusters: Vec<Json>,
         research: Json,
         oil_columns: Option<(i64, i64)>,
+        barrier_columns: Option<(i64, i64)>,
         builds: Arc<AtomicUsize>,
         power_rows: Option<Vec<Json>>,
         pole_networks: Option<Json>,
@@ -5611,6 +5625,7 @@ mod fulgora_scrap_lifetime_tests {
                     }
                 }),
                 oil_columns: None,
+                barrier_columns: None,
                 builds: Arc::new(AtomicUsize::new(0)),
                 power_rows: None,
                 pole_networks: None,
@@ -5626,6 +5641,7 @@ mod fulgora_scrap_lifetime_tests {
                 clusters: vec![],
                 research: json!({}),
                 oil_columns: None,
+                barrier_columns: None,
                 builds: Arc::new(AtomicUsize::new(0)),
                 power_rows: None,
                 pole_networks: None,
@@ -5649,6 +5665,7 @@ mod fulgora_scrap_lifetime_tests {
                 clusters: self.clusters.clone(),
                 research: self.research.clone(),
                 oil_columns: self.oil_columns,
+                barrier_columns: self.barrier_columns,
                 builds: self.builds.clone(),
                 power_rows: self.power_rows.clone(),
                 pole_networks: self.pole_networks.clone(),
@@ -5671,6 +5688,7 @@ mod fulgora_scrap_lifetime_tests {
         clusters: Vec<Json>,
         research: Json,
         oil_columns: Option<(i64, i64)>,
+        barrier_columns: Option<(i64, i64)>,
         builds: Arc<AtomicUsize>,
         power_rows: Option<Vec<Json>>,
         pole_networks: Option<Json>,
@@ -5768,7 +5786,10 @@ mod fulgora_scrap_lifetime_tests {
                             let oil = self
                                 .oil_columns
                                 .is_some_and(|(a, b)| a <= x && x <= b);
-                            row.push(if blocked { 'X' } else if oil { 'O' } else { '.' });
+                            let barrier = self
+                                .barrier_columns
+                                .is_some_and(|(a, b)| a <= x && x <= b);
+                            row.push(if blocked { 'X' } else if barrier { 'L' } else if oil { 'O' } else { '.' });
                         }
                         rows.push(json!(row));
                     }
@@ -7270,5 +7291,151 @@ mod fulgora_scrap_lifetime_tests {
         assert_eq!(repaired[0]["ok"], true, "{result}");
         assert_eq!(repaired[1]["id"], "iron-b", "{result}");
         assert_eq!(repaired[1]["ok"], false, "{result}");
+    }
+
+    #[test]
+    fn site_search_cache_key_includes_research_need_and_belt_pole_tier() {
+        let off = 2000i64;
+        let make_ctx = |research: Json| -> LogisticsContext {
+            let mut scans = ScrapScans::fulgora();
+            scans.research = research;
+            for y in 0..3 {
+                for x in 1..=15 {
+                    let amount = if (x, y) == (15, 2) { 1499 } else { 1516 };
+                    scans.ore.insert((off + x, off + y), amount);
+                }
+            }
+            for y in 0..3 {
+                for x in 120..129 {
+                    scans.ore.insert((off + x, off + y), 6_000);
+                }
+            }
+            scans.clusters = vec![
+                cluster("scrap", [off, off, off + 20, off + 10], 68_203, (off as f64 + 8.0, off as f64 + 2.0)),
+                cluster("scrap", [off + 115, off, off + 135, off + 10], 162_000, (off as f64 + 124.0, off as f64 + 2.0)),
+            ];
+            scans.context()
+        };
+        let spec = MineSpec {
+            resource: "scrap".into(),
+            drills: 2,
+            drill: "electric-mining-drill".into(),
+            belt: "transport-belt".into(),
+            pole: "small-electric-pole".into(),
+            target_rate: Some(2.0),
+        };
+        let near = (off, off);
+        let active_research = json!({
+            "research": "electromagnetics",
+            "progress": 0.0,
+            "unit_count": 790,
+            "packs": {"electromagnetic-science-pack": {"amount": 1}},
+            "production": {
+                "scrap": {"used": 29739.0},
+                "electromagnetic-science-pack": {"made": 170.6}
+            }
+        });
+        let with_research = Supplier::new(make_ctx(active_research)).unwrap();
+        let far = with_research.find_mine(&spec, near, &TS::default()).unwrap();
+        assert_eq!(info_i(&far.info, "reserve"), 162_000, "active research needs the rich field");
+
+        // Same near/rate but no remaining research scrap need: a different cache key must
+        // re-search instead of returning the cached far layout.
+        let no_research = Supplier::new(make_ctx(json!({}))).unwrap();
+        let near_mine = no_research.find_mine(&spec, near, &TS::default()).unwrap();
+        assert_eq!(
+            near_mine.info.get("cluster_box").and_then(|v| v.as_array())
+                .map(|v| v.iter().map(|x| x.as_i64().unwrap()).collect::<Vec<_>>()),
+            Some(vec![off, off, off + 20, off + 10]),
+            "research change must not reuse the cached far layout: {:?}",
+            near_mine.info
+        );
+        assert!(info_i(&near_mine.info, "reserve") < 162_000);
+
+        // Same inputs, different belt/pole tier: the layout is baked into belt/pole
+        // entities, so it must not reuse the cached transport-belt/small-pole layout.
+        let fast_spec = MineSpec {
+            belt: "fast-transport-belt".into(),
+            pole: "medium-electric-pole".into(),
+            ..spec
+        };
+        let fast_mine = no_research.find_mine(&fast_spec, near, &TS::default()).unwrap();
+        assert!(fast_mine.entities.iter().any(|e| e.name == "fast-transport-belt"));
+        assert!(!fast_mine.entities.iter().any(|e| e.name == "transport-belt"));
+        assert!(fast_mine.entities.iter().any(|e| e.name == "medium-electric-pole"));
+    }
+
+    #[test]
+    fn extend_unconnectable_mine_reports_same_answer_without_astar_waste() {
+        use crate::geometry::routers::belt_router::{astar_call_count, reset_astar_call_count};
+        let mut scans = ScrapScans::iron();
+        for y in 0..3 {
+            for x in 30..60 {
+                scans.ore.insert((x, y), 2_000);
+            }
+        }
+        scans.clusters = vec![cluster("iron-ore", [28, 0, 64, 10], 360_000, (45.0, 1.5))];
+        // Full-height two-tile lava barrier between the old feed and the field: span's
+        // undirected jump sees it as connected, but A* underground pairs cannot tunnel
+        // across lava and there is no way around inside any route box.
+        scans.barrier_columns = Some((10, 11));
+        let ctx = scans.context();
+        let mut supplier = Supplier::new(ctx).unwrap();
+        let mut old_belt = Entity::new("transport-belt", 0, 0, 1, 1, E);
+        old_belt.role = "mine".into();
+        let rec = SupplyRec {
+            id: "p2:s1-iron:in".into(),
+            items: vec!["iron-ore".into()],
+            target: (0, 0),
+            d: E,
+            entities: vec![old_belt],
+            job: Some(1),
+            mines: vec![json!({"item": "iron-ore", "drills": 5})],
+            feeds: IndexMap::from([("iron-ore".into(), Feed {
+                tiles: vec![(0, 0)],
+                cap: 8.0,
+                load: 8.0,
+                parent: None,
+                tappable: true,
+            })]),
+            fluid: None,
+        };
+        supplier.recs.insert(rec.id.clone(), rec);
+        reset_astar_call_count();
+        crate::core::timing::reset();
+        let t0 = Instant::now();
+        let out = supplier
+            .extend(
+                "p2:s1-iron:in",
+                "iron-ore",
+                &[],
+                "instant",
+                "transport-belt",
+                "small-electric-pole",
+                "electric-mining-drill",
+                None,
+                1,
+                1,
+                false,
+            )
+            .unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let calls = astar_call_count();
+        let timing = crate::core::timing::take();
+        assert_eq!(out["ok"], false, "{out}");
+        let reason = out["reason"].as_str().unwrap_or("");
+        assert!(reason.contains("接不回旧送料腿"), "{out}");
+        assert_eq!(calls, 0, "unreachable route must not run A*: {out}");
+        assert_eq!(timing["route_astar"]["n"].as_u64(), Some(0), "{timing}");
+        assert!(timing["route_reach"]["n"].as_u64().unwrap_or(0) < 24, "{timing}");
+        assert!(
+            reason.contains("(25, 0) -> (-1, 0) 在范围 (-65, -64, 89, 64) 内找不到路线（展开 38984 个状态）"),
+            "planned-route error text changed: {reason}"
+        );
+        assert!(
+            reason.contains("(25, 0) -> (0, 1) 在范围 (-64, -64, 89, 65) 内找不到路线（展开 39294 个状态）"),
+            "planned-route error text changed: {reason}"
+        );
+        println!("UNCONNECTABLE_ASTAR calls={calls} ms={ms:.1}");
     }
 }

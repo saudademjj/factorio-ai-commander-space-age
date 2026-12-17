@@ -1,6 +1,6 @@
 use super::base::{Layout, Port, E, N, S, W};
 use crate::core::{Error, Json, Result};
-use crate::rules::GameData;
+use crate::rules::{GameData, TechState};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -591,8 +591,16 @@ pub struct Labs {
 }
 
 pub fn labs(spec: Labs, data: &GameData) -> Result<Layout> {
+    labs_with_enabled(spec, data, &|_| true)
+}
+
+pub(crate) fn labs_with_enabled(
+    spec: Labs,
+    data: &GameData,
+    enabled: &dyn Fn(&str) -> bool,
+) -> Result<Layout> {
     if spec.packs.len() > 6 || spec.packs.iter().any(|p| p == "agricultural-science-pack") {
-        return super::biolab::build_standard(spec, data);
+        return super::biolab::build_standard_with_enabled(spec, data, enabled);
     }
     if spec.labs < 1 {
         return Err(Error::Command("研究中心阵列需要 1–6 种科技包".into()));
@@ -890,6 +898,24 @@ mod space_template_tests {
 }
 
 pub fn layout(kind: &str, spec: &Json, data: &GameData) -> Result<Layout> {
+    layout_with_enabled(kind, spec, data, &|_| true)
+}
+
+pub fn layout_with_tech(
+    kind: &str,
+    spec: &Json,
+    data: &GameData,
+    tech: &TechState,
+) -> Result<Layout> {
+    layout_with_enabled(kind, spec, data, &|name| tech.entity_enabled(name, data))
+}
+
+fn layout_with_enabled(
+    kind: &str,
+    spec: &Json,
+    data: &GameData,
+    enabled: &dyn Fn(&str) -> bool,
+) -> Result<Layout> {
     match kind {
         "smelting" | "steel" => {
             let aquilo_heat = spec.get("aquilo_heat") == Some(&json!(true));
@@ -925,9 +951,9 @@ pub fn layout(kind: &str, spec: &Json, data: &GameData) -> Result<Layout> {
         "export_depot" => super::platform::build_export_depot(&serde_json::from_value(spec.clone())?, data),
         "landing" => super::landing::build_landing(&serde_json::from_value(spec.clone())?, data),
         "module" => chain(serde_json::from_value(spec.clone())?, data),
-        "lab_chain" => labs(serde_json::from_value(spec.clone())?, data),
-        "sa_biolab" => super::biolab::build(&serde_json::from_value(spec.clone())?, data),
-        "sa_scrap_recycler" => super::planetary::recycler(&serde_json::from_value(spec.clone())?, data),
+        "lab_chain" => labs_with_enabled(serde_json::from_value(spec.clone())?, data, enabled),
+        "sa_biolab" => super::biolab::build_with_enabled(&serde_json::from_value(spec.clone())?, data, enabled),
+        "sa_scrap_recycler" => super::planetary::recycler_with_enabled(&serde_json::from_value(spec.clone())?, data, enabled),
         "sa_ag_farm" => super::planetary::farm(&serde_json::from_value(spec.clone())?, data),
         "sa_bacteria_ore" => super::planetary::bacteria_ore(&serde_json::from_value(spec.clone())?, data),
         "sa_captive_spawner" => super::planetary::captive(&serde_json::from_value(spec.clone())?, data),

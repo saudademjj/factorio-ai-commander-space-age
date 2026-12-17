@@ -169,6 +169,11 @@ pub fn measure(ctx: &LogisticsContext) -> Result<BTreeMap<i64, LaneReal>> {
     measure_with(ctx, None, None)
 }
 
+/// One read-only machine_flow sample without sleeps; used by short departure polls.
+pub fn measure_once(ctx: &LogisticsContext) -> Result<BTreeMap<i64, LaneReal>> {
+    measure_with(ctx, Some(1), Some(0.0))
+}
+
 fn measure_with(
     ctx: &LogisticsContext,
     samples_override: Option<i64>,

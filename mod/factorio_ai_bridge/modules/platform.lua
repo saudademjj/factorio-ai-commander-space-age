@@ -613,6 +613,17 @@ function P.ghosts_owned(a)
       configure_hub_stores(p, owner.stores_planet, owner.hub_stores)
     end
   end
+  if result.ready then
+    if type(a.store_departure_fractions) == "table" then
+      owner.store_departure_fractions = a.store_departure_fractions
+    end
+    if type(a.way_home_floors) == "table" then
+      owner.way_home_floors = a.way_home_floors
+    end
+    if type(a.way_home_stop) == "string" and a.way_home_stop ~= "" then
+      owner.way_home_stop = a.way_home_stop
+    end
+  end
   return result
 end
 
@@ -1598,11 +1609,362 @@ local PROPELLANT_RECIPES = {
   ["advanced-thruster-oxidizer"] = "thruster-oxidizer",
 }
 local PROPELLANT_WAIT_MAX_TICKS = 36000
+local PROPELLANT_NO_INCREASE_TICKS = 200000
 
---- Read-only departure check for throttled hulls without a fusion cold start: stay paused in port
---- until both propellant lines have backed up to their chemical plants, so a fresh hull does not
---- leave on an empty fuel line and drift back to orbit again and again. Gives up after 10 minutes.
-local function propellant_departure_state(p, owner)
+local function propellant_api_number(v)
+  if type(v) == "number" then return v end
+  if type(v) == "string" then return tonumber(v) end
+  if v == nil then return nil end
+  local ok, n = pcall(function() return v.capacity end)
+  if ok and type(n) == "number" then return n end
+  ok, n = pcall(function() return v.amount end)
+  if ok and type(n) == "number" then return n end
+  ok, n = pcall(function() return v.value end)
+  if ok and type(n) == "number" then return n end
+  ok, n = pcall(function() return v[1] end)
+  if ok and type(n) == "number" then return n end
+  return nil
+end
+
+local function propellant_api_fluid_name(v)
+  if type(v) == "string" then
+    if v == "" then return nil end
+    return v
+  end
+  if v == nil or type(v) == "number" then return nil end
+  local ok, n = pcall(function() return v.name end)
+  if ok and type(n) == "string" and n ~= "" then return n end
+  ok, n = pcall(function() return v.filter end)
+  if ok and type(n) == "string" and n ~= "" then return n end
+  return nil
+end
+
+local function propellant_entity_recipe_name(e)
+  local ok, r = pcall(function() return e.get_recipe() end)
+  if not ok or r == nil then return nil end
+  if type(r) == "string" then return r end
+  local okn, n = pcall(function() return r.name end)
+  if okn and type(n) == "string" then return n end
+  return nil
+end
+
+local function propellant_box_proto(e, i)
+  local ok, v = pcall(function() return e.get_fluid_box_prototype(i) end)
+  if not ok then
+    ok, v = pcall(function() return e.get_fluid_box_prototype() end)
+  end
+  if ok then return v end
+  return nil
+end
+
+local function propellant_proto_field(proto, field)
+  if proto == nil then return nil end
+  local ok, v = pcall(function() return proto[field] end)
+  if ok then return v end
+  return nil
+end
+
+local function propellant_box_label(e, i)
+  local ok, v = pcall(function() return e.get_fluid_filter(i) end)
+  if not ok then ok, v = pcall(function() return e.get_fluid_filter() end) end
+  local label = ok and propellant_api_fluid_name(v) or nil
+  if not label then
+    ok, v = pcall(function() return e.get_fluid_segment_filter(i) end)
+    if not ok then ok, v = pcall(function() return e.get_fluid_segment_filter() end) end
+    label = ok and propellant_api_fluid_name(v) or nil
+  end
+  if not label then
+    ok, v = pcall(function() return e.get_fluid_segment_fluid(i) end)
+    if not ok then ok, v = pcall(function() return e.get_fluid_segment_fluid() end) end
+    label = ok and propellant_api_fluid_name(v) or nil
+  end
+  local proto = propellant_box_proto(e, i)
+  if not label then
+    label = propellant_api_fluid_name(propellant_proto_field(proto, "filter"))
+  end
+  if not label then
+    local ptype = propellant_proto_field(proto, "production_type")
+    local ename = nil
+    local okn, n = pcall(function() return e.name end)
+    if okn and type(n) == "string" then ename = n end
+    if ename == "chemical-plant" then
+      local recipe = propellant_entity_recipe_name(e)
+      local target = PROPELLANT_RECIPES[recipe]
+      if target and (ptype == "output" or (ptype == nil and i == 2)) then
+        label = target
+      end
+    elseif ename == "thruster" then
+      if i == 1 then label = "thruster-fuel"
+      elseif i == 2 then label = "thruster-oxidizer" end
+    end
+  end
+  return label
+end
+
+local function propellant_box_segment_id(e, i)
+  local ok, v = pcall(function() return e.get_fluid_segment_id(i) end)
+  if not ok then ok, v = pcall(function() return e.get_fluid_segment_id() end) end
+  if not ok or v == nil then return nil end
+  if type(v) == "number" or type(v) == "string" then return v end
+  local okid, id = pcall(function() return v.id end)
+  if okid and (type(id) == "number" or type(id) == "string") then return id end
+  return nil
+end
+
+local function propellant_box_capacity(e, i, proto)
+  local ok, v = pcall(function() return e.get_fluid_segment_capacity(i) end)
+  if not ok then ok, v = pcall(function() return e.get_fluid_segment_capacity() end) end
+  local n = ok and propellant_api_number(v) or nil
+  if n and n > 0 then return n end
+  ok, v = pcall(function() return e.get_fluid_capacity(i) end)
+  if not ok then ok, v = pcall(function() return e.get_fluid_capacity() end) end
+  n = ok and propellant_api_number(v) or nil
+  if n and n > 0 then return n end
+  n = propellant_api_number(propellant_proto_field(proto, "capacity"))
+  if n and n > 0 then return n end
+  return nil
+end
+
+--- Real propellant hull capacity comes from the fluid segments, never a constant:
+--- sum each distinct segment serving the given fluid once, using its engine-reported
+--- capacity. Box labels come from the engine filter/segment/filter prototype, with the
+--- recipe+production_type as fallback for the known chemical plant output box.
+local function propellant_network_capacity(p, fluid)
+  if not (p and p.surface and p.force) then return 0 end
+  local ok, list = pcall(function() return p.surface.find_entities_filtered { force = p.force } end)
+  if not ok or list == nil then return 0 end
+  local boxes = {}
+  for _, e in ipairs(list) do
+    local valid = true
+    local okv, v = pcall(function() return e.valid end)
+    if okv and v == false then valid = false end
+    if valid then
+      for i = 1, 8 do
+        local proto = propellant_box_proto(e, i)
+        local seg = propellant_box_segment_id(e, i)
+        local cap = propellant_box_capacity(e, i, proto)
+        if seg == nil and cap == nil then break end
+        local serial = #boxes + 1
+        boxes[serial] = { entity = e, index = i, seg = seg, cap = cap, proto = proto, serial = serial }
+      end
+    end
+  end
+  local caps = {}
+  for _, b in ipairs(boxes) do
+    local label = propellant_box_label(b.entity, b.index)
+    if label == fluid then
+      local key
+      if b.seg ~= nil then
+        key = "seg:" .. tostring(b.seg)
+      else
+        key = "box:" .. tostring(b.serial)
+      end
+      local c = b.cap or 0
+      if caps[key] == nil or c > caps[key] then caps[key] = c end
+    end
+  end
+  local total = 0
+  for _, c in pairs(caps) do total = total + c end
+  return total
+end
+
+local function propellant_ship_amount(p, fluid)
+  if not (p and p.surface and p.force) then return 0 end
+  local ok, list = pcall(function() return p.surface.find_entities_filtered { force = p.force } end)
+  if not ok or list == nil then return 0 end
+  local total = 0
+  for _, e in ipairs(list) do
+    local okc, n = pcall(function() return e.get_fluid_count(fluid) end)
+    if okc and type(n) == "number" then total = total + n end
+  end
+  return total
+end
+
+local function propellant_platform_location(p)
+  if not (p and p.space_location) then return nil end
+  local ok, name = pcall(function() return p.space_location.name end)
+  if ok and type(name) == "string" then return name end
+  if type(p.space_location) == "string" then return p.space_location end
+  return nil
+end
+
+local function route_visits_aquilo(recs, owner)
+  if type(recs) == "table" then
+    for _, rec in ipairs(recs) do
+      if type(rec) == "table" and rec.station == "aquilo" then return true end
+    end
+  end
+  return type(owner) == "table" and owner.way_home_stop == "aquilo"
+end
+
+local function route_records_for(p, owner, recs)
+  if type(recs) == "table" and #recs > 0 then return recs end
+  if type(owner) == "table" and type(owner.pending_route_recs) == "table"
+      and #owner.pending_route_recs > 0 then
+    return owner.pending_route_recs
+  end
+  if p and p.get_schedule then
+    local ok_s, sch = pcall(function() return p.get_schedule() end)
+    if ok_s and sch then
+      local ok_v, valid = pcall(function() return sch.valid end)
+      if ok_v and valid then
+        local ok_r, r = pcall(function() return sch.get_records() end)
+        if ok_r and type(r) == "table" and #r > 0 then return r end
+      end
+    end
+  end
+  return nil
+end
+
+local function next_route_station(recs, loc)
+  if type(recs) ~= "table" or type(loc) ~= "string" then return nil end
+  local start_idx = nil
+  for i, rec in ipairs(recs) do
+    if type(rec) == "table" and rec.station == loc then start_idx = i break end
+  end
+  if not start_idx then return nil end
+  for step = 1, #recs do
+    local idx = ((start_idx - 1 + step) % #recs) + 1
+    local rec = recs[idx]
+    if type(rec) == "table" and type(rec.station) == "string" and rec.station ~= loc then
+      return rec.station
+    end
+  end
+  return nil
+end
+
+local function prototype_ref_name(v)
+  if type(v) == "string" then return v end
+  if v == nil then return nil end
+  local ok, n = pcall(function() return v.name end)
+  if ok and type(n) == "string" then return n end
+  return nil
+end
+
+local function space_connection_length_km(a, b)
+  if type(a) ~= "string" or type(b) ~= "string" then return nil end
+  if not (prototypes and prototypes.space_connection) then return nil end
+  local okp, conns = pcall(function() return prototypes.space_connection end)
+  if not (okp and type(conns) == "table") then return nil end
+  for _, c in pairs(conns) do
+    if type(c) == "table" then
+      local okf, f = pcall(function() return c.from end)
+      local okt, t = pcall(function() return c.to end)
+      local fn = okf and prototype_ref_name(f) or nil
+      local tn = okt and prototype_ref_name(t) or nil
+      if (fn == a and tn == b) or (fn == b and tn == a) then
+        local oklen, len = pcall(function() return c.length end)
+        len = oklen and tonumber(len) or nil
+        if len and len > 0 then return len end
+      end
+    end
+  end
+  return nil
+end
+
+local function thruster_use_per_tick(p)
+  local usage = 0.1
+  if prototypes and prototypes.entity and prototypes.entity.thruster then
+    local okp, proto = pcall(function() return prototypes.entity.thruster end)
+    if okp and proto then
+      local okm, minp = pcall(function() return proto.min_performance end)
+      if okm and minp then
+        local oku, u = pcall(function() return minp.fluid_usage end)
+        u = oku and tonumber(u) or nil
+        if u and u > 0 then usage = u end
+      end
+    end
+  end
+  local count = 0
+  if p and p.surface and p.force then
+    local ok, list = pcall(function() return p.surface.find_entities_filtered { name = "thruster", force = p.force } end)
+    if ok and list ~= nil then
+      for _, e in ipairs(list) do
+        local okv, v = pcall(function() return e.valid end)
+        if not okv or v ~= false then count = count + 1 end
+      end
+    end
+  end
+  if count <= 0 then count = 2 end
+  return usage * count
+end
+
+local function propellant_leg_ticks_and_need(p, owner, recs, loc)
+  local next_stop = next_route_station(recs, loc)
+  if not next_stop then return nil, nil end
+  local length = space_connection_length_km(loc, next_stop)
+  local speed = type(owner) == "table" and owner.throttle and tonumber(owner.throttle.limit_km_s) or nil
+  if not (length and speed and speed > 0) then return nil, nil end
+  local ticks = math.ceil((length / speed) * 60 - 1e-9)
+  local need = math.ceil(ticks * thruster_use_per_tick(p) - 1e-9)
+  return ticks, need
+end
+
+local function propellant_missing_inputs(p)
+  local out = {}
+  local found_ice, found_carbon, found_power = false, false, false
+  local es = (defines and defines.entity_status) or {}
+  local no_power = es.no_power
+  local low_power = es.low_power
+  local item_short = es.item_ingredient_shortage
+  local fluid_short = es.fluid_ingredient_shortage
+  if p and p.surface and p.force then
+    local ok, list = pcall(function() return p.surface.find_entities_filtered { force = p.force } end)
+    if ok and list ~= nil then
+      for _, e in ipairs(list) do
+        local okst, st = pcall(function() return e.status end)
+        if okst and st ~= nil then
+          if (no_power ~= nil and st == no_power) or (low_power ~= nil and st == low_power)
+              or st == "no_power" or st == "low_power" then
+            found_power = true
+          end
+          local okn, ename = pcall(function() return e.name end)
+          if okn and (ename == "chemical-plant" or ename == "crusher") then
+            local recipe = propellant_entity_recipe_name(e)
+            local shortage = (item_short ~= nil and st == item_short)
+              or (fluid_short ~= nil and st == fluid_short)
+              or st == "item_ingredient_shortage" or st == "fluid_ingredient_shortage"
+            if shortage then
+              if recipe == "ice-melting" or recipe == "oxide-asteroid-crushing"
+                  or recipe == "advanced-oxide-asteroid-crushing" then
+                found_ice = true
+              end
+              if recipe == "thruster-fuel" or recipe == "advanced-thruster-fuel"
+                  or recipe == "carbonic-asteroid-crushing"
+                  or recipe == "advanced-carbonic-asteroid-crushing" then
+                found_carbon = true
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  if found_ice then out[#out + 1] = "ice" end
+  if found_carbon then out[#out + 1] = "carbon" end
+  if found_power then out[#out + 1] = "power" end
+  return out
+end
+
+local function propellant_ammo_floor_wins(p, owner)
+  local floors = type(owner) == "table" and owner.way_home_floors or nil
+  if type(floors) ~= "table" or next(floors) == nil then return false end
+  local hub = p and p.hub
+  if not (hub and hub.valid) then return false end
+  local ok_inv, inv = pcall(function() return hub.get_inventory(defines.inventory.hub_main) end)
+  if not (ok_inv and inv) then return false end
+  for item, floor in pairs(floors) do
+    floor = math.floor(tonumber(floor) or 0)
+    if floor > 0 then
+      local ok_c, have = pcall(function() return inv.get_item_count(item) end)
+      if ok_c and type(have) == "number" and have < floor then return true end
+    end
+  end
+  return false
+end
+
+--- Legacy inner/fusion-route check kept for non-Aquilo routes.
+local function propellant_departure_state_legacy(p, owner)
   if not p.space_location then return { ready = true, reason = "in_transit" } end
   local seen = { ["thruster-fuel"] = 0, ["thruster-oxidizer"] = 0 }
   local backed = { ["thruster-fuel"] = false, ["thruster-oxidizer"] = false }
@@ -1635,6 +1997,101 @@ local function propellant_departure_state(p, owner)
     end
   end
   if state.ready then owner.propellant_wait_tick = nil end
+  return state
+end
+
+--- Departure rule for throttled hulls on Aquilo routes: home waits by AMOUNT until both
+--- hull fluids reach max(90% real segment capacity, first-leg 0.2/tick need); via stops
+--- leave at 90% capacity, Aquilo at 60%, with the Aquilo ammunition floor winning.
+local function propellant_departure_state(p, owner, recs)
+  if type(owner) ~= "table" then owner = {} end
+  if not p.space_location then return { ready = true, reason = "in_transit" } end
+  recs = route_records_for(p, owner, recs)
+  if not route_visits_aquilo(recs, owner) then
+    return propellant_departure_state_legacy(p, owner)
+  end
+  local loc = propellant_platform_location(p)
+  if not loc then return { ready = true, reason = "in_transit" } end
+  local fuel_cap = propellant_network_capacity(p, "thruster-fuel")
+  local ox_cap = propellant_network_capacity(p, "thruster-oxidizer")
+  local fuel = propellant_ship_amount(p, "thruster-fuel")
+  local ox = propellant_ship_amount(p, "thruster-oxidizer")
+  local home = owner.stores_planet or owner.planet or "nauvis"
+  local at_home = loc == home
+  local mid_stop = owner.way_home_stop or "aquilo"
+  local leg_ticks, need = nil, nil
+  if at_home then
+    leg_ticks, need = propellant_leg_ticks_and_need(p, owner, recs, loc)
+  end
+  local state = {
+    ready = false,
+    location = loc,
+    fuel = fuel,
+    oxidizer = ox,
+    fuel_capacity = fuel_cap,
+    oxidizer_capacity = ox_cap,
+    leg_ticks = leg_ticks,
+    need = need,
+  }
+  if at_home and need then
+    if fuel_cap + 1e-6 < need or ox_cap + 1e-6 < need then
+      state.layout_error = true
+      state.reason = "propellant_layout_error"
+      state.error = "layout error: first leg needs " .. tostring(need)
+        .. " of each propellant, hull capacity is fuel " .. tostring(fuel_cap)
+        .. " oxidizer " .. tostring(ox_cap)
+      state.fuel_target = fuel_cap
+      state.oxidizer_target = ox_cap
+      return state
+    end
+  end
+  if not at_home and loc == mid_stop and propellant_ammo_floor_wins(p, owner) then
+    state.ready = true
+    state.reason = "ammo_low_floor"
+    state.ammo_floor = true
+    owner.propellant_wait_tick = nil
+    owner.propellant_last_total = nil
+    owner.propellant_progress_tick = nil
+    return state
+  end
+  local frac = at_home and 0.9 or ((loc == mid_stop) and 0.6 or 0.9)
+  local fuel_target = math.ceil(fuel_cap * frac - 1e-6)
+  local ox_target = math.ceil(ox_cap * frac - 1e-6)
+  if at_home and need then
+    if need > fuel_target then fuel_target = need end
+    if need > ox_target then ox_target = need end
+  end
+  state.fuel_target = fuel_target
+  state.oxidizer_target = ox_target
+  state.fuel_backed = fuel + 1e-6 >= fuel_target
+  state.oxidizer_backed = ox + 1e-6 >= ox_target
+  state.ready = state.fuel_backed and state.oxidizer_backed
+  if state.ready then
+    state.reason = "propellant_ready"
+    owner.propellant_wait_tick = nil
+    owner.propellant_last_total = nil
+    owner.propellant_progress_tick = nil
+    return state
+  end
+  local total = fuel + ox
+  owner.propellant_wait_tick = owner.propellant_wait_tick or game.tick
+  if owner.propellant_last_total == nil then
+    owner.propellant_last_total = total
+    owner.propellant_progress_tick = owner.propellant_progress_tick or game.tick
+  elseif total > owner.propellant_last_total + 1e-6 then
+    owner.propellant_last_total = total
+    owner.propellant_progress_tick = game.tick
+  end
+  local progress_tick = owner.propellant_progress_tick or game.tick
+  state.waited_ticks = game.tick - owner.propellant_wait_tick
+  state.waited_without_increase = game.tick - progress_tick
+  if state.waited_without_increase >= PROPELLANT_NO_INCREASE_TICKS then
+    state.reason = "propellant_not_increasing"
+    state.missing_inputs = propellant_missing_inputs(p)
+    state.missing_input = state.missing_inputs[1]
+  else
+    state.reason = "awaiting_propellant"
+  end
   return state
 end
 
@@ -1758,6 +2215,28 @@ local FLIGHT_RETURN_AMMO_COST = 620
 local AMMO_RETURN_RESERVE = 300
 local ROBOT_CHARGE_OVERHEAD = 1.2
 local SOURCE_LOAD_TARGET_TICKS = 30000
+
+--- True for every ammunition item a hull may keep in hub_stores (gun/rocket/
+--- railgun/tesla/shell ammo); fuel cells and repair packs are stores, not ammo.
+local function store_item_is_magazine(item)
+  if type(item) ~= "string" then return false end
+  if item == "firearm-magazine" or item == "piercing-rounds-magazine"
+      or item == "uranium-rounds-magazine" or item == "rocket"
+      or item == "explosive-rocket" or item == "atomic-bomb"
+      or item == "railgun-ammo" or item == "tesla-ammo"
+      or item == "flamethrower-ammo" or item == "artillery-shell"
+      or item == "cannon-shell" or item == "explosive-cannon-shell"
+      or item == "uranium-cannon-shell" or item == "explosive-uranium-cannon-shell"
+      or item == "shotgun-shell" or item == "piercing-shotgun-shell" then
+    return true
+  end
+  local proto = prototypes.item[item]
+  if proto then
+    local ok_t, kind = pcall(function() return proto.type end)
+    if ok_t and kind == "ammunition" then return true end
+  end
+  return false
+end
 
 local function record_has_dwell_time(rec)
   if type(rec) ~= "table" or type(rec.wait_conditions) ~= "table" then return false end
@@ -2022,10 +2501,22 @@ local function source_needs_replenish_robots(estimate)
   return source_robots < needed
 end
 
+--- Departure store target: per-hull template fractions override the general 80% rule.
+local function store_departure_need(p, item, target, owner)
+  local fractions = type(owner) == "table" and owner.store_departure_fractions or nil
+  local frac = type(fractions) == "table" and tonumber(fractions[item]) or nil
+  if frac and frac > 0 then
+    if frac >= 1 then return math.max(1, target) end
+    return math.max(1, math.ceil(target * frac - 1e-6))
+  end
+  return hub_store_min_need(p and p.force, item, target)
+end
+
 --- Single shared rule for a hub store condition/minimum: 80% of the configured
---- target, raised to the route's required magazines for the gun-ammo store.
-local function ammunition_need_for(p, item, target, estimate)
-  local need = hub_store_min_need(p.force, item, target)
+--- target (or the hull's template fraction), raised to the route's required
+--- magazines for the gun-ammo store.
+local function ammunition_need_for(p, item, target, estimate, owner)
+  local need = store_departure_need(p, item, target, owner)
   if item == "firearm-magazine" and estimate and not estimate.cannot_load then
     local required = math.floor(tonumber(estimate.required_magazines) or 0)
     if required > need then need = required end
@@ -2114,7 +2605,7 @@ local function hub_stores_departure_state(p, owner)
     local target = math.floor(tonumber(owner.hub_stores[item]) or 0)
     local iproto = prototypes.item[item]
     if target > 0 and iproto then
-      local need = ammunition_need_for(p, item, target, estimate)
+      local need = ammunition_need_for(p, item, target, estimate, owner)
       if need > target then
         raise_hub_store_request(p, owner, home, item, need)
         if item == "firearm-magazine" then
@@ -2151,6 +2642,27 @@ local function hub_stores_departure_state(p, owner)
   owner.stores_wait_last_poll = game.tick
   local waited = game.tick - owner.stores_wait_tick
   if waited >= STORES_WAIT_MAX_TICKS then
+    local ammo_missing = false
+    for item, row in pairs(missing) do
+      if store_item_is_magazine(item) and type(row) == "table"
+          and (tonumber(row.have) or 0) < (tonumber(row.need) or 0) then
+        ammo_missing = true
+        break
+      end
+    end
+    if ammo_missing then
+      -- Never hold the other ships' store filters through an ammo timeout: restore
+      -- them at once and start a fresh waiting period for the next report.
+      release_store_holds_by_name(p.force, p.name)
+      owner.stores_hold_tick = nil
+      owner.stores_hold_missing = nil
+      owner.stores_wait_tick = nil
+      owner.stores_wait_last_poll = nil
+      owner.stores_wait_missing = nil
+      owner.stores_wait_rockets = nil
+      return { ready = false, reason = "ammo_low", missing = missing,
+               ammo_estimate = estimate, waited_ticks = waited, timed_out = true }
+    end
     owner.stores_wait_tick = nil
     owner.stores_wait_last_poll = nil
     owner.stores_wait_missing = nil
@@ -2228,6 +2740,217 @@ local function route_destination_record(recs)
     if record_is_destination_stop(rec) then return rec end
   end
   return nil
+end
+
+--- Pure route transform: when a cargo route does not contain its home planet,
+--- close the loop with one fixed home supply stop at the end. Timing-only
+--- one-time flights (no cargo load stop) and routes that already stop at home
+--- are returned unchanged.
+local function with_home_stop(recs, home, owner)
+  if type(recs) ~= "table" or #recs < 2 or type(home) ~= "string" then return recs end
+  for _, rec in ipairs(recs) do
+    if type(rec) == "table" and rec.station == home then return recs end
+  end
+  local counts, load_rec = route_load_counts(recs, owner)
+  if load_rec == nil or next(counts) == nil then return recs end
+  local out = {}
+  for _, rec in ipairs(recs) do out[#out + 1] = rec end
+  out[#out + 1] = {
+    station = home,
+    wait_conditions = { { type = "inactivity", compare_type = "and", ticks = 1 } },
+  }
+  return out
+end
+
+local function schedule_current_stop_index(p, sch)
+  local raw = nil
+  if sch then
+    local ok_c, c = pcall(function() return sch.current end)
+    if ok_c and type(c) == "number" then raw = c end
+  end
+  if raw == nil then
+    local ok_s, s = pcall(function() return p.schedule end)
+    if ok_s and type(s) == "table" and type(s.current) == "number" then raw = s.current end
+  end
+  if type(raw) ~= "number" then return nil end
+  return math.floor(raw)
+end
+
+local function schedule_value_equal(a, b)
+  if type(a) ~= type(b) then return false end
+  if type(a) ~= "table" then return a == b end
+  for k, v in pairs(a) do
+    if not schedule_value_equal(v, b[k]) then return false end
+  end
+  for k in pairs(b) do
+    if a[k] == nil then return false end
+  end
+  return true
+end
+
+--- Keep a ship's active stop active when its schedule must be written. `set_records`
+--- resets the active stop to 1, so rotate the new records to the index that matches the
+--- old active record (by cyclic record/occurrence, never by the first station name).
+local function rotate_records_to_index(recs, idx)
+  if type(recs) ~= "table" or #recs < 2 or type(idx) ~= "number" or idx <= 1 or idx > #recs then
+    return recs
+  end
+  local out = {}
+  for i = idx, #recs do out[#out + 1] = recs[i] end
+  for i = 1, idx - 1 do out[#out + 1] = recs[i] end
+  return out
+end
+
+local function rotate_records_to_station(recs, station)
+  if type(recs) ~= "table" or #recs < 2 or type(station) ~= "string" then return recs end
+  local idx = nil
+  for i, rec in ipairs(recs) do
+    if type(rec) == "table" and rec.station == station then idx = i break end
+  end
+  return rotate_records_to_index(recs, idx)
+end
+
+local function active_schedule_position(p)
+  local ok_g, sch = pcall(function() return p.get_schedule() end)
+  if not (ok_g and sch and sch.valid) then return nil, nil, nil end
+  local cur = schedule_current_stop_index(p, sch)
+  if cur == nil then return nil, nil, nil end
+  local ok_r, saved = pcall(function() return sch.get_records() end)
+  if not (ok_r and type(saved) == "table") then return nil, nil, nil end
+  local idx = cur
+  if type(saved[idx]) ~= "table" then
+    if type(saved[cur + 1]) == "table" then
+      idx = cur + 1
+    else
+      return nil, saved, sch
+    end
+  end
+  return idx, saved, sch
+end
+
+local function active_schedule_station(p)
+  local idx, saved = active_schedule_position(p)
+  if idx == nil or type(saved) ~= "table" then return nil end
+  local rec = saved[idx]
+  if type(rec) == "table" and type(rec.station) == "string" then return rec.station end
+  return nil
+end
+
+local function schedule_record_signature(rec)
+  if type(rec) ~= "table" then return "" end
+  local out = tostring(rec.station)
+  for _, cond in ipairs(rec.wait_conditions or {}) do
+    if type(cond) == "table" then
+      local sig = tostring(cond.type) .. "/" .. tostring(cond.compare_type) .. "/" .. tostring(cond.ticks)
+      if type(cond.condition) == "table" then
+        local fs = cond.condition.first_signal
+        sig = sig .. "/" .. tostring(type(fs) == "table" and fs.name or nil)
+          .. "/" .. tostring(cond.condition.comparator) .. "/" .. tostring(cond.condition.constant)
+      end
+      out = out .. "|" .. sig
+    end
+  end
+  return out
+end
+
+local function map_active_record_index(old_saved, cur_idx, new_recs)
+
+  if type(old_saved) ~= "table" or type(new_recs) ~= "table" then return nil end
+  local n_old, n_new = #old_saved, #new_recs
+  if n_old == 0 or n_new == 0 or type(cur_idx) ~= "number" or cur_idx < 1 or cur_idx > n_old then return nil end
+  local old_st, new_st = {}, {}
+  for i = 1, n_old do
+    old_st[i] = type(old_saved[i]) == "table" and old_saved[i].station or nil
+  end
+  for i = 1, n_new do
+    new_st[i] = type(new_recs[i]) == "table" and new_recs[i].station or nil
+  end
+  local active_old = old_saved[cur_idx]
+  if n_old == n_new then
+    local best = nil
+    for shift = 0, n_new - 1 do
+      local same = true
+      for i = 1, n_old do
+        if old_st[i] == nil or old_st[i] ~= new_st[((i - 1 + shift) % n_new) + 1] then
+          same = false
+          break
+        end
+      end
+      if same then
+        local new_idx = ((cur_idx - 1 + shift) % n_new) + 1
+        local score = 0
+        if type(active_old) == "table" and type(new_recs[new_idx]) == "table" then
+          if schedule_value_equal(active_old, new_recs[new_idx]) then score = score + 2 end
+          if schedule_record_signature(active_old) == schedule_record_signature(new_recs[new_idx]) then
+            score = score + 1
+          end
+        end
+        if best == nil or score > best.score then
+          best = { idx = new_idx, score = score, shift = shift }
+        end
+      end
+    end
+    if best ~= nil then return best.idx end
+  end
+  -- A route that gained its appended home stop keeps the old stop order at the front.
+  if n_old < n_new then
+    local prefix = true
+    for i = 1, n_old do
+      if old_st[i] == nil or old_st[i] ~= new_st[i] then prefix = false break end
+    end
+    if prefix then return cur_idx end
+  end
+  -- Fallback: same station occurrence, preferring matching record shape.
+  if type(active_old) == "table" and type(active_old.station) == "string" then
+    local station = active_old.station
+    local candidates = {}
+    for i = 1, n_new do
+      if new_st[i] == station then
+        local score = 0
+        if type(new_recs[i]) == "table" then
+          if schedule_value_equal(active_old, new_recs[i]) then score = score + 2 end
+          if schedule_record_signature(active_old) == schedule_record_signature(new_recs[i]) then
+            score = score + 1
+          end
+        end
+        candidates[#candidates + 1] = { idx = i, score = score, occ = #candidates + 1 }
+      end
+    end
+    if #candidates > 0 then
+      local best = nil
+      for _, cand in ipairs(candidates) do
+        if best == nil or cand.score > best.score then best = cand end
+      end
+      if best ~= nil and best.score > 0 then return best.idx end
+      local occurrence = 1
+      for i = 1, cur_idx - 1 do
+        if old_st[i] == station then occurrence = occurrence + 1 end
+      end
+      local pick = nil
+      for _, cand in ipairs(candidates) do
+        if cand.occ == occurrence then pick = cand break end
+      end
+      if pick == nil then pick = candidates[1] end
+      return pick.idx
+    end
+  end
+  return nil
+end
+
+local function order_for_in_flight(p, recs, owner)
+  if type(recs) ~= "table" or #recs == 0 then return recs end
+  local home = "nauvis"
+  if type(owner) == "table" then
+    home = owner_home(owner)
+  elseif type(owner) == "string" and owner ~= "" then
+    home = owner
+  end
+  -- Docked at home keeps d6b0c7e: the appended route starts at its first stop.
+  if platform_at_home(p, home) then return recs end
+  local cur_idx, saved = active_schedule_position(p)
+  if cur_idx == nil then return recs end
+  local target = map_active_record_index(saved, cur_idx, recs)
+  return rotate_records_to_index(recs, target)
 end
 
 local function route_is_home_return(recs, home)
@@ -2359,26 +3082,6 @@ local function destination_timing(conds)
     end
   end
   return dwell or 6000, inact or 3600
-end
-
-local function store_item_is_magazine(item)
-  if type(item) ~= "string" then return false end
-  if item == "firearm-magazine" or item == "piercing-rounds-magazine"
-      or item == "uranium-rounds-magazine" or item == "rocket"
-      or item == "explosive-rocket" or item == "atomic-bomb"
-      or item == "railgun-ammo" or item == "tesla-ammo"
-      or item == "flamethrower-ammo" or item == "artillery-shell"
-      or item == "cannon-shell" or item == "explosive-cannon-shell"
-      or item == "uranium-cannon-shell" or item == "explosive-uranium-cannon-shell"
-      or item == "shotgun-shell" or item == "piercing-shotgun-shell" then
-    return true
-  end
-  local proto = prototypes.item[item]
-  if proto then
-    local ok_t, kind = pcall(function() return proto.type end)
-    if ok_t and kind == "ammunition" then return true end
-  end
-  return false
 end
 
 local function magazine_store_conditions(store_conds)
@@ -2519,14 +3222,19 @@ local function inject_home_stores_wait_conditions(p, owner, recs)
       break
     end
   end
-  if not has_route_items and not has_home_stop then return recs end
+  if not has_route_items and not has_home_stop then
+    if type(owner.way_home_floors) ~= "table" or next(owner.way_home_floors) == nil then
+      return recs
+    end
+  end
   local store_conds = {}
-  local ammo_floors = {}
+  local need_by_item = {}
   for _, item in ipairs(util.sorted_keys(owner.hub_stores)) do
     local target = math.floor(tonumber(owner.hub_stores[item]) or 0)
     local iproto = prototypes.item[item]
     if target > 0 and iproto then
-      local need = ammunition_need_for(p, item, target, estimate)
+      local need = ammunition_need_for(p, item, target, estimate, owner)
+      need_by_item[item] = need
       if need > target then
         raise_hub_store_request(p, owner, home, item, need)
       end
@@ -2543,19 +3251,44 @@ local function inject_home_stores_wait_conditions(p, owner, recs)
             constant = need,
           },
         }
-        if (item == "firearm-magazine" or item == "piercing-rounds-magazine" or item == "rocket") and need > 1 then
-          ammo_floors[#ammo_floors + 1] = {
-            item = item,
-            floor = math.min(math.max(100, math.floor(target * 0.45)), need - 1),
-          }
-        end
       end
     end
   end
-  if #store_conds == 0 and not has_route_items then return recs end
+  local ammo_floors = {}
+  if type(owner.way_home_floors) == "table" and next(owner.way_home_floors) ~= nil then
+    for _, item in ipairs(util.sorted_keys(owner.way_home_floors)) do
+      local floor = math.floor(tonumber(owner.way_home_floors[item]) or 0)
+      local need = need_by_item[item]
+      if floor > 0 and need and need > 1 then
+        if floor >= need then floor = need - 1 end
+        if floor > 0 then ammo_floors[#ammo_floors + 1] = { item = item, floor = floor } end
+      end
+    end
+  else
+    for _, item in ipairs(util.sorted_keys(owner.hub_stores)) do
+      local target = math.floor(tonumber(owner.hub_stores[item]) or 0)
+      local need = need_by_item[item]
+      if target > 0 and need and store_item_is_magazine(item) and need > 1 then
+        -- Legacy fallback for old saves without template floors: 45% share.
+        local reserve = math.max(1, math.ceil(target * 0.45))
+        ammo_floors[#ammo_floors + 1] = {
+          item = item,
+          floor = math.min(reserve, need - 1),
+        }
+      end
+    end
+  end
+  if #store_conds == 0 and not has_route_items and #ammo_floors == 0 then return recs end
+  local explicit_stop = type(owner.way_home_stop) == "string" and owner.way_home_stop ~= ""
+    and owner.way_home_stop or nil
   local out = {}
   for idx, rec in ipairs(recs) do
-    if type(rec) == "table" and type(rec.wait_conditions) == "table" and #rec.wait_conditions > 0 then
+    local is_record = type(rec) == "table"
+    local has_conds = is_record and type(rec.wait_conditions) == "table" and #rec.wait_conditions > 0
+    local floor_on = is_record and #ammo_floors > 0 and (
+      (explicit_stop ~= nil and rec.station == explicit_stop)
+      or (explicit_stop == nil and has_home_stop and rec.station ~= home))
+    if is_record and (has_conds or floor_on) then
       local cloned = nil
       local function ensure_clone()
         if not cloned then
@@ -2564,24 +3297,27 @@ local function inject_home_stores_wait_conditions(p, owner, recs)
         end
         return cloned
       end
-      if load_rec ~= nil and rec == load_rec and has_route_items then
-        local newc = sanitize_source_conditions(rec.wait_conditions)
-        ensure_source_load_escape(newc, estimate)
-        if rec.station == home and dest_rec ~= rec then
-          newc = merge_stores_into_conditions(newc, store_conds, true)
+      if has_conds then
+        if load_rec ~= nil and rec == load_rec and has_route_items then
+          local newc = sanitize_source_conditions(rec.wait_conditions)
+          ensure_source_load_escape(newc, estimate)
+          if rec.station == home and dest_rec ~= rec then
+            newc = merge_stores_into_conditions(newc, store_conds, true)
+          end
+          ensure_clone().wait_conditions = newc
+        elseif dest_rec ~= nil and rec == dest_rec and has_route_items then
+          local keep_robot = source_needs_replenish_robots(estimate)
+          local merged = build_destination_conditions(
+            rec, route_counts, owner, store_conds, true, rec.station == home, keep_robot)
+          if merged then ensure_clone().wait_conditions = merged end
+        elseif rec.station == home then
+          ensure_clone().wait_conditions = merge_stores_into_conditions(
+            rec.wait_conditions, store_conds, true)
         end
-        ensure_clone().wait_conditions = newc
-      elseif dest_rec ~= nil and rec == dest_rec and has_route_items then
-        local keep_robot = source_needs_replenish_robots(estimate)
-        local merged = build_destination_conditions(
-          rec, route_counts, owner, store_conds, true, rec.station == home, keep_robot)
-        if merged then ensure_clone().wait_conditions = merged end
-      elseif rec.station == home then
-        ensure_clone().wait_conditions = merge_stores_into_conditions(
-          rec.wait_conditions, store_conds, true)
       end
-      if has_home_stop and #ammo_floors > 0 and rec.station ~= home then
+      if floor_on then
         local base = cloned and cloned.wait_conditions or rec.wait_conditions
+        if type(base) ~= "table" then base = {} end
         local merged = {}
         local has_low_ammo = {}
         for _, cond in ipairs(base) do
@@ -2618,11 +3354,35 @@ local function inject_home_stores_wait_conditions(p, owner, recs)
   return out
 end
 
+local function aquilo_empty_wait_error(recs)
+  for _, rec in ipairs(recs or {}) do
+    if type(rec) == "table" and rec.station == "aquilo"
+        and (type(rec.wait_conditions) ~= "table" or #rec.wait_conditions == 0) then
+      return "阿奎罗（Aquilo）站点缺少等待条件：飞船会停在 Aquilo 轨道等待；请设置离站条件（火箭/穿甲弹/燃料电池下限）或返回母星"
+    end
+  end
+  return nil
+end
+
 local SOURCE_ROCKET_WAIT_MAX_TICKS = 180000
+
+local function schedule_records_equal(a, b)
+  if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then return false end
+  for i = 1, #a do
+    if not schedule_value_equal(a[i], b[i]) then return false end
+  end
+  return true
+end
 
 local function apply_schedule_records(p, recs)
   local ok_g, sch = pcall(function() return p.get_schedule() end)
   if ok_g and sch and sch.valid then
+    local ok_r, current = pcall(function() return sch.get_records() end)
+    if ok_r and schedule_records_equal(current, recs) then
+      -- Same route and conditions: never call set_records (it resets the
+      -- active stop to 1, which would turn a docked/flying ship around).
+      return true
+    end
     if pcall(function() sch.set_records(recs) end) then
       return true
     elseif pcall(function()
@@ -2835,7 +3595,7 @@ local function source_rocket_departure_state(p, owner, recs)
   if owner.throttle then
     configure_thruster_throttle(p, owner.throttle)
   end
-  if not is_single_station_schedule(p, safe_home) then
+  if p.space_connection == nil and not is_single_station_schedule(p, safe_home) then
     apply_schedule_records(p, { { station = safe_home } })
   end
   pcall(function() p.paused = false end)
@@ -2934,6 +3694,9 @@ function P.set_schedule(a)
   if not p then error("没有平台 " .. tostring(a.name)) end
   local owner = owner_table(p.force)[a.name]
   local recs = (type(a.records) == "table" and a.records) or (type(a.schedule) == "table" and a.schedule) or nil
+  if owner and owner.index == p.index then
+    recs = with_home_stop(recs, owner_home(owner), owner)
+  end
   local prior_suspended_by = owner and owner.index == p.index and owner.stores_suspended_by or nil
   if owner and owner.index == p.index
       and type(a.hub_stores) == "table" and next(a.hub_stores) ~= nil
@@ -2983,6 +3746,18 @@ function P.set_schedule(a)
     end
     if not (owner.fusion_startup and not owner.fusion_startup.departed) then
       configure_thruster_throttle(p, owner.throttle)
+    end
+  end
+  if owner and owner.index == p.index
+      and (a.layout == nil or owner.layout == nil or owner.layout == a.layout) then
+    if type(a.store_departure_fractions) == "table" then
+      owner.store_departure_fractions = a.store_departure_fractions
+    end
+    if type(a.way_home_floors) == "table" then
+      owner.way_home_floors = a.way_home_floors
+    end
+    if type(a.way_home_stop) == "string" and a.way_home_stop ~= "" then
+      owner.way_home_stop = a.way_home_stop
     end
   end
   if owner and owner.index == p.index then owner.pending_route_recs = recs end
@@ -3048,6 +3823,14 @@ function P.set_schedule(a)
       local home_only = type(recs) == "table" and #recs == 1 and type(recs[1]) == "table"
         and recs[1].station == (owner.stores_planet or "nauvis")
       if not home_only then
+        local prop_pre = nil
+        if type(recs) == "table" and #recs >= 2 and route_visits_aquilo(recs, owner) then
+          prop_pre = propellant_departure_state(p, owner, recs)
+          if prop_pre.layout_error then
+            return { ok = false, name = p.name, stage = "layout_error", platform_index = p.index,
+                     error = prop_pre.error, departure = prop_pre }
+          end
+        end
         local src_dep = source_rocket_departure_state(p, owner, recs)
         if not src_dep.ready then
           return { ok = true, stage = "prepare_departure", platform_index = p.index, departure = src_dep }
@@ -3081,7 +3864,16 @@ function P.set_schedule(a)
               retain_prior_holder = true
             end
           end
-          if not retain_prior_holder then
+          if stores.reason == "ammo_low" then
+            -- Timed-out ammunition reports, releases other ships' filters at once
+            -- and starts a new wait period instead of holding them forever.
+            if owner.stores_suspended_by ~= nil then
+              release_suspended_owner(p, owner)
+            end
+            release_store_holds_by_name(p.force, p.name)
+            owner.stores_hold_tick = nil
+            owner.stores_hold_missing = nil
+          elseif not retain_prior_holder then
             if owner.stores_suspended_by ~= nil then
               release_suspended_owner(p, owner)
             end
@@ -3093,9 +3885,13 @@ function P.set_schedule(a)
           release_suspended_owner(p, owner)
         end
         hold_while_preparing(p, owner, {}, nil)
-        local prop = propellant_departure_state(p, owner)
+        local prop = prop_pre or propellant_departure_state(p, owner, recs)
+        if prop.layout_error then
+          return { ok = false, name = p.name, stage = "layout_error", platform_index = p.index,
+                   error = prop.error, departure = prop }
+        end
         if not prop.ready then
-          if p.space_location and p.space_location.name == (owner.stores_planet or "nauvis") then
+          if p.space_location and not p.space_connection then
             pcall(function() p.paused = true end)
           end
           return { ok = true, stage = "prepare_departure", platform_index = p.index, departure = prop }
@@ -3113,6 +3909,10 @@ function P.set_schedule(a)
   end
   if recs and #recs >= 2 and owner and owner.index == p.index and owner.hub_stores then
     recs = inject_home_stores_wait_conditions(p, owner, recs)
+  end
+  do
+    local aquilo_err = aquilo_empty_wait_error(recs)
+    if aquilo_err then error(aquilo_err) end
   end
   if recs and #recs > 0 then
     local normalized = {}
@@ -3133,8 +3933,10 @@ function P.set_schedule(a)
     recs = normalized
   end
   local set_ok = false
+  local applied_recs = recs
   if recs and #recs > 0 then
-    set_ok = apply_schedule_records(p, recs)
+    applied_recs = order_for_in_flight(p, recs, owner)
+    set_ok = apply_schedule_records(p, applied_recs)
     if not set_ok then
       error("设置平台航线失败（2.1 LuaSpacePlatform 时刻表接口拒绝该记录）")
     end
@@ -3164,6 +3966,7 @@ function P.set_schedule(a)
     state = state_name(p),
     location = p.space_location and p.space_location.name or nil,
     paused = paused,
+    records = applied_recs or recs or {},
     records_set = n_set,
     stops = n_set,
     speed_limit_km_s = speed_limit,
@@ -3171,20 +3974,6 @@ function P.set_schedule(a)
     departure_reason = stores_result and stores_result.reason or nil,
     ammo_estimate = stores_result and stores_result.ammo_estimate or nil,
   }
-end
-
-local function schedule_current_stop_index(p, sch)
-  local raw = nil
-  if sch then
-    local ok_c, c = pcall(function() return sch.current end)
-    if ok_c and type(c) == "number" then raw = c end
-  end
-  if raw == nil then
-    local ok_s, s = pcall(function() return p.schedule end)
-    if ok_s and type(s) == "table" and type(s.current) == "number" then raw = s.current end
-  end
-  if type(raw) ~= "number" then return nil end
-  return math.floor(raw)
 end
 
 local function migration_store_floor_condition(cond, owner)
@@ -4400,17 +5189,288 @@ function P.ensure_planet_surface(a)
   }
 end
 
+--- Snapshot hub cargo and fresh-pack spoil at loading or landing.
+local function trip_hub_snapshot(p)
+  local snap = { packs_loaded = 0, cargo = {}, mean_spoil_percent = nil }
+  if not (p and p.hub and p.hub.valid) then return snap end
+  local ok_inv, inv = pcall(function() return p.hub.get_inventory(defines.inventory.hub_main) end)
+  if not (ok_inv and inv) then return snap end
+  local cargo = {}
+  local packs_loaded, spoil_sum, spoil_weight = 0, 0, 0
+  for i = 1, #inv do
+    local st = inv[i]
+    if st and st.valid_for_read then
+      local name = st.name
+      local count = tonumber(st.count) or 0
+      if type(name) == "string" and count > 0 then
+        cargo[name] = (cargo[name] or 0) + count
+        local is_pack = false
+        local ok_match, matched = pcall(function() return string.match(name, "science%-pack$") end)
+        if ok_match then
+          is_pack = matched ~= nil
+        else
+          is_pack = name == "agricultural-science-pack" or name == "automation-science-pack"
+            or name == "logistic-science-pack" or name == "military-science-pack"
+            or name == "chemical-science-pack" or name == "production-science-pack"
+            or name == "utility-science-pack" or name == "space-science-pack"
+            or name == "metallurgic-science-pack" or name == "electromagnetic-science-pack"
+            or name == "cryogenic-science-pack" or name == "promethium-science-pack"
+        end
+        if is_pack then
+          packs_loaded = packs_loaded + count
+          local ok_sp, sp = pcall(function() return st.spoil_percent end)
+          if ok_sp and type(sp) == "number" then
+            if sp > 1 then sp = sp / 100 end
+            if sp < 0 then sp = 0 elseif sp > 1 then sp = 1 end
+            spoil_sum = spoil_sum + sp * count
+            spoil_weight = spoil_weight + count
+          end
+        end
+      end
+    end
+  end
+  local mean = nil
+  if spoil_weight > 0 then
+    mean = math.floor((spoil_sum / spoil_weight) * 1000 + 0.5) / 10
+  end
+  snap.packs_loaded = packs_loaded
+  snap.cargo = cargo
+  snap.mean_spoil_percent = mean
+  return snap
+end
+
+--- Snapshot current research tech name, progress fraction and unit count.
+local function trip_research_snapshot(force)
+  local snap = { tech = nil, progress = 0, units = 0 }
+  if not force then return snap end
+  local ok_t, cur = pcall(function() return force.current_research end)
+  local tech, tech_name = nil, nil
+  if ok_t and cur ~= nil then
+    if type(cur) == "string" then
+      tech_name = cur
+    else
+      local ok_name, name = pcall(function() return cur.name end)
+      if ok_name and type(name) == "string" then
+        tech_name = name
+        tech = cur
+      end
+    end
+  end
+  if type(tech_name) ~= "string" then tech_name = nil end
+  local ok_p, progress = pcall(function() return force.research_progress end)
+  if ok_p then snap.progress = tonumber(progress) or 0 end
+  if not tech and tech_name then
+    local ok_techs, techs = pcall(function() return force.technologies end)
+    if ok_techs and techs ~= nil then
+      local ok_lookup, found = pcall(function() return techs[tech_name] end)
+      if ok_lookup and found ~= nil then tech = found end
+    end
+  end
+  local units = nil
+  if tech then
+    local ok_u, u = pcall(function() return tech.research_unit_count end)
+    if ok_u then units = tonumber(u) end
+  end
+  if units == nil and tech_name then
+    local ok_techs, techs = pcall(function() return force.technologies end)
+    if ok_techs and techs ~= nil then
+      local ok_lookup, found = pcall(function() return techs[tech_name] end)
+      if ok_lookup and found ~= nil then
+        local ok_u, u = pcall(function() return found.research_unit_count end)
+        if ok_u then units = tonumber(u) end
+      end
+    end
+  end
+  snap.tech = tech_name
+  snap.units = units or 0
+  return snap
+end
+
+--- Research units gained between two snapshots, including tech switches.
+local function trip_research_gain(before, after)
+  before = type(before) == "table" and before or {}
+  after = type(after) == "table" and after or {}
+  local bp = tonumber(before.progress) or 0
+  local ap = tonumber(after.progress) or 0
+  local bu = tonumber(before.units) or 0
+  local au = tonumber(after.units) or 0
+  local gained
+  if before.tech == after.tech then
+    local units = bu ~= 0 and bu or au
+    gained = (ap - bp) * units
+  elseif before.tech ~= nil and after.tech ~= nil then
+    gained = (1 - bp) * bu + ap * au
+  else
+    gained = 0
+  end
+  if gained < 0 then gained = 0 end
+  return math.floor(gained + 0.5)
+end
+
+--- Observe a platform state change and track one record per loaded cargo trip.
+local function trip_observe(owner, p)
+  if type(owner) ~= "table" or not (p and p.valid) then return end
+  local ok_conn, conn = pcall(function() return p.space_connection end)
+  local in_transit = ok_conn and conn ~= nil
+  if in_transit then
+    if owner.active_trip ~= nil then return end
+    local from_planet = owner.trip_last_location or owner.last_location
+    if from_planet == nil and conn ~= nil then
+      for _, key in ipairs({ "from", "from_location", "from_planet" }) do
+        if from_planet == nil then
+          local ok_v, v = pcall(function() return conn[key] end)
+          if ok_v and type(v) == "string" and v ~= "" then
+            from_planet = v
+          elseif ok_v and v ~= nil then
+            local ok_n, n = pcall(function() return v.name end)
+            if ok_n and type(n) == "string" and n ~= "" then from_planet = n end
+          end
+        end
+      end
+    end
+    owner.active_trip = {
+      from_planet = from_planet,
+      departure_tick = game.tick,
+      loading = trip_hub_snapshot(p),
+      research = trip_research_snapshot(p.force),
+    }
+    return
+  end
+  local ok_loc, sl = pcall(function() return p.space_location end)
+  if not (ok_loc and sl) then return end
+  local loc = nil
+  if type(sl) == "string" then
+    loc = sl
+  elseif sl ~= nil then
+    local ok_name, name = pcall(function() return sl.name end)
+    if ok_name and type(name) == "string" then loc = name end
+  end
+  if not loc or loc == "" then return end
+  owner.trip_last_location = loc
+  local active = owner.active_trip
+  if type(active) ~= "table" then return end
+  owner.active_trip = nil
+  local loading = type(active.loading) == "table" and active.loading or {}
+  local packs_loaded = tonumber(loading.packs_loaded) or 0
+  if packs_loaded <= 0 then return end
+  local landing = trip_hub_snapshot(p)
+  local research_before = type(active.research) == "table" and active.research or {}
+  local research_after = trip_research_snapshot(p.force)
+  local seq = (tonumber(owner.trip_seq) or 0) + 1
+  owner.trip_seq = seq
+  local record = {
+    trip_id = tostring(p.index) .. ":" .. tostring(seq),
+    platform = p.name,
+    platform_index = p.index,
+    from_planet = active.from_planet,
+    to_planet = loc,
+    departure_tick = active.departure_tick,
+    arrival_tick = game.tick,
+    packs_loaded = packs_loaded,
+    mean_spoil_percent_loading = loading.mean_spoil_percent,
+    mean_spoil_percent_landing = landing.mean_spoil_percent,
+    research_units_gained = trip_research_gain(research_before, research_after),
+    research_tech = research_after.tech or research_before.tech,
+    cargo_loaded = loading.cargo,
+  }
+  owner.pending_trips = owner.pending_trips or {}
+  owner.pending_trips[#owner.pending_trips + 1] = record
+end
+
+local function trip_collect_reports(force, filter_name)
+  local out = {}
+  if not force then return out end
+  local map = owner_table(force)
+  for name, owner in pairs(map) do
+    if type(owner) == "table" then
+      local ok_find, p = pcall(function() return find_platform_named(force, name, owner.index) end)
+      if ok_find and p and p.valid then
+        pcall(trip_observe, owner, p)
+      end
+      if filter_name == nil or name == filter_name then
+        local pending = owner.pending_trips
+        if type(pending) == "table" then
+          for _, rec in ipairs(pending) do
+            out[#out + 1] = rec
+          end
+          owner.pending_trips = {}
+        end
+      end
+    end
+  end
+  return out
+end
+
+function P.trip_reports(a)
+  local filter_name = type(a) == "table" and type(a.name) == "string" and a.name or nil
+  return trip_collect_reports(util.force(), filter_name)
+end
+
+local function propellant_hold_on_state(p, owner)
+  if not (p and owner and owner.index == p.index) then return end
+  local ok_c, conn = pcall(function() return p.space_connection end)
+  if ok_c and conn ~= nil then
+    owner.propellant_hold_loc = nil
+    owner.propellant_hold_released = nil
+    return
+  end
+  local loc = propellant_platform_location(p)
+  if not loc then return end
+  if loc == owner_home(owner) then return end
+  local recs = route_records_for(p, owner, nil)
+  if not route_visits_aquilo(recs, owner) then return end
+  if owner.propellant_hold_released == loc then return end
+  if not (type(owner.throttle) == "table" and not owner.fusion_startup) then return end
+  local state = propellant_departure_state(p, owner, recs)
+  if state.layout_error or state.ready then return end
+  owner.propellant_hold_loc = loc
+  pcall(function() p.paused = true end)
+end
+
+local function maintain_platform_propellant_holds()
+  local force = util.force()
+  local map = owner_table(force)
+  for name, owner in pairs(map) do
+    if type(owner) == "table" and owner.propellant_hold_loc then
+      local p = find_platform_named(force, name, owner.index)
+      if not (p and p.valid) then
+        owner.propellant_hold_loc = nil
+      else
+        local ok_c, conn = pcall(function() return p.space_connection end)
+        local loc = propellant_platform_location(p)
+        if (ok_c and conn ~= nil) or not loc or loc ~= owner.propellant_hold_loc then
+          owner.propellant_hold_loc = nil
+        else
+          local recs = route_records_for(p, owner, nil)
+          local state = propellant_departure_state(p, owner, recs)
+          if state.ready then
+            owner.propellant_hold_loc = nil
+            owner.propellant_hold_released = loc
+            pcall(function() p.paused = false end)
+          end
+        end
+      end
+    end
+  end
+  return { ok = true }
+end
+P.maintain_platform_propellant_holds = maintain_platform_propellant_holds
+
 --- Record real platform arrivals from native space-platform state transitions.
 function P.on_platform_state_changed(e)
   local p = e and e.platform
   if not (p and p.valid) then return end
-  if p.space_connection then return end
-  local loc = p.space_location and p.space_location.name or nil
-  if not loc then return end
   local owner = owner_table(p.force)[p.name]
   if not (owner and owner.index == p.index) then return end
-  owner.visited_locations = owner.visited_locations or {}
-  owner.visited_locations[loc] = game.tick
+  trip_observe(owner, p)
+  if not p.space_connection then
+    local loc = propellant_platform_location(p)
+    if loc then
+      owner.visited_locations = owner.visited_locations or {}
+      owner.visited_locations[loc] = game.tick
+    end
+  end
+  pcall(propellant_hold_on_state, p, owner)
 end
 
 return P

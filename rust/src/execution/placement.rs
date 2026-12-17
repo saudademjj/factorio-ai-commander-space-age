@@ -167,10 +167,18 @@ fn record_blocked_entity_tiles(conflicts: &Json, data: &GameData, blocked: &mut 
         let Some((ax, ay)) = row["at"]["x"].as_f64().zip(row["at"]["y"].as_f64()) else {
             continue;
         };
-        let (w, h) = row["what"]
+        let (mut w, mut h) = row["what"]
             .as_str()
             .and_then(|name| data.size_of(name).ok())
             .unwrap_or((1, 1));
+        let dir = row["dir"]
+            .as_i64()
+            .or_else(|| row["direction"].as_i64())
+            .unwrap_or(0)
+            .rem_euclid(16);
+        if dir == E || dir == W {
+            std::mem::swap(&mut w, &mut h);
+        }
         if w <= 1 && h <= 1 {
             continue;
         }
@@ -475,6 +483,9 @@ pub(crate) fn propose(
     if step.kind == "robonet" {
         return propose_depot_link(ctx, step, label, mode);
     }
+    if step.kind == "upgrade" && step.params.get("_perishable_feed").is_some() {
+        return super::perishable_feed::placement(ctx, step, label, mode);
+    }
     if matches!(step.kind.as_str(), "upgrade" | "modules") {
         return super::evolution::placement(ctx, step, label, mode);
     }
@@ -622,7 +633,7 @@ pub(crate) fn propose(
         kind if super::power::is_generator_step(kind) || kind == "steam_source" =>
             place_power(ctx, plan, step, &mut next, label, mode, &mut delta)?,
         "head_smelting" => {
-            let mut lay=production::layout("smelting",&json!(step.params),&data)?;
+            let mut lay=production::layout_with_tech("smelting",&json!(step.params),&data, ctx.tech().as_ref())?;
             for port in &mut lay.ports { port.external=true; }
             let bus = mgr.as_mut().ok_or_else(|| Error::Command("车道头冶炼需要已有总线".into()))?;
             let near = (bus.state.x0 as f64-36.0,bus.state.geom().slot_y() as f64+12.0);
@@ -663,7 +674,7 @@ pub(crate) fn propose(
         "rock_unloader" => place_rock_unloader(ctx, step, &mut next, label, mode)?,
         "rail_tank" => {
             let bus = mgr.as_mut().ok_or_else(|| Error::Command("请先初始化总线".into()))?;
-            let layout = production::layout(&step.kind, &json!(step.params), &data)?;
+            let layout = production::layout_with_tech(&step.kind, &json!(step.params), &data, ctx.tech().as_ref())?;
             let (x, y) = (bus.state.x0, bus.state.b + 28);
             let grid = ctx.scan_grid(x - 48, y, x + 98, y + 50)?;
             let (_, banned) = ctx.zones()?;
@@ -743,7 +754,7 @@ pub(crate) fn propose(
                     return Err(Error::Command("此星球已有货运着陆台，未执行新着陆台施工".into()));
                 }
             }
-            let mut layout = production::layout(&step.kind, &json!(step.params), &data)?;
+            let mut layout = production::layout_with_tech(&step.kind, &json!(step.params), &data, ctx.tech().as_ref())?;
             translate_refs(&mut layout, plan, step);
             let supply = plan.steps.iter().find(|s| {
                 (s.kind == "mining" && s.params.get("for").and_then(Json::as_str) == Some(step.id.as_str()))
@@ -2184,7 +2195,7 @@ pub(crate) fn translate_refs(lay: &mut Layout, plan: &Plan, step: &PlanStep) {
             continue;
         };
         match field {
-            "lane_key" | "tap_keys" | "to_end" | "meter_rate" | "quota" | "no_meter" | "protect_quota_inputs" | "share_inputs" => {
+            "lane_key" | "tap_keys" | "to_end" | "meter_rate" | "quota" | "no_meter" | "protect_quota_inputs" | "share_inputs" | "tap_priority" => {
                 lay.info.insert(field.into(), value.clone());
             }
             "feed_to" | "tap_from" => {
@@ -2266,7 +2277,7 @@ fn place_power(
     delta: &mut WorldTransaction,
 ) -> Result<Diff> {
     let data = ctx.data();
-    let template = production::layout(&step.kind, &json!(step.params), &data)?;
+    let template = production::layout_with_tech(&step.kind, &json!(step.params), &data, ctx.tech().as_ref())?;
     let steam = step.kind == "power";
     let mut layouts = Vec::new();
     let orientations = if steam { 4 } else { 1 };
@@ -2439,7 +2450,7 @@ fn place_gleba_farm(
         ),
         _ => ("yumako-tree", &[]),
     };
-    let layout = production::layout(&step.kind, &json!(step.params), &data)?;
+    let layout = production::layout_with_tech(&step.kind, &json!(step.params), &data, ctx.tech().as_ref())?;
     let (w, h) = layout.size();
     let (bx, by) = ctx.bus_state(None).map(|bus| (bus.x0, bus.b)).unwrap_or_else(|| {
         let (x, y) = ctx.perception.agent_center(Some(&surface), (0.0, 0.0));
@@ -3834,7 +3845,7 @@ fn insert_aquilo_belt_thermal_gates(data: &GameData, belt: &str, path: Vec<Entit
 
 #[cfg(test)]
 mod wall_tests {
-    use super::{open_blocking_walls, Diff, MAX_OPENED_WALL_TILES};
+    use super::{open_blocking_walls, record_blocked_entity_tiles, Diff, MAX_OPENED_WALL_TILES};
     use serde_json::json;
 
     fn wall(x: f64, y: f64) -> serde_json::Value {
@@ -5015,5 +5026,39 @@ mod wall_tests {
             &mut lane_cliffs,
             &mut slot_cliffs,
         ));
+    }
+
+    #[test]
+    fn blocked_entity_tiles_respect_entity_rotation() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        // arithmetic-combinator is 1x2 unrotated; east-facing (dir 4) swaps to 2x1.
+        let conflicts = json!({
+            "conflicts": [{
+                "reason": "human_entity",
+                "what": "arithmetic-combinator",
+                "at": {"x": 10.5, "y": 4.5},
+                "dir": 4,
+            }]
+        });
+        let mut rotated = std::collections::HashSet::new();
+        assert!(record_blocked_entity_tiles(&conflicts, &data, &mut rotated));
+        assert_eq!(
+            rotated,
+            std::collections::HashSet::from([(9, 4), (10, 4)]),
+            "east-facing 2x1 entity must mark its horizontal footprint"
+        );
+        let legacy = json!({
+            "conflicts": [{
+                "reason": "ai_entity",
+                "what": "arithmetic-combinator",
+                "at": {"x": 10.5, "y": 4.5},
+            }]
+        });
+        let mut unrotated = std::collections::HashSet::new();
+        assert!(record_blocked_entity_tiles(&legacy, &data, &mut unrotated));
+        assert_eq!(
+            unrotated,
+            std::collections::HashSet::from([(10, 3), (10, 4)])
+        );
     }
 }

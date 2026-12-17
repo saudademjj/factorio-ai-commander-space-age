@@ -2630,7 +2630,7 @@ fn placed_layout(ctx: &LogisticsContext, step: &PlanStep) -> Result<Layout> {
         layout.ports = serde_json::from_value(args["_relative_ports"].clone())?;
         layout
     } else {
-        production::layout(&step.kind, &args, &ctx.data())?
+        production::layout_with_tech(&step.kind, &args, &ctx.data(), ctx.tech().as_ref())?
     };
     let (left, top, _, _) = layout.bbox();
     Ok(layout.moved(at.0 - left, at.1 - top))

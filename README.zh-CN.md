@@ -6,7 +6,7 @@
 
 [English](README.md) · **简体中文**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/saudademjj/factorio-ai-commander-space-age/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=fff&labelColor=0F172A)](https://github.com/saudademjj/factorio-ai-commander-space-age/actions/workflows/ci.yml)
+[![main CI](https://img.shields.io/github/actions/workflow/status/saudademjj/factorio-ai-commander-space-age/ci.yml?branch=main&style=flat-square&label=main%20CI&logo=githubactions&logoColor=fff&labelColor=0F172A)](https://github.com/saudademjj/factorio-ai-commander-space-age/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/saudademjj/factorio-ai-commander-space-age?style=flat-square&color=D97706&labelColor=0F172A)](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)
 [![Factorio 2.1 + Space Age](https://img.shields.io/badge/Factorio-2.1%20%2B%20Space%20Age-D97706?style=flat-square&labelColor=0F172A)](https://factorio.com)
 [![Rust](https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=fff)](https://www.rust-lang.org)
@@ -22,6 +22,8 @@
 在游戏聊天里敲一句 `@ai 建一条 30/min 红瓶产线`，或者从 Claude Code、Cursor 等 MCP 客户端接进来，游戏里的工程师就会自己算配比、铺传送带，再按设定放蓝图虚影或拿背包里的材料亲手建好，不走作弊指令。项目打包成原生 Rust 程序（`fai`、`fai-mcp` 和几个配套工具），再配一个轻量的 `factorio_ai_bridge` Lua 模组，不用额外装运行环境。
 
 ## 太空时代进度 · 2026-12-17
+
+> **当前分支为开发快照 `dev/space-routes`。** 请用存档副本测试。正式局用的是 [`main`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/main)。
 
 **正式局已通过 16 个阶段中的 14 个。** 这局关闭了敌人，沿用前期存档，在 `fixed-v113` 上完成了第 14 阶段的 Gleba 远征，解锁了 Aquilo。期间有人手动下达货船调度和科研指令。第 15 阶段的 Aquilo 远征和第 16 阶段的太阳系边缘航行仍待验证。
 

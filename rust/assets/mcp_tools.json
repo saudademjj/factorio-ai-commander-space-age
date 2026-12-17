@@ -962,7 +962,7 @@
   },
   {
    "name": "plan_logistics",
-   "description": "跨领地外部物流：kind 可选 mining/check_mines（核对电力、储量与已登记送料线，可修复受损设备）/power_link（接通断开的电网：缺电的孤立网拉杆接到有电源的网）/supply_ports（给计划里已建好却没人送料的原矿/煤口补采矿送料，坐标自动取）/rail_direct/rail_station/rail_segment/rail_dispatch/robonet/trains_status/rail_network_status（只读 SpatialRegistry 与 ExternalPort；spec 按 kind 白名单强校验，详见 spec schema）。",
+   "description": "跨领地外部物流：kind 可选 mining/check_mines/perishable_feed（只读检查易腐包带路是否仍超5%寿命，返回 path_over_5pct）/check_mines（核对电力、储量与已登记送料线，可修复受损设备）/power_link（接通断开的电网：缺电的孤立网拉杆接到有电源的网）/supply_ports（给计划里已建好却没人送料的原矿/煤口补采矿送料，坐标自动取）/rail_direct/rail_station/rail_segment/rail_dispatch/robonet/trains_status/rail_network_status（只读 SpatialRegistry 与 ExternalPort；spec 按 kind 白名单强校验，详见 spec schema）。",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -971,6 +971,7 @@
       "enum": [
        "mining",
        "check_mines",
+       "perishable_feed",
        "power_link",
        "supply_ports",
        "rail_direct",

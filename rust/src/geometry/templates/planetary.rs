@@ -211,6 +211,14 @@ pub(crate) fn void_return_chests(item: &str, rate: f64) -> i64 {
 pub(crate) const VOID_GATE_LIMIT: i64 = 256;
 
 pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
+    recycler_with_enabled(spec, data, &|_| true)
+}
+
+pub(crate) fn recycler_with_enabled(
+    spec: &ScrapSort,
+    data: &GameData,
+    enabled: &dyn Fn(&str) -> bool,
+) -> Result<Layout> {
     let (per, recipe_yields) = yields(&spec.input_item)
         .ok_or_else(|| Error::Command(format!("没有 {} 的回收产率数据", spec.input_item)))?;
     if !(1..=64).contains(&spec.recyclers) || !(0..=24).contains(&spec.void_recyclers) {
@@ -230,6 +238,23 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
     }
     let ug = data.underground_for(&t.belt)?;
     let splitter = data.splitter_for(&t.belt)?;
+    let enabled_chest = ["steel-chest", "iron-chest", "wooden-chest"]
+        .into_iter()
+        .find(|name| data.has_size(name) && enabled(name));
+    let arith_enabled = data.has_size("arithmetic-combinator") && enabled("arithmetic-combinator");
+    let base_pole = if data.poles.contains_key(&t.pole) && enabled(&t.pole) {
+        Some(t.pole.clone())
+    } else {
+        ["small-electric-pole", "medium-electric-pole", "big-electric-pole", "substation"]
+            .into_iter()
+            .find(|name| data.poles.contains_key(*name) && enabled(name))
+            .map(str::to_owned)
+    };
+    let power_pole = if data.poles.contains_key("medium-electric-pole") && enabled("medium-electric-pole") {
+        Some("medium-electric-pole".to_string())
+    } else {
+        base_pole.clone()
+    };
     let main_row = 9;
     let mut lay = Layout {
         name: format!("recycle:{}", spec.input_item),
@@ -336,15 +361,26 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
         let arith_y = main_row + 2;
         let arith_center = (arith_x as f64 + 0.5, arith_y as f64 + 1.0);
         let first_chest = void_return + 1;
-        for x in first_chest..=void_return + return_chests {
-            lay.place_with(data, "steel-chest", x, main_row + 4, N, "overflow", |e| {
-                let mut cc = serde_json::Map::new();
-                cc.insert("read_contents".into(), json!(true));
-                cc.insert("wires".into(), json!([[arith_center.0, arith_center.1]]));
-                e.circuit = Some(cc);
-            })?;
-            lay.place(data, &t.inserter, x, main_row + 5, S, "overflow")?;
-            lay.place(data, &t.inserter, x, main_row + 3, S, "overflow")?;
+        if let Some(chest) = enabled_chest {
+            for x in first_chest..=void_return + return_chests {
+                if arith_enabled {
+                    lay.place_with(data, chest, x, main_row + 4, N, "overflow", |e| {
+                        let mut cc = serde_json::Map::new();
+                        cc.insert("read_contents".into(), json!(true));
+                        cc.insert("wires".into(), json!([[arith_center.0, arith_center.1]]));
+                        e.circuit = Some(cc);
+                    })?;
+                } else {
+                    lay.place(data, chest, x, main_row + 4, N, "overflow")?;
+                }
+                lay.place(data, &t.inserter, x, main_row + 5, S, "overflow")?;
+                lay.place(data, &t.inserter, x, main_row + 3, S, "overflow")?;
+            }
+        } else {
+            lay.warnings.push(format!(
+                "未解锁 steel-chest/iron-chest/wooden-chest 中任何箱子，回收溢流回存箱组已省略（input={}）",
+                spec.input_item
+            ));
         }
         lay.place(data, &t.belt, first_chest, main_row + 2, N, "overflow")?;
         for x in (first_chest + 1)..=void_return + return_chests {
@@ -352,51 +388,55 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
         }
         lay.place(data, &t.belt, first_chest, main_row + 1, N, "overflow")?;
         lay.place(data, &t.belt, first_chest, main_row, W, "overflow")?;
-        lay.place_with(data, "arithmetic-combinator", arith_x, arith_y, N, "overflow", |e| {
-            let mut cc = serde_json::Map::new();
-            cc.insert("operation".into(), json!("+"));
-            cc.insert("first_signal".into(), json!("signal-each"));
-            cc.insert("second_constant".into(), json!(0));
-            cc.insert("output_signal".into(), json!("signal-A"));
-            e.circuit = Some(cc);
-        })?;
-        if let Some(gate_belt) = lay.entities.iter_mut().find(|e| {
-            e.name == t.belt && e.x == turn && e.y == 5 && e.role == "overflow"
-        }) {
-            gate_belt.gate = Some((arith_x, arith_y, "signal-A".into(), VOID_GATE_LIMIT));
+        if arith_enabled {
+            lay.place_with(data, "arithmetic-combinator", arith_x, arith_y, N, "overflow", |e| {
+                let mut cc = serde_json::Map::new();
+                cc.insert("operation".into(), json!("+"));
+                cc.insert("first_signal".into(), json!("signal-each"));
+                cc.insert("second_constant".into(), json!(0));
+                cc.insert("output_signal".into(), json!("signal-A"));
+                e.circuit = Some(cc);
+            })?;
+            if let Some(gate_belt) = lay.entities.iter_mut().find(|e| {
+                e.name == t.belt && e.x == turn && e.y == 5 && e.role == "overflow"
+            }) {
+                gate_belt.gate = Some((arith_x, arith_y, "signal-A".into(), VOID_GATE_LIMIT));
+            }
+        } else {
+            lay.warnings.push(format!(
+                "未解锁 arithmetic-combinator，回收溢流入口闸门的计数组合器与条件已省略（input={}）",
+                spec.input_item
+            ));
         }
         // Medium poles on the free row above the recycler bank cover the whole
         // row without needing gaps between recyclers; two poles in the free gap
         // columns at the chest bank power the return inserters/chests. Keep the
         // explicit chain inside the 16-row footprint so the automatic pass never
         // adds a pole south of the module slot.
-        let power_pole = if data.poles.contains_key("medium-electric-pole") {
-            "medium-electric-pole"
-        } else {
-            t.pole.as_str()
-        };
-        lay.place(data, power_pole, 4, 5, N, "power")?;
-        let mut px = 4;
-        let mut last_top = None;
-        while px < void_return - 1 {
-            lay.place(data, power_pole, px, main_row - 1, N, "power")?;
-            last_top = Some(px);
-            px += 6;
-        }
-        if let Some(lx) = last_top {
-            if lx <= void_return - 6 {
-                lay.place(data, power_pole, void_return - 5, main_row - 1, N, "power")?;
+        if let Some(power_pole) = power_pole.as_deref() {
+            lay.place(data, power_pole, 4, 5, N, "power")?;
+            let mut px = 4;
+            let mut last_top = None;
+            while px < void_return - 1 {
+                lay.place(data, power_pole, px, main_row - 1, N, "power")?;
+                last_top = Some(px);
+                px += 6;
             }
+            if let Some(lx) = last_top {
+                if lx <= void_return - 6 {
+                    lay.place(data, power_pole, void_return - 5, main_row - 1, N, "power")?;
+                }
+            }
+            lay.place(data, power_pole, void_return, main_row + 4, N, "power")?;
+            lay.place(
+                data,
+                power_pole,
+                void_return + 1 + return_chests,
+                main_row + 4,
+                N,
+                "power",
+            )?;
         }
-        lay.place(data, power_pole, void_return, main_row + 4, N, "power")?;
-        lay.place(
-            data,
-            power_pole,
-            void_return + 1 + return_chests,
-            main_row + 4,
-            N,
-            "power",
-        )?;
     } else {
         lay.place(data, &t.belt, turn, 2, E, "overflow")?;
         lay.ports
@@ -439,8 +479,15 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
     lay.ports.push(input);
     // Keep a pole at the bus-facing edge. The recycler's internal consumers
     // are too far south for their local poles to reach the bus spine directly.
-    lay.place(data, &t.pole, 2, 0, N, "power")?;
-    ensure_connected_power(&mut lay, data, &t.pole)?;
+    if let Some(pole) = base_pole.as_deref() {
+        lay.place(data, pole, 2, 0, N, "power")?;
+        ensure_connected_power(&mut lay, data, pole)?;
+    } else {
+        lay.warnings.push(format!(
+            "未解锁可用电线杆，回收模块供电杆已省略（input={}）",
+            spec.input_item
+        ));
+    }
     if spec.aquilo_heat {
         lay = add_heat_pipes(&lay, data)?;
     }
@@ -1312,5 +1359,53 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{plate} downstream of {ore}: {e}"));
             assert!(smelt_placed.report.ok(), "{plate} bus mount report: {:?}", smelt_placed.report);
         }
+    }
+
+    #[test]
+    fn recycler_skips_locked_entities_and_falls_back_to_unlocked_chest_pole() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let spec = ScrapSort {
+            recyclers: 2,
+            input_item: SCRAP.into(),
+            in_rate: None,
+            outputs: vec!["holmium-ore".into()],
+            tiers: Tiers::default(),
+            void_recyclers: 2,
+            modules: vec![],
+            aquilo_heat: false,
+        };
+        let locked = |name: &str| {
+            !matches!(
+                name,
+                "steel-chest" | "medium-electric-pole" | "arithmetic-combinator"
+            )
+        };
+        let layout = recycler_with_enabled(&spec, &data, &locked).unwrap();
+        assert!(layout.entities.iter().any(|e| e.name == "iron-chest" || e.name == "wooden-chest"));
+        assert!(!layout.entities.iter().any(|e| {
+            matches!(
+                e.name.as_str(),
+                "steel-chest" | "medium-electric-pole" | "arithmetic-combinator"
+            )
+        }));
+        assert!(
+            layout.warnings.iter().any(|w| w.contains("arithmetic-combinator")),
+            "omitting the gate combinator must warn: {:?}",
+            layout.warnings
+        );
+        assert!(layout.entities.iter().all(|e| e.gate.is_none()));
+
+        let no_chests = recycler_with_enabled(&spec, &data, &|name| {
+            !matches!(name, "steel-chest" | "iron-chest" | "wooden-chest")
+        })
+        .unwrap();
+        assert!(!no_chests.entities.iter().any(|e| {
+            matches!(e.name.as_str(), "steel-chest" | "iron-chest" | "wooden-chest")
+        }));
+        assert!(
+            no_chests.warnings.iter().any(|w| w.contains("steel-chest")),
+            "omitting all chests must warn: {:?}",
+            no_chests.warnings
+        );
     }
 }

@@ -1,0 +1,101 @@
+{
+  "calls": [
+    {
+      "tool": "space_ops",
+      "arguments": {
+        "action": "setup_route",
+        "spec": {
+          "name": "Gleba freighter",
+          "from_planet": "gleba",
+          "to_planet": "nauvis",
+          "items": {
+            "agricultural-science-pack": 500,
+            "carbon-fiber": 500
+          },
+          "layout_hint": "inner_freighter",
+          "wait_ticks": 1800,
+          "paused": false
+        }
+      },
+      "retry_safe": true,
+      "expect": {
+        "ok": true,
+        "from_planet": "gleba",
+        "to_planet": "nauvis"
+      }
+    },
+    {
+      "tool": "space_ops",
+      "arguments": {
+        "action": "setup_route",
+        "spec": {
+          "name": "Aquilo supply cruiser",
+          "from_planet": "nauvis",
+          "to_planet": "aquilo",
+          "items": {
+            "rocket-fuel": 300,
+            "low-density-structure": 300,
+            "processing-unit": 300,
+            "construction-robot": 20,
+            "logistic-robot": 20
+          },
+          "layout_hint": "aquilo_cruiser",
+          "wait_ticks": 1800,
+          "paused": false
+        }
+      },
+      "retry_safe": true,
+      "expect": {
+        "ok": true,
+        "from_planet": "nauvis",
+        "to_planet": "aquilo"
+      }
+    },
+    {
+      "tool": "space_ops",
+      "arguments": {
+        "action": "setup_route",
+        "spec": {
+          "name": "Aquilo holmium cruiser",
+          "from_planet": "fulgora",
+          "to_planet": "aquilo",
+          "items": {
+            "holmium-plate": 400
+          },
+          "layout_hint": "aquilo_cruiser",
+          "wait_ticks": 1800,
+          "paused": false
+        }
+      },
+      "retry_safe": true,
+      "expect": {
+        "ok": true,
+        "from_planet": "fulgora",
+        "to_planet": "aquilo"
+      }
+    },
+    {
+      "tool": "space_ops",
+      "arguments": {
+        "action": "setup_route",
+        "spec": {
+          "name": "Aquilo cruiser",
+          "from_planet": "aquilo",
+          "to_planet": "nauvis",
+          "items": {
+            "cryogenic-science-pack": 500
+          },
+          "layout_hint": "aquilo_cruiser",
+          "wait_ticks": 1800,
+          "paused": false
+        }
+      },
+      "retry_safe": true,
+      "expect": {
+        "ok": true,
+        "from_planet": "aquilo",
+        "to_planet": "nauvis"
+      }
+    }
+  ]
+}

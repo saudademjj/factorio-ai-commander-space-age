@@ -3,7 +3,7 @@
 use super::base::{register_deferred_hook, LogisticsContext};
 use crate::core::utils::{as_f64, as_i64, as_str_lossy, lua_list, py_repr, truthy, Error, Json, Map, Result};
 use crate::geometry::templates::landing::PAD_MIN;
-use crate::geometry::templates::platform::{check_platform, platform_layout};
+use crate::geometry::templates::platform::{check_platform, platform_layout, stack_of};
 use crate::rules::surface_ctx::canonical_planet;
 use crate::world::DeferredHook;
 use indexmap::IndexMap;
@@ -65,6 +65,21 @@ impl InterplanetaryLogistics {
             }
             if let Some(th) = throttle.filter(|t| t.is_object()) {
                 args["throttle"] = th.clone();
+            }
+        }
+        if let Some(lay_name) = layout.filter(|s| !s.is_empty()) {
+            if let Ok(lay) = platform_layout(lay_name, &self.c.data()) {
+                let departure = lay.store_departure_fractions();
+                if !departure.is_empty() {
+                    args["store_departure_fractions"] = json!(departure);
+                }
+                let floors = lay.way_home_floors();
+                if !floors.is_empty() {
+                    args["way_home_floors"] = json!(floors);
+                }
+                if let Some(stop) = lay.way_home_stop() {
+                    args["way_home_stop"] = json!(stop);
+                }
             }
         }
         Ok(obj_or_empty(self.c.bridge().call("platform_schedule", args)?))
@@ -265,6 +280,38 @@ impl InterplanetaryLogistics {
                 warnings.push(format!("安全告警：跨星航线 {}→{} 存在中型小行星，平台缺少炮塔防线，建议先部署 inner_freighter 及以上武装舰", src, dst));
             }
         }
+        let fit_layout_name = st
+            .get("layout")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| layout_hint.map(str::trim).filter(|s| !s.is_empty()));
+        if let Some(lay_name) = fit_layout_name {
+            if let Ok(lay) = platform_layout(lay_name, &self.c.data()) {
+                let cargo_slots: i64 = clean
+                    .iter()
+                    .map(|(item, &n)| {
+                        let stack = stack_of(item).max(1);
+                        (n + stack - 1) / stack
+                    })
+                    .sum();
+                let store_slots: i64 = lay
+                    .hub_stores()
+                    .iter()
+                    .map(|(item, &n)| {
+                        let stack = stack_of(item).max(1);
+                        (n + stack - 1) / stack
+                    })
+                    .sum();
+                let slots = lay.hub_slots();
+                if cargo_slots + store_slots > slots {
+                    return Err(Error::Command(format!(
+                        "航线 {}->{} 装不下：货物 {} 格 + 舰载仓储 {} 格 = {} 格 > {} 枢纽容量 {} 格（请减少货物或换更大舰体）",
+                        src, dst, cargo_slots, store_slots, cargo_slots + store_slots, lay_name, slots
+                    )));
+                }
+            }
+        }
         let items_json: Map = clean.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         let mut req_args = json!({
             "name": name,
@@ -438,14 +485,21 @@ impl InterplanetaryLogistics {
         let ok_of = |v: &Json| v.get("ok").map(truthy).unwrap_or(true);
         let ok = ok_of(&requests) && ok_of(&sres);
         let mut sch = sres.as_object().cloned().unwrap_or_default();
-        sch.insert("records".into(), schedule);
+        if sch.get("records").is_none() {
+            sch.insert("records".into(), schedule);
+        }
         let mut out = json!({"ok": ok, "name": name, "from_planet": src, "to_planet": dst, "items": items_json, "requests": requests,
                   "landing": landing, "schedule": Value::Object(sch), "warnings": warnings});
-        if sres.get("stage").and_then(Value::as_str) == Some("prepare_departure") {
-            out["stage"] = json!("prepare_departure");
-            if let Some(dep) = sres.get("departure") {
-                out["departure"] = dep.clone();
+        if let Some(stage) = sres.get("stage").and_then(Value::as_str) {
+            if stage == "prepare_departure" || stage == "layout_error" {
+                out["stage"] = json!(stage);
+                if let Some(dep) = sres.get("departure") {
+                    out["departure"] = dep.clone();
+                }
             }
+        }
+        if let Some(error) = sres.get("error").and_then(Value::as_str) {
+            out["error"] = json!(error);
         }
         Ok(out)
     }
@@ -467,6 +521,7 @@ fn _unused() {
 #[cfg(test)]
 mod tests {
     use super::InterplanetaryLogistics;
+    use crate::geometry::templates::platform::{platform_layout, stack_of};
     use crate::core::{Bridge, Json, Result, Settings};
     use crate::logistics::LogisticsContext;
     use crate::perception::PerceptionEngine;
@@ -624,15 +679,107 @@ mod tests {
             .unwrap();
         let sent_after = bridge.schedule_args.lock().unwrap().clone();
         assert_eq!(sent_after.last().unwrap()["layout"], "aquilo_cruiser");
-        assert_eq!(sent_after.last().unwrap()["hub_stores"]["uranium-fuel-cell"], 20);
+        assert_eq!(sent_after.last().unwrap()["hub_stores"]["uranium-fuel-cell"], 30);
+        assert_eq!(sent_after.last().unwrap()["store_departure_fractions"]["rocket"], 1.0);
+        assert_eq!(sent_after.last().unwrap()["way_home_floors"]["rocket"], 760);
+        assert_eq!(sent_after.last().unwrap()["way_home_stop"], "aquilo");
         assert!(sent_after.last().unwrap()["hub_stores"].get("firearm-magazine").is_none());
-        assert_eq!(sent_after.last().unwrap()["throttle"]["limit_km_s"], 24);
-        assert_eq!(sent_after.last().unwrap()["throttle"]["combinators"]["cruise_period"], 37);
+        assert_eq!(sent_after.last().unwrap()["throttle"]["limit_km_s"], 36);
+        assert_eq!(sent_after.last().unwrap()["throttle"]["combinators"]["cruise_period"], 25);
         assert_eq!(sent_after.last().unwrap()["throttle"]["combinators"]["dock_period"], 300);
         assert!(
             !dst_waits.iter().any(|w| w["type"] == "inactivity" && w["compare_type"] == "or"),
             "destination unload stop must not bypass unload/dwell via OR inactivity: {dst_waits:?}"
         );
+    }
+
+    #[test]
+    fn setup_route_reports_propellant_layout_error() {
+        let bridge = Arc::new(RouteScheduleBridge {
+            status_layout: Mutex::new(Some("aquilo_cruiser".into())),
+            hub_items: Mutex::new(json!({})),
+            schedule_reply: Mutex::new(json!({
+                "ok": false,
+                "stage": "layout_error",
+                "error": "layout error: first leg needs 5000 of each propellant",
+                "departure": {"ready": false, "layout_error": true, "reason": "propellant_layout_error"}
+            })),
+            schedule_args: Mutex::new(Vec::new()),
+            request_args: Mutex::new(Vec::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, None, None, None);
+        let logi = InterplanetaryLogistics::new(ctx);
+        let out = logi
+            .setup_interplanetary_route(
+                "Aquilo cruiser",
+                "nauvis",
+                "aquilo",
+                &json!({"rocket": 100}),
+                Some("aquilo_cruiser"),
+                1800,
+                false,
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["stage"], "layout_error");
+        assert!(out["error"].as_str().unwrap().contains("layout error"));
+        assert_eq!(out["departure"]["reason"], "propellant_layout_error");
+    }
+
+    #[test]
+    fn setup_route_reports_actual_applied_records_from_lua() {
+        let applied = json!([
+            {"station": "nauvis", "wait_conditions": []},
+            {"station": "fulgora", "wait_conditions": []},
+            {"station": "nauvis", "wait_conditions": []}
+        ]);
+        let bridge = Arc::new(RouteScheduleBridge {
+            status_layout: Mutex::new(Some("inner_freighter".into())),
+            hub_items: Mutex::new(json!({})),
+            schedule_reply: Mutex::new(json!({"ok": true, "records": applied, "records_set": 3, "stops": 3})),
+            schedule_args: Mutex::new(Vec::new()),
+            request_args: Mutex::new(Vec::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, None, None, None);
+        let logi = InterplanetaryLogistics::new(ctx);
+        let out = logi
+            .setup_interplanetary_route(
+                "Vulcanus freighter",
+                "nauvis",
+                "fulgora",
+                &json!({"construction-robot": 20}),
+                Some("inner_freighter"),
+                1800,
+                false,
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(out["schedule"]["records"].as_array().unwrap().len(), 3);
+        assert_eq!(out["schedule"]["records"][1]["station"], "fulgora");
+        assert_eq!(out["schedule"]["records"], applied);
     }
 
     #[test]
@@ -826,4 +973,76 @@ mod tests {
             "healthy route must not wait for logistic-robot: {dst_waits2:?}"
         );
     }
+
+    #[test]
+    fn stage15_and_stage16_setup_routes_fit_hub_capacity_from_scenarios() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut checked = 0usize;
+        for name in ["nauvis-aquilo-expedition.json", "nauvis-solar-system-edge.json"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/routes")
+                .join(name);
+            let text = std::fs::read_to_string(&path).unwrap();
+            let doc: Json = serde_json::from_str(&text).unwrap();
+            for call in doc["calls"].as_array().unwrap() {
+                if call["tool"] != "space_ops" || call["arguments"]["action"] != "setup_route" {
+                    continue;
+                }
+                let spec = &call["arguments"]["spec"];
+                let lay_name = spec["layout_hint"].as_str().unwrap();
+                let lay = platform_layout(lay_name, &data).unwrap();
+                let cargo_slots: i64 = spec["items"].as_object().unwrap().iter()
+                    .map(|(item, n)| {
+                        let stack = stack_of(item).max(1);
+                        (n.as_i64().unwrap_or(1) + stack - 1) / stack
+                    })
+                    .sum();
+                let store_slots: i64 = lay.hub_stores().iter()
+                    .map(|(item, &n)| {
+                        let stack = stack_of(item).max(1);
+                        (n + stack - 1) / stack
+                    })
+                    .sum();
+                let cap = lay.hub_slots();
+                assert!(
+                    cargo_slots + store_slots <= cap,
+                    "{name} {} {}: cargo {cargo_slots} + stores {store_slots} = {} > hub {cap}",
+                    spec["name"], lay_name, cargo_slots + store_slots
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 8, "expected every Stage 15/16 setup_route to be checked");
+    }
+
+    #[test]
+    fn setup_route_rejects_over_capacity_cargo_with_numbers() {
+        let bridge = Arc::new(RouteScheduleBridge {
+            status_layout: Mutex::new(None),
+            hub_items: Mutex::new(json!({})),
+            schedule_reply: Mutex::new(json!({"ok": true, "paused": false, "records_set": 2})),
+            schedule_args: Mutex::new(Vec::new()),
+            request_args: Mutex::new(Vec::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(), bridge.clone(), Some(bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, None, None, None);
+        let logi = InterplanetaryLogistics::new(ctx);
+        // processing-unit stack 100 -> 8000 = 80 slots + inner_freighter stores 17 = 97 > 79.
+        let err = logi.setup_interplanetary_route(
+            "Too big", "nauvis", "vulcanus", &json!({"processing-unit": 8000}),
+            Some("inner_freighter"), 1800, false, &[], &[],
+        ).unwrap_err().to_string();
+        assert!(err.contains("80") && err.contains("17") && err.contains("97") && err.contains("79"),
+            "error must report cargo/store/total/capacity numbers: {err}");
+        assert!(bridge.request_args.lock().unwrap().is_empty(),
+            "over-capacity route must fail before platform requests/schedule");
+    }
+
 }

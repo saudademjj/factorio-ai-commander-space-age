@@ -333,6 +333,7 @@ function B.normalize(spec, idx)
     margin = spec.m or spec.margin,           -- 单个实体覆盖保护边距（接入人类取料口时为 0）
     gate = spec.g,                            -- {x, y, 信号, n}：连红线到该格传送带（物品 ≥ n）或储罐（流体 > n）才启用
     up = spec.up,                             -- 在位升级：原位上现有的旧实体名（name 是换成的新档）
+    pair = type(spec.pg) == "string" and spec.pg or nil, -- 成对地下带同 tick 原子替换分组
     mo = mo,                                  -- 插件（按槽位顺序，一个槽一个）
     module_quality = mq,
     fill = spec.fill and true or nil,         -- 只给原位上现有的 AI 建筑补装插件，不新建
@@ -343,6 +344,7 @@ function B.normalize(spec, idx)
     station = type(spec.st) == "string" and spec.st or nil, -- 火车站名（backer_name）
     tlim = (type(spec.tl) == "number" and spec.tl >= 0) and math.floor(spec.tl) or nil, -- 火车站列车数上限
     auto_launch = spec.al and true or nil,                  -- 发射井：原版自动发卫星到轨道（send_to_orbit_automatically）
+    reconfigure = (spec.rc == true or spec.reconfigure == true) or nil, -- 原地重配已有 AI 机械臂
     spoil_priority = type(spec.sp or spec.spoil_priority) == "string" and (spec.sp or spec.spoil_priority) or nil,
     filters = type(spec.fs or spec.filters) == "table" and (spec.fs or spec.filters) or nil,
     quality = type(spec.q or spec.quality) == "string" and (spec.q or spec.quality) or nil,
@@ -436,6 +438,9 @@ function B.classify(surf, force, ent, mode, margin, remove_ai, agent_units, job_
       if proto.type == "underground-belt" and ent.ug and existing.belt_to_ground_type ~= ent.ug then
         return "conflict", { reason = "underground_end_mismatch", what = existing.name, at = existing.position }
       end
+      if ent.reconfigure and proto.type == "inserter" and not B.is_ai_built(existing) then
+        return "conflict", { reason = "human_entity", what = existing.name, at = existing.position }
+      end
       return "exists", existing
     end
   end
@@ -490,6 +495,7 @@ function B.classify(surf, force, ent, mode, margin, remove_ai, agent_units, job_
               reason = B.is_ai_built(b) and "ai_entity" or "human_entity",
               what = b.name,
               at = b.position,
+              dir = b.direction,
             }
           end
         end
@@ -535,7 +541,7 @@ function B.classify(surf, force, ent, mode, margin, remove_ai, agent_units, job_
       if B.is_ai_built(b) and in_remove_boxes(b.position, remove_ai) then
         removed_ai = true
       else
-        hard = hard or { reason = B.is_ai_built(b) and "ai_entity" or "human_entity", what = b.name, at = b.position }
+        hard = hard or { reason = B.is_ai_built(b) and "ai_entity" or "human_entity", what = b.name, at = b.position, dir = b.direction }
       end
     else
       hard = hard or { reason = "foreign_entity", what = b.name, force = b.force.name, at = b.position }
@@ -773,6 +779,86 @@ local function queue_meter(job, ent, existing)
   }
 end
 
+--- 给机械臂套用过滤/多过滤/腐败优先级配置（新建与原地重配共用）
+local function configure_inserter(e, ent)
+  local ok_all, err_msg, fatal = true, nil, false
+  if ent.filters and #ent.filters > 0 then
+    local ok, err = pcall(function()
+      e.use_filters = true
+      if ent.quality then
+        local fq = resolve_quality(ent.quality)
+        for idx, fname in ipairs(ent.filters) do
+          local ok_q = pcall(function()
+            e.set_filter(idx, { name = fname, quality = fq, comparator = ent.quality_comparator or "=" })
+          end)
+          if not ok_q and ent.quality_comparator then error("不能设置品质范围过滤") end
+          if not ok_q then e.set_filter(idx, fname) end
+        end
+      else
+        for idx, fname in ipairs(ent.filters) do e.set_filter(idx, fname) end
+      end
+    end)
+    if not ok then
+      log("[fai] 机械臂多过滤失败: " .. tostring(err))
+      ok_all, err_msg = false, tostring(err)
+      fatal = ent.quality_comparator ~= nil
+    end
+  elseif ent.filter then
+    -- 机械臂过滤（2.1.24 实测实体和虚影都能设，白名单；若指定 quality 则优先按品质精确过滤）
+    local ok, err = pcall(function()
+      e.use_filters = true
+      if ent.quality then
+        local fq = resolve_quality(ent.quality)
+        local ok_q = pcall(function()
+          e.set_filter(1, { name = ent.filter, quality = fq, comparator = ent.quality_comparator or "=" })
+        end)
+        if not ok_q and ent.quality_comparator then error("不能设置品质范围过滤") end
+        if not ok_q then e.set_filter(1, ent.filter) end
+      else
+        e.set_filter(1, ent.filter)
+      end
+    end)
+    if not ok then
+      log("[fai] 机械臂过滤失败: " .. tostring(err))
+      if ok_all then ok_all, err_msg = false, tostring(err) end
+      fatal = fatal or ent.quality_comparator ~= nil
+    end
+  end
+  if ent.spoil_priority then
+    local ok, err = pcall(function() e.inserter_spoil_priority = ent.spoil_priority end)
+    if not ok then
+      log("[fai] 机械臂腐败优先级失败: " .. tostring(err))
+      if ok_all then ok_all, err_msg = false, tostring(err) end
+    end
+  end
+  return ok_all, err_msg, fatal
+end
+
+--- 原地重配已有 AI 机械臂（绝不碰玩家/非 AI 实体，不新建不拆除）
+local function reconfigure_inserter(job, ent, existing, force)
+  local proto = prototypes.entity[ent.name]
+  if not (proto and proto.type == "inserter") then
+    return false, { reason = "reconfigure_not_inserter" }
+  end
+  if not (existing and existing.valid and existing.force == force) then
+    return false, { reason = "reconfigure_target_missing" }
+  end
+  if not B.is_ai_built(existing) then
+    return false, { reason = "human_entity", what = existing.name, at = existing.position }
+  end
+  local ok, err = configure_inserter(existing, ent)
+  if not ok then
+    return false, {
+      reason = "reconfigure_failed", detail = tostring(err),
+      what = existing.name, at = existing.position,
+    }
+  end
+  if job.inserters_reconfigured == nil then job.inserters_reconfigured = 0 end
+  job.inserters_reconfigured = job.inserters_reconfigured + 1
+  ent.status = "exists"
+  return true
+end
+
 function B.create(surf, force, ent, mode, job_id)
   local p = {
     name = ent.name, position = ent.pos, direction = ent.dir, force = force,
@@ -820,50 +906,8 @@ function B.create(surf, force, ent, mode, job_id)
     end
   end
   if ptype == "inserter" then
-    if ent.filters and #ent.filters > 0 then
-      local ok, err = pcall(function()
-        e.use_filters = true
-        if ent.quality then
-          local fq = resolve_quality(ent.quality)
-          for idx, fname in ipairs(ent.filters) do
-            local ok_q = pcall(function()
-              e.set_filter(idx, { name = fname, quality = fq, comparator = ent.quality_comparator or "=" })
-            end)
-            if not ok_q and ent.quality_comparator then error("不能设置品质范围过滤") end
-            if not ok_q then e.set_filter(idx, fname) end
-          end
-        else
-          for idx, fname in ipairs(ent.filters) do e.set_filter(idx, fname) end
-        end
-      end)
-      if not ok then
-        log("[fai] 机械臂多过滤失败: " .. tostring(err))
-        if ent.quality_comparator then e.destroy(); return nil end
-      end
-    elseif ent.filter then
-      -- 机械臂过滤（2.1.24 实测实体和虚影都能设，白名单；若指定 quality 则优先按品质精确过滤）
-      local ok, err = pcall(function()
-        e.use_filters = true
-        if ent.quality then
-          local fq = resolve_quality(ent.quality)
-          local ok_q = pcall(function()
-            e.set_filter(1, { name = ent.filter, quality = fq, comparator = ent.quality_comparator or "=" })
-          end)
-          if not ok_q and ent.quality_comparator then error("不能设置品质范围过滤") end
-          if not ok_q then e.set_filter(1, ent.filter) end
-        else
-          e.set_filter(1, ent.filter)
-        end
-      end)
-      if not ok then
-        log("[fai] 机械臂过滤失败: " .. tostring(err))
-        if ent.quality_comparator then e.destroy(); return nil end
-      end
-    end
-    if ent.spoil_priority then
-      local ok, err = pcall(function() e.inserter_spoil_priority = ent.spoil_priority end)
-      if not ok then log("[fai] 机械臂腐败优先级失败: " .. tostring(err)) end
-    end
+    local ok, _err, fatal = configure_inserter(e, ent)
+    if not ok and fatal then e.destroy(); return nil end
   end
   if e and ent.priority_targets and #ent.priority_targets > 0 then
     local ok, err = pcall(function()
@@ -1789,6 +1833,7 @@ function B.summary(job, verbose)
     circuit_failed = job.circuit_failed,
     meter_failed = job.meter_failed,
     meters_reconfigured = job.meters_reconfigured,
+    inserters_reconfigured = job.inserters_reconfigured,
     quota_failed = job.quota_failed,
   }
   if verbose then
@@ -1833,7 +1878,7 @@ local function preflight(surf, force, entities, mode, margin, agent_entity, remo
     stat[st] = (stat[st] or 0) + 1
     if st == "conflict" then
       if #conflicts < 40 then
-        conflicts[#conflicts + 1] = { i = i, name = ent.name, x = ent.pos.x, y = ent.pos.y, reason = info.reason, what = info.what, at = info.at }
+        conflicts[#conflicts + 1] = { i = i, name = ent.name, x = ent.pos.x, y = ent.pos.y, reason = info.reason, what = info.what, at = info.at, dir = info.dir }
       end
     elseif st == "exists" then
       existed[i] = true
@@ -1855,6 +1900,49 @@ local function preflight(surf, force, entities, mode, margin, agent_entity, remo
     end
   end
   return stat, conflicts, need, missing, existed
+end
+
+--- 大批量在位升级的分片预检：每 tick 只分类 budget 个实体，全部无冲突后才进入施工阶段，
+--- 既保持 atomic 语义（有冲突则一个也不换），又避免一次同步预检造成长时间 game stop。
+local function preflight_upgrade_chunk(surf, force, job, budget)
+  local st = job.preflight_state
+  local n = #job.entities
+  while budget > 0 and job.cursor <= n do
+    local i = job.cursor
+    local ent = job.entities[i]
+    job.cursor = i + 1
+    budget = budget - 1
+    local res, info = B.classify_upgrade(surf, force, ent, job.mode)
+    st.stat[res] = (st.stat[res] or 0) + 1
+    if res == "conflict" then
+      if #st.conflicts < 40 then
+        st.conflicts[#st.conflicts + 1] = {
+          i = i, name = ent.name, x = ent.pos.x, y = ent.pos.y,
+          reason = info and info.reason, what = info and info.what,
+          at = info and info.at, dir = info and info.dir,
+        }
+      end
+    elseif res ~= "exists" then
+      for item, cnt in pairs(B.items_for(ent, nil)) do
+        st.need[item] = (st.need[item] or 0) + cnt
+      end
+    end
+  end
+  if job.cursor > n then
+    local conflicts = st.conflicts
+    local stat = st.stat
+    job.preflight = { stat = stat, conflicts = conflicts, need = st.need }
+    job.preflight_state = nil
+    job.phase = "run"
+    job.cursor = 1
+    if (stat.conflict or 0) > 0 then
+      for _, row in ipairs(conflicts) do
+        if #job.conflicts < 40 then job.conflicts[#job.conflicts + 1] = row end
+      end
+      finish(job, "failed")
+    end
+  end
+  return budget
 end
 
 --- 提交建造任务（纯数据入参 opts={agent_entity, agent_units}，character 模式返回待派发任务表给协调层）
@@ -1883,6 +1971,32 @@ function B.submit(args, opts)
   end
   if restore and #entities == 0 then
     return { accepted = false, no_owned_rebuild_ghosts = true }
+  end
+
+  local all_up = #entities > 0
+  if all_up then
+    for _, ent in ipairs(entities) do
+      if not ent.up then all_up = false; break end
+    end
+  end
+  if args.defer_preflight and mode == "instant" and not remove_ai and all_up then
+    local id = storage.next_job_id
+    storage.next_job_id = id + 1
+    local stat = { ok = 0, exists = 0, clearable = 0, conflict = 0, self_block = 0, player_block = 0 }
+    local job = {
+      id = id, label = args.label or ("job" .. id), mode = mode,
+      surface = surf.index, force = force.name, entities = entities,
+      cursor = 1, margin = margin, state = "running",
+      created_tick = game.tick, missing = {}, conflicts = {}, placed = 0,
+      phase = "preflight", preflight_state = { stat = stat, conflicts = {}, need = {} },
+    }
+    storage.jobs[id] = job
+    table.insert(storage.job_order, id)
+    track_job_state(job)
+    return {
+      accepted = true, job = id, state = "running", deferred_preflight = true,
+      preflight = stat, conflicts = {}, need = {},
+    }
   end
 
   local agent_id, agent_entity = nil, nil
@@ -1914,6 +2028,9 @@ function B.submit(args, opts)
     state = "running", created_tick = game.tick, missing = {}, conflicts = {}, placed = 0,
   }
   if args.reconfigure_existing_meters == true then job.meters_reconfigured = 0 end
+  for _, ent in ipairs(entities) do
+    if ent.reconfigure then job.inserters_reconfigured = 0; break end
+  end
   storage.jobs[id] = job
   table.insert(storage.job_order, id)
   track_job_state(job)
@@ -1924,7 +2041,24 @@ function B.submit(args, opts)
     for i, ent in ipairs(entities) do
       if existed[i] then
         ent.status = "exists"
-        if job.meters_reconfigured and ent.meter then queue_meter(job, ent, true) end
+        if ent.reconfigure then
+          local proto = prototypes.entity[ent.name]
+          if proto and proto.type == "inserter" then
+            local existing = surf.find_entity(ent.name, ent.pos)
+            local ok, why = reconfigure_inserter(job, ent, existing, force)
+            if not ok then
+              ent.status = "conflict"
+              if #job.conflicts < 40 then
+                job.conflicts[#job.conflicts + 1] = {
+                  name = ent.name, x = ent.pos.x, y = ent.pos.y,
+                  reason = why.reason, what = why.what, at = why.at,
+                }
+              end
+            end
+          end
+        elseif job.meters_reconfigured and ent.meter then
+          queue_meter(job, ent, true)
+        end
       else
         pending = pending + 1
       end
@@ -1975,10 +2109,20 @@ local function step_auto(job, budget, agent_units, displaced)
     return budget
   end
   local n = #job.entities
-  while budget > 0 and job.cursor <= n do
+  if job.phase == "preflight" then
+    budget = preflight_upgrade_chunk(surf, force, job, budget)
+    if job.state ~= "running" or job.cursor > n then
+      if job.state ~= "running" then return budget end
+    end
+    if job.phase == "preflight" or budget <= 0 then return budget end
+  end
+  while job.cursor <= n do
     local ent = job.entities[job.cursor]
+    local pair_follow = ent.pair ~= nil and job.cursor > 1
+      and job.entities[job.cursor - 1].pair == ent.pair
+    if budget <= 0 and not pair_follow then break end
+    if not pair_follow then budget = budget - 1 end
     job.cursor = job.cursor + 1
-    budget = budget - 1
     if ent.status == "pending" and ent.fill then
       local st, e, todo = B.classify_fill(surf, force, ent)
       if st == "exists" then
@@ -2023,7 +2167,30 @@ local function step_auto(job, budget, agent_units, displaced)
       end
     elseif ent.status == "pending" then
       local st, info, self_block = B.classify(surf, force, ent, job.mode, job.margin, job.remove_ai, agent_units, job.id)
-      if st == "exists" then
+      if ent.reconfigure then
+        local proto = prototypes.entity[ent.name]
+        if st == "exists" and proto and proto.type == "inserter" then
+          local ok, why = reconfigure_inserter(job, ent, info, force)
+          if not ok then
+            ent.status = "conflict"
+            if #job.conflicts < 40 then
+              job.conflicts[#job.conflicts + 1] = {
+                name = ent.name, x = ent.pos.x, y = ent.pos.y,
+                reason = why.reason, what = why.what, at = why.at,
+              }
+            end
+          end
+        else
+          ent.status = "conflict"
+          if #job.conflicts < 40 then
+            job.conflicts[#job.conflicts + 1] = {
+              name = ent.name, x = ent.pos.x, y = ent.pos.y,
+              reason = st == "conflict" and info and info.reason or "reconfigure_target_missing",
+              what = info and info.what, at = info and info.at,
+            }
+          end
+        end
+      elseif st == "exists" then
         ent.status = "exists"
         if job.meters_reconfigured and ent.meter then queue_meter(job, ent, true) end
       elseif st == "ok" or st == "clearable" or st == "self_block" or st == "player_block" then
@@ -2207,6 +2374,24 @@ function B.character_try(job, i, c, agent_units)
   if not (c and c.valid and c.surface == surf) then
     B.mark_conflict(job, ent, { reason = "surface_mismatch" })
     return "conflict", { reason = "surface_mismatch" }
+  end
+  if ent.reconfigure then
+    local proto = prototypes.entity[ent.name]
+    local ex = surf.find_entity(ent.name, ent.pos)
+    if ex and ex.valid and ex.force == force and matching_direction(proto, ex.direction, ent.dir) then
+      local ok, why = reconfigure_inserter(job, ent, ex, force)
+      if ok then return "exists" end
+      ent.status = "conflict"
+      if #job.conflicts < 40 then
+        job.conflicts[#job.conflicts + 1] = {
+          name = ent.name, x = ent.pos.x, y = ent.pos.y,
+          reason = why.reason, what = why.what, at = why.at,
+        }
+      end
+      return "conflict", why
+    end
+    B.mark_conflict(job, ent, { reason = "reconfigure_target_missing" })
+    return "conflict", { reason = "reconfigure_target_missing" }
   end
   if not ent.fill and not ent.up then
     local proto = prototypes.entity[ent.name]

@@ -2080,6 +2080,19 @@ pub fn build_landing_robot_feeder(
     lay.entities.push(rp);
 
     lay.place(data, LANDING_PAD, pad_pos.0, pad_pos.1, N, "landing-pad")?;
+    // Aquilo multi-stage deliveries exceed the 80-slot cargo landing pad (Stage 16
+    // holmium+supply = 85 slots; full pad overflow spills to the ground). One
+    // cargo bay orthogonally attached behind the pad adds 20 slots (100 total).
+    if aquilo_heat {
+        let (bx, by) = match side {
+            N => (pad_pos.0 + 2, pad_pos.1 - 4),
+            S => (pad_pos.0 + 2, pad_pos.1 + 8),
+            E => (pad_pos.0 + 8, pad_pos.1 + 2),
+            W => (pad_pos.0 - 4, pad_pos.1 + 2),
+            _ => return Err(Error::Value(format!("无效着陆台方向 {}", side))),
+        };
+        lay.place(data, "cargo-bay", bx, by, N, "landing-cargo-bay")?;
+    }
 
     let mut add_arm = |at: (i64, i64), src: (i64, i64), sig: &str, val: i64, stat: &str, role: &str, item: &str| -> Result<()> {
         let mut e = make(data, inserter, at.0, at.1, side)?.role(role);
@@ -2245,6 +2258,23 @@ mod depot_chain_tests {
         assert_eq!(aq.entities.iter().filter(|e| e.name == LANDING_PAD).count(), 1);
         assert!(aq.entities.iter().any(|e| e.name == "heat-pipe"));
         assert!(aq.entities.iter().any(|e| e.name == "heating-tower"));
+        let bays: Vec<_> = aq.entities.iter().filter(|e| e.name == "cargo-bay").collect();
+        assert_eq!(bays.len(), 1, "Aquilo landing feeder must add one cargo bay");
+        let pad_tiles: HashSet<Tile> = aq.entities.iter().find(|e| e.name == LANDING_PAD)
+            .unwrap().tiles().collect();
+        assert!(
+            bays[0].tiles().any(|(x, y)| pad_tiles.contains(&(x + 1, y))
+                || pad_tiles.contains(&(x - 1, y))
+                || pad_tiles.contains(&(x, y + 1))
+                || pad_tiles.contains(&(x, y - 1))),
+            "cargo bay must touch the landing pad orthogonally"
+        );
+        let mut seen = HashSet::new();
+        for e in &aq.entities {
+            for t in e.tiles() {
+                assert!(seen.insert(t), "duplicate tile {t:?} on {}", e.name);
+            }
+        }
     }
 
     #[test]

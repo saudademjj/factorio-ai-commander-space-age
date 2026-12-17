@@ -1,0 +1,111 @@
+{
+  "calls": [
+    {
+      "tool": "space_ops",
+      "arguments": {
+        "action": "setup_route",
+        "spec": {
+          "name": "Vulcanus freighter",
+          "from_planet": "vulcanus",
+          "to_planet": "nauvis",
+          "items": {
+            "metallurgic-science-pack": 500,
+            "tungsten-plate": 500,
+            "tungsten-carbide": 500
+          },
+          "layout_hint": "inner_freighter",
+          "wait_ticks": 1800,
+          "paused": false
+        }
+      },
+      "retry_safe": true,
+      "expect": {
+        "ok": true,
+        "from_planet": "vulcanus",
+        "to_planet": "nauvis"
+      }
+    },
+    {
+      "tool": "space_ops",
+      "arguments": {
+        "action": "setup_route",
+        "spec": {
+          "name": "Aquilo holmium cruiser",
+          "from_planet": "fulgora",
+          "to_planet": "aquilo",
+          "items": {
+            "holmium-plate": 400,
+            "superconductor": 1200
+          },
+          "layout_hint": "aquilo_cruiser",
+          "wait_ticks": 1800,
+          "paused": false
+        }
+      },
+      "retry_safe": true,
+      "expect": {
+        "ok": true,
+        "from_planet": "fulgora",
+        "to_planet": "aquilo"
+      }
+    },
+    {
+      "tool": "space_ops",
+      "arguments": {
+        "action": "setup_route",
+        "spec": {
+          "name": "Aquilo supply cruiser",
+          "from_planet": "nauvis",
+          "to_planet": "aquilo",
+          "items": {
+            "processing-unit": 800,
+            "low-density-structure": 250,
+            "rocket-fuel": 140,
+            "refined-concrete": 100,
+            "barrel": 30,
+            "carbon-fiber": 500,
+            "tungsten-plate": 500,
+            "tungsten-carbide": 450
+          },
+          "layout_hint": "aquilo_cruiser",
+          "wait_ticks": 1800,
+          "paused": false
+        }
+      },
+      "retry_safe": true,
+      "expect": {
+        "ok": true,
+        "from_planet": "nauvis",
+        "to_planet": "aquilo"
+      }
+    },
+    {
+      "tool": "space_ops",
+      "arguments": {
+        "action": "setup_route",
+        "spec": {
+          "name": "Aquilo cruiser",
+          "from_planet": "aquilo",
+          "to_planet": "nauvis",
+          "items": {
+            "cryogenic-plant": 1,
+            "fusion-reactor": 1,
+            "fusion-generator": 2,
+            "fusion-power-cell": 24,
+            "fluoroketone-cold-barrel": 20,
+            "railgun-turret": 14
+          },
+          "layout_hint": "aquilo_cruiser",
+          "wait_ticks": 1800,
+          "paused": false
+        }
+      },
+      "retry_safe": true,
+      "expect": {
+        "ok": true,
+        "from_planet": "aquilo",
+        "to_planet": "nauvis"
+      }
+    }
+  ]
+}

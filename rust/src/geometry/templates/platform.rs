@@ -68,7 +68,7 @@ const AQUILO_GUN_TARGETS: [&str; 6] = [
     "medium-metallic-asteroid", "medium-carbonic-asteroid", "medium-oxide-asteroid",
 ];
 const INNER_SPEED_KM_S: i64 = 36;
-const AQUILO_SPEED_KM_S: i64 = 24;
+const AQUILO_SPEED_KM_S: i64 = 36;
 const DEEP_SPACE_SPEED_KM_S: i64 = 12;
 
 fn pmake(data: &GameData, name: &str, x: i64, y: i64, d: i64) -> Result<Entity> {
@@ -124,7 +124,7 @@ impl PlatformLayout {
             }
         }
         if self.entities.iter().any(|e| e.name == "nuclear-reactor") {
-            out.entry("uranium-fuel-cell".into()).or_insert(20);
+            out.entry("uranium-fuel-cell".into()).or_insert(30);
         }
         if self.route_tier == "inner" {
             let mags = out.entry("firearm-magazine".into()).or_insert(0);
@@ -153,50 +153,27 @@ impl PlatformLayout {
         out
     }
 
+    /// Hub inventory slots: 59 base + 20 per connected cargo bay (4x4 cargo-bay entity).
+    pub fn hub_slots(&self) -> i64 {
+        59 + 20 * self.entities.iter().filter(|e| e.name == "cargo-bay").count() as i64
+    }
+
     /// Reserve ammo, fuel, and repair packs stocked into the platform hub from its launch planet
     /// via a persistent logistic section. Every target leaves headroom inside `bill()` so the
     /// ground depot covers both turret `insert_plan` and hub reserves cleanly.
     pub fn hub_stores(&self) -> BTreeMap<String, i64> {
         let mut out = BTreeMap::new();
         let bill = self.bill();
-        let mut turret_ammo: BTreeMap<&str, i64> = BTreeMap::new();
-        for e in &self.entities {
-            if let Some((ammo, count)) = &e.ammo {
-                *turret_ammo.entry(ammo.as_str()).or_insert(0) += count;
-            }
-        }
         match self.route_tier.as_str() {
             "inner" => {
                 out.insert("firearm-magazine".into(), 1600);
                 out.insert("repair-pack".into(), 100);
             }
             "aquilo" => {
-                out.insert("uranium-fuel-cell".into(), 20);
+                out.insert("uranium-fuel-cell".into(), 30);
                 out.insert("repair-pack".into(), 100);
-                let rockets = bill
-                    .get("rocket")
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_sub(turret_ammo.get("rocket").copied().unwrap_or(0) + 200)
-                    .min(1400);
-                if rockets >= 300 {
-                    out.insert("rocket".into(), (rockets / 50) * 50);
-                }
-                let piercing = bill
-                    .get("piercing-rounds-magazine")
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_sub(
-                        turret_ammo
-                            .get("piercing-rounds-magazine")
-                            .copied()
-                            .unwrap_or(0)
-                            + 100,
-                    )
-                    .min(2600);
-                if piercing >= 300 {
-                    out.insert("piercing-rounds-magazine".into(), (piercing / 100) * 100);
-                }
+                out.insert("rocket".into(), 1650);
+                out.insert("piercing-rounds-magazine".into(), 2600);
             }
             "deep_space" => {
                 if self.entities.iter().any(|e| e.role == "fusion-startup") {
@@ -212,6 +189,43 @@ impl PlatformLayout {
             _ => {}
         }
         out
+    }
+
+    /// Per-item departure store fractions for this layout. Missing items use the
+    /// general 80% rule in the Lua departure gate; overrides are explicit per hull.
+    pub fn store_departure_fractions(&self) -> BTreeMap<String, f64> {
+        let mut out = BTreeMap::new();
+        if self.route_tier == "aquilo" {
+            out.insert("rocket".into(), 1.0);
+            out.insert("piercing-rounds-magazine".into(), 0.9);
+            out.insert("uranium-fuel-cell".into(), 1.0);
+        }
+        out
+    }
+
+    /// Explicit absolute hub-store floors that permit leaving the way-home stop
+    /// early, with the return leg included. Inner ships keep their old 45% floor.
+    pub fn way_home_floors(&self) -> BTreeMap<String, i64> {
+        match self.route_tier.as_str() {
+            "inner" => BTreeMap::from([("firearm-magazine".into(), 720)]),
+            "aquilo" => BTreeMap::from([
+                ("rocket".into(), 760),
+                ("piercing-rounds-magazine".into(), 1150),
+                ("uranium-fuel-cell".into(), 12),
+            ]),
+            "deep_space" => BTreeMap::from([
+                ("firearm-magazine".into(), 450),
+                ("railgun-ammo".into(), 450),
+                ("rocket".into(), 518),
+                ("uranium-rounds-magazine".into(), 450),
+            ]),
+            _ => BTreeMap::new(),
+        }
+    }
+
+    /// Stop where the explicit way-home floors apply (Aquilo orbit eats ammo).
+    pub fn way_home_stop(&self) -> Option<&'static str> {
+        (self.route_tier == "aquilo").then_some("aquilo")
     }
 
     pub fn throttle_spec(&self) -> Option<Json> {
@@ -608,6 +622,17 @@ impl PlatformLayout {
         let stores = self.hub_stores();
         if !stores.is_empty() {
             spec["hub_stores"] = json!(stores);
+        }
+        let departure = self.store_departure_fractions();
+        if !departure.is_empty() {
+            spec["store_departure_fractions"] = json!(departure);
+        }
+        let floors = self.way_home_floors();
+        if !floors.is_empty() {
+            spec["way_home_floors"] = json!(floors);
+        }
+        if let Some(stop) = self.way_home_stop() {
+            spec["way_home_stop"] = json!(stop);
         }
         spec
     }
@@ -1180,10 +1205,14 @@ pub fn aquilo_cruiser_platform(data: &GameData) -> Result<PlatformLayout> {
     b.eject_chunk((-13, -8), W, "metallic-asteroid-chunk")?;
     b.f("inserter", -11, -7, N, "iron-ore")?;
     b.r("chemical-plant", -11, -6, E, "thruster-oxidizer")?;
-    b.p("cargo-bay", -8, -4, N)?;
-    b.p("cargo-bay", 4, -4, N)?;
-    b.p("solar-panel", -7, 0, N)?;
-    b.p("solar-panel", 4, 0, N)?;
+    // Hub + 5 orthogonally connected cargo bays (59 + 5*20 = 159 hub inventory slots):
+    // the extra hull-hugging bays keep turret feeds, collector overhangs and thruster plumes clear.
+    for (x, y) in [(-8, -4), (4, -4), (-8, 0), (4, 0), (-12, -3)] {
+        b.p("cargo-bay", x, y, N)?;
+    }
+    // Bootstrap solar panels moved to free deck tiles (east flank and south-west of the hub).
+    b.p("solar-panel", 9, -1, N)?;
+    b.p("solar-panel", -7, 9, N)?;
     b.p("nuclear-reactor", -2, 5, N)?;
     b.f("inserter", 0, 4, N, "uranium-fuel-cell")?;
     b.p("heat-pipe", -3, 7, N)?;
@@ -1198,8 +1227,9 @@ pub fn aquilo_cruiser_platform(data: &GameData) -> Result<PlatformLayout> {
     b.pipes(hx(-8, -4, -7), "water")?;
     b.pipes([(-8, -6)], "water")?;
     b.ptg(-8, -5, N, "water")?;
-    b.ptg(-8, 0, S, "water")?;
-    b.pipes(vy(-8, 1, 6), "water")?;
+    // Span past the new bilge cargo bay at (-8,0) to the y=5 water header (9 tiles, reach 10).
+    b.ptg(-8, 4, S, "water")?;
+    b.pipes([(-8, 5)], "water")?;
     b.pipes(hx(-7, -3, 5), "water")?;
     b.pipes([(-4, 9)], "water")?;
     b.pipes(hx(-4, 5, 10), "water")?;
@@ -1223,7 +1253,11 @@ pub fn aquilo_cruiser_platform(data: &GameData) -> Result<PlatformLayout> {
     b.pipes(hx(-6, 1, 12), tf)?;
     b.pipes([(-6, 13)], tf)?;
     let to = "thruster-oxidizer";
-    b.pipes(vy(-12, -6, 16), to)?;
+    // Keep both chemical-plant oxidizer outlets (-12,-6/-4) connected, detouring one column west
+    // around the new hull-side cargo bay at (-12,-3) before rejoining the x=-12 riser.
+    b.pipes(vy(-12, -6, -3), to)?;
+    b.pipes(vy(-13, -4, 2), to)?;
+    b.pipes(vy(-12, 1, 16), to)?;
     b.pipes(hx(-11, -5, 15), to)?;
     b.pipes([(-7, 16)], to)?;
     b.ptg(-6, 16, W, to)?;
@@ -3495,7 +3529,10 @@ pub fn build_export_depot(spec: &ExportDepotSpec, data: &GameData) -> Result<Lay
             lay.belt_line(data, &spec.belt, &top_purge, E, "spoilage")?;
             lay.belt_line(data, &spec.belt, &[(bleed_x, 1), (bleed_x, 2)], S, "spoilage")?;
             lay.place(data, "steel-chest", x, 5, N, "spoilage")?;
-            lay.place(data, &spec.inserter, x + 1, 5, E, "spoilage")?;
+            lay.place_with(data, &spec.inserter, x + 1, 5, E, "spoilage", |e| {
+                e.spoil_priority = Some("spoiled-first".into());
+                e.filters = Some(vec![item.clone(), super::landing::SPOILAGE.to_string()]);
+            })?;
             let collect: Vec<(i64, i64)> = ((x + 2)..=bleed_x).rev().map(|bx| (bx, 5)).collect();
             lay.belt_line(data, &spec.belt, &collect, W, "spoilage")?;
             lay.belt_line(data, &spec.belt, &[(bleed_x, 3), (bleed_x, 4)], S, "spoilage")?;
@@ -3554,7 +3591,10 @@ pub fn build_export_depot(spec: &ExportDepotSpec, data: &GameData) -> Result<Lay
                 lay.belt_line(data, &spec.belt, &[(x + 2, 1), (x + 2, 2)], S, "spoilage")?;
                 lay.belt_line(data, &spec.belt, &[(x + 2, 3), (x + 2, 4)], S, "spoilage")?;
                 lay.place(data, &spec.belt, x + 2, 5, W, "spoilage")?;
-                lay.place(data, &spec.inserter, x + 1, 5, E, "spoilage")?;
+                lay.place_with(data, &spec.inserter, x + 1, 5, E, "spoilage", |e| {
+                    e.spoil_priority = Some("spoiled-first".into());
+                    e.filters = Some(vec![item.clone(), super::landing::SPOILAGE.to_string()]);
+                })?;
                 if data.sizes.contains_key(super::sa_machines::HEATING_TOWER) {
                     lay.place_with(data, &spec.inserter, x, 6, N, "spoilage", |e| {
                         e.filter = Some(super::landing::SPOILAGE.into());
@@ -3929,6 +3969,71 @@ mod ground_supply_tests {
     }
 
     #[test]
+    fn aquilo_cruiser_five_connected_cargo_bays_slots_speed_and_depot_parts() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let layout = aquilo_cruiser_platform(&data).unwrap();
+        let errors = check_platform(&layout, &data);
+        assert!(errors.is_empty(), "{errors:?}");
+        // 5 connected 4x4 cargo bays = 59 hub + 5*20 = 159 inventory slots.
+        let bays: Vec<_> = layout.entities.iter().filter(|e| e.name == "cargo-bay").collect();
+        assert_eq!(bays.len(), 5, "aquilo_cruiser must carry 5 cargo bays");
+        assert!(bays.iter().all(|b| (b.w, b.h) == (4, 4)), "cargo bays must be 4x4");
+        let bay_tiles: HashSet<Tile> = bays.iter().flat_map(|b| b.tiles()).collect();
+        assert_eq!(bay_tiles.len(), 80, "five cargo bays must not overlap");
+        let mut reached: HashSet<Tile> = box_tiles(-HUB_HALF, -HUB_HALF, HUB_HALF, HUB_HALF).into_iter().collect();
+        let mut stack: Vec<Tile> = reached.iter().copied().collect();
+        while let Some((x, y)) = stack.pop() {
+            for nb in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
+                if bay_tiles.contains(&nb) && reached.insert(nb) {
+                    stack.push(nb);
+                }
+            }
+        }
+        assert!(bay_tiles.is_subset(&reached), "all 5 cargo bays must connect orthogonally to the hub");
+        let hull_tiles: HashSet<Tile> = layout.tiles.iter().copied().collect();
+        assert!(bay_tiles.is_subset(&hull_tiles), "all cargo bays must sit inside the hull foundation");
+        assert_eq!(59 + 20 * bays.len() as i64, 159, "hub slot capacity");
+        // Turret coverage, collector overhangs and thruster plume lanes stay clear of the new bays.
+        let turrets: Vec<_> = layout.entities.iter()
+            .filter(|e| e.name == "gun-turret" || e.name == "rocket-turret")
+            .collect();
+        assert_eq!(turrets.iter().filter(|e| e.name == "gun-turret").count(), 6);
+        assert_eq!(turrets.iter().filter(|e| e.name == "rocket-turret").count(), 5);
+        assert!(turrets.iter().all(|t| !t.tiles().any(|tt| bay_tiles.contains(&tt))));
+        assert_eq!(layout.entities.iter().filter(|e| e.name == "asteroid-collector").count(), 3);
+        let thrusters: Vec<_> = layout.entities.iter().filter(|e| e.name == "thruster").collect();
+        assert_eq!(thrusters.len(), 2);
+        assert!(thrusters.iter().all(|t| !t.tiles().any(|tt| bay_tiles.contains(&tt))));
+        // Speed remains the route-tier PWM limit (cargo bays only add inventory and bill mass).
+        let th = layout.throttle_spec().unwrap();
+        assert_eq!(th["limit_km_s"], AQUILO_SPEED_KM_S);
+        assert_eq!(th["combinators"]["cruise_period"], 900 / AQUILO_SPEED_KM_S);
+        let bill = layout.bill();
+        assert_eq!(bill["cargo-bay"], 5, "bill must include all 5 cargo bays");
+        assert_eq!(weight_kg("cargo-bay"), 100);
+        assert_eq!(layout.entities.iter().filter(|e| e.name == "pipe-to-ground").count(), 8);
+        // Ground depot/parts for all three armed hulls carry the cargo bays each layout needs.
+        for (name, expected_bays) in [
+            ("inner_freighter", 1),
+            ("aquilo_cruiser", 5),
+            ("shattered_dreadnought", 7),
+        ] {
+            let supply = prepare_ground_supply(name, 1800.0, 20, "nauvis", &data).unwrap();
+            assert_eq!(supply.bill["cargo-bay"], expected_bays, "{name} bill cargo-bay");
+            assert_eq!(supply.depot.limits["cargo-bay"], expected_bays, "{name} depot limits");
+            assert_eq!(supply.depot.bars["cargo-bay"], 1, "{name} depot bar");
+            assert!(supply.depot.items.iter().any(|it| it == "cargo-bay"), "{name} depot items");
+        }
+        let cruiser_supply = prepare_ground_supply("aquilo_cruiser", 1800.0, 20, "nauvis", &data).unwrap();
+        assert_eq!(cruiser_supply.depot.rates["cargo-bay"], 5.0 / 1800.0);
+        assert_eq!(cruiser_supply.bill["uranium-fuel-cell"], 30);
+        assert_eq!(cruiser_supply.depot.limits["uranium-fuel-cell"], 30);
+        assert_eq!(cruiser_supply.hub_stores["uranium-fuel-cell"], 30);
+        assert_eq!(cruiser_supply.hub_stores["rocket"], 1650);
+        assert_eq!(cruiser_supply.rockets, 127);
+    }
+
+    #[test]
     fn non_dreadnought_platforms_preserve_throttle_and_layout_invariants() {
         let data = crate::rules::gamedata::bundled_space_age();
         let pt = |v: &Json| (v[0].as_f64().unwrap(), v[1].as_f64().unwrap());
@@ -4016,9 +4121,9 @@ mod ground_supply_tests {
             }
             if name == "aquilo_cruiser" {
                 for (item, expected) in [
-                    ("uranium-fuel-cell", 20),
+                    ("uranium-fuel-cell", 30),
                     ("repair-pack", 100),
-                    ("rocket", 1400),
+                    ("rocket", 1650),
                     ("piercing-rounds-magazine", 2600),
                 ] {
                     assert_eq!(
@@ -4074,6 +4179,42 @@ mod ground_supply_tests {
                     })
                     .sum();
                 assert!(used_slots <= 150, "dreadnought hub_stores uses too many slots ({used_slots}/199)");
+            }
+            let ghost = lay.ghost_spec();
+            let floors = ghost["way_home_floors"].as_object();
+            match name {
+                "inner_freighter" => {
+                    assert_eq!(stores.get("firearm-magazine"), Some(&1600));
+                    assert_eq!(stores.get("repair-pack"), Some(&100));
+                    let floors = floors.expect("inner explicit floors");
+                    assert_eq!(floors.get("firearm-magazine"), Some(&json!(720)));
+                    assert!(ghost.get("way_home_stop").is_none());
+                    assert!(ghost.get("store_departure_fractions").is_none());
+                }
+                "aquilo_cruiser" => {
+                    let floors = floors.expect("aquilo explicit floors");
+                    assert_eq!(floors.get("rocket"), Some(&json!(760)));
+                    assert_eq!(floors.get("piercing-rounds-magazine"), Some(&json!(1150)));
+                    assert_eq!(floors.get("uranium-fuel-cell"), Some(&json!(12)));
+                    assert_eq!(ghost["way_home_stop"], "aquilo");
+                    assert_eq!(ghost["store_departure_fractions"], json!({
+                        "rocket": 1.0,
+                        "piercing-rounds-magazine": 0.9,
+                        "uranium-fuel-cell": 1.0,
+                    }));
+                    let slots: i64 = stores.iter().map(|(item, &cnt)| {
+                        let s = stack_of(item).max(1);
+                        (cnt + s - 1) / s
+                    }).sum();
+                    assert!(slots <= lay.hub_slots(), "aquilo stores slots {slots}/{}", lay.hub_slots());
+                }
+                "shattered_dreadnought" => {
+                    let floors = floors.expect("deep-space explicit floors");
+                    assert_eq!(floors.get("firearm-magazine"), Some(&json!(450)));
+                    assert_eq!(floors.get("rocket"), Some(&json!(518)));
+                    assert!(ghost.get("way_home_stop").is_none());
+                }
+                _ => {}
             }
         }
     }
@@ -4443,5 +4584,72 @@ mod ground_supply_tests {
         assert!(aquilo.collisions().is_empty());
         assert!(aquilo.entities.iter().any(|e| e.name == "heat-pipe"));
         assert!(super::super::base::check_power(&aquilo, &data, &[]).ok());
+    }
+
+    #[test]
+    fn export_depot_sink_arms_accept_item_and_spoilage_while_cascade_stays_protected() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let sink_arm_ok = |lay: &super::super::base::Layout| {
+            lay.entities.iter().any(|e| {
+                e.name == "inserter"
+                    && e.x == 1
+                    && e.y == 5
+                    && e.d == E
+                    && e.spoil_priority.as_deref() == Some("spoiled-first")
+                    && e.filters.as_ref().is_some_and(|fs| {
+                        fs.iter().any(|f| f == "agricultural-science-pack")
+                            && fs.iter().any(|f| f == "spoilage")
+                    })
+            })
+        };
+        for limit in [500i64, 1000i64] {
+            let lay = build_export_depot(
+                &ExportDepotSpec {
+                    items: vec!["agricultural-science-pack".into()],
+                    limits: IndexMap::from([("agricultural-science-pack".into(), limit)]),
+                    ..Default::default()
+                },
+                &data,
+            )
+            .unwrap();
+            assert!(
+                sink_arm_ok(&lay),
+                "limit {limit}: (1,5) sink arm must be spoiled-first and accept item+spoilage"
+            );
+            // The provider->sink drain arm at (0,4) must keep its spoilage-only filter.
+            assert!(lay.entities.iter().any(|e| {
+                e.name == "inserter"
+                    && e.x == 0
+                    && e.y == 4
+                    && e.filter.as_deref() == Some("spoilage")
+                    && e.spoil_priority.as_deref() == Some("spoiled-first")
+            }));
+        }
+        let cascade = build_export_depot(
+            &ExportDepotSpec {
+                items: vec!["agricultural-science-pack".into()],
+                limits: IndexMap::from([("agricultural-science-pack".into(), 1000)]),
+                ..Default::default()
+            },
+            &data,
+        )
+        .unwrap();
+        let arms: Vec<_> = cascade
+            .entities
+            .iter()
+            .filter(|e| {
+                e.name == "inserter"
+                    && e.y == 3
+                    && e.d == W
+                    && e.circuit.as_ref().and_then(|c| c.get("constant")) == Some(&json!(170))
+            })
+            .collect();
+        assert_eq!(arms.len(), 6, "six-stage FIFO cascade arms");
+        assert!(arms.iter().all(|e| {
+            e.filter.as_deref() == Some("agricultural-science-pack")
+                && e.spoil_priority.as_deref() == Some("spoiled-first")
+                && e.circuit.as_ref().and_then(|c| c.get("comparator")) == Some(&json!(">"))
+                && e.filters.is_none()
+        }));
     }
 }

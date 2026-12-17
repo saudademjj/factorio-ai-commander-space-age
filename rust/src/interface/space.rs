@@ -336,6 +336,8 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 refreshed_throttle.as_ref(),
             )?;
             sync_prepare_departure_hull_repair(ctx, name, None, &mut result);
+            ensure_prepare_departure_silo_hub_supply(ctx, name, &mut result);
+            crate::execution::silo_fuel::ensure_prepare_departure_silo_fuel(ctx, name, &mut result);
             Ok(result)
         }
         "setup_route" => {
@@ -425,6 +427,8 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 args.p("layout_hint").as_str(),
                 &mut result,
             );
+            ensure_prepare_departure_silo_hub_supply(ctx, name, &mut result);
+            crate::execution::silo_fuel::ensure_prepare_departure_silo_fuel(ctx, name, &mut result);
             let robonet_failed = source_export
                 .as_ref()
                 .is_some_and(|s| s["robonet_link_ok"] == false);
@@ -5194,6 +5198,1328 @@ fn sync_prepare_departure_hull_repair(
         }
         let _ = clear_hull_repair_grants_on_surface(ctx, &home, name);
     }
+}
+
+const SILO_HUB_SUPPLY_STATE_KEY: &str = "_silo_hub_supply";
+const SILO_HUB_SUPPLY_RETRY_COOLDOWN_S: u64 = 900;
+const SILO_HUB_SUPPLY_RATE: f64 = 1.0;
+const SILO_HUB_MIN_SOURCE_RATE: f64 = 0.05;
+const SILO_HUB_SOURCE_MAX_DIST: f64 = 400.0;
+const SILO_HUB_PENDING_MAX_AGE_S: u64 = 900;
+
+#[derive(Clone)]
+struct HomeSilo {
+    center: Point,
+    bbox: FBox,
+    district: Option<String>,
+}
+
+#[derive(Clone)]
+struct HomeSupplyModule {
+    module: crate::geometry::bus_layout::ModuleRec,
+}
+
+#[derive(Clone)]
+struct HomeLaneSource {
+    item: String,
+    district: String,
+    lane_index: i64,
+    supply: f64,
+    spare: f64,
+    belt: String,
+    pole: String,
+    end_x: i64,
+    slot_y: i64,
+}
+
+struct HomeSupplyView {
+    silos: Vec<HomeSilo>,
+    roboports: Vec<Point>,
+    modules: Vec<HomeSupplyModule>,
+    lanes: Vec<HomeLaneSource>,
+    plans: Vec<crate::world::PlanRecord>,
+}
+
+fn is_logistic_supply_module(m: &crate::geometry::bus_layout::ModuleRec) -> bool {
+    matches!(m.kind.as_str(), "depot" | "export_depot")
+        || m.info
+            .get("kind")
+            .and_then(Json::as_str)
+            .is_some_and(|k| matches!(k, "depot" | "export_depot"))
+}
+
+fn collect_home_supply_view(store: &crate::world::WorldStore, surface: &str) -> Result<HomeSupplyView> {
+    store.with_snapshot(Some(surface), |snap| {
+        let mut view = HomeSupplyView {
+            silos: Vec::new(),
+            roboports: Vec::new(),
+            modules: Vec::new(),
+            lanes: Vec::new(),
+            plans: snap.plans.values().cloned().collect(),
+        };
+        let push_port = |list: &mut Vec<Point>, pt: Point| {
+            if !list.iter().any(|&p| near_point(p, pt)) {
+                list.push(pt);
+            }
+        };
+        let push_silo = |list: &mut Vec<HomeSilo>, center: Point, bbox: FBox, district: Option<String>| {
+            if let Some(existing) = list.iter_mut().find(|s| near_point(s.center, center)) {
+                if existing.district.is_none() {
+                    existing.district = district;
+                }
+            } else {
+                list.push(HomeSilo { center, bbox, district });
+            }
+        };
+        for asset in snap.assets.assets.values() {
+            if asset.owner != "ai" {
+                continue;
+            }
+            let pt = (
+                asset.x as f64 + asset.w.max(1) as f64 / 2.0,
+                asset.y as f64 + asset.h.max(1) as f64 / 2.0,
+            );
+            if asset.name == ROBOPORT {
+                push_port(&mut view.roboports, pt);
+            } else if asset.name == "rocket-silo" {
+                let bbox = (
+                    asset.x as f64,
+                    asset.y as f64,
+                    (asset.x + asset.w.max(1)) as f64,
+                    (asset.y + asset.h.max(1)) as f64,
+                );
+                push_silo(&mut view.silos, pt, bbox, None);
+            }
+        }
+        let mut dids: Vec<&String> = snap.district_data.keys().collect();
+        dids.sort();
+        for did in dids {
+            let Some(blob) = snap.district_data.get(did) else { continue };
+            let Some(raw) = blob.get("bus_state") else { continue };
+            let Ok(bus) = serde_json::from_value::<BusState>(raw.clone()) else { continue };
+            let belt = bus.belt_now();
+            let slot_y = bus.geom().slot_y();
+            for ln in &bus.lanes {
+                if ln.has_key() || ln.quota || ln.supply <= 1e-6 {
+                    continue;
+                }
+                let spare = ln.supply - ln.demand;
+                view.lanes.push(HomeLaneSource {
+                    item: ln.item.clone(),
+                    district: did.clone(),
+                    lane_index: ln.index,
+                    supply: ln.supply,
+                    spare,
+                    belt: belt.clone(),
+                    pole: bus.pole.clone(),
+                    end_x: bus.end_x,
+                    slot_y,
+                });
+            }
+            for m in bus.modules.iter().chain(&bus.detached) {
+                if is_logistic_supply_module(m) {
+                    view.modules.push(HomeSupplyModule { module: m.clone() });
+                }
+                for e in &m.entities {
+                    if e.name == ROBOPORT {
+                        push_port(&mut view.roboports, e.center());
+                    } else if e.name == "rocket-silo" {
+                        let bbox = (
+                            e.x as f64,
+                            e.y as f64,
+                            (e.x + e.w) as f64,
+                            (e.y + e.h) as f64,
+                        );
+                        push_silo(&mut view.silos, e.center(), bbox, Some(did.clone()));
+                    }
+                }
+            }
+        }
+        view.silos.sort_by(|a, b| {
+            (a.center.0, a.center.1)
+                .partial_cmp(&(b.center.0, b.center.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        view
+    })
+}
+
+fn required_silo_hub_items(
+    departure: &Json,
+    status: &Json,
+    data: &crate::rules::gamedata::GameData,
+) -> BTreeMap<String, i64> {
+    let mut out: BTreeMap<String, i64> = BTreeMap::new();
+    let hub_stores = status
+        .get("layout")
+        .and_then(Json::as_str)
+        .and_then(|lay| crate::geometry::templates::platform::platform_layout(lay, data).ok())
+        .map(|lay| lay.hub_stores())
+        .unwrap_or_default();
+    for (item, target) in &hub_stores {
+        out.insert(item.clone(), (*target).max(1));
+    }
+    if let Some(missing) = departure.get("missing").and_then(Json::as_object) {
+        for (item, row) in missing {
+            if item == "logistic-robot" {
+                continue;
+            }
+            if !hub_stores.is_empty() && !hub_stores.contains_key(item) {
+                continue;
+            }
+            let target = row
+                .get("target")
+                .and_then(Json::as_i64)
+                .or_else(|| row.get("need").and_then(Json::as_i64))
+                .unwrap_or_else(|| hub_stores.get(item).copied().unwrap_or(1))
+                .max(1);
+            out.entry(item.clone())
+                .and_modify(|v| *v = (*v).max(target))
+                .or_insert(target);
+        }
+    }
+    out
+}
+
+fn status_row_for_silo(status: &Json, center: Point) -> Option<Json> {
+    status
+        .get("silos")
+        .and_then(Json::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let x = row.get("x").and_then(Json::as_f64)?;
+                    let y = row.get("y").and_then(Json::as_f64)?;
+                    Some(((x - center.0).abs().max((y - center.1).abs()), row.clone()))
+                })
+                .filter(|(d, _)| *d <= 3.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, row)| row)
+        })
+}
+
+fn network_items_for_silo(
+    ctx: &LogisticsContext,
+    surface: &str,
+    ports: &[Point],
+) -> BTreeMap<String, i64> {
+    let mut out = BTreeMap::new();
+    if ports.is_empty() {
+        return out;
+    }
+    let pts: Vec<[f64; 2]> = ports.iter().map(|&(x, y)| [x, y]).collect();
+    let resp = match ctx
+        .bridge()
+        .call("platform_network", json!({"surface": surface, "roboports": pts}))
+    {
+        Ok(v) => v,
+        Err(_) => return out,
+    };
+    let rows: Vec<Json> = if let Some(arr) = resp.as_array() {
+        arr.clone()
+    } else if let Some(arr) = resp.get("networks").and_then(Json::as_array) {
+        arr.clone()
+    } else {
+        vec![]
+    };
+    for row in rows {
+        let Some(items) = row.get("items").and_then(Json::as_object) else {
+            continue;
+        };
+        for (item, count) in items {
+            let n = count.as_i64().or_else(|| count.as_f64().map(|f| f.floor() as i64)).unwrap_or(0);
+            if n > 0 {
+                *out.entry(item.clone()).or_insert(0) += n;
+            }
+        }
+    }
+    out
+}
+
+fn module_mentions_item(m: &crate::geometry::bus_layout::ModuleRec, item: &str) -> bool {
+    let has_in = |key: &str| {
+        m.info
+            .get(key)
+            .and_then(Json::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(item)))
+    };
+    if has_in("export_items") || has_in("items") {
+        return true;
+    }
+    if m.info.get("product").and_then(Json::as_str) == Some(item) {
+        return true;
+    }
+    if m.info
+        .get("stock")
+        .and_then(Json::as_object)
+        .is_some_and(|o| o.contains_key(item))
+    {
+        return true;
+    }
+    m.ports.iter().any(|p| p.items.iter().any(|it| it == item))
+        || m.entities.iter().any(|e| e.filter.as_deref() == Some(item))
+}
+
+fn module_in_silo_network(
+    m: &crate::geometry::bus_layout::ModuleRec,
+    bbox: FBox,
+    component: &[Point],
+) -> bool {
+    let connected_port = m.entities.iter().any(|e| {
+        if e.name != ROBOPORT {
+            return false;
+        }
+        let c = e.center();
+        covers(c, bbox, ROBOPORT_RANGE as f64)
+            || component
+                .iter()
+                .any(|&p| linked(c, p, ROBOPORT_LINK as f64))
+    });
+    let covered_chest = m.entities.iter().any(|e| {
+        if e.name == ROBOPORT {
+            return false;
+        }
+        let c = e.center();
+        covers(c, bbox, ROBOPORT_RANGE as f64)
+            || component
+                .iter()
+                .any(|&p| covers(p, (c.0, c.1, c.0, c.1), ROBOPORT_RANGE as f64))
+    });
+    let r = ROBOPORT_RANGE as f64;
+    let box_near = (m.x as f64) <= bbox.2 + r
+        && ((m.x + m.width) as f64) >= bbox.0 - r
+        && (m.y as f64) <= bbox.3 + r
+        && ((m.y + m.height) as f64) >= bbox.1 - r;
+    connected_port || covered_chest || box_near
+}
+
+fn step_mentions_item(s: &PlanStep, item: &str) -> bool {
+    if s.item.as_deref() == Some(item) {
+        return true;
+    }
+    if s.inputs.contains_key(item) || s.outputs.contains_key(item) {
+        return true;
+    }
+    if s.params.get("item").and_then(Json::as_str) == Some(item) {
+        return true;
+    }
+    let contains = |key: &str| {
+        s.params
+            .get(key)
+            .and_then(Json::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(item)))
+    };
+    if contains("items") || contains("export_items") {
+        return true;
+    }
+    s.params
+        .get("entities")
+        .and_then(Json::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|e| e.get("filter").and_then(Json::as_str) == Some(item))
+        })
+}
+
+fn json_entity_roboport_center(v: &Json) -> Option<Point> {
+    if v.get("name").and_then(Json::as_str) != Some(ROBOPORT) {
+        return None;
+    }
+    let x = v.get("x").and_then(Json::as_f64)?;
+    let y = v.get("y").and_then(Json::as_f64)?;
+    let w = v.get("w").and_then(Json::as_f64).unwrap_or(4.0);
+    let h = v.get("h").and_then(Json::as_f64).unwrap_or(4.0);
+    Some((x + w / 2.0, y + h / 2.0))
+}
+
+fn step_targets_silo(s: &PlanStep, bbox: FBox, component: &[Point]) -> bool {
+    let near_network = |c: Point, extra: f64| {
+        covers(c, bbox, ROBOPORT_RANGE as f64 + extra)
+            || component
+                .iter()
+                .any(|&p| linked(c, p, ROBOPORT_LINK as f64 + extra))
+    };
+    if let Some(arr) = s.params.get("_relay_roboport").and_then(Json::as_array) {
+        if let (Some(x), Some(y)) = (
+            arr.first().and_then(Json::as_f64),
+            arr.get(1).and_then(Json::as_f64),
+        ) {
+            if near_network((x, y), 0.0) {
+                return true;
+            }
+        }
+    }
+    if let Some(arr) = s.params.get("_to_at").and_then(Json::as_array) {
+        if let (Some(x), Some(y)) = (
+            arr.first().and_then(Json::as_f64),
+            arr.get(1).and_then(Json::as_f64),
+        ) {
+            if near_network((x + 0.5, y + 0.5), 10.0) {
+                return true;
+            }
+        }
+    }
+    s.params
+        .get("entities")
+        .and_then(Json::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(json_entity_roboport_center)
+                .any(|c| near_network(c, 0.0))
+        })
+}
+
+fn silo_ledger_planned_supply(view: &HomeSupplyView, silo: &HomeSilo, item: &str) -> bool {
+    let covering: Vec<Point> = view
+        .roboports
+        .iter()
+        .copied()
+        .filter(|&p| covers(p, silo.bbox, ROBOPORT_RANGE as f64))
+        .collect();
+    let component = depot_component(&covering, &view.roboports);
+    for hm in &view.modules {
+        if module_mentions_item(&hm.module, item)
+            && module_in_silo_network(&hm.module, silo.bbox, &component)
+        {
+            return true;
+        }
+    }
+    view.plans.iter().any(|rec| {
+        rec.status != "abandoned"
+            && rec.plan.steps.iter().any(|s| step_mentions_item(s, item))
+            && rec
+                .plan
+                .steps
+                .iter()
+                .any(|s| step_targets_silo(s, silo.bbox, &component))
+    })
+}
+
+fn silo_key(silo: &HomeSilo) -> String {
+    format!("{},{}", silo.center.0.round() as i64, silo.center.1.round() as i64)
+}
+
+fn unix_now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mark_silo_hub_failed(
+    entries: &mut crate::core::Map,
+    report: &mut Json,
+    key: &str,
+    plan_id: &str,
+    silo_pos: &Json,
+    item: &str,
+    reason: String,
+    now: u64,
+) {
+    entries.insert(
+        key.to_string(),
+        json!({
+            "status": "failed",
+            "reason": reason,
+            "plan": plan_id,
+            "at": now,
+            "retry_after": now.saturating_add(SILO_HUB_SUPPLY_RETRY_COOLDOWN_S),
+        }),
+    );
+    report["skipped"].as_array_mut().unwrap().push(json!({
+        "silo": silo_pos,
+        "item": item,
+        "plan": plan_id,
+        "reason": reason,
+    }));
+}
+
+fn load_silo_hub_state(
+    store: &crate::world::WorldStore,
+    surface: &str,
+) -> crate::core::Map {
+    store
+        .with_snapshot(Some(surface), |snap| {
+            snap.district_data
+                .get(SILO_HUB_SUPPLY_STATE_KEY)
+                .and_then(|v| v.get("entries"))
+                .and_then(Json::as_object)
+                .cloned()
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_silo_hub_state(
+    store: &crate::world::WorldStore,
+    surface: &str,
+    entries: &crate::core::Map,
+) -> Result<()> {
+    let old = store.with_snapshot(Some(surface), |snap| {
+        snap.district_data
+            .get(SILO_HUB_SUPPLY_STATE_KEY)
+            .cloned()
+    })?;
+    let fresh = json!({"entries": Json::Object(entries.clone())});
+    if old.as_ref() == Some(&fresh) {
+        return Ok(());
+    }
+    let mut tx = WorldTransaction::new("silo_hub_supply");
+    tx.expected_district_data
+        .insert(SILO_HUB_SUPPLY_STATE_KEY.into(), old);
+    tx.district_data_updates
+        .insert(SILO_HUB_SUPPLY_STATE_KEY.into(), fresh);
+    store.commit(&tx, Some(surface))?;
+    Ok(())
+}
+
+enum SeedModuleResult {
+    Seeded { plan_id: String },
+    Failed(String),
+    NotPossible,
+}
+
+fn try_seed_small_module(
+    ctx: &LogisticsContext,
+    store: &crate::world::WorldStore,
+    home: &str,
+    silo: &HomeSilo,
+    item: &str,
+) -> SeedModuleResult {
+    const SEED_RATE: f64 = 0.1;
+    let data = ctx.data();
+    let Some(recipe) = data.recipes.get(item) else {
+        return SeedModuleResult::NotPossible;
+    };
+    if recipe.products.len() != 1
+        || recipe.products[0].name != item
+        || recipe.ingredients.is_empty()
+        || recipe.ingredients.iter().any(|a| a.kind != "item")
+        || !ctx.tech().recipe_enabled(item)
+    {
+        return SeedModuleResult::NotPossible;
+    }
+    let mut buses: Vec<(f64, String, BusState)> = store
+        .with_snapshot(Some(home), |snap| {
+            let mut out = Vec::new();
+            for (did, blob) in &snap.district_data {
+                let Some(raw) = blob.get("bus_state") else { continue };
+                let Ok(bus) = serde_json::from_value::<BusState>(raw.clone()) else { continue };
+                let dist = (bus.end_x as f64 - silo.center.0)
+                    .hypot(bus.geom().slot_y() as f64 - silo.center.1);
+                if dist <= SILO_HUB_SOURCE_MAX_DIST {
+                    out.push((dist, did.clone(), bus));
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+    if buses.is_empty() {
+        return SeedModuleResult::NotPossible;
+    }
+    buses.sort_by(|a, b| {
+        let same_a = silo.district.as_deref() == Some(a.1.as_str());
+        let same_b = silo.district.as_deref() == Some(b.1.as_str());
+        a.0.total_cmp(&b.0)
+            .then_with(|| same_b.cmp(&same_a))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let (_, did, bus) = buses.remove(0);
+    let ingredients_ok = recipe.ingredients.iter().all(|ing| {
+        let need = ing.amount * SEED_RATE;
+        bus.lanes.iter().any(|l| {
+            l.item == ing.name
+                && !l.has_key()
+                && !l.quota
+                && l.supply - l.demand + 1e-9 >= need
+        })
+    });
+    if !ingredients_ok {
+        return SeedModuleResult::NotPossible;
+    }
+    let _ = ctx.perception.refresh_tech_if_stale(5.0);
+    let bus_ctx = ctx.with_surface_and_district(home, &did);
+    let spec = json!({
+        "product": item,
+        "target_rate": SEED_RATE,
+        "district": did,
+        "mine": false,
+        "reuse": true,
+        "measure": false,
+    });
+    let brief = match crate::execution::planning::plan_locked(&bus_ctx, "module", &spec, None) {
+        Ok(brief) => brief,
+        Err(_) => return SeedModuleResult::NotPossible,
+    };
+    let plan_id = brief["id"].as_str().unwrap_or("").to_string();
+    if plan_id.is_empty() {
+        return SeedModuleResult::NotPossible;
+    }
+    let rec = store
+        .with_snapshot(Some(home), |s| s.plans.get(&plan_id).cloned())
+        .ok()
+        .flatten();
+    let Some(rec) = rec else {
+        return SeedModuleResult::NotPossible;
+    };
+    if rec.plan.steps.is_empty()
+        || !rec.plan.steps.iter().any(|s| {
+            s.kind == "module"
+                && (s.item.as_deref() == Some(item) || s.outputs.contains_key(item))
+        })
+    {
+        let _ = store.save_plan(&rec.plan, Some(home), "abandoned");
+        return SeedModuleResult::NotPossible;
+    }
+    match plan_run::run_locked(
+        &bus_ctx,
+        rec.clone(),
+        plan_run::Options {
+            mode: Some(BuildMode::Instant),
+            max_steps: rec.plan.steps.len().max(1),
+            wait: true,
+            timeout: 120.0,
+        },
+    ) {
+        Ok(progress)
+            if progress.get("ok") != Some(&Json::Bool(false))
+                && progress.list_of("left").is_empty() =>
+        {
+            SeedModuleResult::Seeded { plan_id }
+        }
+        Ok(progress) => {
+            let _ = store.save_plan(&rec.plan, Some(home), "abandoned");
+            let detail = progress
+                .list_of("results")
+                .iter()
+                .filter_map(|r| r["reason"].as_str())
+                .find(|r| !r.is_empty())
+                .unwrap_or("plan_pending");
+            SeedModuleResult::Failed(format!("module_build_failed: {detail}"))
+        }
+        Err(err) => {
+            let _ = store.save_plan(&rec.plan, Some(home), "abandoned");
+            SeedModuleResult::Failed(format!("module_build_failed: {err}"))
+        }
+    }
+}
+
+enum HomeSourcePick {
+    Found {
+        source: HomeLaneSource,
+        spare: f64,
+        distance: f64,
+    },
+    TooFar {
+        source: HomeLaneSource,
+        spare: f64,
+        distance: f64,
+    },
+    None,
+}
+
+fn pick_home_surplus_source(
+    ctx: &LogisticsContext,
+    home: &str,
+    view: &HomeSupplyView,
+    silo: &HomeSilo,
+    item: &str,
+) -> HomeSourcePick {
+    let mut measured: HashMap<String, Option<BTreeMap<i64, crate::execution::lane_measure::LaneReal>>> =
+        HashMap::new();
+    let mut cands: Vec<(f64, HomeLaneSource, f64)> = Vec::new();
+    for lane in view.lanes.iter().filter(|l| l.item == item) {
+        let mut effective = lane.spare.max(0.0);
+        if effective + 1e-9 < SILO_HUB_MIN_SOURCE_RATE {
+            let m = measured.entry(lane.district.clone()).or_insert_with(|| {
+                crate::execution::lane_measure::measure_once(
+                    &ctx.with_surface_and_district(home, &lane.district),
+                )
+                .ok()
+            });
+            let blocked = m
+                .as_ref()
+                .and_then(|map| map.get(&lane.lane_index))
+                .and_then(|row| row.spare)
+                .unwrap_or(0.0)
+                .max(0.0)
+                .min(lane.supply);
+            effective = effective.max(blocked);
+        }
+        if effective + 1e-9 < SILO_HUB_MIN_SOURCE_RATE {
+            continue;
+        }
+        let distance =
+            (lane.end_x as f64 - silo.center.0).hypot(lane.slot_y as f64 - silo.center.1);
+        cands.push((distance, lane.clone(), effective));
+    }
+    if cands.is_empty() {
+        return HomeSourcePick::None;
+    }
+    cands.sort_by(|a, b| {
+        let same_a = silo.district.as_deref() == Some(a.1.district.as_str());
+        let same_b = silo.district.as_deref() == Some(b.1.district.as_str());
+        a.0.total_cmp(&b.0)
+            .then_with(|| same_b.cmp(&same_a))
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.1.district.cmp(&b.1.district))
+            .then_with(|| a.1.lane_index.cmp(&b.1.lane_index))
+    });
+    let (distance, source, spare) = cands.remove(0);
+    if distance > SILO_HUB_SOURCE_MAX_DIST {
+        HomeSourcePick::TooFar {
+            source,
+            spare,
+            distance,
+        }
+    } else {
+        HomeSourcePick::Found {
+            source,
+            spare,
+            distance,
+        }
+    }
+}
+
+fn ensure_prepare_departure_silo_hub_supply(
+    ctx: &LogisticsContext,
+    name: &str,
+    result: &mut Json,
+) {
+    if result.get("stage").and_then(Json::as_str) != Some("prepare_departure") {
+        return;
+    }
+    let reason = result
+        .get("departure")
+        .and_then(|d| d.get("reason"))
+        .and_then(Json::as_str);
+    let awaiting = matches!(reason, Some("awaiting_hub_stores" | "ammo_low"));
+    if !awaiting {
+        return;
+    }
+    let report = match run_prepare_departure_silo_hub_supply(ctx, name, result) {
+        Ok(report) => report,
+        Err(err) => json!({"ok": false, "error": err.to_string()}),
+    };
+    if let Some(dep) = result.get_mut("departure").and_then(Json::as_object_mut) {
+        dep.insert("silo_hub_supply".into(), report);
+    }
+}
+
+fn run_prepare_departure_silo_hub_supply(
+    ctx: &LogisticsContext,
+    name: &str,
+    result: &Json,
+) -> Result<Json> {
+    let departure = result.get("departure").cloned().unwrap_or(Json::Null);
+    let store = district::store(ctx)?;
+    let initial_surface = ctx.surface();
+    let initial_silos = collect_surface_silos(store, &initial_surface).unwrap_or_default();
+    let mut status = match ctx.bridge().call(
+        "platform_status",
+        json!({"name": name, "surface": initial_surface, "silos": initial_silos}),
+    ) {
+        Ok(v) => v,
+        Err(_) => Json::Null,
+    };
+    let home = status
+        .get("stores_planet")
+        .and_then(Json::as_str)
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| VALID_PLANETS.contains(&s.as_str()))
+        .unwrap_or_else(|| initial_surface.clone());
+    let view = collect_home_supply_view(store, &home)?;
+    if home != initial_surface {
+        let centers: Vec<Vec<f64>> = view
+            .silos
+            .iter()
+            .map(|s| vec![s.center.0, s.center.1])
+            .collect();
+        if let Ok(refreshed) = ctx.bridge().call(
+            "platform_status",
+            json!({"name": name, "surface": home, "silos": centers}),
+        ) {
+            status = refreshed;
+        }
+    }
+    let data = ctx.data();
+    let required = required_silo_hub_items(&departure, &status, &data);
+    let mut report = json!({
+        "ok": true,
+        "surface": home,
+        "checked": 0,
+        "built": [],
+        "seeded": [],
+        "missing": [],
+        "skipped": [],
+        "supplied": [],
+    });
+    if view.silos.is_empty() {
+        report["skipped"] = json!([{"reason": "no_home_silos"}]);
+        return Ok(report);
+    }
+    if required.is_empty() {
+        report["skipped"] = json!([{"reason": "no_required_items"}]);
+        return Ok(report);
+    }
+    let mode = ctx.perception.build_policy().0;
+    if mode != BuildMode::Instant {
+        report["skipped"] = json!([{"reason": "mode_not_instant"}]);
+        return Ok(report);
+    }
+    let mut entries = load_silo_hub_state(store, &home);
+    let now = unix_now_s();
+    let mut missing_work: Vec<(HomeSilo, String, i64, i64)> = Vec::new();
+    let mut pending_work: Vec<(HomeSilo, String, String, u64)> = Vec::new();
+    for silo in &view.silos {
+        report["checked"] = json!(report["checked"].as_u64().unwrap_or(0) + 1);
+        let silo_pos = json!([silo.center.0, silo.center.1]);
+        if let Some(row) = status_row_for_silo(&status, silo.center) {
+            if row.get("logistic_coverage") == Some(&Json::Bool(false)) {
+                report["skipped"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"silo": silo_pos, "reason": "no_logistic_coverage"}));
+                continue;
+            }
+        }
+        let covering: Vec<Point> = view
+            .roboports
+            .iter()
+            .copied()
+            .filter(|&p| covers(p, silo.bbox, ROBOPORT_RANGE as f64))
+            .collect();
+        let mut net_items: Option<BTreeMap<String, i64>> = None;
+        for (item, target) in &required {
+            let key = format!("{}|{}", silo_key(silo), item);
+            if let Some(entry) = entries.get(&key) {
+                let st = entry.get("status").and_then(Json::as_str).unwrap_or("");
+                if st == "built" {
+                    report["supplied"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"silo": silo_pos, "item": item, "via": "state"}));
+                    continue;
+                }
+                if st == "pending" {
+                    pending_work.push((
+                        silo.clone(),
+                        item.clone(),
+                        entry
+                            .get("plan")
+                            .and_then(Json::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        entry.get("at").and_then(Json::as_u64).unwrap_or(0),
+                    ));
+                    continue;
+                }
+            }
+            if net_items.is_none() {
+                net_items = Some(network_items_for_silo(ctx, &home, &covering));
+            }
+            let have = net_items
+                .as_ref()
+                .and_then(|m| m.get(item).copied())
+                .unwrap_or(0);
+            if have >= 1 {
+                report["supplied"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"silo": silo_pos, "item": item, "via": "network", "have": have}));
+                continue;
+            }
+            if silo_ledger_planned_supply(&view, silo, item) {
+                report["supplied"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"silo": silo_pos, "item": item, "via": "ledger"}));
+                continue;
+            }
+            if let Some(entry) = entries.get(&key) {
+                let st = entry.get("status").and_then(Json::as_str).unwrap_or("");
+                let retry_after = entry.get("retry_after").and_then(Json::as_u64).unwrap_or(0);
+                if st == "failed" && now < retry_after {
+                    let reason = entry
+                        .get("reason")
+                        .and_then(Json::as_str)
+                        .unwrap_or("cooldown");
+                    report["skipped"].as_array_mut().unwrap().push(json!({
+                        "silo": silo_pos,
+                        "item": item,
+                        "reason": reason,
+                        "cooldown": true,
+                    }));
+                    continue;
+                }
+            }
+            report["missing"].as_array_mut().unwrap().push(json!({
+                "silo": silo_pos,
+                "item": item,
+                "have": have,
+                "target": target,
+            }));
+            missing_work.push((silo.clone(), item.clone(), have, *target));
+        }
+    }
+
+    let mut attempted_site = !pending_work.is_empty();
+    for (silo, item, plan_id, at) in pending_work {
+        let silo_pos = json!([silo.center.0, silo.center.1]);
+        let key = format!("{}|{}", silo_key(&silo), item);
+        if plan_id.is_empty() {
+            mark_silo_hub_failed(&mut entries, &mut report, &key, &plan_id, &silo_pos, &item, "plan_missing".into(), now);
+            continue;
+        }
+        if now.saturating_sub(at) > SILO_HUB_PENDING_MAX_AGE_S {
+            mark_silo_hub_failed(&mut entries, &mut report, &key, &plan_id, &silo_pos, &item, "pending_timeout".into(), now);
+            continue;
+        }
+        let rec = store.with_snapshot(Some(&home), |s| s.plans.get(&plan_id).cloned())?;
+        let Some(rec) = rec else {
+            mark_silo_hub_failed(&mut entries, &mut report, &key, &plan_id, &silo_pos, &item, "plan_missing".into(), now);
+            continue;
+        };
+        if rec.status == "abandoned" {
+            mark_silo_hub_failed(&mut entries, &mut report, &key, &plan_id, &silo_pos, &item, "plan_abandoned".into(), now);
+            continue;
+        }
+        let already_done = rec
+            .plan
+            .steps
+            .iter()
+            .all(|s| matches!(s.status.as_str(), "done" | "skipped"));
+        let finished = if already_done {
+            Ok(())
+        } else {
+            let src_ctx = ctx.with_surface_and_district(&home, &rec.plan.district_id);
+            match plan_run::run_locked(
+                &src_ctx,
+                rec.clone(),
+                plan_run::Options {
+                    mode: Some(BuildMode::Instant),
+                    max_steps: rec.plan.steps.len().max(1),
+                    wait: true,
+                    timeout: 120.0,
+                },
+            ) {
+                Ok(progress) if progress.get("ok") != Some(&Json::Bool(false))
+                    && progress.list_of("left").is_empty() => Ok(()),
+                Ok(progress) if progress.get("ok") == Some(&Json::Bool(false)) => {
+                    let _ = store.save_plan(&rec.plan, Some(&home), "abandoned");
+                    let detail = progress
+                        .list_of("results")
+                        .iter()
+                        .filter_map(|r| r["reason"].as_str())
+                        .find(|r| !r.is_empty())
+                        .unwrap_or("step failed");
+                    Err(format!("build_failed: {detail}"))
+                }
+                Ok(_) => {
+                    let _ = store.save_plan(&rec.plan, Some(&home), "abandoned");
+                    Err("plan_pending".into())
+                }
+                Err(err) => {
+                    let _ = store.save_plan(&rec.plan, Some(&home), "abandoned");
+                    Err(format!("build_failed: {err}"))
+                }
+            }
+        };
+        match finished {
+            Ok(()) => {
+                entries.insert(
+                    key,
+                    json!({
+                        "status": "built",
+                        "plan": plan_id,
+                        "item": item,
+                        "silo": [silo.center.0, silo.center.1],
+                        "at": now,
+                    }),
+                );
+                report["built"].as_array_mut().unwrap().push(json!({
+                    "silo": silo_pos,
+                    "item": item,
+                    "plan": plan_id,
+                    "resumed": true,
+                }));
+            }
+            Err(reason) => {
+                mark_silo_hub_failed(&mut entries, &mut report, &key, &plan_id, &silo_pos, &item, reason, now)
+            }
+        }
+    }
+
+    for (silo, item, have, target) in missing_work {
+        let silo_pos = json!([silo.center.0, silo.center.1]);
+        let key = format!("{}|{}", silo_key(&silo), item);
+        if attempted_site {
+            report["skipped"].as_array_mut().unwrap().push(json!({
+                "silo": silo_pos,
+                "item": item,
+                "reason": "attempt_budget",
+            }));
+            continue;
+        }
+        let (source, spare, source_distance) = match pick_home_surplus_source(ctx, &home, &view, &silo, &item) {
+            HomeSourcePick::Found {
+                source,
+                spare,
+                distance,
+            } => (source, spare, distance),
+            HomeSourcePick::TooFar {
+                source,
+                spare,
+                distance,
+            } => {
+                let reason = "source_too_far";
+                entries.insert(
+                    key,
+                    json!({
+                        "status": "failed",
+                        "reason": reason,
+                        "source": {"district": source.district, "lane": source.lane_index, "spare": spare, "distance": distance},
+                        "at": now,
+                        "retry_after": now.saturating_add(SILO_HUB_SUPPLY_RETRY_COOLDOWN_S),
+                    }),
+                );
+                report["skipped"].as_array_mut().unwrap().push(json!({
+                    "silo": silo_pos,
+                    "item": item,
+                    "have": have,
+                    "reason": reason,
+                    "source": {"district": source.district, "lane": source.lane_index, "spare": spare, "distance": distance},
+                }));
+                continue;
+            }
+            HomeSourcePick::None => {
+                let already_seeded = entries
+                    .get(&key)
+                    .and_then(|e| e.get("status"))
+                    .and_then(Json::as_str)
+                    == Some("seeded");
+                if !already_seeded {
+                    match try_seed_small_module(ctx, store, &home, &silo, &item) {
+                        SeedModuleResult::Seeded { plan_id } => {
+                            attempted_site = true;
+                            entries.insert(
+                                key,
+                                json!({
+                                    "status": "seeded",
+                                    "plan": plan_id,
+                                    "item": item,
+                                    "silo": [silo.center.0, silo.center.1],
+                                    "at": now,
+                                }),
+                            );
+                            report["seeded"].as_array_mut().unwrap().push(json!({
+                                "silo": silo_pos,
+                                "item": item,
+                                "plan": plan_id,
+                            }));
+                            continue;
+                        }
+                        SeedModuleResult::Failed(reason) => {
+                            attempted_site = true;
+                            entries.insert(
+                                key,
+                                json!({
+                                    "status": "failed",
+                                    "reason": reason,
+                                    "at": now,
+                                    "retry_after": now.saturating_add(SILO_HUB_SUPPLY_RETRY_COOLDOWN_S),
+                                }),
+                            );
+                            report["skipped"].as_array_mut().unwrap().push(json!({
+                                "silo": silo_pos,
+                                "item": item,
+                                "have": have,
+                                "reason": reason,
+                            }));
+                            continue;
+                        }
+                        SeedModuleResult::NotPossible => {}
+                    }
+                }
+                entries.insert(
+                    key,
+                    json!({
+                        "status": "failed",
+                        "reason": "no_surplus",
+                        "at": now,
+                        "retry_after": now.saturating_add(SILO_HUB_SUPPLY_RETRY_COOLDOWN_S),
+                    }),
+                );
+                report["skipped"].as_array_mut().unwrap().push(json!({
+                    "silo": silo_pos,
+                    "item": item,
+                    "have": have,
+                    "reason": "no_surplus",
+                }));
+                continue;
+            }
+        };
+        let rate = spare.min(SILO_HUB_SUPPLY_RATE);
+        if rate <= 1e-6 {
+            entries.insert(
+                key,
+                json!({
+                    "status": "failed",
+                    "reason": "no_surplus",
+                    "at": now,
+                    "retry_after": now.saturating_add(SILO_HUB_SUPPLY_RETRY_COOLDOWN_S),
+                }),
+            );
+            report["skipped"].as_array_mut().unwrap().push(json!({
+                "silo": silo_pos,
+                "item": item,
+                "reason": "no_surplus",
+            }));
+            continue;
+        }
+        let src_ctx = ctx.with_surface_and_district(&home, &source.district);
+        let src_data = src_ctx.data();
+        let inserter = src_ctx.tech().best("inserter", &src_data, None);
+        let pole = src_ctx.tech().best("pole", &src_data, None);
+        let limit = target.max(1);
+        attempted_site = true;
+        let relay = match find_silo_export_relay_site(
+            &src_ctx,
+            &home,
+            silo.bbox,
+            &item,
+            limit,
+            &inserter,
+            &pole,
+        ) {
+            Ok(found) => found,
+            Err(err) => {
+                let reason = format!("relay_site_error: {err}");
+                entries.insert(
+                    key,
+                    json!({
+                        "status": "failed",
+                        "reason": reason,
+                        "at": now,
+                        "retry_after": now.saturating_add(SILO_HUB_SUPPLY_RETRY_COOLDOWN_S),
+                    }),
+                );
+                report["skipped"].as_array_mut().unwrap().push(json!({
+                    "silo": silo_pos,
+                    "item": item,
+                    "reason": reason,
+                }));
+                continue;
+            }
+        };
+        let Some((relay_ents, inlet, rp_center)) = relay else {
+            entries.insert(
+                key,
+                json!({
+                    "status": "failed",
+                    "reason": "no_relay_site",
+                    "at": now,
+                    "retry_after": now.saturating_add(SILO_HUB_SUPPLY_RETRY_COOLDOWN_S),
+                }),
+            );
+            report["skipped"].as_array_mut().unwrap().push(json!({
+                "silo": silo_pos,
+                "item": item,
+                "reason": "no_relay_site",
+            }));
+            continue;
+        };
+        let plan_id = format!(
+            "silo-hub-{home}-{}",
+            short_hash(&[&home, &silo_key(&silo), &item])
+        );
+        let existing = store
+            .with_snapshot(Some(&home), |s| s.plans.get(&plan_id).cloned())?;
+        if let Some(rec) = existing {
+            if rec.status == "abandoned" {
+                let reason = "plan_abandoned";
+                entries.insert(
+                    key,
+                    json!({
+                        "status": "failed",
+                        "reason": reason,
+                        "plan": plan_id,
+                        "at": now,
+                        "retry_after": now.saturating_add(SILO_HUB_SUPPLY_RETRY_COOLDOWN_S),
+                    }),
+                );
+                report["skipped"].as_array_mut().unwrap().push(json!({
+                    "silo": silo_pos,
+                    "item": item,
+                    "plan": plan_id,
+                    "reason": reason,
+                }));
+                continue;
+            }
+            entries.insert(
+                key,
+                json!({"status": "pending", "plan": plan_id, "at": now}),
+            );
+            report["skipped"].as_array_mut().unwrap().push(json!({
+                "silo": silo_pos,
+                "item": item,
+                "plan": plan_id,
+                "reason": "already_planned",
+            }));
+            continue;
+        }
+        let mut plan = Plan::new(&plan_id, "silo-hub-supply", 0.0);
+        plan.district_id = source.district.clone();
+        let mut export = PlanStep::new("export", "bus_export", &format!("从总线导出 {item} 供给发射井网络"));
+        export.params = district::map(json!({
+            "item": item,
+            "rate": rate,
+            "belt": source.belt,
+            "pole": source.pole,
+            "_tap_from": { item.clone(): {"lane": source.lane_index} },
+            "_tap_priority": "old",
+        }));
+        export.inputs.insert(item.clone(), rate);
+        let mut relay_step = PlanStep::new("relay", "standalone", &format!("发射井旁建造 {item} 出口中继站"));
+        relay_step.params = district::map(json!({
+            "entities": relay_ents,
+            "_relay_roboport": [rp_center.0, rp_center.1],
+        }));
+        let mut belt_step = PlanStep::new("belt", "belt_link", &format!("传送带运送 {item} 至发射井中继站"));
+        belt_step.params = district::map(json!({
+            "from": "export",
+            "from_port": "out",
+            "to": "relay",
+            "to_port": "in",
+            "_to_at": [inlet.0, inlet.1],
+            "_to_dir": N,
+            "belt": source.belt,
+        }));
+        belt_step.needs = vec!["export".into(), "relay".into()];
+        plan.steps = vec![export, relay_step, belt_step];
+        let saved = store.save_plan(&plan, Some(&home), "pending")?;
+        let Some(rec) = saved.plans.get(&plan_id).cloned() else {
+            let reason = "plan_save_missing";
+            entries.insert(
+                key,
+                json!({
+                    "status": "failed",
+                    "reason": reason,
+                    "at": now,
+                    "retry_after": now.saturating_add(SILO_HUB_SUPPLY_RETRY_COOLDOWN_S),
+                }),
+            );
+            report["skipped"].as_array_mut().unwrap().push(json!({
+                "silo": silo_pos,
+                "item": item,
+                "reason": reason,
+            }));
+            continue;
+        };
+        match plan_run::run_locked(
+            &src_ctx,
+            rec,
+            plan_run::Options {
+                mode: Some(BuildMode::Instant),
+                max_steps: 4,
+                wait: true,
+                timeout: 120.0,
+            },
+        ) {
+            Ok(progress) if progress.get("ok") == Some(&Json::Bool(false)) => {
+                let _ = store.save_plan(&plan, Some(&home), "abandoned");
+                let detail = progress
+                    .list_of("results")
+                    .iter()
+                    .filter_map(|r| r["reason"].as_str())
+                    .find(|r| !r.is_empty())
+                    .unwrap_or("step failed");
+                let reason = format!("build_failed: {detail}");
+                entries.insert(
+                    key,
+                    json!({
+                        "status": "failed",
+                        "reason": reason,
+                        "plan": plan_id,
+                        "at": now,
+                        "retry_after": now.saturating_add(SILO_HUB_SUPPLY_RETRY_COOLDOWN_S),
+                    }),
+                );
+                report["skipped"].as_array_mut().unwrap().push(json!({
+                    "silo": silo_pos,
+                    "item": item,
+                    "plan": plan_id,
+                    "reason": reason,
+                }));
+            }
+            Ok(progress) if progress.list_of("left").is_empty() => {
+                entries.insert(
+                    key,
+                    json!({
+                        "status": "built",
+                        "plan": plan_id,
+                        "item": item,
+                        "silo": [silo.center.0, silo.center.1],
+                        "source": {"district": source.district, "lane": source.lane_index, "rate": rate, "distance": source_distance},
+                        "at": now,
+                    }),
+                );
+                report["built"].as_array_mut().unwrap().push(json!({
+                    "silo": silo_pos,
+                    "item": item,
+                    "plan": plan_id,
+                    "source": {"district": source.district, "lane": source.lane_index, "rate": rate, "distance": source_distance},
+                    "have": have,
+                    "target": target,
+                }));
+            }
+            Ok(_) => {
+                entries.insert(
+                    key,
+                    json!({
+                        "status": "pending",
+                        "plan": plan_id,
+                        "item": item,
+                        "silo": [silo.center.0, silo.center.1],
+                        "at": now,
+                    }),
+                );
+                report["built"].as_array_mut().unwrap().push(json!({
+                    "silo": silo_pos,
+                    "item": item,
+                    "plan": plan_id,
+                    "pending": true,
+                    "source": {"district": source.district, "lane": source.lane_index, "rate": rate, "distance": source_distance},
+                }));
+            }
+            Err(err) => {
+                let _ = store.save_plan(&plan, Some(&home), "abandoned");
+                let reason = format!("build_failed: {err}");
+                entries.insert(
+                    key,
+                    json!({
+                        "status": "failed",
+                        "reason": reason,
+                        "plan": plan_id,
+                        "at": now,
+                        "retry_after": now.saturating_add(SILO_HUB_SUPPLY_RETRY_COOLDOWN_S),
+                    }),
+                );
+                report["skipped"].as_array_mut().unwrap().push(json!({
+                    "silo": silo_pos,
+                    "item": item,
+                    "plan": plan_id,
+                    "reason": reason,
+                }));
+            }
+        }
+    }
+    if let Err(err) = save_silo_hub_state(store, &home, &entries) {
+        report["state_save_error"] = json!(err.to_string());
+    }
+    Ok(report)
 }
 
 const MIN_SILO_LOGISTIC_ROBOTS: i64 = 10;
@@ -10181,6 +11507,898 @@ mod tests {
         assert_eq!(bridge.landing_reqs.lock().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    mod silo_hub_supply_tests {
+        use super::super::{ensure_prepare_departure_silo_hub_supply, ROBOPORT};
+        use crate::core::{Bridge, Error, Json, JsonExt, Result, Settings};
+        use crate::geometry::bus_layout::BusManager;
+        use crate::geometry::templates::production;
+        use crate::logistics::LogisticsContext;
+        use crate::perception::PerceptionEngine;
+        use crate::rules::{gamedata::bundled_space_age, TechState};
+        use crate::world::{Plan, PlanStep, WorldStore, WorldTransaction};
+        use indexmap::IndexMap;
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex, RwLock};
+
+        struct SiloHubMockBridge {
+            calls: Mutex<Vec<(String, Json)>>,
+            jobs: Mutex<Vec<Json>>,
+            silo_a: (f64, f64),
+            silo_b: (f64, f64),
+            items_a: BTreeMap<String, i64>,
+            items_b: BTreeMap<String, i64>,
+            full_output: bool,
+        }
+
+        impl Bridge for SiloHubMockBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                self.calls.lock().unwrap().push((cmd.to_string(), args.clone()));
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 100})),
+                    "export_prototypes" => Ok(json!({})),
+                    "set_config" => Ok(json!({"ok": true})),
+                    "get_config" => Ok(json!({
+                        "human_margin": 2,
+                        "build_mode": "instant",
+                        "build_mode_from_game": true,
+                        "free_materials": false,
+                        "auto_craft": false
+                    })),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "enemy_bases" => Ok(json!({"bases": [], "demolishers": []})),
+                    "enemy_mode" => Ok(json!({"no_enemies": true})),
+                    "job_status" => {
+                        let jobs = self.jobs.lock().unwrap();
+                        if let Some(id) = args["id"].as_u64() {
+                            Ok(jobs
+                                .iter()
+                                .find(|j| j["id"].as_u64() == Some(id))
+                                .cloned()
+                                .unwrap_or_else(|| json!({"id": id, "state": "gone"})))
+                        } else {
+                            Ok(json!(jobs.clone()))
+                        }
+                    }
+                    "check_placement" => {
+                        let n = args.list_of("entities").len();
+                        Ok(json!({
+                            "preflight": {"conflict": 0, "exists": 0, "ok": n},
+                            "conflicts": []
+                        }))
+                    }
+                    "build" => {
+                        let mut jobs = self.jobs.lock().unwrap();
+                        let jid = (jobs.len() + 1) as u64;
+                        let n = args.list_of("entities").len();
+                        jobs.push(json!({
+                            "id": jid,
+                            "label": args["label"],
+                            "state": "done",
+                            "placed": n,
+                            "built": n,
+                            "failed": 0
+                        }));
+                        Ok(json!({
+                            "ok": true,
+                            "accepted": true,
+                            "job": jid,
+                            "state": "done",
+                            "placed": n,
+                            "built": n
+                        }))
+                    }
+                    "pole_networks" => {
+                        Ok(json!({"networks": [{"id": 1, "gen_ready": 1, "poles": []}]}))
+                    }
+                    "scan_area" => {
+                        let a = args["area"].as_array().unwrap();
+                        let x0 = a[0][0].as_i64().unwrap();
+                        let y0 = a[0][1].as_i64().unwrap();
+                        let x1 = a[1][0].as_i64().unwrap();
+                        let y1 = a[1][1].as_i64().unwrap();
+                        let w = (x1 - x0).max(1) as usize;
+                        let h = (y1 - y0).max(1) as usize;
+                        let row = ".".repeat(w);
+                        Ok(json!({"x0": x0, "y0": y0, "rows": vec![row; h]}))
+                    }
+                    "platform_status" => Ok(json!({
+                        "exists": true,
+                        "hub": true,
+                        "ai_owned": true,
+                        "index": 1,
+                        "layout": "inner_freighter",
+                        "stores_planet": "nauvis",
+                        "location": "nauvis",
+                        "connection": null,
+                        "hub_items": {},
+                        "silos": [
+                            {
+                                "x": self.silo_a.0,
+                                "y": self.silo_a.1,
+                                "status": "rocket_ready",
+                                "logistic_coverage": true
+                            },
+                            {
+                                "x": self.silo_b.0,
+                                "y": self.silo_b.1,
+                                "status": "rocket_ready",
+                                "logistic_coverage": true
+                            }
+                        ]
+                    })),
+                    "platform_network" => {
+                        let pts = args.list_of("roboports");
+                        let mut sx = 0.0;
+                        let mut sy = 0.0;
+                        let mut n = 0usize;
+                        for p in pts {
+                            if let (Some(x), Some(y)) = (p[0].as_f64(), p[1].as_f64()) {
+                                sx += x;
+                                sy += y;
+                                n += 1;
+                            }
+                        }
+                        let (qx, qy) = if n > 0 {
+                            (sx / n as f64, sy / n as f64)
+                        } else {
+                            (self.silo_a.0, self.silo_a.1)
+                        };
+                        let near_a = (qx - self.silo_a.0).hypot(qy - self.silo_a.1)
+                            <= (qx - self.silo_b.0).hypot(qy - self.silo_b.1);
+                        let items = if near_a { &self.items_a } else { &self.items_b };
+                        Ok(json!([{
+                            "x": qx,
+                            "y": qy,
+                            "robots": 50,
+                            "idle": 50,
+                            "items": items,
+                            "cells": 1
+                        }]))
+                    }
+                    "platform_requests" => {
+                        Ok(json!({"ok": true, "count": 1, "silos": {"updated": 1}}))
+                    }
+                    "machine_flow" => {
+                        let boxes = args.list_of("boxes");
+                        let out: Vec<Json> = boxes
+                            .iter()
+                            .map(|b| {
+                                let x0 = b[0].as_f64().unwrap_or(0.0);
+                                let rate = if x0 > 500.0 { 0.06666666666666667 } else { 0.1 };
+                                if self.full_output {
+                                    json!({
+                                        "firearm-magazine": {
+                                            "cap": rate, "w": 0.0, "b": rate,
+                                            "s": 0.0, "o": 0.0, "n": 1
+                                        }
+                                    })
+                                } else {
+                                    json!({})
+                                }
+                            })
+                            .collect();
+                        Ok(json!({"boxes": out}))
+                    }
+                    "landing_pads" => Ok(json!({"pads": []})),
+                    "landing_request" => Ok(json!({"ok": true, "pads": []})),
+                    "platform_schedule" => {
+                        Ok(json!({"ok": true, "records_set": 0, "paused": false}))
+                    }
+                    other => Err(Error::Command(format!(
+                        "unexpected silo hub mock call: {other}"
+                    ))),
+                }
+            }
+        }
+
+        struct SiloHubFixture {
+            dir: PathBuf,
+            store: Arc<WorldStore>,
+            bridge: Arc<SiloHubMockBridge>,
+            ctx: LogisticsContext,
+            silo_a: (f64, f64),
+            silo_b: (f64, f64),
+        }
+
+        impl Drop for SiloHubFixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        fn fixture(
+            demand: f64,
+            items_a: BTreeMap<String, i64>,
+            items_b: BTreeMap<String, i64>,
+        ) -> SiloHubFixture {
+            let data = bundled_space_age();
+            let dir = std::env::temp_dir().join(format!(
+                "fai-silo-hub-supply-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = WorldStore::new(&dir, "nauvis");
+
+            let items = vec!["firearm-magazine".to_string()];
+            let supply = IndexMap::from([("firearm-magazine".to_string(), 5.0)]);
+            let mut bus_a = BusManager::create(
+                0,
+                0,
+                &items,
+                "transport-belt",
+                6,
+                4,
+                "medium-electric-pole",
+                &supply,
+                data.clone(),
+                true,
+            )
+            .unwrap();
+            if demand != 0.0 {
+                bus_a.state.lanes[0].demand = demand;
+            }
+            let silo_lay = production::layout(
+                "silo",
+                &json!({
+                    "items": ["low-density-structure", "processing-unit", "rocket-fuel"],
+                    "recipe": "rocket-part",
+                    "roboport": true,
+                    "belt": "transport-belt",
+                    "inserter": "fast-inserter",
+                    "pole": "medium-electric-pole"
+                }),
+                &data,
+            )
+            .unwrap();
+            bus_a
+                .add_module(&silo_lay, Some("a:silo"), "silo", Some(0))
+                .unwrap();
+            let silo_a_ent = bus_a
+                .state
+                .module("a:silo")
+                .unwrap()
+                .entities
+                .iter()
+                .find(|e| e.name == "rocket-silo")
+                .expect("silo A entity");
+            let silo_a = silo_a_ent.center();
+            assert!(
+                bus_a
+                    .state
+                    .module("a:silo")
+                    .unwrap()
+                    .entities
+                    .iter()
+                    .any(|e| e.name == ROBOPORT),
+                "silo A module must contain its roboport"
+            );
+
+            let empty_items: Vec<String> = Vec::new();
+            let empty_supply: IndexMap<String, f64> = IndexMap::new();
+            let mut bus_b = BusManager::create(
+                1000,
+                0,
+                &empty_items,
+                "transport-belt",
+                6,
+                4,
+                "medium-electric-pole",
+                &empty_supply,
+                data.clone(),
+                true,
+            )
+            .unwrap();
+            bus_b
+                .add_module(&silo_lay, Some("b:silo"), "silo", Some(1000))
+                .unwrap();
+            let silo_b_ent = bus_b
+                .state
+                .module("b:silo")
+                .unwrap()
+                .entities
+                .iter()
+                .find(|e| e.name == "rocket-silo")
+                .expect("silo B entity");
+            let silo_b = silo_b_ent.center();
+            assert!(
+                bus_b
+                    .state
+                    .module("b:silo")
+                    .unwrap()
+                    .entities
+                    .iter()
+                    .any(|e| e.name == ROBOPORT),
+                "silo B module must contain its roboport"
+            );
+            assert!(
+                (silo_a.0 - silo_b.0).abs().max((silo_a.1 - silo_b.1).abs()) > 48.0,
+                "home silos must be in separate roboport networks"
+            );
+
+            let mut tx = WorldTransaction::new("seed-silo-hub-supply");
+            tx.district_data_updates.insert(
+                "bus-a".into(),
+                json!({"bus_state": serde_json::to_value(&bus_a.state).unwrap()}),
+            );
+            tx.district_data_updates.insert(
+                "bus-b".into(),
+                json!({"bus_state": serde_json::to_value(&bus_b.state).unwrap()}),
+            );
+            store.commit(&tx, Some("nauvis")).unwrap();
+
+            let bridge = Arc::new(SiloHubMockBridge {
+                calls: Mutex::new(Vec::new()),
+                jobs: Mutex::new(Vec::new()),
+                silo_a,
+                silo_b,
+                items_a,
+                items_b,
+                full_output: false,
+            });
+            let settings = Arc::new(RwLock::new(Settings {
+                surface: "nauvis".into(),
+                ..Default::default()
+            }));
+            let perception = Arc::new(PerceptionEngine::new(
+                settings.clone(),
+                bridge.clone(),
+                Some(data),
+                Some(TechState::everything()),
+            ));
+            let ctx = LogisticsContext::new(
+                settings,
+                perception,
+                Some(store.clone()),
+                Some("bus-a".into()),
+                None,
+            );
+            SiloHubFixture {
+                dir,
+                store,
+                bridge,
+                ctx,
+                silo_a,
+                silo_b,
+            }
+        }
+
+        fn measured_fixture() -> SiloHubFixture {
+            let data = bundled_space_age();
+            let dir = std::env::temp_dir().join(format!(
+                "fai-silo-hub-measured-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = WorldStore::new(&dir, "nauvis");
+            let producer = |rate: f64| {
+                production::layout(
+                    "module",
+                    &json!({
+                        "product": "firearm-magazine",
+                        "rate": rate,
+                        "stages": [{
+                            "west": "firearm-magazine",
+                            "east": null,
+                            "n_west": 1,
+                            "n_east": 0
+                        }],
+                        "x_items": ["iron-plate"],
+                        "y_items": [],
+                        "x_rates": {"iron-plate": rate * 4.0},
+                        "y_rates": {},
+                        "assembler": "assembling-machine-2",
+                        "long_inserter": "fast-inserter",
+                        "out_inserter": "fast-inserter",
+                        "modules": {},
+                        "beacons": false,
+                        "beacon_modules": [],
+                        "belt": "transport-belt",
+                        "inserter": "fast-inserter",
+                        "pole": "medium-electric-pole"
+                    }),
+                    &data,
+                )
+                .unwrap()
+            };
+            let silo_lay = production::layout(
+                "silo",
+                &json!({
+                    "items": ["low-density-structure", "processing-unit", "rocket-fuel"],
+                    "recipe": "rocket-part",
+                    "roboport": true,
+                    "belt": "transport-belt",
+                    "inserter": "fast-inserter",
+                    "pole": "medium-electric-pole"
+                }),
+                &data,
+            )
+            .unwrap();
+
+            let mut bus_a = BusManager::create(
+                -61,
+                -144,
+                &["iron-plate".to_string()],
+                "transport-belt",
+                6,
+                4,
+                "medium-electric-pole",
+                &IndexMap::from([("iron-plate".to_string(), 2.0)]),
+                data.clone(),
+                true,
+            )
+            .unwrap();
+            bus_a
+                .add_module(&producer(0.1), Some("p7:s21-firearm-magazine"), "module", Some(132))
+                .unwrap();
+            bus_a
+                .add_module(&silo_lay, Some("p8:s33-silo"), "silo", Some(289))
+                .unwrap();
+            let lane_a = bus_a
+                .state
+                .lanes
+                .iter_mut()
+                .find(|l| l.item == "firearm-magazine" && !l.has_key())
+                .expect("military magazine lane");
+            lane_a.supply = 0.1;
+            lane_a.demand = 0.1;
+            bus_a.state.end_x = 262;
+            let silo_a = bus_a
+                .state
+                .module("p8:s33-silo")
+                .unwrap()
+                .entities
+                .iter()
+                .find(|e| e.name == "rocket-silo")
+                .expect("silo A entity")
+                .center();
+
+            let supply_b = IndexMap::from([
+                ("iron-plate".to_string(), 2.0),
+                ("firearm-magazine".to_string(), 0.0),
+            ]);
+            let items_b = vec![
+                "iron-plate".to_string(),
+                "firearm-magazine".to_string(),
+                "firearm-magazine".to_string(),
+            ];
+            let mut bus_b = BusManager::create(
+                3000,
+                -244,
+                &items_b,
+                "transport-belt",
+                6,
+                4,
+                "medium-electric-pole",
+                &supply_b,
+                data.clone(),
+                true,
+            )
+            .unwrap();
+            bus_b.state.lanes[1].key = Some("p18:platform:firearm-magazine".into());
+            bus_b.state.lanes[1].supply = 1.4444444444444444;
+            bus_b.state.lanes[1].demand = 1.4444444444444444;
+            bus_b.state.lanes[2].supply = 0.0;
+            bus_b.state.lanes[2].demand = 0.0;
+            bus_b
+                .add_module(&silo_lay, Some("p18:s81-silo"), "silo", Some(3240))
+                .unwrap();
+            bus_b
+                .add_module(&producer(0.06666666666666667), Some("p20:s1-firearm-magazine"), "module", Some(3271))
+                .unwrap();
+            let lane_b = bus_b
+                .state
+                .lanes
+                .iter_mut()
+                .filter(|l| l.item == "firearm-magazine" && !l.has_key())
+                .last()
+                .expect("orbit unkeyed magazine lane");
+            lane_b.supply = 0.06666666666666667;
+            lane_b.demand = 0.06666666666666667;
+            bus_b.state.end_x = 3400;
+            let silo_b = bus_b
+                .state
+                .module("p18:s81-silo")
+                .unwrap()
+                .entities
+                .iter()
+                .find(|e| e.name == "rocket-silo")
+                .expect("silo B entity")
+                .center();
+            assert!(
+                (silo_a.0 - silo_b.0).abs().max((silo_a.1 - silo_b.1).abs()) > 400.0,
+                "regression silos must be far apart: {silo_a:?} {silo_b:?}"
+            );
+
+            let mut tx = WorldTransaction::new("seed-silo-hub-measured");
+            tx.district_data_updates.insert(
+                "bus-nauvis-military".into(),
+                json!({"bus_state": serde_json::to_value(&bus_a.state).unwrap()}),
+            );
+            tx.district_data_updates.insert(
+                "bus-nauvis-orbit".into(),
+                json!({"bus_state": serde_json::to_value(&bus_b.state).unwrap()}),
+            );
+            store.commit(&tx, Some("nauvis")).unwrap();
+            let bridge = Arc::new(SiloHubMockBridge {
+                calls: Mutex::new(Vec::new()),
+                jobs: Mutex::new(Vec::new()),
+                silo_a,
+                silo_b,
+                items_a: BTreeMap::from([
+                    ("firearm-magazine".to_string(), 0),
+                    ("repair-pack".to_string(), 200),
+                ]),
+                items_b: BTreeMap::from([
+                    ("firearm-magazine".to_string(), 2000),
+                    ("repair-pack".to_string(), 200),
+                ]),
+                full_output: true,
+            });
+            let settings = Arc::new(RwLock::new(Settings {
+                surface: "nauvis".into(),
+                ..Default::default()
+            }));
+            let perception = Arc::new(PerceptionEngine::new(
+                settings.clone(),
+                bridge.clone(),
+                Some(data),
+                Some(TechState::everything()),
+            ));
+            let ctx = LogisticsContext::new(
+                settings,
+                perception,
+                Some(store.clone()),
+                Some("bus-nauvis-military".into()),
+                None,
+            );
+            SiloHubFixture {
+                dir,
+                store,
+                bridge,
+                ctx,
+                silo_a,
+                silo_b,
+            }
+        }
+
+        #[test]
+        fn measured_full_output_military_lane_feeds_silo_a_not_keyed_orbit_lane() {
+            let fx = measured_fixture();
+            let mut result = prepare_result();
+            ensure_prepare_departure_silo_hub_supply(&fx.ctx, "Test freighter", &mut result);
+            let report = result["departure"]["silo_hub_supply"].clone();
+            assert_eq!(report["ok"], true, "report: {report}");
+            let built = report["built"].as_array().unwrap();
+            assert_eq!(built.len(), 1, "built: {built:?} report: {report}");
+            assert_eq!(built[0]["item"], "firearm-magazine");
+            assert_eq!(built[0]["source"]["district"], "bus-nauvis-military");
+            assert!((built[0]["source"]["rate"].as_f64().unwrap() - 0.1).abs() < 1e-6);
+            let pos = built[0]["silo"].as_array().unwrap();
+            assert!((pos[0].as_f64().unwrap() - fx.silo_a.0).abs() < 1e-6);
+            assert!((pos[1].as_f64().unwrap() - fx.silo_a.1).abs() < 1e-6);
+            let plans = fx.store.plans(Some("nauvis")).unwrap();
+            let hub: Vec<_> = plans
+                .values()
+                .filter(|r| r.product == "silo-hub-supply")
+                .collect();
+            assert_eq!(hub.len(), 1, "exactly one supply plan");
+            assert_eq!(hub[0].plan.district_id, "bus-nauvis-military");
+            let export = hub[0].plan.step("export").unwrap();
+            assert_eq!(export.params["item"], "firearm-magazine");
+            assert_eq!(export.params["_tap_priority"], "old");
+            let raw = fx
+                .store
+                .with_snapshot(Some("nauvis"), |snap| {
+                    snap.district_data
+                        .get("bus-nauvis-military")
+                        .and_then(|b| b.get("bus_state"))
+                        .cloned()
+                })
+                .unwrap()
+                .expect("military bus state");
+            let bus = BusManager::from_value(&raw, bundled_space_age()).unwrap();
+            let export_id = format!("{}:export", hub[0].plan_id);
+            assert_eq!(
+                bus.state
+                    .modules
+                    .iter()
+                    .find(|m| m.id == export_id)
+                    .and_then(|m| m.info.get("tap_priority"))
+                    .and_then(Json::as_str),
+                Some("old")
+            );
+            let layout = bus.full_layout().unwrap();
+            assert!(
+                layout.entities.iter().any(|e| e.role == "bus-tap"
+                    && e.name.contains("splitter")
+                    && e.out_prio.as_deref() == Some("left")),
+                "silo hub tap must prioritize the old lane (left output)"
+            );
+            let flow_calls = fx
+                .bridge
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(c, _)| c == "machine_flow")
+                .count();
+            assert!(flow_calls >= 1, "measured surplus must query machine_flow");
+        }
+
+        fn prepare_result() -> Json {
+            json!({
+                "stage": "prepare_departure",
+                "departure": {
+                    "ready": false,
+                    "reason": "awaiting_hub_stores",
+                    "missing": {
+                        "firearm-magazine": {"have": 0, "need": 1600, "target": 1600}
+                    }
+                }
+            })
+        }
+
+        #[test]
+        fn prepare_departure_silo_hub_supply_also_works_for_ammo_low_timeout() {
+            let fx = fixture(
+                0.0,
+                BTreeMap::from([
+                    ("firearm-magazine".to_string(), 0),
+                    ("repair-pack".to_string(), 200),
+                ]),
+                BTreeMap::from([
+                    ("firearm-magazine".to_string(), 2000),
+                    ("repair-pack".to_string(), 200),
+                ]),
+            );
+            let mut result = prepare_result();
+            result["departure"]["reason"] = json!("ammo_low");
+            result["departure"]["timed_out"] = json!(true);
+            ensure_prepare_departure_silo_hub_supply(&fx.ctx, "Test freighter", &mut result);
+            let report = result["departure"]["silo_hub_supply"].clone();
+            assert_eq!(report["ok"], true, "report: {report}");
+            let built = report["built"].as_array().unwrap();
+            assert_eq!(built.len(), 1, "built: {built:?}");
+            assert_eq!(built[0]["item"], "firearm-magazine");
+        }
+
+        #[test]
+        fn prepare_departure_silo_hub_supply_builds_from_surplus_source_silo_only() {
+            let fx = fixture(
+                0.0,
+                BTreeMap::from([
+                    ("firearm-magazine".to_string(), 0),
+                    ("repair-pack".to_string(), 200),
+                ]),
+                BTreeMap::from([
+                    ("firearm-magazine".to_string(), 2000),
+                    ("repair-pack".to_string(), 200),
+                ]),
+            );
+            let mut result = prepare_result();
+            ensure_prepare_departure_silo_hub_supply(&fx.ctx, "Test freighter", &mut result);
+            let report = result["departure"]["silo_hub_supply"].clone();
+            assert_eq!(report["ok"], true, "report: {report}");
+            let built = report["built"].as_array().unwrap();
+            assert_eq!(built.len(), 1, "built: {built:?}");
+            assert_eq!(built[0]["item"], "firearm-magazine");
+            let pos = built[0]["silo"].as_array().unwrap();
+            assert!((pos[0].as_f64().unwrap() - fx.silo_a.0).abs() < 1e-6);
+            assert!((pos[1].as_f64().unwrap() - fx.silo_a.1).abs() < 1e-6);
+
+            let plans = fx.store.plans(Some("nauvis")).unwrap();
+            let hub_plans: Vec<_> = plans
+                .values()
+                .filter(|r| r.product == "silo-hub-supply")
+                .collect();
+            assert_eq!(hub_plans.len(), 1, "expected exactly one silo-hub-supply plan");
+            assert_eq!(hub_plans[0].status, "done");
+            assert_eq!(hub_plans[0].plan.district_id, "bus-a");
+            assert_eq!(built[0]["plan"], hub_plans[0].plan_id);
+            let relay = hub_plans[0].plan.step("relay").expect("relay step");
+            let rp = relay.params["_relay_roboport"].as_array().unwrap();
+            let rx = rp[0].as_f64().unwrap();
+            let ry = rp[1].as_f64().unwrap();
+            let da = (rx - fx.silo_a.0).hypot(ry - fx.silo_a.1);
+            let db = (rx - fx.silo_b.0).hypot(ry - fx.silo_b.1);
+            assert!(da < 48.0, "relay must target silo A, dist={da}");
+            assert!(db > 48.0 && da < db, "silo-hub plan must not target silo B");
+            assert!(
+                fx.bridge
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(c, _)| c == "platform_network"),
+                "expected platform_network query"
+            );
+
+            // Planned/built ledger state counts as supplied even if the chest is
+            // momentarily empty, so the next departure poll does not build again.
+            let mut again = prepare_result();
+            ensure_prepare_departure_silo_hub_supply(&fx.ctx, "Test freighter", &mut again);
+            let report_again = again["departure"]["silo_hub_supply"].clone();
+            assert_eq!(report_again["ok"], true, "report: {report_again}");
+            assert!(
+                report_again["built"].as_array().unwrap().is_empty(),
+                "built again: {report_again}"
+            );
+            assert!(
+                report_again["supplied"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["item"] == "firearm-magazine" && r["via"] == "state"),
+                "expected built state to count as supplied: {report_again}"
+            );
+            let plans_again = fx.store.plans(Some("nauvis")).unwrap();
+            assert_eq!(
+                plans_again
+                    .values()
+                    .filter(|r| r.product == "silo-hub-supply")
+                    .count(),
+                1
+            );
+        }
+
+        #[test]
+        fn prepare_departure_silo_hub_supply_skips_when_both_networks_stocked() {
+            let stocked = BTreeMap::from([
+                ("firearm-magazine".to_string(), 2000),
+                ("repair-pack".to_string(), 200),
+            ]);
+            let fx = fixture(0.0, stocked.clone(), stocked);
+            let mut result = prepare_result();
+            ensure_prepare_departure_silo_hub_supply(&fx.ctx, "Test freighter", &mut result);
+            let report = result["departure"]["silo_hub_supply"].clone();
+            assert_eq!(report["ok"], true, "report: {report}");
+            assert!(report["built"].as_array().unwrap().is_empty(), "built: {report}");
+            assert!(report["missing"].as_array().unwrap().is_empty(), "missing: {report}");
+            let plans = fx.store.plans(Some("nauvis")).unwrap();
+            assert!(
+                plans.values().all(|r| r.product != "silo-hub-supply"),
+                "no silo-hub-supply plan should be built when networks are stocked"
+            );
+        }
+
+        #[test]
+        fn prepare_departure_silo_hub_supply_skips_no_surplus_and_cools_down() {
+            let fx = fixture(
+                5.0,
+                BTreeMap::from([
+                    ("firearm-magazine".to_string(), 0),
+                    ("repair-pack".to_string(), 200),
+                ]),
+                BTreeMap::from([
+                    ("firearm-magazine".to_string(), 2000),
+                    ("repair-pack".to_string(), 200),
+                ]),
+            );
+            let mut result = prepare_result();
+            ensure_prepare_departure_silo_hub_supply(&fx.ctx, "Test freighter", &mut result);
+            let report = result["departure"]["silo_hub_supply"].clone();
+            assert_eq!(report["ok"], true, "report: {report}");
+            assert!(report["built"].as_array().unwrap().is_empty(), "built: {report}");
+            let skipped = report["skipped"].as_array().unwrap();
+            assert!(
+                skipped.iter().any(|r| r["reason"] == "no_surplus"),
+                "expected no_surplus skip, got {skipped:?}"
+            );
+            let plans = fx.store.plans(Some("nauvis")).unwrap();
+            assert!(plans.values().all(|r| r.product != "silo-hub-supply"));
+
+            let saved = fx
+                .store
+                .with_snapshot(Some("nauvis"), |snap| {
+                    snap.district_data.get("_silo_hub_supply").cloned()
+                })
+                .unwrap()
+                .expect("silo hub state should be saved");
+            let entries = saved["entries"].as_object().unwrap();
+            let (key, entry) = entries
+                .iter()
+                .find(|(k, _)| k.ends_with("|firearm-magazine"))
+                .expect("missing firearm-magazine cooldown entry");
+            assert!(key.starts_with(silo_key_for(fx.silo_a).as_str()));
+            assert_eq!(entry["status"], "failed");
+            assert_eq!(entry["reason"], "no_surplus");
+            assert!(entry["retry_after"].as_u64().unwrap() > entry["at"].as_u64().unwrap());
+
+            let mut result2 = prepare_result();
+            ensure_prepare_departure_silo_hub_supply(&fx.ctx, "Test freighter", &mut result2);
+            let report2 = result2["departure"]["silo_hub_supply"].clone();
+            assert_eq!(report2["ok"], true, "report2: {report2}");
+            assert!(report2["built"].as_array().unwrap().is_empty());
+            let skipped2 = report2["skipped"].as_array().unwrap();
+            assert!(
+                skipped2
+                    .iter()
+                    .any(|r| r["reason"] == "no_surplus" && r["cooldown"] == true),
+                "expected cooldown skip, got {skipped2:?}"
+            );
+            let plans2 = fx.store.plans(Some("nauvis")).unwrap();
+            assert!(plans2.values().all(|r| r.product != "silo-hub-supply"));
+        }
+
+        #[test]
+        fn pending_state_resolves_next_call_instead_of_counting_supplied_forever() {
+            let fx = fixture(
+                0.0,
+                BTreeMap::from([
+                    ("firearm-magazine".to_string(), 0),
+                    ("repair-pack".to_string(), 200),
+                ]),
+                BTreeMap::from([
+                    ("firearm-magazine".to_string(), 2000),
+                    ("repair-pack".to_string(), 200),
+                ]),
+            );
+            let plan_id = "p-silo-pending-resume";
+            let mut plan = Plan::new(plan_id, "silo-hub-supply", 0.0);
+            let mut step = PlanStep::new("export", "bus_export", "stub completed export");
+            step.status = "done".into();
+            plan.steps.push(step);
+            fx.store.save_plan(&plan, Some("nauvis"), "pending").unwrap();
+            let key = format!("{}|firearm-magazine", silo_key_for(fx.silo_a));
+            let mut entries = crate::core::Map::new();
+            entries.insert(
+                key.clone(),
+                json!({
+                    "status": "pending",
+                    "plan": plan_id,
+                    "item": "firearm-magazine",
+                    "silo": [fx.silo_a.0, fx.silo_a.1],
+                    "at": super::super::unix_now_s(),
+                }),
+            );
+            let mut tx = WorldTransaction::new("seed-pending-silo-hub");
+            tx.district_data_updates.insert(
+                "_silo_hub_supply".into(),
+                json!({"entries": Json::Object(entries)}),
+            );
+            fx.store.commit(&tx, Some("nauvis")).unwrap();
+
+            let mut result = prepare_result();
+            ensure_prepare_departure_silo_hub_supply(&fx.ctx, "Test freighter", &mut result);
+            let report = result["departure"]["silo_hub_supply"].clone();
+            assert_eq!(report["ok"], true, "report: {report}");
+            let built = report["built"].as_array().unwrap();
+            assert_eq!(built.len(), 1, "built: {built:?}");
+            assert_eq!(built[0]["plan"], plan_id);
+            assert_eq!(built[0]["resumed"], true);
+            assert!(
+                !report["supplied"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["via"] == "state"),
+                "pending must not be reported as supplied state: {report}"
+            );
+            let saved = fx
+                .store
+                .with_snapshot(Some("nauvis"), |snap| {
+                    snap.district_data.get("_silo_hub_supply").cloned()
+                })
+                .unwrap()
+                .expect("state");
+            assert_eq!(saved["entries"][key.as_str()]["status"], "built");
+        }
+
+        fn silo_key_for(center: (f64, f64)) -> String {
+            format!("{},{}", center.0.round() as i64, center.1.round() as i64)
+        }
     }
 }
 
