@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+pub(crate) mod wells;
 pub const CRUDE: &str = "crude-oil";
 pub const WATER: &str = "water";
 pub const WELL_FULL: f64 = 300000.0;
@@ -535,9 +536,9 @@ impl<'a> FluidSupplier<'a> {
     }
 
     fn extent_issues(&self, world: &[Entity], path: &[Entity]) -> Vec<String> {
-        let before: HashSet<Option<Tile>> = self.check_fluid_net(world, false).issues.iter().filter(|i| i.kind == "fluid_extent").map(|i| i.at).collect();
+        let before = self.check_fluid_net(world, false);
         let all: Vec<Entity> = world.iter().chain(path.iter()).cloned().collect();
-        self.check_fluid_net(&all, false).issues.iter().filter(|i| i.kind == "fluid_extent" && !before.contains(&i.at)).map(|i| i.detail.clone()).collect()
+        wells::added_extent(&before, &self.check_fluid_net(&all, false))
     }
 
     /// 路线自己和自己打架：同一格两个实体、地下管道配错。返回要封掉的格子。
@@ -639,9 +640,13 @@ impl<'a> FluidSupplier<'a> {
     }
 
     fn wells_inner(&self, near: Tile, resource: &str) -> Result<Vec<(i64, i64, f64)>> {
+        self.collect_wells(near, resource, false)
+    }
+
+    fn collect_wells(&self, near: Tile, resource: &str, wide: bool) -> Result<Vec<(i64,i64,f64)>> {
         let walls = self.well_walls()?;
         let clear = self.c.s.read().unwrap().nest_clear as f64;
-        let max_clusters = if clear > 0.0 { 6 } else { 3 };
+        let max_clusters = if wide { 16 } else if clear > 0.0 { 6 } else { 3 };
         let ok = |x: i64, y: i64| !walls.iter().any(|b| b.0 <= x + 1 && x - 1 < b.2 && b.1 <= y + 1 && y - 1 < b.3);
         let mut out = Vec::new();
         let mut seen: HashSet<Tile> = HashSet::new();
@@ -679,7 +684,7 @@ impl<'a> FluidSupplier<'a> {
             }
             Ok(())
         };
-        let inner = Self::sort_dedup_clusters(self.sup.clusters(resource, near, 512)?, near, &mut seen_keys);
+        let inner = Self::sort_dedup_clusters(self.sup.clusters(resource, near, if wide {768} else {512})?, near, &mut seen_keys);
         collect(inner, &mut used, &mut out)?;
         // Expand to the outer ring when inner clusters are inside keepout or fewer than
         // max_clusters usable fields exist nearby.
@@ -787,7 +792,9 @@ impl<'a> FluidSupplier<'a> {
         skip_clusters: &[Tile],
     ) -> Result<(Vec<(Entity, Tile, f64)>, f64)> {
         let data = self.data();
-        let mut ws = self.wells(target, resource)?;
+        let shared = lease.is_none() && fluid == CRUDE && resource == CRUDE && canonical_planet(&self.c.surface()) == "nauvis";
+        let remaining = if shared { self.demand(need) } else { need };
+        let mut ws = if shared && remaining > need + CAP_SLACK { self.survey(target)? } else { self.wells(target,resource)? };
         if !skip_wells.is_empty() || !skip_clusters.is_empty() {
             ws.retain(|&(x, y, _)| {
                 !skip_wells.contains(&(x, y))
@@ -818,6 +825,7 @@ impl<'a> FluidSupplier<'a> {
         }
         let wd = |w: &(i64, i64, f64)| dist_f((w.0 as f64, w.1 as f64), tf);
         safe.sort_by(|a, b| wd(a).total_cmp(&wd(b)));
+        if shared && remaining > need + CAP_SLACK { self.prioritize(&mut safe,target,remaining); }
         unsafe_.sort_by(|a, b| (-a.0).total_cmp(&-b.0).then(wd(&a.1).total_cmp(&wd(&b.1))));
         let mut taken: HashSet<Tile> = HashSet::new();
         let mut outs: HashSet<Tile> = HashSet::new();
@@ -1249,6 +1257,15 @@ impl<'a> FluidSupplier<'a> {
                 let g0: HashSet<Tile> = [pjs[0].1].into_iter().collect();
                 match self.route_leg(fluid, target, &g0, world, &planned_pjs, avoid, Some(FIRST_CRUDE)) {
                     Ok(main) => {
+                        if fluid == CRUDE {
+                            let mut joined = planned_pjs.clone();
+                            joined.extend_from_slice(&main);
+                            if let Some(reason) = self.extent_issues(world,&joined).into_iter().next() {
+                                skip_wells.push((pjs[0].0.x+1,pjs[0].0.y+1));
+                                last_err = Some(supply_err(reason));
+                                continue;
+                            }
+                        }
                         picked = Some((pjs, total, main));
                         break;
                     }
@@ -1640,6 +1657,11 @@ impl<'a> FluidSupplier<'a> {
                 Err(ex) if is_supply_err(&ex) => return Ok(json!({"ok": false, "id": sid, "reason": ex.to_string(), "attempt": attempt + 1})),
                 Err(ex) => return Err(ex),
             };
+            if fluid == CRUDE {
+                if let Some(reason) = self.extent_issues(&world,&planned).into_iter().next() {
+                    return Ok(json!({"ok":false,"id":sid,"reason":reason}));
+                }
+            }
             let before: HashSet<(String, Option<Tile>)> = self.check_fluid_net(&world, true).issues.iter().map(|i| (i.kind.clone(), i.at)).collect();
             let all: Vec<Entity> = world.iter().chain(planned.iter()).cloned().collect();
             let after = self.check_fluid_net(&all, true);

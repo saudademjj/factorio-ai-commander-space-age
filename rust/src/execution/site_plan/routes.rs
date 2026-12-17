@@ -286,6 +286,7 @@ pub(super) fn fixed_oil(d: &Demand, m: &Map, live: bool, net: &mut Pipes) {
         .copied()
         .collect();
     let mut joins = vec![];
+    let mut remaining = d.oil;
     for i in d.intakes.iter().filter(|p| p.fluid == "crude-oil") {
         let mut ends = vec![i.node.original];
         if live {
@@ -325,7 +326,10 @@ pub(super) fn fixed_oil(d: &Demand, m: &Map, live: bool, net: &mut Pipes) {
                 .enumerate()
                 .filter(|(_, p)| p.name == "crude-oil")
                 .collect();
-            rank.sort_by_key(|(_, p)| dist(i.node.original, p.at));
+            let cost = |k:usize,p:&Patch| crate::logistics::fluid::wells::field_cost(
+                dist(i.node.original,p.at) as f64, available[k], remaining * crate::logistics::fluid::MARGIN);
+            rank.sort_by(|(j,a),(k,b)| cost(*j,a).total_cmp(&cost(*k,b)));
+            remaining -= i.rate;
             for (k, p) in rank {
                 if available[k] <= 0. {
                     continue;

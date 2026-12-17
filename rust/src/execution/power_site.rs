@@ -26,7 +26,7 @@ fn safe(b: BoxI, nests: &[Point], clear: f64) -> bool {
 fn capacity(tiles: i64, amount: f64, occupied: i64, need: i64, rate: f64) -> bool {
     tiles / 9 >= need + occupied && amount >= (need + occupied) as f64 * rate * MINE_LIFE_H * 3600.
 }
-fn score(belt: i64, water: i64, poles: i64, terrain: i64, walk: i64, trips: i64) -> i64 {
+pub(super) fn score(belt: i64, water: i64, poles: i64, terrain: i64, walk: i64, trips: i64) -> i64 {
     // 以铺设件数比较。步行按每秒约 9 格、每秒一件折算往返。
     belt + water + 2 * poles + 3 * terrain + 2 * walk * trips / 9
 }

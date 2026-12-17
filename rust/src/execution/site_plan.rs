@@ -11,6 +11,7 @@ fn dist(a: Tile, b: Tile) -> i64 {
     (a.0 - b.0).abs() + (a.1 - b.1).abs()
 }
 mod routes;
+mod measure;
 use routes::{tree, Intake, Node};
 fn number(v: &Json) -> i64 {
     v.as_i64().unwrap_or_default()
@@ -361,6 +362,7 @@ fn demand(d: &Json, data: &GameData, max_width: i64) -> Result<Demand> {
             ));
         }
     }
+    let (belts,pipes) = measure::lengths(d);
     let mut historic_pipes = vec![];
     let mut abandoned = vec![];
     for (key, c) in d["spatial"]["corridors"]
@@ -376,11 +378,10 @@ fn demand(d: &Json, data: &GameData, max_width: i64) -> Result<Demand> {
         };
         let parent = id.split(":ext:").next().unwrap();
         let mut ends = vec![];
-        let mut actual = 0;
+        let actual = (if pipe { &pipes } else { &belts }).get(id).copied().unwrap_or_default();
         for b in rows(&c["boxes"]) {
             let a = (number(&b["x0"]), number(&b["y0"]));
             let z = (number(&b["x1"]) - 1, number(&b["y1"]) - 1);
-            actual += (z.0 - a.0).max(z.1 - a.1) + 1;
             ends.extend([a, z]);
         }
         let row = json!({"id":id,"pipe":pipe,"actual":actual});
@@ -837,11 +838,7 @@ pub fn analyze(ledger: &Json, chunks: &[Json], data: &GameData) -> Result<Json> 
     let mut live = routes::water(&d, &map, None);
     routes::fixed_oil(&d, &map, true, &mut live);
     let live_belts = d.baseline.iter().map(|v| number(&v["actual"])).sum::<i64>();
-    let live_pipes = d
-        .historic_pipes
-        .iter()
-        .map(|v| number(&v["actual"]))
-        .sum::<i64>();
+    let live_pipes = measure::feed(ledger,&measure::lengths(ledger).1);
     let actual = live_belts + live_pipes;
     let fixed = evaluate(&map, &d, vec![], &sites, true).ok_or_else(|| error("不能重新分配"))?;
     let reference = d
@@ -851,6 +848,7 @@ pub fn analyze(ledger: &Json, chunks: &[Json], data: &GameData) -> Result<Json> 
         .sum::<i64>();
     let live_estimated_belts = reference;
     let reference = reference + live.total;
+    let phase_b = measure::compare(&d, &map, reference);
     let pass = ranked.first().is_some_and(|v| clears_gate(v, reference));
     let patches: Vec<_> = map
         .patches
@@ -859,7 +857,7 @@ pub fn analyze(ledger: &Json, chunks: &[Json], data: &GameData) -> Result<Json> 
         .collect();
     Ok(
         json!({"lp":projections,"surveyed_chunks":map.cells.len(),"patches":patches,"stages":d.stages,"required":d.rates,"baseline":d.baseline,"pipe_corridors":d.historic_pipes,"abandoned":d.abandoned,
-        "actual":actual,"live":{"belts":live_belts,"pipes":live_pipes,"districts":d.district_count,"field_count":live.fields,
+        "phase_b":phase_b,"actual":actual,"live":{"belts":live_belts,"pipes":live_pipes,"districts":d.district_count,"field_count":live.fields,
         "estimated_belts":live_estimated_belts,"estimated_pipes":live.total,"pipe_routes":live.rows},"reallocated":fixed,"best_length_by_width":by_width,
         "dependencies":d.links.iter().map(|l|json!({"from":l.from,"to":l.to,"item":l.item,"rate":l.rate,"inferred":l.inferred})).collect::<Vec<_>>(),"reference":reference,"top":ranked,"pass":pass}),
     )
