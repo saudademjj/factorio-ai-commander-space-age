@@ -109,9 +109,10 @@ fn current(ctx: &LogisticsContext) -> Result<Vec<Entity>> {
     let known: HashSet<_> = entities.iter().map(Entity::tile).collect();
     let data = ctx.data();
     let district = ctx.active_district_id();
-    entities.extend(ctx.with_snap(|snap| {
-        snap.assets.assets.values().filter(|a| a.district_id == district).cloned().collect::<Vec<_>>()
-    }).unwrap_or_default().iter().filter_map(|asset| ledger_belt(asset, &known, &data)));
+    entities.extend(district::store(ctx)?.with_snapshot(Some(&ctx.surface()), |snap| {
+        snap.assets.assets.values().filter(|a| a.district_id == district)
+            .filter_map(|asset| ledger_belt(asset, &known, &data)).collect::<Vec<_>>()
+    })?);
     Ok(entities)
 }
 

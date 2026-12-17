@@ -888,6 +888,11 @@ mod tests {
         assert!(cleared(&snap, "p9:other").is_empty());
         snap.assets.assets.shift_remove("p8:middle:11:1");
         assert_eq!(cleared(&snap, "p8:end"), [0, 1, 10, 11, 12, 13, 23, 24]);
+        // A player's record on a cleared tile stays on the ledger.
+        let players: AssetRecord = serde_json::from_value(
+            json!({"asset_id":"theirs","name":"iron-chest","x":12,"y":0,"owner":"player"})).unwrap();
+        snap.assets.assets.insert(players.asset_id.clone(), players);
+        assert_eq!(snap.asset_ledger().ai_asset_ids_at_tiles(&[(12, 0)]), ["p8:acid:12:0"]);
         // Once a branch is off the ledger, what is left is worked out without it.
         for x in [12, 13, 23, 24] { snap.assets.assets.shift_remove(&format!("p8:acid:{x}:0")); }
         assert_eq!(cleared(&snap, "p8:maker"), [0, 1, 10, 11]);

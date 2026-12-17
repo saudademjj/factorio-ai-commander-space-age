@@ -466,7 +466,7 @@ impl<'a> AssetLedger<'a> {
         if wanted.is_empty() {
             return vec![];
         }
-        self.state.assets.iter().filter(|(_, r)| r.tiles().iter().any(|t| wanted.contains(t))).map(|(k, _)| k.clone()).collect()
+        self.state.assets.iter().filter(|(_, r)| r.owner == "ai" && r.tiles().iter().any(|t| wanted.contains(t))).map(|(k, _)| k.clone()).collect()
     }
     /// Each AI pipe on record as its tile and module. A branch cleared with a demolished
     /// cell is gone from here while its manifold's saved topology still lists it.
