@@ -158,6 +158,33 @@ fn record_cliff_conflict_tiles(conflicts: &Json, blocked: &mut HashSet<Tile>) ->
     blocked.len() > before
 }
 
+fn record_blocked_entity_tiles(conflicts: &Json, data: &GameData, blocked: &mut HashSet<Tile>) -> bool {
+    let before = blocked.len();
+    for row in conflicts.list_of("conflicts") {
+        if !matches!(row["reason"].as_str(), Some("ai_entity" | "human_entity")) {
+            continue;
+        }
+        let Some((ax, ay)) = row["at"]["x"].as_f64().zip(row["at"]["y"].as_f64()) else {
+            continue;
+        };
+        let (w, h) = row["what"]
+            .as_str()
+            .and_then(|name| data.size_of(name).ok())
+            .unwrap_or((1, 1));
+        if w <= 1 && h <= 1 {
+            continue;
+        }
+        let x0 = (ax - w as f64 / 2.0).floor() as i64;
+        let y0 = (ay - h as f64 / 2.0).floor() as i64;
+        for dx in 0..w {
+            for dy in 0..h {
+                blocked.insert((x0 + dx, y0 + dy));
+            }
+        }
+    }
+    blocked.len() > before
+}
+
 /// Partition exact Factorio-reported locked cliff tiles into `bus-lane`/`bus-lane-detour` tiles
 /// (handled by `repair_bus_lane_terrain`) and non-lane tiles (`bus-tap`, `bus-feed`, corridor
 /// routes), interpolating the 1-tile odd gap between adjacent even tap hits on the same cliff row.
@@ -379,7 +406,7 @@ fn blocked_to_end_extension_caps(
         .chain(conflicts.list_of("other_obstructions"))
     {
         let blocked_reason = match row["reason"].as_str() {
-            Some("cliff") => true,
+            Some("cliff" | "ai_entity") => true,
             Some("water" | "meltable") => avoid_water,
             _ => false,
         };
@@ -1086,10 +1113,19 @@ pub(crate) fn propose(
                 };
                 if let Some(hole_x) = hole {
                     if let Some(conflicts) = &pre {
+                        let added_entities = record_blocked_entity_tiles(
+                            conflicts,
+                            &ctx.data(),
+                            &mut blocked_cliff_tiles,
+                        );
                         if hole_cliff_retries < 4
-                            && matches!(step.kind.as_str(), "lab_chain" | "sa_biolab")
-                            && !ctx.tech().recipe_enabled("cliff-explosives")
-                            && record_cliff_conflict_tiles(conflicts, &mut blocked_cliff_tiles)
+                            && (added_entities
+                                || (matches!(step.kind.as_str(), "lab_chain" | "sa_biolab")
+                                    && !ctx.tech().recipe_enabled("cliff-explosives")
+                                    && record_cliff_conflict_tiles(
+                                        conflicts,
+                                        &mut blocked_cliff_tiles,
+                                    )))
                         {
                             hole_cliff_retries += 1;
                             holes.push(hole_x);
@@ -1132,6 +1168,13 @@ pub(crate) fn propose(
                                 &conflicts,
                                 slot_y,
                                 &mut bus_lane_cliff_tiles,
+                                &mut slot_blocked_cliff_tiles,
+                            );
+                        let added_slot_entities = !is_port_approach
+                            && hole.is_none()
+                            && record_blocked_entity_tiles(
+                                &conflicts,
+                                &ctx.data(),
                                 &mut slot_blocked_cliff_tiles,
                             );
                         if repaired < 10 && !is_port_approach {
@@ -1313,6 +1356,18 @@ pub(crate) fn propose(
                                 last = Some((x, conflicts));
                                 continue;
                             }
+                        }
+                        if !retried_gap && added_slot_entities && slot_cliff_retries < 4 {
+                            slot_cliff_retries += 1;
+                            surveyed_depot_water = false;
+                            early_water_tries = 0;
+                            if beyond_trunk {
+                                beyond_trunks = Some(x);
+                            } else if offset > 0 {
+                                offset -= 1;
+                            }
+                            last = Some((x, conflicts));
+                            continue;
                         }
                         let unbridgeable_cliff = !ctx.tech().recipe_enabled("cliff-explosives")
                             && (has_unbridgeable_west_bus_cliff(&placement, &conflicts, x)
@@ -4142,6 +4197,46 @@ mod wall_tests {
             "all-blocked retry must terminate boundedly, got {total_checks} checks"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn to_end_lane_extension_caps_before_existing_owned_entity() {
+        use super::{blocked_to_end_extension_caps, Diff, Entity};
+        use crate::geometry::bus_layout::{BusState, Lane};
+        use crate::geometry::templates::base::N;
+        let mut before = BusState::new(0, 0);
+        before.trim_shared = true;
+        before.end_x = 50;
+        before.lanes.push(Lane {
+            index: 1,
+            item: "iron-plate".into(),
+            fc: 10,
+            from_west: true,
+            supply: 1.0,
+            demand: 0.0,
+            key: None,
+            to_end: true,
+            quota: false,
+        });
+        let mut trial = before.clone();
+        trial.end_x = 70;
+        let row = before.geom().lane_row(1);
+        let pending = Diff {
+            add: vec![Entity::new("transport-belt", 55, row, 1, 1, N).role("bus-lane")],
+            remove: vec![],
+        };
+        let conflicts = json!({
+            "conflicts": [{
+                "name": "transport-belt",
+                "x": 55.5,
+                "y": row as f64 + 0.5,
+                "reason": "ai_entity",
+                "what": "big-electric-pole",
+                "at": {"x": 56.0, "y": row as f64 + 1.0}
+            }]
+        });
+        let caps = blocked_to_end_extension_caps(&before, &trial, &pending, &conflicts, true);
+        assert_eq!(caps.get(&1).copied(), Some(50));
     }
 
     #[test]

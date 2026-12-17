@@ -192,13 +192,17 @@ function util.crafting_speed(entity_proto)
 end
 
 --- 统计流量：2.x 表参数 category=input/output；失败时回退到旧式 input=bool
-function util.flow_count(stats, name, category, precision)
+function util.flow_count(stats, name, category, precision, count)
+  local req = { name = name, category = category, precision_index = precision }
+  if count then req.count = true end
   local ok, v = pcall(function()
-    return stats.get_flow_count { name = name, category = category, precision_index = precision }
+    return stats.get_flow_count(req)
   end)
   if ok then return v end
+  local legacy = { name = name, input = (category == "input"), precision_index = precision }
+  if count then legacy.count = true end
   ok, v = pcall(function()
-    return stats.get_flow_count { name = name, input = (category == "input"), precision_index = precision }
+    return stats.get_flow_count(legacy)
   end)
   if ok then return v end
   return 0

@@ -92,6 +92,20 @@ pub(crate) fn run_locked(
     }
     draft.already_supplied.retain(|id| !repairs.iter().any(|row| row["id"] == id.as_str()));
     let mut out = serde_json::json!({"plan":id,"added":draft.added,"retried":draft.retried,"pending":draft.pending,"already_supplied":draft.already_supplied});
+    if run && mode != BuildMode::Ghost {
+        let report = match super::lab_spoilage_sink::repair_spoilage_drains(&owner, mode.as_str()) {
+            Ok(report) => report,
+            Err(err) => serde_json::json!({"ok":false,"surface":surf,"district":original.plan.district_id,"error":err.to_string()}),
+        };
+        let interesting = report["ok"] == serde_json::json!(false)
+            || report["drains"].as_array().is_some_and(|rows| !rows.is_empty())
+            || report["repaired"].as_array().is_some_and(|rows| !rows.is_empty())
+            || report["blocked"].as_array().is_some_and(|rows| !rows.is_empty())
+            || report["warnings"].as_array().is_some_and(|rows| !rows.is_empty());
+        if interesting {
+            out["lab_spoilage_repairs"] = report;
+        }
+    }
     if !repairs.is_empty() {
         let active = repairs.iter().find(|row| row["in_progress"].is_object())
             .map(|row| row["in_progress"].clone());

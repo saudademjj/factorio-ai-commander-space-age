@@ -183,7 +183,7 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 mode.unwrap_or_else(|| ctx.perception.build_policy().0.as_str()),
             )
         }
-        Kind::CheckMines => mining::check(ctx, p["repair"] == true, mode),
+        Kind::CheckMines => mining::check_scoped(ctx, p["repair"] == true, mode, p["all"] == true),
         Kind::PowerLink => crate::execution::power::link(ctx,
             mode.unwrap_or_else(|| ctx.perception.build_policy().0.as_str()),
             p["max_gap"].as_f64().unwrap(), p["dry_run"] == true, true),

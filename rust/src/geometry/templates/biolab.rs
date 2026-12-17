@@ -1,7 +1,7 @@
 use super::{
     base::{check_power, Layout, Port, E, N, S, W},
     production::{Labs, Tiers},
-    sa_machines::ensure_connected_power,
+    sa_machines::{ensure_connected_power, HEATING_TOWER},
 };
 use crate::core::{Error, Result};
 use crate::rules::GameData;
@@ -41,6 +41,28 @@ fn purge() -> bool {
 
 pub(crate) fn build(spec: &Biolabs, data: &GameData) -> Result<Layout> {
     build_array(spec, data, LAB)
+}
+
+/// A lab chain's spoilage drain keeps its steel-chest buffer, but surplus spoilage must
+/// never be capped by that finite chest. Add an inserter from the chest into an adjacent
+/// heating tower (3x3) so the chest burns empty continuously (including on Aquilo: the
+/// heating tower only needs pressure >= 10, and all planets meet that requirement).
+fn add_spoilage_burner(
+    lay: &mut Layout,
+    data: &GameData,
+    chest_x: i64,
+    chest_y: i64,
+    inserter: &str,
+) -> Result<()> {
+    if !data.sizes.contains_key(HEATING_TOWER) {
+        return Ok(());
+    }
+    lay.place_with(data, inserter, chest_x + 1, chest_y, W, "spoilage", |e| {
+        e.filter = Some(SPOILAGE.into());
+        e.spoil_priority = Some("spoiled-first".into());
+    })?;
+    lay.place(data, HEATING_TOWER, chest_x + 2, chest_y - 1, N, "spoilage")?;
+    Ok(())
 }
 
 pub(crate) fn build_standard(spec: Labs, data: &GameData) -> Result<Layout> {
@@ -302,6 +324,7 @@ fn build_dual_lane_standard(spec: &Biolabs, data: &GameData) -> Result<Layout> {
         )?;
         lay.place(data, arm, end + 1, spoilage_row, W, "spoilage")?;
         lay.place(data, "steel-chest", end + 2, spoilage_row, N, "spoilage")?;
+        add_spoilage_burner(&mut lay, data, end + 2, spoilage_row, arm)?;
     }
     for (x, y) in [
         (x0 - 1, y0 - 1),
@@ -478,6 +501,7 @@ fn build_array(spec: &Biolabs, data: &GameData, machine: &str) -> Result<Layout>
         )?;
         lay.place(data, arm, end + 1, spoilage_row, W, "spoilage")?;
         lay.place(data, "steel-chest", end + 2, spoilage_row, N, "spoilage")?;
+        add_spoilage_burner(&mut lay, data, end + 2, spoilage_row, arm)?;
     }
     for (x, y) in [
         (x0 + 1, 0),
@@ -666,10 +690,35 @@ mod tests {
                         spoilage_arms >= 9,
                         "{label} ({pole}) expected >=9 spoilage purge arms (8 labs + belt tip), got {spoilage_arms}"
                     );
-                    assert!(
-                        layout.entities.iter().any(|e| e.name == "steel-chest" && e.role == "spoilage"),
-                        "{label} ({pole}) missing spoilage steel-chest"
+                    let spoilage_chest = layout
+                        .entities
+                        .iter()
+                        .find(|e| e.name == "steel-chest" && e.role == "spoilage")
+                        .unwrap_or_else(|| panic!("{label} ({pole}) missing spoilage steel-chest"));
+                    let burner = layout
+                        .entities
+                        .iter()
+                        .find(|e| e.name == HEATING_TOWER && e.role == "spoilage")
+                        .unwrap_or_else(|| panic!("{label} ({pole}) missing spoilage heating-tower burner"));
+                    assert_eq!(
+                        (burner.x, burner.y),
+                        (spoilage_chest.x + 2, spoilage_chest.y - 1),
+                        "{label} ({pole}) heating-tower must sit next to the draft chest"
                     );
+                    let chest_arm = layout
+                        .entities
+                        .iter()
+                        .find(|e| {
+                            e.name == "fast-inserter"
+                                && e.role == "spoilage"
+                                && e.x == spoilage_chest.x + 1
+                                && e.y == spoilage_chest.y
+                        })
+                        .unwrap_or_else(|| panic!("{label} ({pole}) missing chest->heating-tower inserter"));
+                    assert_eq!(chest_arm.filter.as_deref(), Some("spoilage"));
+                    assert!(layout.collisions().is_empty(), "{label} ({pole}) burner collisions");
+                    assert_eq!(burner.tiles().count(), 9);
+                    assert!(!spoilage_chest.tiles().any(|t| burner.tiles().any(|u| u == t)));
                 }
                 for port in &layout.ports {
                     let mut supply = layout.clone();

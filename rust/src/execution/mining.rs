@@ -7,6 +7,7 @@ use crate::logistics::{
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::Instant;
 
 fn belt_and_anchors(ctx: &LogisticsContext) -> Result<(String, Vec<Tile>)> {
     let data = ctx.data();
@@ -467,6 +468,9 @@ fn inspect_supply_lines(
     repair: bool,
     mode: &str,
 ) -> Result<Vec<Json>> {
+    if !supplier.recs.values().any(|r| r.fluid.is_none()) {
+        return Ok(Vec::new());
+    }
     let inspection = super::repair::RecordedLayout::new(ctx, mode)?;
     let mut reports = Vec::new();
     for rec in supplier.recs.values().filter(|r| r.fluid.is_none()) {
@@ -489,75 +493,438 @@ fn inspect_supply_lines(
     Ok(reports)
 }
 
-pub(crate) fn check(ctx: &LogisticsContext, repair: bool, mode: Option<&str>) -> Result<Json> {
-    let mut supplier = Supplier::new(ctx.clone())?;
-    let depleted = supplier.depleted()?;
-    let low = supplier.running_low()?;
-    let mode = mode.unwrap_or_else(|| ctx.perception.build_policy().0.as_str());
-    let mut damage = inspect_supply_lines(ctx, &supplier, repair, mode)?;
-    let mut result = json!({"depleted":depleted, "low":low, "sites":mine_inventory(ctx)?, "damage":damage});
-    if repair && mode != "ghost" {
-        let data = ctx.data();
-        let mut unpowered_poles: Vec<Tile> = Vec::new();
-        for row in &damage {
-            if row["power_state"] == "needs_power" {
-                if let Some(rec) = row["id"].as_str().and_then(|id| supplier.recs.get(id)) {
-                    unpowered_poles.extend(recorded_pole_tiles(rec, &data));
+fn supply_districts(ctx: &LogisticsContext) -> Result<Vec<String>> {
+    let mut districts: Vec<String> = ctx
+        .store
+        .as_ref()
+        .ok_or_else(|| Error::Command("需要世界账本".into()))?
+        .with_snapshot(Some(&ctx.surface()), |snapshot| {
+            snapshot
+                .district_data
+                .keys()
+                .filter_map(|key| key.strip_prefix(SUPPLY_PREFIX).map(str::to_owned))
+                .collect()
+        })?;
+    let active = ctx.active_district_id();
+    if !districts.contains(&active) {
+        districts.push(active);
+    }
+    districts.sort();
+    Ok(districts)
+}
+
+fn tag_district(rows: Vec<Json>, district: &str) -> Vec<Json> {
+    rows.into_iter()
+        .map(|mut row| {
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("district".into(), json!(district));
+            }
+            row
+        })
+        .collect()
+}
+
+fn extend_line_row(
+    supplier: &mut Supplier,
+    row: &Json,
+    active: &str,
+    mode: &str,
+    dry_run: bool,
+) -> Result<Json> {
+    let id = row["id"].as_str().unwrap().to_owned();
+    let item = row["item"].as_str().unwrap().to_owned();
+    let did = row["district"].as_str().unwrap_or(active).to_owned();
+    let scoped = supplier.c.clone();
+    let (belt, mut anchors) = belt_and_anchors(&scoped)?;
+    let pole = scoped.tech().best("pole", &scoped.data(), None);
+    if let Some(target) = supplier.recs.get(&id).map(|rec| rec.target) {
+        if let Ok(live) = super::power::ready_poles_near(&scoped, target, 96.0) {
+            anchors.extend(live);
+        }
+    }
+    let res = if dry_run {
+        supplier.probe_extend(
+            &id, &item, &anchors, mode, &belt, &pole, "electric-mining-drill", None, 3, 6, false,
+        )
+    } else {
+        // Probe first so a failed/exhausted search is memoized for this field/need and
+        // reused by later checks, and so a successful plan is replayed by the real build.
+        let probe = supplier.probe_extend(
+            &id, &item, &anchors, mode, &belt, &pole, "electric-mining-drill", None, 3, 6, false,
+        )?;
+        if probe["ok"] == true {
+            supplier.extend(
+                &id, &item, &anchors, mode, &belt, &pole, "electric-mining-drill", None, 3, 6, false,
+            )
+        } else {
+            Ok(probe)
+        }
+    };
+    let mut supply = match res {
+        Ok(result) => result,
+        Err(e) if is_supply_err(&e) => {
+            json!({"ok":false,"id":id,"item":item,"reason":e.to_string()})
+        }
+        Err(e) => return Err(e),
+    };
+    if !dry_run {
+        append_notes(&mut supply, supplier);
+    }
+    if let Some(obj) = supply.as_object_mut() {
+        obj.insert("district".into(), json!(did));
+    }
+    Ok(supply)
+}
+
+fn mark_short_skipped(result: &mut Json, id: &str, item: &str, did: &str, reason: &str, probe: Option<&Json>) {
+    for key in ["short_lived", "low"] {
+        if let Some(rows) = result.get_mut(key).and_then(Json::as_array_mut) {
+            for row in rows.iter_mut() {
+                if row["id"] == id && row["item"] == item && row["district"] == did {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("repair_skipped_reason".into(), json!(reason));
+                        obj.insert("probe_result".into(), probe.cloned().unwrap_or_else(|| json!(null)));
+                    }
                 }
             }
         }
-        unpowered_poles.sort_unstable();
-        unpowered_poles.dedup();
-        if !unpowered_poles.is_empty() {
-            let linked = super::power::link_anchors(ctx, mode, 256.0, &unpowered_poles)?;
-            result["power_repair"] = linked;
-            if result["power_repair"]["ok"] == true {
-                damage = inspect_supply_lines(ctx, &supplier, false, mode)?;
-                result["damage"] = json!(damage);
+    }
+}
+
+fn row_power_skip_reason(row: &Json, did: &str, failed: &HashSet<String>) -> Option<&'static str> {
+    if row["isolated_drills"].as_i64().unwrap_or(0) > 0 && failed.contains(did) {
+        Some("network_isolated_repair_failed")
+    } else {
+        None
+    }
+}
+
+fn clear_supplier_caches(suppliers: &[(String, Supplier)]) {
+    for (_, supplier) in suppliers {
+        supplier.clear_caches();
+    }
+}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    (start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0
+}
+
+pub(crate) fn check(ctx: &LogisticsContext, repair: bool, mode: Option<&str>) -> Result<Json> {
+    check_scoped(ctx, repair, mode, false)
+}
+
+pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&str>, all: bool) -> Result<Json> {
+    let t_check = Instant::now();
+    let mode = mode.unwrap_or_else(|| ctx.perception.build_policy().0.as_str());
+    let active = ctx.active_district_id();
+    let districts = supply_districts(ctx)?;
+    let mut suppliers: Vec<(String, Supplier)> = Vec::new();
+    for did in &districts {
+        suppliers.push((did.clone(), Supplier::new(ctx.with_district(did))?));
+    }
+    let mut depleted = Vec::new();
+    let mut low = Vec::new();
+    let mut short_lived = Vec::new();
+    let mut damage = Vec::new();
+    let mut inspected_districts = Vec::new();
+    let mut uninspected_districts = Vec::new();
+    let mut lightning_shields: Vec<Json> = Vec::new();
+    let mut power_repairs: Vec<Json> = Vec::new();
+    let mut byproduct_repairs: Vec<Json> = Vec::new();
+    let mut power_link_failed: HashSet<String> = HashSet::new();
+    let mut inspect_ms = 0.0f64;
+    let mut shield_existing_ms = 0.0f64;
+    let mut power_repair_ms = 0.0f64;
+    let mut life_reports_ms = 0.0f64;
+    let mut repair_ms = 0.0f64;
+    for (did, supplier) in &suppliers {
+        let scoped = ctx.with_district(did);
+        let inspect = all || *did == active;
+        if inspect {
+            let t = Instant::now();
+            let mut district_damage = inspect_supply_lines(&scoped, supplier, repair, mode)?;
+            inspect_ms += elapsed_ms(t);
+            let built_entities = repair
+                && district_damage.iter().any(|row| {
+                    row["batches"].as_array().is_some_and(|batches| {
+                        batches.iter().any(|batch| batch["job"].is_number())
+                    })
+                });
+            if built_entities {
+                clear_supplier_caches(&suppliers);
+            }
+            if repair && mode != "ghost"
+                && crate::rules::surface_ctx::canonical_planet(&scoped.surface()) == "fulgora"
+            {
+                let t = Instant::now();
+                let report = match super::power::shield_fulgora_logistics(&scoped, mode, true) {
+                    Ok(report) => report,
+                    Err(ex) => json!({
+                        "ok": false,
+                        "uncovered_count": 1,
+                        "uncovered_tiles": [],
+                        "error": ex.to_string(),
+                    }),
+                };
+                shield_existing_ms += elapsed_ms(t);
+                if report["rods_built"].as_i64().unwrap_or(0) > 0 {
+                    clear_supplier_caches(&suppliers);
+                }
+                lightning_shields.push(json!({"district": did, "phase": "repair_existing", "report": report}));
+            }
+            if repair && mode != "ghost" {
+                let t = Instant::now();
+                let data = ctx.data();
+                let mut unpowered_poles: Vec<Tile> = Vec::new();
+                for row in &district_damage {
+                    if row["power_state"] == "needs_power" {
+                        if let Some(rec) = row["id"].as_str().and_then(|id| supplier.recs.get(id)) {
+                            unpowered_poles.extend(recorded_pole_tiles(rec, &data));
+                        }
+                    }
+                }
+                unpowered_poles.sort_unstable();
+                unpowered_poles.dedup();
+                if !unpowered_poles.is_empty() {
+                    let linked = super::power::link_anchors(&scoped, mode, 256.0, &unpowered_poles)?;
+                    let ok = linked["ok"] == true;
+                    if !ok {
+                        power_link_failed.insert(did.clone());
+                    }
+                    if ok {
+                        district_damage = inspect_supply_lines(&scoped, supplier, false, mode)?;
+                    }
+                    power_repairs.push(json!({"district": did, "result": linked}));
+                    clear_supplier_caches(&suppliers);
+                }
+                power_repair_ms += elapsed_ms(t);
+            }
+            if repair
+                && mode != "ghost"
+                && crate::rules::surface_ctx::canonical_planet(&scoped.surface()) == "vulcanus"
+            {
+                let report = match super::byproduct_sink::repair_locked_byproducts(&scoped, did, mode) {
+                    Ok(report) => report,
+                    Err(ex) => json!({
+                        "ok": false,
+                        "surface": scoped.surface(),
+                        "district": did,
+                        "error": ex.to_string(),
+                    }),
+                };
+                if report["repaired"].as_array().is_some_and(|rows| !rows.is_empty()) {
+                    clear_supplier_caches(&suppliers);
+                }
+                byproduct_repairs.push(report);
+            }
+            damage.extend(tag_district(district_damage, did));
+            inspected_districts.push(did.clone());
+        } else {
+            uninspected_districts.push(did.clone());
+        }
+        let t = Instant::now();
+        depleted.extend(tag_district(supplier.depleted()?, did));
+        let (lows, shorts) = supplier.running_life_reports()?;
+        life_reports_ms += elapsed_ms(t);
+        low.extend(tag_district(lows, did));
+        short_lived.extend(tag_district(shorts, did));
+    }
+    let sites = mine_inventory(ctx)?;
+    let mut result = json!({
+        "depleted": depleted,
+        "low": low,
+        "short_lived": short_lived,
+        "sites": sites,
+        "damage": damage,
+        "checked_districts": districts,
+        "inspected_districts": inspected_districts,
+        "uninspected_districts": uninspected_districts,
+    });
+    if !power_repairs.is_empty() {
+        result["power_repair"] = power_repairs.last().unwrap()["result"].clone();
+        result["power_repairs"] = json!(power_repairs);
+    }
+    if !byproduct_repairs.is_empty() {
+        result["byproduct_repairs"] = json!(byproduct_repairs);
+    }
+    if !repair {
+        if let Some(rows) = result["short_lived"].as_array_mut() {
+            for row in rows.iter_mut() {
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("repair_skipped_reason".into(), json!("repair_not_requested"));
+                    obj.insert("probe_result".into(), json!(null));
+                }
             }
         }
     }
-    if repair && !(depleted.is_empty() && low.is_empty()) {
-        let (belt, base_anchors) = belt_and_anchors(ctx)?;
-        let pole = ctx.tech().best("pole", &ctx.data(), None);
+    let needs_repair = !depleted.is_empty() || !low.is_empty() || !short_lived.is_empty();
+    if repair && needs_repair {
+        let t_repair = Instant::now();
         let mut repaired = Vec::new();
-        let mut seen = HashSet::<(String, String)>::new();
+        let mut repair_skipped_districts: Vec<String> = Vec::new();
+        let mut seen = HashSet::<(String, String, String)>::new();
+        let mut low_keys = HashSet::<(String, String, String)>::new();
+        for row in &low {
+            let id = row["id"].as_str().unwrap_or_default().to_owned();
+            let item = row["item"].as_str().unwrap_or_default().to_owned();
+            let did = row["district"].as_str().unwrap_or(&active).to_owned();
+            low_keys.insert((did, id, item));
+        }
         for row in depleted.iter().chain(&low) {
-            let id = row["id"].as_str().unwrap();
-            let item = row["item"].as_str().unwrap();
-            if !seen.insert((id.to_owned(), item.to_owned())) {
+            let id = row["id"].as_str().unwrap().to_owned();
+            let item = row["item"].as_str().unwrap().to_owned();
+            let did = row["district"].as_str().unwrap_or(&active).to_owned();
+            if !seen.insert((did.clone(), id.clone(), item.clone())) {
                 continue;
             }
-            let mut anchors = base_anchors.clone();
-            if let Some(target) = supplier.recs.get(id).map(|rec| rec.target) {
-                if let Ok(live) = super::power::ready_poles_near(ctx, target, 96.0) {
-                    anchors.extend(live);
+            if !all && did != active {
+                if !repair_skipped_districts.contains(&did) {
+                    repair_skipped_districts.push(did.clone());
+                }
+                mark_short_skipped(&mut result, &id, &item, &did, "district_not_inspected", None);
+                continue;
+            }
+            if let Some(reason) = row_power_skip_reason(row, &did, &power_link_failed) {
+                mark_short_skipped(&mut result, &id, &item, &did, reason, None);
+                continue;
+            }
+            let Some((_, supplier)) = suppliers.iter_mut().find(|(d, _)| *d == did) else {
+                continue;
+            };
+            let supply = extend_line_row(supplier, row, &active, mode, false)?;
+            if supply["ok"] == true {
+                clear_supplier_caches(&suppliers);
+            }
+            if let Some(report) = supply.get("lightning_shield").cloned() {
+                lightning_shields.push(json!({"district": did, "phase": "mine_extend", "id": id, "report": report}));
+            }
+            if supply["short_lived"] == true {
+                if let Some(arr) = result["short_lived"].as_array_mut() {
+                    arr.retain(|row| {
+                        !(row["id"] == supply["id"] && row["item"] == supply["item"] && row["district"] == supply["district"])
+                    });
+                    arr.push(supply.clone());
                 }
             }
-            let mut supply = match supplier.extend(
-                id,
-                item,
-                &anchors,
-                mode,
-                &belt,
-                &pole,
-                "electric-mining-drill",
-                None,
-                3,
-                6,
-                false,
-            ) {
-                Ok(result) => result,
-                Err(e) if is_supply_err(&e) => {
-                    json!({"ok":false,"id":id,"item":item,"reason":e.to_string()})
-                }
-                Err(e) => return Err(e),
-            };
-            append_notes(&mut supply, &mut supplier);
             repaired.push(supply);
         }
+        // Short-lived rows that are not in the legacy `low` list are only repaired when
+        // this is a scrap line under active electromagnetic research and a concrete site
+        // can be routed now and materially improves coverage.
+        for row in &short_lived {
+            let id = row["id"].as_str().unwrap_or_default().to_owned();
+            let item = row["item"].as_str().unwrap_or_default().to_owned();
+            let did = row["district"].as_str().unwrap_or(&active).to_owned();
+            let key = (did.clone(), id.clone(), item.clone());
+            if low_keys.contains(&key) || seen.contains(&key) {
+                continue;
+            }
+            if let Some(reason) = row_power_skip_reason(row, &did, &power_link_failed) {
+                mark_short_skipped(&mut result, &id, &item, &did, reason, None);
+                continue;
+            }
+            if item != "scrap" {
+                mark_short_skipped(&mut result, &id, &item, &did, "not_scrap", None);
+                continue;
+            }
+            if !all && did != active {
+                if !repair_skipped_districts.contains(&did) {
+                    repair_skipped_districts.push(did.clone());
+                }
+                mark_short_skipped(&mut result, &id, &item, &did, "district_not_inspected", None);
+                continue;
+            }
+            let Some((_, supplier)) = suppliers.iter_mut().find(|(d, _)| *d == did) else {
+                mark_short_skipped(&mut result, &id, &item, &did, "supplier_not_found", None);
+                continue;
+            };
+            let Some(need) = supplier.research_scrap_need() else {
+                mark_short_skipped(&mut result, &id, &item, &did, "no_active_electromagnetic_research", None);
+                continue;
+            };
+            if need <= 0.0 {
+                mark_short_skipped(&mut result, &id, &item, &did, "no_active_electromagnetic_research", None);
+                continue;
+            }
+            let left = row["reserve"].as_f64().or_else(|| row["left"].as_f64()).unwrap_or(0.0);
+            if left + 1e-6 >= need {
+                // Existing drills already cover the remaining research scrap need; do not
+                // keep extending a rate-short line (extend makes cap the newest mine's rate).
+                mark_short_skipped(&mut result, &id, &item, &did, "existing_reserve_covers_need", None);
+                continue;
+            }
+            let probe = extend_line_row(supplier, row, &active, mode, true)?;
+            if probe["ok"] != true {
+                mark_short_skipped(&mut result, &id, &item, &did, "probe_failed", Some(&probe));
+                continue;
+            }
+            let added = probe["reserve"].as_f64().or_else(|| probe["left"].as_f64()).unwrap_or(0.0);
+            if !(added + left + 1e-6 >= need || added + 1e-6 >= left) {
+                mark_short_skipped(&mut result, &id, &item, &did, "probe_insufficient_gain", Some(&probe));
+                continue;
+            }
+            seen.insert(key);
+            let supply = extend_line_row(supplier, row, &active, mode, false)?;
+            if supply["ok"] == true {
+                clear_supplier_caches(&suppliers);
+            }
+            if let Some(report) = supply.get("lightning_shield").cloned() {
+                lightning_shields.push(json!({"district": did, "phase": "mine_extend", "id": id, "report": report}));
+            }
+            if supply["short_lived"] == true {
+                if let Some(arr) = result["short_lived"].as_array_mut() {
+                    arr.retain(|row| {
+                        !(row["id"] == supply["id"] && row["item"] == supply["item"] && row["district"] == supply["district"])
+                    });
+                    arr.push(supply.clone());
+                }
+            }
+            repaired.push(supply);
+        }
+        repair_ms += elapsed_ms(t_repair);
         result["repaired"] = json!(repaired);
+        if !repair_skipped_districts.is_empty() {
+            result["repair_skipped_districts"] = json!(repair_skipped_districts);
+        }
     }
+    if !lightning_shields.is_empty() {
+        result["lightning_shield"] = json!(lightning_shields);
+    }
+    let mut recycler_repairs: Vec<Json> = Vec::new();
+    let mut recycler_repair_ms = 0.0f64;
+    if repair && mode != "ghost"
+        && crate::rules::surface_ctx::canonical_planet(&ctx.surface()) == "fulgora"
+    {
+        let t = Instant::now();
+        for did in inspected_districts.clone() {
+            let scoped = ctx.with_district(&did);
+            match super::recycler_repair::repair_district(&scoped, mode) {
+                Ok(rows) => recycler_repairs.extend(rows),
+                Err(ex) => recycler_repairs.push(json!({
+                    "ok": false, "district": did, "error": ex.to_string()
+                })),
+            }
+        }
+        recycler_repair_ms = elapsed_ms(t);
+    }
+    if !recycler_repairs.is_empty() {
+        result["recycler_repairs"] = json!(recycler_repairs);
+    }
+    let total_ms = elapsed_ms(t_check);
+    result["timing"] = json!({
+        "check_ms": total_ms,
+        "inspect_ms": inspect_ms,
+        "shield_existing_ms": shield_existing_ms,
+        "power_repair_ms": power_repair_ms,
+        "life_reports_ms": life_reports_ms,
+        "repair_ms": repair_ms,
+        "recycler_repair_ms": recycler_repair_ms,
+    });
+    crate::log_info!(
+        "fai.mining",
+        "check_mines timing ms: total={:.1} inspect={:.1} shield_existing={:.1} power_repair={:.1} life_reports={:.1} repair={:.1} recycler_repair={:.1}",
+        total_ms, inspect_ms, shield_existing_ms, power_repair_ms, life_reports_ms, repair_ms, recycler_repair_ms
+    );
     Ok(result)
 }
 
@@ -657,5 +1024,340 @@ mod tests {
         .unwrap();
         let tiles = super::recorded_pole_tiles(&rec, &data);
         assert_eq!(tiles, vec![(-344, -22), (-344, -21), (-343, -22), (-343, -21), (-341, -18)]);
+    }
+
+    #[test]
+    fn check_reports_depleted_mines_from_non_active_districts() {
+        use crate::core::{Bridge, Error, Json, Result, Settings};
+        use crate::geometry::templates::base::Entity;
+        use crate::logistics::base::LogisticsContext;
+        use crate::logistics::mining::{Feed, SupplyRec};
+        use crate::world::{WorldStore, WorldTransaction};
+        use indexmap::IndexMap;
+        use std::sync::{Arc, RwLock};
+
+        struct CheckMinesBridge;
+        impl Bridge for CheckMinesBridge {
+            fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 1})),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "job_status" => Ok(json!([{"id": 42, "label": "active", "state": "running"}])),
+                    "resource_grid" => Ok(json!({"rows": []})),
+                    "resource_entities" => Ok(json!({"entities": []})),
+                    other => Err(Error::Command(format!("unexpected check_mines mock call: {other}"))),
+                }
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-check-mines-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "nauvis");
+        let mut drill = Entity::new("electric-mining-drill", 10, 10, 3, 3, 0);
+        drill.role = "drill".into();
+        let rec = SupplyRec {
+            id: "other-iron".into(),
+            items: vec!["iron-ore".into()],
+            target: (0, 0),
+            d: 0,
+            entities: vec![drill],
+            job: Some(42),
+            mines: vec![json!({"item": "iron-ore", "drills": 1})],
+            feeds: IndexMap::from([("iron-ore".into(), Feed { tiles: vec![(20, 0)], cap: 1.0, load: 0.5, parent: None, tappable: true })]),
+            fluid: None,
+        };
+        let mut tx = WorldTransaction::new("seed-supplies");
+        tx.district_data_updates.insert(
+            "_logistics_supply:bus-other".into(),
+            json!({"other-iron": serde_json::to_value(&rec).unwrap()}),
+        );
+        store.commit(&tx, Some("nauvis")).unwrap();
+
+        let data = crate::rules::gamedata::bundled_space_age();
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            ..Settings::default()
+        }));
+        let perception = Arc::new(crate::perception::PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(CheckMinesBridge),
+            Some(data),
+            Some(crate::rules::TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store),
+            Some("bus-active".into()),
+            None,
+        );
+        let result = super::check(&ctx, false, Some("instant")).unwrap();
+        let depleted = result["depleted"].as_array().unwrap();
+        assert!(
+            depleted.iter().any(|row| row["id"] == "other-iron" && row["item"] == "iron-ore"),
+            "non-active district's exhausted mine must be reported: {result}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_scopes_damage_inspection_and_repair_to_active_district_by_default() {
+        use crate::core::{Bridge, Error, Json, Result, Settings};
+        use crate::geometry::templates::base::Entity;
+        use crate::logistics::base::LogisticsContext;
+        use crate::logistics::mining::{Feed, SupplyRec};
+        use crate::world::{WorldStore, WorldTransaction};
+        use indexmap::IndexMap;
+        use std::sync::{Arc, Mutex, RwLock};
+
+        struct CountingCheckMinesBridge {
+            calls: Mutex<Vec<String>>,
+        }
+        impl Bridge for CountingCheckMinesBridge {
+            fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+                self.calls.lock().unwrap().push(cmd.to_owned());
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 1})),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "job_status" => Ok(json!([{"id": 42, "label": "active", "state": "running"}])),
+                    "resource_grid" => Ok(json!({"rows": []})),
+                    "resource_entities" => Ok(json!({"entities": []})),
+                    other => Err(Error::Command(format!("unexpected check_mines mock call: {other}"))),
+                }
+            }
+        }
+
+        let run_check = |district_count: usize, all: bool, repair: bool| -> (Json, Vec<String>) {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "fai-check-mines-scope-{}-{stamp}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = WorldStore::new(&dir, "nauvis");
+            let mut tx = WorldTransaction::new("seed-supplies");
+            for i in 0..district_count {
+                let did = if i == 0 { "bus-active".to_string() } else { format!("bus-other-{i}") };
+                let build_depleted = i == 0 && !repair;
+                let rec = SupplyRec {
+                    id: format!("mine-{i}"),
+                    items: vec!["iron-ore".into()],
+                    target: (i as i64 * 10, 0),
+                    d: 0,
+                    entities: vec![{
+                        let mut drill = Entity::new("electric-mining-drill", 10 + i as i64 * 10, 10, 3, 3, 0);
+                        drill.role = "drill".into();
+                        drill
+                    }],
+                    job: Some(42),
+                    mines: if build_depleted || i > 0 {
+                        vec![json!({"item": "iron-ore", "drills": 1})]
+                    } else {
+                        vec![]
+                    },
+                    feeds: if build_depleted || i > 0 {
+                        IndexMap::from([(
+                            "iron-ore".into(),
+                            Feed {
+                                tiles: vec![(20 + i as i64 * 10, 0)],
+                                cap: 1.0,
+                                load: 0.5,
+                                parent: None,
+                                tappable: true,
+                            },
+                        )])
+                    } else {
+                        IndexMap::new()
+                    },
+                    fluid: None,
+                };
+                tx.district_data_updates.insert(
+                    format!("_logistics_supply:{did}"),
+                    json!({format!("mine-{i}"): serde_json::to_value(&rec).unwrap()}),
+                );
+            }
+            store.commit(&tx, Some("nauvis")).unwrap();
+
+            let bridge = Arc::new(CountingCheckMinesBridge {
+                calls: Mutex::new(Vec::new()),
+            });
+            let settings = Arc::new(RwLock::new(Settings {
+                surface: "nauvis".into(),
+                ..Settings::default()
+            }));
+            let perception = Arc::new(crate::perception::PerceptionEngine::new(
+                settings.clone(),
+                bridge.clone(),
+                Some(crate::rules::gamedata::bundled_space_age()),
+                Some(crate::rules::TechState::everything()),
+            ));
+            let ctx = LogisticsContext::new(
+                settings,
+                perception,
+                Some(store),
+                Some("bus-active".into()),
+                None,
+            );
+            let result = super::check_scoped(&ctx, repair, Some("instant"), all).unwrap();
+            let calls = bridge.calls.lock().unwrap().clone();
+            let _ = std::fs::remove_dir_all(&dir);
+            (result, calls)
+        };
+
+        let (one, one_calls) = run_check(1, false, false);
+        assert_eq!(one_calls.len(), 5, "1 district default calls: {one_calls:?}");
+        let (six, six_calls) = run_check(6, false, false);
+        assert_eq!(six_calls.len(), 20, "6 districts default calls: {six_calls:?}");
+        assert_eq!(six["inspected_districts"], json!(["bus-active"]));
+        assert_eq!(six["uninspected_districts"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            six_calls.iter().filter(|c| c.as_str() == "job_status").count(),
+            1,
+            "only the active district gets full damage inspection: {six_calls:?}"
+        );
+        let (_six_all, six_all_calls) = run_check(6, true, false);
+        assert_eq!(six_all_calls.len(), 30, "6 districts all=true calls: {six_all_calls:?}");
+        assert_eq!(
+            six_all_calls.iter().filter(|c| c.as_str() == "job_status").count(),
+            6
+        );
+
+        let (repaired, repair_calls) = run_check(2, false, true);
+        assert_eq!(repaired["repaired"], json!([]), "{repaired}");
+        assert_eq!(repaired["repair_skipped_districts"], json!(["bus-other-1"]));
+        assert_eq!(
+            repair_calls.iter().filter(|c| c.as_str() == "resource_grid").count(),
+            1,
+            "repair=true default must not start repairs outside the active district: {repair_calls:?}"
+        );
+        assert_eq!(one["checked_districts"], json!(["bus-active"]));
+    }
+
+    #[test]
+    fn check_mines_reports_short_lived_scrap_leftover_before_it_runs_out() {
+        use crate::core::{Bridge, Error, Json, Result, Settings};
+        use crate::geometry::templates::base::Entity;
+        use crate::logistics::base::LogisticsContext;
+        use crate::logistics::mining::{Feed, SupplyRec};
+        use crate::world::{WorldStore, WorldTransaction};
+        use indexmap::IndexMap;
+        use std::sync::{Arc, RwLock};
+
+        struct ShortScrapBridge;
+        impl Bridge for ShortScrapBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 1})),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "job_status" => Ok(json!([{"id": 42, "label": "active", "state": "running"}])),
+                    "mine_power_status" => {
+                        let n = args["drills"].as_array().map_or(0, |a| a.len());
+                        Ok(json!({
+                            "surface": "fulgora",
+                            "rows": (0..n).map(|_| json!({"status": "powered"})).collect::<Vec<_>>(),
+                        }))
+                    }
+                    "resource_grid" => {
+                        let area = args["area"].as_array().unwrap();
+                        let x0 = area[0][0].as_i64().unwrap();
+                        let y0 = area[0][1].as_i64().unwrap();
+                        let x1 = area[1][0].as_i64().unwrap();
+                        let y1 = area[1][1].as_i64().unwrap();
+                        let rows: Vec<Json> = (y0..y1)
+                            .map(|_| json!("O".repeat((x1 - x0) as usize)))
+                            .collect();
+                        Ok(json!({"x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows}))
+                    }
+                    "resource_entities" => Ok(json!({
+                        "entities": [{
+                            "name": "scrap",
+                            "x": 11.5,
+                            "y": 11.5,
+                            "amount": 68_203,
+                        }]
+                    })),
+                    "research_supply" => Ok(json!({
+                        "research": "electromagnetics",
+                        "progress": 0.0,
+                        "unit_count": 790,
+                        "packs": {
+                            "electromagnetic-science-pack": {"amount": 1}
+                        },
+                        "production": {
+                            "scrap": {"used": 29739.0},
+                            "electromagnetic-science-pack": {"made": 170.6}
+                        }
+                    })),
+                    other => Err(Error::Command(format!("unexpected short-scrap mock call: {other}"))),
+                }
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-check-scrap-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "fulgora");
+        let mut drill = Entity::new("electric-mining-drill", 10, 10, 3, 3, 0);
+        drill.role = "drill".into();
+        let rec = SupplyRec {
+            id: "scrap-short".into(),
+            items: vec!["scrap".into()],
+            target: (0, 0),
+            d: 0,
+            entities: vec![drill],
+            job: Some(42),
+            mines: vec![json!({"item": "scrap", "drills": 1})],
+            feeds: IndexMap::from([("scrap".into(), Feed {
+                tiles: vec![(20, 0)],
+                cap: 5.0,
+                load: 5.0,
+                parent: None,
+                tappable: true,
+            })]),
+            fluid: None,
+        };
+        let mut tx = WorldTransaction::new("seed-short-scrap");
+        tx.district_data_updates.insert(
+            "_logistics_supply:bus-fulgora".into(),
+            json!({"scrap-short": serde_json::to_value(&rec).unwrap()}),
+        );
+        store.commit(&tx, Some("fulgora")).unwrap();
+
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "fulgora".into(),
+            ..Settings::default()
+        }));
+        let perception = Arc::new(crate::perception::PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(ShortScrapBridge),
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(crate::rules::TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), Some("bus-fulgora".into()), None);
+        let result = super::check(&ctx, false, Some("instant")).unwrap();
+        let short = result["short_lived"].as_array().unwrap();
+        let row = short
+            .iter()
+            .find(|r| r["id"] == "scrap-short")
+            .unwrap_or_else(|| panic!("short-lived scrap line missing: {result}"));
+        assert_eq!(row["short_lived"], true);
+        assert_eq!(row["reserve"], 68_203);
+        assert!(row["required_reserve"].as_f64().unwrap() > 130_000.0);
+        assert_eq!(row["lifetime_ticks"], 818_436);
+        assert!(
+            !result["low"].as_array().unwrap().iter().any(|r| r["id"] == "scrap-short"),
+            "low keeps the legacy <2h rule; 3.79h short-lived scrap belongs only in short_lived: {result}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

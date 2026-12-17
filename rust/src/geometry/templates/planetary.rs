@@ -72,12 +72,150 @@ pub(crate) struct ScrapSort {
     pub aquilo_heat: bool,
 }
 
+/// Exact live recycling recipes for items that can be returned into the void loop.
+/// (recycler crafts/s at speed 0.5, expected products per craft). Self-recycling
+/// products return themselves with 25% probability (Factorio `recycling.lua`).
+pub(crate) fn recycling_product_table(item: &str) -> Option<(f64, &'static [(&'static str, f64)])> {
+    Some(match item {
+        SCRAP => (2.5, SCRAP_PRODUCTS),
+        "iron-gear-wheel" => (16.0, &[("iron-plate", 0.5)]),
+        "low-density-structure" => (8.0 / 15.0, &[("copper-plate", 5.0), ("plastic-bar", 1.25), ("steel-plate", 0.5)]),
+        "processing-unit" => (0.8, &[("electronic-circuit", 5.0), ("advanced-circuit", 0.5)]),
+        "advanced-circuit" => (8.0 / 6.0, &[("electronic-circuit", 0.5), ("plastic-bar", 0.5), ("copper-cable", 1.0)]),
+        "concrete" => (8.0, &[("stone-brick", 0.125), ("iron-ore", 0.025)]),
+        "battery" => (2.0, &[("iron-plate", 0.25), ("copper-plate", 0.25)]),
+        "electronic-circuit" => (16.0, &[("iron-plate", 0.25), ("copper-cable", 0.75)]),
+        "copper-cable" => (32.0, &[("copper-plate", 0.125)]),
+        "iron-plate" | "copper-plate" => (2.5, &[]),
+        "steel-plate" => (0.5, &[]),
+        "plastic-bar" | "solid-fuel" | "stone" | "ice" | "holmium-ore" | "iron-ore" | "copper-ore" => (16.0, &[]),
+        "stone-brick" => (2.5, &[]),
+        _ => return None,
+    })
+}
+
+fn self_table(item: &str) -> &'static [(&'static str, f64)] {
+    match item {
+        "iron-plate" => &[("iron-plate", 0.25)],
+        "copper-plate" => &[("copper-plate", 0.25)],
+        "steel-plate" => &[("steel-plate", 0.25)],
+        "plastic-bar" => &[("plastic-bar", 0.25)],
+        "solid-fuel" => &[("solid-fuel", 0.25)],
+        "stone" => &[("stone", 0.25)],
+        "stone-brick" => &[("stone-brick", 0.25)],
+        "ice" => &[("ice", 0.25)],
+        "holmium-ore" => &[("holmium-ore", 0.25)],
+        "iron-ore" => &[("iron-ore", 0.25)],
+        "copper-ore" => &[("copper-ore", 0.25)],
+        _ => &[],
+    }
+}
+
+fn recycling_products(item: &str) -> Option<(f64, Vec<(&'static str, f64)>)> {
+    let (per, products) = recycling_product_table(item)?;
+    let mut out: Vec<(&'static str, f64)> = products.to_vec();
+    if item != SCRAP && out.is_empty() {
+        out = self_table(item).to_vec();
+    }
+    Some((per, out))
+}
+
+/// Expected recycler-seconds needed to destroy one item completely, including
+/// all recursive returns. Used to size the void bank and prove the gate limit.
+pub(crate) fn destroy_seconds(item: &str) -> Option<f64> {
+    let (per, products) = recycling_products(item)?;
+    if per <= 0.0 {
+        return None;
+    }
+    let mut t = 1.0 / per;
+    let mut self_probability = 0.0;
+    for (name, probability) in &products {
+        if *name == item {
+            self_probability += *probability;
+        } else {
+            t += probability * destroy_seconds(name)?;
+        }
+    }
+    if self_probability >= 1.0 {
+        return None;
+    }
+    Some(t / (1.0 - self_probability))
+}
+
+/// Void-recycler workload (recycler-seconds) produced by one primary input item.
+/// For scrap the primary craft is outside the void loop; only its products enter it.
+pub(crate) fn void_work_per_input(item: &str) -> Option<f64> {
+    if item == SCRAP {
+        let mut total = 0.0;
+        for (name, probability) in SCRAP_PRODUCTS {
+            total += probability * destroy_seconds(name)?;
+        }
+        return Some(total);
+    }
+    // Secondary recycler modules send their selected/unselected products to the
+    // void loop; conservatively reserve the full descendant work of the item.
+    destroy_seconds(item).map(|all| (all - 1.0 / recycling_product_table(item).map(|x| x.0).unwrap_or(1.0)).max(0.0))
+}
+
+pub(crate) fn scrap_void_recyclers(rate: f64) -> i64 {
+    let work = void_work_per_input(SCRAP).unwrap_or(0.8);
+    ((rate * work) - 1e-9).ceil().clamp(2.0, 24.0) as i64
+}
+
+/// Expected item events returned from recyling one item (excluding the item itself).
+pub(crate) fn return_events(item: &str) -> Option<f64> {
+    let (_, products) = recycling_products(item)?;
+    let mut total = 0.0;
+    let mut self_probability = 0.0;
+    for (name, probability) in &products {
+        if *name == item {
+            self_probability += *probability;
+        } else {
+            total += probability * (1.0 + return_events(name)?);
+        }
+    }
+    Some(total + self_probability / (1.0 - self_probability.min(0.999)))
+}
+
+/// Expected item events per input that pass through the return buffer chests.
+pub(crate) fn void_return_events_per_input(item: &str) -> Option<f64> {
+    if item == SCRAP {
+        let mut total = 0.0;
+        for (name, probability) in SCRAP_PRODUCTS {
+            total += probability * return_events(name)?;
+        }
+        return Some(total);
+    }
+    let (_, products) = recycling_products(item)?;
+    let mut total = 0.0;
+    for (name, probability) in &products {
+        if *name != item {
+            total += probability * return_events(name)?;
+        }
+    }
+    Some(total)
+}
+
+/// Number of return-buffer steel chests/inserters. Each chest has one fast
+/// inserter loading from the return belt and one unloading to the splitter.
+pub(crate) fn void_return_chests(item: &str, rate: f64) -> i64 {
+    let returns = rate * void_return_events_per_input(item).unwrap_or(1.0);
+    ((returns / 2.2) - 1e-9).ceil().clamp(3.0, 4.0) as i64
+}
+
+/// Admission-gate limit (total items buffered in the return chests). Three or
+/// four steel chests hold 144–192 slots; even at the minimum 10-item stack
+/// size that is >= 1440 items, while the whole loop can hold at most ~200
+/// in-flight items whose worst-case expansion (processing unit) costs fewer
+/// than 30 slots and <= 256 buffered items cost at most 26+partial slots.
+pub(crate) const VOID_GATE_LIMIT: i64 = 256;
+
 pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
     let (per, recipe_yields) = yields(&spec.input_item)
         .ok_or_else(|| Error::Command(format!("没有 {} 的回收产率数据", spec.input_item)))?;
-    if !(1..=64).contains(&spec.recyclers) || !(0..=8).contains(&spec.void_recyclers) {
+    if !(1..=64).contains(&spec.recyclers) || !(0..=24).contains(&spec.void_recyclers) {
         return Err(Error::Command(
-            "回收模块支持 1–64 台工作回收机及最多 8 台溢流回收机".into(),
+            "回收模块支持 1–64 台工作回收机及最多 24 台溢流回收机".into(),
         ));
     }
     let t = &spec.tiers;
@@ -145,11 +283,18 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
     }
     let end = 4 + 3 * spec.outputs.len() as i64;
     col(&mut lay, end, 3, 7, N, "overflow")?;
-    let last = 5 + 3 * (spec.recyclers - 1);
+    let last = 5 + 2 * (spec.recyclers - 1);
     let void_start = last + 3;
-    let void_return = void_start + 3 * spec.void_recyclers;
+    let void_return = void_start + 2 * spec.void_recyclers;
+    let return_chests = if spec.void_recyclers > 0 {
+        void_return_chests(&spec.input_item, rate)
+    } else {
+        0
+    };
     let turn = if spec.void_recyclers > 0 {
-        (end + 1).max(void_return + 2)
+        // Leave a two-column return/overflow corridor right of the splitter so
+        // retrofit builds never reuse a legacy ungated overflow belt tile.
+        (end + 1).max(void_return + 4)
     } else {
         end + 1
     };
@@ -163,9 +308,9 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
     )?;
     if spec.void_recyclers > 0 {
         // Incoming overflow enters the north (right) input of a west-facing priority splitter
-        // while the void-recycler return belt enters the south (left) input with `in_prio=left`.
-        // Giving the self-recycling return loop strict input priority prevents waste from
-        // saturating the return belt and deadlocking the upstream scrap recyclers.
+        // while the buffered return belt enters the south (left) input with `in_prio=left`.
+        // Recycler products go into return chests; chest contents gate the entry belt so new
+        // items only enter while the loop has room for all of their descendants.
         col(&mut lay, turn, 2, main_row - 2, S, "overflow")?;
         row(&mut lay, main_row - 1, void_return + 1, turn, W, "overflow")?;
         lay.place_with(data, &splitter, void_return, main_row - 1, W, "overflow", |e| {
@@ -174,7 +319,7 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
         })?;
         row(&mut lay, main_row, void_start, void_return - 1, W, "overflow")?;
         for index in 0..spec.void_recyclers {
-            let x = void_start + 3 * index;
+            let x = void_start + 2 * index;
             lay.place(data, &t.inserter, x, main_row + 1, N, "overflow")?;
             lay.place(data, &t.inserter, x + 1, main_row + 1, N, "overflow")?;
             lay.place(data, RECYCLER, x, main_row + 2, S, "overflow")?;
@@ -183,12 +328,75 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
             &mut lay,
             main_row + 6,
             void_start,
-            void_return,
+            void_return + return_chests,
             E,
             "overflow",
         )?;
-        col(&mut lay, void_return + 1, main_row + 1, main_row + 6, N, "overflow")?;
-        lay.place(data, &t.belt, void_return + 1, main_row, W, "overflow")?;
+        let arith_x = void_return;
+        let arith_y = main_row + 2;
+        let arith_center = (arith_x as f64 + 0.5, arith_y as f64 + 1.0);
+        let first_chest = void_return + 1;
+        for x in first_chest..=void_return + return_chests {
+            lay.place_with(data, "steel-chest", x, main_row + 4, N, "overflow", |e| {
+                let mut cc = serde_json::Map::new();
+                cc.insert("read_contents".into(), json!(true));
+                cc.insert("wires".into(), json!([[arith_center.0, arith_center.1]]));
+                e.circuit = Some(cc);
+            })?;
+            lay.place(data, &t.inserter, x, main_row + 5, S, "overflow")?;
+            lay.place(data, &t.inserter, x, main_row + 3, S, "overflow")?;
+        }
+        lay.place(data, &t.belt, first_chest, main_row + 2, N, "overflow")?;
+        for x in (first_chest + 1)..=void_return + return_chests {
+            lay.place(data, &t.belt, x, main_row + 2, W, "overflow")?;
+        }
+        lay.place(data, &t.belt, first_chest, main_row + 1, N, "overflow")?;
+        lay.place(data, &t.belt, first_chest, main_row, W, "overflow")?;
+        lay.place_with(data, "arithmetic-combinator", arith_x, arith_y, N, "overflow", |e| {
+            let mut cc = serde_json::Map::new();
+            cc.insert("operation".into(), json!("+"));
+            cc.insert("first_signal".into(), json!("signal-each"));
+            cc.insert("second_constant".into(), json!(0));
+            cc.insert("output_signal".into(), json!("signal-A"));
+            e.circuit = Some(cc);
+        })?;
+        if let Some(gate_belt) = lay.entities.iter_mut().find(|e| {
+            e.name == t.belt && e.x == turn && e.y == 5 && e.role == "overflow"
+        }) {
+            gate_belt.gate = Some((arith_x, arith_y, "signal-A".into(), VOID_GATE_LIMIT));
+        }
+        // Medium poles on the free row above the recycler bank cover the whole
+        // row without needing gaps between recyclers; two poles in the free gap
+        // columns at the chest bank power the return inserters/chests. Keep the
+        // explicit chain inside the 16-row footprint so the automatic pass never
+        // adds a pole south of the module slot.
+        let power_pole = if data.poles.contains_key("medium-electric-pole") {
+            "medium-electric-pole"
+        } else {
+            t.pole.as_str()
+        };
+        lay.place(data, power_pole, 4, 5, N, "power")?;
+        let mut px = 4;
+        let mut last_top = None;
+        while px < void_return - 1 {
+            lay.place(data, power_pole, px, main_row - 1, N, "power")?;
+            last_top = Some(px);
+            px += 6;
+        }
+        if let Some(lx) = last_top {
+            if lx <= void_return - 6 {
+                lay.place(data, power_pole, void_return - 5, main_row - 1, N, "power")?;
+            }
+        }
+        lay.place(data, power_pole, void_return, main_row + 4, N, "power")?;
+        lay.place(
+            data,
+            power_pole,
+            void_return + 1 + return_chests,
+            main_row + 4,
+            N,
+            "power",
+        )?;
     } else {
         lay.place(data, &t.belt, turn, 2, E, "overflow")?;
         lay.ports
@@ -212,7 +420,7 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
     };
     row(&mut lay, main_row, 1, last + 1, E, "in")?;
     for index in 0..spec.recyclers {
-        let x = 5 + 3 * index;
+        let x = 5 + 2 * index;
         lay.place(data, &t.inserter, x, main_row + 1, N, "in")?;
         lay.place(data, &t.inserter, x + 1, main_row + 1, N, "in")?;
         lay.place_with(data, RECYCLER, x, main_row + 2, S, "recycler", |e| {
@@ -236,10 +444,14 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
     if spec.aquilo_heat {
         lay = add_heat_pipes(&lay, data)?;
     }
-    lay.info = crate::world::store::map_from(
-        json!({"kind":"sa_scrap_recycler","input":spec.input_item,
-        "in_rate":rate,"outputs":output_rates,"recyclers":spec.recyclers,"void_recyclers":spec.void_recyclers}),
-    );
+    let mut info = json!({"kind":"sa_scrap_recycler","input":spec.input_item,
+        "in_rate":rate,"outputs":output_rates,"recyclers":spec.recyclers,"void_recyclers":spec.void_recyclers});
+    if spec.void_recyclers > 0 {
+        info["flow_control"] = json!("void_gate");
+        info["void_gate_limit"] = json!(VOID_GATE_LIMIT);
+        info["return_chests"] = json!(return_chests);
+    }
+    lay.info = crate::world::store::map_from(info);
     Ok(lay)
 }
 
@@ -922,6 +1134,79 @@ mod tests {
                 assert!(got.contains(out), "{input_item} port {port_name} missing {out}: got {got:?}");
             }
         }
+    }
+
+    #[test]
+    fn real_ledger_launch_line_rebuilds_with_gated_return_buffer_and_void_capacity() {
+        use super::super::base::check_power;
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/fulgora-real-ledger.json")).unwrap();
+        let modules = raw["district_data"]["bus-fulgora-launch"]["bus_state"]["modules"]
+            .as_array()
+            .expect("launch modules");
+        let module = modules
+            .iter()
+            .find(|m| m["id"] == "p3:s1-recycle")
+            .expect("real ledger launch scrap module");
+        let info = &module["info"];
+        let rate = info["in_rate"].as_f64().expect("in_rate");
+        let outputs: Vec<String> = module["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["kind"] == "out" && p["external"] != true && p["items"].as_array().is_some_and(|a| a.len() == 1))
+            .map(|p| p["items"][0].as_str().unwrap().to_string())
+            .collect();
+        // 7.142857 scrap/s * 0.444375 recycler-seconds per scrap = 3.174 void
+        // recyclers required when every product must be destroyed; ceil is 4.
+        let void_recyclers = 4;
+        let spec = ScrapSort {
+            recyclers: info["recyclers"].as_i64().unwrap(),
+            input_item: SCRAP.into(),
+            in_rate: Some(rate),
+            outputs,
+            tiers: Tiers {
+                belt: "fast-transport-belt".into(),
+                inserter: "fast-inserter".into(),
+                pole: "small-electric-pole".into(),
+            },
+            void_recyclers,
+            modules: vec![],
+            aquilo_heat: false,
+        };
+        let layout = recycler(&spec, &crate::rules::gamedata::bundled_space_age()).unwrap();
+        assert!(layout.collisions().is_empty(), "collisions: {:?}", layout.collisions());
+        let (_, h) = layout.size();
+        assert!(h <= 16, "height {h} > 16");
+        let power = check_power(&layout, &crate::rules::gamedata::bundled_space_age(), &[]);
+        assert_eq!(power.components, 1, "power components");
+        assert!(power.unpowered.is_empty(), "unpowered: {:?}", power.unpowered);
+        let voids = layout.entities.iter().filter(|e| e.name == RECYCLER && e.role == "overflow").count();
+        assert_eq!(voids, 4, "void recycler capacity");
+        let chests: Vec<_> = layout.entities.iter().filter(|e| e.name == "steel-chest" && e.role == "overflow").collect();
+        assert_eq!(chests.len(), 3, "return buffer chests");
+        for chest in &chests {
+            let cc = chest.circuit.as_ref().expect("chest circuit");
+            assert_eq!(cc.get("read_contents"), Some(&json!(true)), "chest must expose contents");
+            assert!(cc.get("wires").and_then(|v| v.as_array()).is_some_and(|w| !w.is_empty()), "chest must wire to the sum combinator");
+        }
+        let arith = layout
+            .entities
+            .iter()
+            .find(|e| e.name == "arithmetic-combinator")
+            .expect("total-count arithmetic combinator");
+        let cc = arith.circuit.as_ref().expect("arith circuit");
+        assert_eq!(cc.get("first_signal"), Some(&json!("signal-each")));
+        assert_eq!(cc.get("operation"), Some(&json!("+")));
+        assert_eq!(cc.get("output_signal"), Some(&json!("signal-A")));
+        let gated: Vec<_> = layout.entities.iter().filter(|e| e.gate.is_some() && e.name == "fast-transport-belt").collect();
+        assert_eq!(gated.len(), 1, "one admission gate belt on the new-input lane");
+        let gate = gated[0].gate.as_ref().unwrap();
+        assert_eq!(gate.2, "signal-A", "gate must read the summed buffer count");
+        assert!(gate.3 > 0, "gate limit must be positive");
+        assert_eq!(layout.info.get("flow_control").and_then(|v| v.as_str()), Some("void_gate"));
+        assert_eq!(layout.info.get("void_gate_limit").and_then(|v| v.as_i64()), Some(gate.3));
+        assert_eq!(layout.info.get("return_chests").and_then(|v| v.as_i64()), Some(3));
     }
 
     #[test]

@@ -152,6 +152,7 @@ pub(crate) fn run_locked(
     }
     let mut dispatched = 0;
     let mut attempted_research = HashSet::new();
+    let mut stone_overflows: Vec<Json> = Vec::new();
     for i in 0..plan.steps.len() {
         taskctl::checkpoint()?;
         let step = &plan.steps[i];
@@ -206,7 +207,11 @@ pub(crate) fn run_locked(
             let want: Vec<_> = step.params.get("techs").and_then(Json::as_array).into_iter()
                 .flatten().filter_map(Json::as_str).map(str::to_owned).collect();
             attempted_research.extend(want.iter().cloned());
-            let pending = research(ctx, &want, instant_research)?;
+            let pending = if step.id == "queue-research" {
+                research_at_front(ctx, &want, instant_research)?
+            } else {
+                research(ctx, &want, instant_research)?
+            };
             let tech_state = ctx.tech();
             let frontier: Vec<_> = pending
                 .iter()
@@ -435,11 +440,47 @@ pub(crate) fn run_locked(
                 return Ok(output(&plan, results, Some(pending)));
             }
         }
+        if plan.steps[i].kind == "byproduct_buffer"
+            && plan.steps[i].status == "done"
+            && plan.steps[i].params.get("_overflow_lava") == Some(&json!(true))
+            && mode != "ghost"
+            && crate::rules::surface_ctx::canonical_planet(&surf) == "vulcanus"
+        {
+            let pctx = ctx.with_district(&plan.district_id);
+            if let Some(bus) = pctx.bus_state(None) {
+                match super::byproduct_sink::ensure_vulcanus_stone_lava_sink(
+                    &pctx,
+                    &surf,
+                    &plan.district_id,
+                    &bus,
+                    BuildMode::parse(mode).unwrap_or(BuildMode::Instant),
+                ) {
+                    Ok((added, warns)) => {
+                        if added > 0 || !warns.is_empty() {
+                            stone_overflows.push(json!({
+                                "district": plan.district_id,
+                                "module": plan.steps[i].module_id,
+                                "added": added,
+                                "warnings": warns,
+                            }));
+                        }
+                    }
+                    Err(err) => stone_overflows.push(json!({
+                        "district": plan.district_id,
+                        "module": plan.steps[i].module_id,
+                        "error": err.to_string(),
+                    })),
+                }
+            }
+        }
         if matches!(step.kind.as_str(), "mining" | "fluid") {
             super::power::shield_fulgora_logistics(ctx, mode, true)?;
         }
     }
     let mut result = output(&plan, results, None);
+    if !stone_overflows.is_empty() {
+        result["stone_lava_sinks"] = json!(stone_overflows);
+    }
     let is_gleba = crate::rules::surface_ctx::canonical_planet(&surf) == "gleba";
     if mode != "ghost" && plan.steps.iter().any(|step| step.status == "waiting_research") {
         let max_gap = if is_gleba { 512.0 } else { 400.0 };
@@ -915,6 +956,60 @@ pub(crate) fn already_researched(state: &Json, name: &str) -> bool {
 }
 
 fn research(ctx: &LogisticsContext, techs: &[String], instant: bool) -> Result<Vec<String>> {
+    research_with_mode(ctx, techs, instant, "append")
+}
+
+fn research_at_front(ctx: &LogisticsContext, techs: &[String], instant: bool) -> Result<Vec<String>> {
+    research_with_mode(ctx, techs, instant, "front")
+}
+
+fn research_target_ahead(state: &Json, names: &[String], techs: &[String]) -> bool {
+    let targets: HashSet<&str> = techs.iter().map(String::as_str).collect();
+    let closure: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let current = state["current"].as_str();
+    if let Some(cur) = current {
+        if targets.contains(cur) {
+            return true;
+        }
+    }
+    let target_in_goals = techs
+        .iter()
+        .any(|tech| state.list_of("goals").iter().any(|goal| goal.as_str() == Some(tech.as_str())));
+    if target_in_goals {
+        let current_in_closure = current.is_some_and(|cur| closure.contains(cur));
+        let queue_front = state
+            .list_of("queue")
+            .iter()
+            .filter_map(Json::as_str)
+            .next();
+        let front_in_closure = queue_front.map_or(current_in_closure, |name| closure.contains(name));
+        if current_in_closure && front_in_closure {
+            return true;
+        }
+    }
+    if let Some(cur) = current {
+        if !closure.contains(cur) {
+            return false;
+        }
+    }
+    let mut seen_targets: HashSet<&str> = HashSet::new();
+    let mut saw_non_closure = false;
+    for name in state.list_of("queue").iter().filter_map(Json::as_str) {
+        if closure.contains(name) {
+            if saw_non_closure {
+                return false;
+            }
+            if targets.contains(name) {
+                seen_targets.insert(name);
+            }
+        } else {
+            saw_non_closure = true;
+        }
+    }
+    targets.iter().all(|target| seen_targets.contains(target))
+}
+
+fn research_with_mode(ctx: &LogisticsContext, techs: &[String], instant: bool, mode: &str) -> Result<Vec<String>> {
     let tech = ctx.tech();
     let names = tech.closure(techs);
     if names.is_empty() {
@@ -927,10 +1022,19 @@ fn research(ctx: &LogisticsContext, techs: &[String], instant: bool) -> Result<V
         return Ok(Vec::new());
     }
     let mut state = bridge.call("research_status", json!({}))?;
+    let force_front = mode == "front";
     let mut waiting = Vec::new();
+    if force_front && research_target_ahead(&state, &names, techs) {
+        for name in names {
+            if !research_queued(&state, &name) && !already_researched(&state, &name) {
+                waiting.push(name);
+            }
+        }
+        return Ok(waiting);
+    }
     for name in names {
-        if !research_queued(&state, &name) && tech.techs[&name].trigger.is_none() {
-            state = bridge.call("set_research", json!({"tech":name,"mode":"append","best_effort":true}))?;
+        if tech.techs[&name].trigger.is_none() && (force_front || !research_queued(&state, &name)) {
+            state = bridge.call("set_research", json!({"tech":name,"mode":mode,"best_effort":true}))?;
         }
         if !research_queued(&state, &name) && !already_researched(&state, &name) {
             waiting.push(name);
@@ -1932,7 +2036,7 @@ mod tests {
     use indexmap::IndexMap;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     };
 
     struct SettleMockBridge {
@@ -2863,6 +2967,258 @@ mod tests {
         let calls = bridge.seen_best_effort.lock().unwrap();
         assert!(!calls.is_empty());
         assert!(calls.iter().all(|(_, be)| *be), "all batch set_research calls must set best_effort=true: {calls:?}");
+    }
+
+    struct ResearchQueueMockBridge {
+        current: Mutex<Option<String>>,
+        queue: Mutex<Vec<String>>,
+        goals: Mutex<Vec<String>>,
+        calls: Mutex<Vec<(String, String)>>,
+    }
+    impl ResearchQueueMockBridge {
+        fn new(current: Option<&str>, queue: &[&str]) -> Self {
+            Self {
+                current: Mutex::new(current.map(str::to_owned)),
+                queue: Mutex::new(queue.iter().map(|s| s.to_string()).collect()),
+                goals: Mutex::new(Vec::new()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+        fn with_goals(self, goals: &[&str]) -> Self {
+            *self.goals.lock().unwrap() = goals.iter().map(|s| s.to_string()).collect();
+            self
+        }
+        fn state(&self) -> Json {
+            json!({
+                "current": *self.current.lock().unwrap(),
+                "queue": self.queue.lock().unwrap().clone(),
+                "goals": self.goals.lock().unwrap().clone(),
+            })
+        }
+    }
+    impl Bridge for ResearchQueueMockBridge {
+        fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+            match cmd {
+                "set_config" => Ok(json!({})),
+                "export_prototypes" => match args["kind"].as_str() {
+                    Some("technologies") => Ok(json!({
+                        "automation": {"i": [["automation-science-pack", 1]], "n": 10, "s": 5.0, "u": []},
+                        "steel-processing": {
+                            "i": [["automation-science-pack", 1]],
+                            "n": 50, "s": 15.0, "p": ["automation"], "u": []
+                        }
+                    })),
+                    _ => Ok(json!({})),
+                },
+                "research_status" => Ok(self.state()),
+                "set_research" => {
+                    let tech = args["tech"].as_str().unwrap().to_string();
+                    let mode = args["mode"].as_str().unwrap_or("").to_string();
+                    self.calls.lock().unwrap().push((tech.clone(), mode.clone()));
+                    let mut queue = self.queue.lock().unwrap();
+                    let mut current = self.current.lock().unwrap();
+                    let mut goals = self.goals.lock().unwrap();
+                    if mode == "front" {
+                        let chain: Vec<String> = if tech == "steel-processing" {
+                            vec!["automation".to_string(), tech.clone()]
+                        } else {
+                            vec![tech.clone()]
+                        };
+                        let mut next = chain.clone();
+                        for name in queue.iter() {
+                            if !chain.contains(name) {
+                                next.push(name.clone());
+                            }
+                        }
+                        *queue = next;
+                        *current = chain.first().cloned();
+                        goals.retain(|goal| !chain.contains(goal));
+                    } else if !queue.contains(&tech) && queue.len() < 7 {
+                        queue.push(tech);
+                        if current.is_none() {
+                            *current = queue.first().cloned();
+                        }
+                    } else if queue.len() >= 7 && !goals.contains(&tech) {
+                        goals.push(tech);
+                    }
+                    Ok(json!({
+                        "current": *current,
+                        "queue": queue.clone(),
+                        "goals": goals.clone(),
+                    }))
+                }
+                other => Err(Error::Command(format!("unexpected cmd {other}"))),
+            }
+        }
+    }
+
+    fn run_research_plan_step(
+        bridge: Arc<ResearchQueueMockBridge>,
+        plan_id: &str,
+        step_id: &str,
+        tech: &str,
+    ) -> Result<Json> {
+        use crate::core::Settings;
+        use crate::logistics::LogisticsContext;
+        use crate::perception::PerceptionEngine;
+        use crate::rules::TechState;
+        use crate::world::{Plan, PlanRecord, WorldStore};
+        use std::sync::{Arc, RwLock};
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-plan-research-step-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "nauvis");
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            state_file: dir.join("world_state.json"),
+            ..Settings::default()
+        }));
+        let bridge_dyn: Arc<dyn Bridge> = bridge;
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge_dyn,
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(TechState::default()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store.clone()),
+            Some("bus-main".into()),
+            None,
+        );
+        let mut plan = Plan::new(plan_id, "steel-processing", 1.0);
+        let mut step = PlanStep::new(step_id, "research", "research");
+        step.params.insert("techs".into(), json!([tech]));
+        plan.steps.push(step);
+        store.save_plan(&plan, Some("nauvis"), "pending").unwrap();
+        let rec: PlanRecord = store
+            .plans(Some("nauvis"))
+            .unwrap()
+            .get(plan_id)
+            .cloned()
+            .unwrap();
+        let out = super::run_locked(
+            &ctx,
+            rec,
+            Options {
+                mode: Some(BuildMode::Ghost),
+                max_steps: 10,
+                wait: false,
+                timeout: 0.0,
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    #[test]
+    fn production_research_prerequisite_step_still_appends() {
+        let bridge = Arc::new(ResearchQueueMockBridge::new(
+            Some("electric-engine"),
+            &["electric-engine"],
+        ));
+        let out = run_research_plan_step(bridge.clone(), "p1", "research", "steel-processing").unwrap();
+        assert_eq!(out["left"], json!([]), "{out}");
+        let calls = bridge.calls.lock().unwrap().clone();
+        assert!(!calls.is_empty(), "research step must call set_research");
+        assert!(
+            calls.iter().all(|(_, mode)| mode == "append"),
+            "non-queue-research step must append as before: {calls:?}"
+        );
+        assert_eq!(*bridge.current.lock().unwrap(), Some("electric-engine".into()));
+    }
+
+    #[test]
+    fn queue_research_step_fronts_once_and_rerun_leaves_queue_alone() {
+        let bridge = Arc::new(ResearchQueueMockBridge::new(
+            Some("electric-engine"),
+            &["electric-engine"],
+        ));
+        let out = run_research_plan_step(bridge.clone(), "p1", "queue-research", "steel-processing")
+            .unwrap();
+        assert_eq!(out["left"], json!([]), "{out}");
+        let first_calls = bridge.calls.lock().unwrap().clone();
+        assert!(
+            first_calls.iter().any(|(_, mode)| mode == "front"),
+            "queue-research step must front the target: {first_calls:?}"
+        );
+        assert_eq!(*bridge.current.lock().unwrap(), Some("automation".into()));
+
+        let out = run_research_plan_step(bridge.clone(), "p1", "queue-research", "steel-processing")
+            .unwrap();
+        assert_eq!(out["left"], json!([]), "{out}");
+        assert_eq!(
+            bridge.calls.lock().unwrap().len(),
+            first_calls.len(),
+            "re-running with the target already current must leave research alone"
+        );
+
+        let ahead = Arc::new(ResearchQueueMockBridge::new(
+            Some("automation"),
+            &["automation", "steel-processing", "electric-engine"],
+        ));
+        let out = run_research_plan_step(ahead.clone(), "p2", "queue-research", "steel-processing")
+            .unwrap();
+        assert_eq!(out["left"], json!([]), "{out}");
+        assert!(
+            ahead.calls.lock().unwrap().is_empty(),
+            "target already ahead in the queue must leave research alone: {:?}",
+            *ahead.calls.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn queue_research_step_fronts_a_goal_behind_unrelated_research() {
+        let full = [
+            "electric-engine",
+            "advanced-oil-processing",
+            "plastics",
+            "sulfur-processing",
+            "battery",
+            "construction-robotics",
+            "logistic-robotics",
+        ];
+        let bridge = Arc::new(
+            ResearchQueueMockBridge::new(Some("electric-engine"), &full)
+                .with_goals(&["steel-processing"]),
+        );
+        let out = run_research_plan_step(bridge.clone(), "p3", "queue-research", "steel-processing")
+            .unwrap();
+        assert_eq!(out["left"], json!([]), "{out}");
+        let calls = bridge.calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|(tech, mode)| tech == "steel-processing" && mode == "front"),
+            "goal behind unrelated queue must still be fronted: {calls:?}"
+        );
+        assert_eq!(*bridge.current.lock().unwrap(), Some("automation".into()));
+        assert_eq!(
+            &bridge.queue.lock().unwrap()[..2],
+            &["automation".to_string(), "steel-processing".to_string()]
+        );
+    }
+
+    #[test]
+    fn queue_research_step_leaves_goal_alone_when_own_chain_is_at_front() {
+        let bridge = Arc::new(
+            ResearchQueueMockBridge::new(Some("automation"), &["automation"])
+                .with_goals(&["steel-processing"]),
+        );
+        let out = run_research_plan_step(bridge.clone(), "p4", "queue-research", "steel-processing")
+            .unwrap();
+        assert_eq!(out["left"], json!([]), "{out}");
+        assert!(
+            bridge.calls.lock().unwrap().is_empty(),
+            "goal with its prerequisite chain already at front must leave queue alone: {:?}",
+            *bridge.calls.lock().unwrap()
+        );
     }
 }
 

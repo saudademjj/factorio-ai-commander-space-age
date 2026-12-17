@@ -401,6 +401,8 @@ local handlers = {
   power_budget = S.power_budget,
   module_targets = S.module_targets,
   machine_flow = S.machine_flow,
+  byproduct_scan = S.byproduct_scan,
+  spoilage_drain_probe = S.spoilage_drain_probe,
   production = S.production,
   belt_saturation = function(a) return S.belt_saturation(a) end,
   research_status = function() return research_state() end,
@@ -487,6 +489,7 @@ local handlers = {
   platform_ghosts_owned = PF.ghosts_owned,
   platform_status_owned = PF.status_owned,
   platform_network = PF.network,
+  source_robot_feeder = PF.raise_source_robot_feeder,
   platform_schedule = function(a) return (PF.set_schedule or PF.schedule)(a) end,
   platform_requests = PF.set_requests,
   platform_retire_stranded = PF.retire_stranded,
@@ -840,6 +843,8 @@ script.on_nth_tick(1800, function(e)
 end)
 
 script.on_nth_tick(60, function(e)
+  pcall(PF.maintain_platform_store_holds)
+  pcall(PF.migrate_home_store_conditions)
   local cfg = util.cfg()
   local interval = tonumber(cfg and cfg.power_check_interval) or 0
   if interval > 0 and e.tick % interval == 0 then

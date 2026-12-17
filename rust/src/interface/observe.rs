@@ -1,7 +1,11 @@
 use super::registry::Parsed;
 use crate::core::utils::{py_repr, py_round, truthy};
 use crate::core::{Error, Json, Result};
-use crate::execution::{lane_measure, planning::analyze_research_bottleneck, Runtime};
+use crate::execution::{
+    lane_measure,
+    planning::{analyze_research_bottleneck, attach_lab_blocks},
+    Runtime,
+};
 use crate::geometry::{bus_layout::BusState, upgrade_math::power_capacity_w};
 use crate::rules::surface_ctx::{canonical_planet, planet_profile};
 use serde_json::json;
@@ -15,9 +19,10 @@ fn attach_dashboard_research_bottleneck(rt: &Runtime, out: &mut Json) {
     }
     let ctx = &rt.logistics;
     let active = ctx.surface();
-    let Ok(raw) = ctx.bridge().call("research_supply", json!({"surface": active})) else {
+    let Ok(mut raw) = ctx.bridge().call("research_supply", json!({"surface": active})) else {
         return;
     };
+    attach_lab_blocks(&mut raw, ctx, &active);
     let report = analyze_research_bottleneck(&raw, &ctx.tech(), &active);
     if report.status != "no_research" {
         out["research_bottleneck"] = report.to_compact_json();
@@ -60,7 +65,8 @@ pub(super) fn run(rt: &Runtime, a: &Parsed) -> Result<Json> {
         }
         "map_tags" => perception.read_map_tags(Some(&active)),
         "research_bottleneck" => {
-            let raw = ctx.bridge().call("research_supply", json!({"surface": surface}))?;
+            let mut raw = ctx.bridge().call("research_supply", json!({"surface": surface}))?;
+            attach_lab_blocks(&mut raw, ctx, surface);
             Ok(analyze_research_bottleneck(&raw, &ctx.tech(), surface).to_json())
         }
         "lane_spare" => lane_measure::report(ctx, a.p("samples").as_i64(), a.p("interval_s").as_f64()),
