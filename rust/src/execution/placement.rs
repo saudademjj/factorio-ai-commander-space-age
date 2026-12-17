@@ -2313,7 +2313,17 @@ fn place_power(
     let ocean_modes: &[bool] = if can_pave_ocean { &[false, true] } else { &[false] };
     let mut best: Option<((bool, i64, usize), Layout)> = None;
     let mut checked = HashSet::new();
+    let grid_link = if steam && crate::rules::surface_ctx::canonical_planet(&surface) == "nauvis"
+        && layouts[0].ports.iter().any(|p| p.name == "fuel" && p.items == ["coal"]) {
+        let link = super::power_site::GridLink::new(ctx,(x,y),step)?;
+        let mut blocked = districts.clone();
+        blocked.extend(factory);
+        blocked.extend(bus_corridor);
+        best = link.select((x,y),&layouts,&blocked,&banned,mode,next)?.map(|l| ((false,0,0),l));
+        Some(link)
+    } else { None };
     for &allow_ocean in ocean_modes {
+        if best.is_some() { break; }
         for &radius in radii {
             let mut grid = ctx.scan_grid(x - radius, y - radius, x + radius, y + radius)?;
             if allow_ocean {
@@ -2354,6 +2364,13 @@ fn place_power(
                 let rotation = score.2;
                 checked.insert((rotation, at));
                 let moved = layouts[rotation].moved(at.0, at.1);
+                if let Some(link) = &grid_link {
+                    if let Some(connected) = link.connected(moved,mode)? {
+                        best = Some((score,connected));
+                        break;
+                    }
+                    continue;
+                }
                 let mut preflight = ctx.bridge().call("check_placement", json!({
                     "surface":surface,"mode":mode,"entities":ctx.to_specs(&moved.entities),"atomic":true,
                 }))?;
@@ -2389,6 +2406,9 @@ fn place_power(
         let note = if factory.is_some() { "（已预留本计划的总线与产线扩建位置）" } else { "" };
         Error::Command(format!("({x},{y}) 附近找不到可施工的发电位置{note}"))
     })?;
+    if let Some(link) = moved.info.get("grid_link") {
+        next.params.insert("_grid_link".into(),link.clone());
+    }
     collect_ports(next, &moved.ports, &moved.entities, ctx);
     let at = if steam {
         let pump = moved.entities.iter().find(|entity| entity.name == "offshore-pump")
@@ -2413,7 +2433,7 @@ fn place_power(
     })
 }
 
-fn power_fits_at(layout: &Layout, at: Tile, grid: &Grid, banned: &[Box4], allow_meltable: bool) -> bool {
+pub(super) fn power_fits_at(layout: &Layout, at: Tile, grid: &Grid, banned: &[Box4], allow_meltable: bool) -> bool {
     let on_site = |(x, y): Tile| (x + at.0, y + at.1);
     let allowed = |tile| !crate::logistics::base::is_tile_in_boxes(tile, banned);
     let tile_ok = |tile| {
