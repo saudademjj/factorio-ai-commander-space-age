@@ -292,6 +292,303 @@ local function configure_hub_stores(p, planet, stores)
   return true
 end
 
+-- Parked freighter stores: while one ship waits for departure stores, other ships
+-- parked at the same home planet release only the store items the waiting ship is
+-- short of (never in-flight/remote ships, never items it is not short of). State
+-- lives in persisted owner tables (no module locals), so controller errors/kills/
+-- restarts heal on the periodic stale check.
+local STORES_HOLD_STALE_TICKS = 60000
+local HOME_CONDITIONS_VERSION = 2
+
+local function owner_home(owner)
+  if type(owner) ~= "table" then return "nauvis" end
+  return owner.stores_planet or owner.planet or "nauvis"
+end
+
+local function platform_at_home(p, home)
+  if not (p and p.valid) then return false end
+  local ok_c, conn = pcall(function() return p.space_connection end)
+  if ok_c and conn ~= nil then return false end
+  local ok_l, loc = pcall(function()
+    return p.space_location and p.space_location.name or nil
+  end)
+  if not ok_l then return false end
+  return loc ~= nil and loc == home
+end
+
+local function stores_section(p)
+  if not (p and p.valid and p.hub and p.hub.valid) then return nil end
+  local secs = p.hub.get_logistic_sections()
+  if not secs then
+    local ok_pt, pt = pcall(function() return p.hub.get_requester_point() end)
+    if ok_pt and pt then secs = pt end
+  end
+  if not secs then return nil end
+  local group = "fai:stores:" .. tostring(p.index)
+  for _, s in pairs(secs.sections or {}) do
+    if s.group == group then return s end
+  end
+  return nil
+end
+
+local function store_slot_for_item(sec, item)
+  for i, f in pairs(sec.filters or {}) do
+    if f and f.value and f.value.name == item then return i end
+  end
+  return nil
+end
+
+local function suspend_store_item(p, owner, item)
+  local sec = stores_section(p)
+  if not sec then return false end
+  local slot = store_slot_for_item(sec, item)
+  if slot == nil then return false end
+  local ok = pcall(function() sec.clear_slot(slot) end)
+  if ok then
+    owner.stores_suspended_items = owner.stores_suspended_items or {}
+    owner.stores_suspended_items[item] = true
+  end
+  return ok
+end
+
+local function schedule_store_minimums(p, owner)
+  local out = {}
+  if not (p and p.valid) then return out end
+  local recs = nil
+  local ok_g, sch = pcall(function() return p.get_schedule() end)
+  if ok_g and sch and sch.valid then
+    local ok_r, r = pcall(function() return sch.get_records() end)
+    if ok_r then recs = r end
+  end
+  if type(recs) ~= "table" then
+    local ok_s, sched = pcall(function() return p.schedule end)
+    if ok_s and type(sched) == "table" then recs = sched.records end
+  end
+  if type(recs) ~= "table" then return out end
+  local home = owner_home(owner)
+  local stops = {}
+  for _, rec in ipairs(recs) do
+    if type(rec) == "table" and rec.station == home then stops[#stops + 1] = rec end
+  end
+  if #stops == 0 then
+    for _, rec in ipairs(recs) do
+      if type(rec) == "table" then stops[#stops + 1] = rec end
+    end
+  end
+  for _, rec in ipairs(stops) do
+    for _, cond in ipairs(rec.wait_conditions or {}) do
+      if type(cond) == "table" and cond.type == "item_count" and type(cond.condition) == "table"
+          and cond.condition.comparator == ">="
+          and type(cond.condition.first_signal) == "table"
+          and type(cond.condition.first_signal.name) == "string" then
+        local item = cond.condition.first_signal.name
+        if type(owner.hub_stores) == "table" and owner.hub_stores[item] ~= nil then
+          local cnt = math.floor(tonumber(cond.condition.constant) or 0)
+          if cnt > (out[item] or 0) then out[item] = cnt end
+        end
+      end
+    end
+  end
+  return out
+end
+
+local function effective_hub_stores(owner)
+  local effective = {}
+  for k, v in pairs(owner.hub_stores or {}) do effective[k] = v end
+  if type(owner.hub_store_needs) == "table" then
+    for k, v in pairs(owner.hub_store_needs) do
+      if (tonumber(effective[k]) or 0) < v then effective[k] = v end
+    end
+  end
+  return effective
+end
+
+local function route_shape_key(recs)
+  if type(recs) ~= "table" then return nil end
+  local parts = {}
+  for _, rec in ipairs(recs) do
+    if type(rec) == "table" then
+      local conds = {}
+      for _, c in ipairs(rec.wait_conditions or {}) do
+        if type(c) == "table" then
+          local sig = tostring(c.type) .. "/" .. tostring(c.compare_type) .. "/" .. tostring(c.ticks)
+          if type(c.condition) == "table" then
+            local fs = c.condition.first_signal
+            sig = sig .. "/" .. tostring(fs and fs.name) .. "/"
+              .. tostring(c.condition.comparator) .. "/" .. tostring(c.condition.constant)
+          end
+          conds[#conds + 1] = sig
+        end
+      end
+      parts[#parts + 1] = tostring(rec.station) .. "[" .. table.concat(conds, ",") .. "]"
+    end
+  end
+  return table.concat(parts, "|")
+end
+
+local function restore_stores_table(p, owner, only_item)
+  if type(owner) ~= "table" then return nil end
+  if not (type(owner.hub_stores) == "table" and next(owner.hub_stores) ~= nil) then return nil end
+  local base = effective_hub_stores(owner)
+  local effective = {}
+  for item, cnt in pairs(base) do
+    if only_item == nil or item == only_item then effective[item] = cnt end
+  end
+  for item, cnt in pairs(schedule_store_minimums(p, owner)) do
+    if only_item == nil or item == only_item then
+      if (tonumber(effective[item]) or 0) < cnt then effective[item] = cnt end
+    end
+  end
+  if next(effective) == nil then return nil end
+  return effective
+end
+
+local function restore_store_requests(p, owner)
+  if not (p and p.valid) then return false end
+  local effective = restore_stores_table(p, owner, nil)
+  if effective == nil then return false end
+  return configure_hub_stores(p, owner_home(owner), effective) == true
+end
+
+local function release_suspended_owner(p, owner)
+  if type(owner) ~= "table" or owner.stores_suspended_by == nil then return false end
+  local ok = true
+  if p and p.valid then ok = restore_store_requests(p, owner) end
+  owner.stores_suspended_by = nil
+  owner.stores_suspended_items = nil
+  owner.stores_hold_missing = nil
+  return ok
+end
+
+local function find_platform_named(force, name, index)
+  for _, q in pairs(force.platforms) do
+    if q.valid and q.name == name and (index == nil or q.index == index) then return q end
+  end
+  return nil
+end
+
+local function sync_other_owner_stores(q, oq, shortage)
+  oq.stores_suspended_items = oq.stores_suspended_items or {}
+  local held_here = 0
+  for item, _ in pairs(oq.hub_stores or {}) do
+    local short = shortage ~= nil and shortage[item] == true
+    if short then
+      if not oq.stores_suspended_items[item] then
+        if suspend_store_item(q, oq, item) then
+          held_here = held_here + 1
+        end
+      elseif oq.stores_suspended_items[item] then
+        held_here = held_here + 1
+      end
+    elseif oq.stores_suspended_items[item] then
+      -- Waiting ship is no longer short of this item: give the parked ship its
+      -- request for this item back right away, keeping only current shortages held.
+      local restored = restore_stores_table(q, oq, item)
+      if restored ~= nil then
+        configure_hub_stores(q, owner_home(oq), restored)
+      end
+      oq.stores_suspended_items[item] = nil
+    end
+  end
+  return held_here
+end
+
+local function hold_other_store_requests(target_p, target_owner, home, shortage)
+  if not (target_p and target_owner) then return 0 end
+  local force = target_p.force
+  local map = owner_table(force)
+  local held = 0
+  for _, q in pairs(force.platforms) do
+    if q.valid and q.index ~= target_p.index and q.hub and q.hub.valid then
+      local oq = map[q.name]
+      if oq and oq.index == q.index
+          and type(oq.hub_stores) == "table" and next(oq.hub_stores) ~= nil
+          and owner_home(oq) == home and platform_at_home(q, home) then
+        local n = sync_other_owner_stores(q, oq, shortage)
+        held = held + n
+        if next(oq.stores_suspended_items or {}) ~= nil then
+          oq.stores_suspended_by = target_p.name
+          oq.stores_hold_missing = nil
+        else
+          oq.stores_suspended_by = nil
+          oq.stores_hold_missing = nil
+        end
+      end
+    end
+  end
+  target_owner.stores_hold_tick = game.tick
+  return held
+end
+
+local function release_store_holds_by_name(force, target_name)
+  local map = owner_table(force)
+  local released = 0
+  for name, owner in pairs(map) do
+    if type(owner) == "table" and owner.stores_suspended_by == target_name then
+      local q = find_platform_named(force, name, owner.index)
+      release_suspended_owner(q, owner)
+      released = released + 1
+    end
+  end
+  local target_owner = map[target_name]
+  if type(target_owner) == "table" then
+    target_owner.stores_hold_tick = nil
+    target_owner.stores_hold_missing = nil
+  end
+  return released
+end
+
+local function hold_while_preparing(p, owner, shortage, missing_total)
+  if not (p and owner and p.force) then return 0 end
+  if not (type(owner.hub_stores) == "table" and next(owner.hub_stores) ~= nil) then return 0 end
+  local home = owner_home(owner)
+  if not platform_at_home(p, home) then return 0 end
+  owner.stores_hold_missing = missing_total
+  return hold_other_store_requests(p, owner, home, shortage or {})
+end
+
+local function maintain_platform_store_holds()
+  local force = util.force()
+  local map = owner_table(force)
+  local tick = game.tick
+  for _, p in pairs(force.platforms) do
+    if p.valid then
+      local owner = map[p.name]
+      if owner and owner.index == p.index and owner.stores_suspended_by ~= nil then
+        local home = owner_home(owner)
+        if not platform_at_home(p, home) then
+          release_suspended_owner(p, owner)
+        end
+      end
+    end
+  end
+  for name, owner in pairs(map) do
+    if type(owner) == "table" and owner.stores_suspended_by ~= nil then
+      local by = owner.stores_suspended_by
+      local target_owner = map[by]
+      local target_index = (type(target_owner) == "table") and target_owner.index or nil
+      local target_p = find_platform_named(force, by, target_index)
+      local keep = false
+      if target_owner and target_p and target_owner.index == target_p.index
+          and type(target_owner.stores_hold_tick) == "number" then
+        local target_home = owner_home(target_owner)
+        if platform_at_home(target_p, target_home)
+            and tick - target_owner.stores_hold_tick <= STORES_HOLD_STALE_TICKS then
+          local ok_p, paused = pcall(function() return target_p.paused end)
+          keep = ok_p and paused == true
+        end
+      end
+      if not keep then
+        local q = find_platform_named(force, name, owner.index)
+        release_suspended_owner(q, owner)
+      end
+    end
+  end
+  return { ok = true }
+end
+
+P.maintain_platform_store_holds = maintain_platform_store_holds
+
 function P.ghosts(a)
   return platform_ghosts(a, find(a.name))
 end
@@ -1377,6 +1674,383 @@ local function hub_store_min_need(_force, _item, target)
   return math.max(1, math.floor(target * 0.8))
 end
 
+local function logistic_robot_metrics(force)
+  local speed = 0.05
+  local ok_s, sp = pcall(function() return prototypes.entity["logistic-robot"].speed end)
+  if ok_s and type(sp) == "number" and sp > 0 then speed = sp end
+  local speed_mod = 0
+  pcall(function() speed_mod = tonumber(force.worker_robots_speed_modifier) or 0 end)
+  speed = speed * (1 + speed_mod)
+  local cargo_bonus = 0
+  pcall(function() cargo_bonus = tonumber(force.worker_robots_storage_bonus) or 0 end)
+  return speed, 1 + cargo_bonus
+end
+
+local function chest_contents(e)
+  if not (e and e.valid and e.position) then return {} end
+  local ok, inv = pcall(function() return e.get_inventory(defines.inventory.chest) end)
+  if not ok or not inv then return {} end
+  local m = {}
+  for _, it in pairs(inv.get_contents()) do m[it.name] = (m[it.name] or 0) + it.count end
+  return m
+end
+
+local function load_distance_for_network(net, route_items, silos)
+  local route_keys = {}
+  for item in pairs(route_items or {}) do route_keys[#route_keys + 1] = item end
+  local chests = {}
+  local okp, providers = pcall(function() return net.providers end)
+  if okp then for _, e in pairs(providers or {}) do chests[#chests + 1] = e end end
+  local oks, storages = pcall(function() return net.storages end)
+  if oks then for _, e in pairs(storages or {}) do chests[#chests + 1] = e end end
+  local function min_dist(e)
+    local best = nil
+    if not (e and e.position) then return nil end
+    for _, sp in ipairs(silos or {}) do
+      local dx = e.position.x - sp[1]
+      local dy = e.position.y - sp[2]
+      local d = math.sqrt(dx * dx + dy * dy)
+      if best == nil or d < best then best = d end
+    end
+    return best
+  end
+  local best = nil
+  for _, e in pairs(chests) do
+    if e and e.valid then
+      local c = chest_contents(e)
+      local useful = false
+      for _, item in ipairs(route_keys) do
+        if (c[item] or 0) > 0 then useful = true break end
+      end
+      if useful then
+        local d = min_dist(e)
+        if d ~= nil and (best == nil or d < best) then best = d end
+      end
+    end
+  end
+  if best == nil then
+    for _, e in pairs(chests) do
+      if e and e.valid then
+        local d = min_dist(e)
+        if d ~= nil and (best == nil or d < best) then best = d end
+      end
+    end
+  end
+  if best == nil then
+    local okc, cells = pcall(function() return net.cells end)
+    if okc then
+      for _, cell in pairs(cells or {}) do
+        local e = cell and cell.owner
+        if e and e.valid and e.position then
+          local d = min_dist(e)
+          if d ~= nil and (best == nil or d < best) then best = d end
+        end
+      end
+    end
+  end
+  return best or 0
+end
+
+
+local AMMO_BURN_PER_TICK = 0.004
+local FLIGHT_OUT_AMMO_COST = 460
+local FLIGHT_RETURN_AMMO_COST = 620
+local AMMO_RETURN_RESERVE = 300
+local ROBOT_CHARGE_OVERHEAD = 1.2
+local SOURCE_LOAD_TARGET_TICKS = 30000
+
+local function record_has_dwell_time(rec)
+  if type(rec) ~= "table" or type(rec.wait_conditions) ~= "table" then return false end
+  for _, cond in ipairs(rec.wait_conditions) do
+    if type(cond) == "table" and cond.type == "time" and cond.compare_type ~= "or" then
+      return true
+    end
+  end
+  return false
+end
+
+local function record_is_destination_stop(rec)
+  if record_has_dwell_time(rec) then return true end
+  if type(rec) ~= "table" or type(rec.wait_conditions) ~= "table" then return false end
+  for _, cond in ipairs(rec.wait_conditions) do
+    if type(cond) == "table" and cond.type == "item_count" and cond.compare_type ~= "or"
+        and type(cond.condition) == "table" and cond.condition.comparator == "="
+        and math.floor(tonumber(cond.condition.constant) or -1) == 0 then
+      return true
+    end
+  end
+  return false
+end
+
+local function route_need_items(remote)
+  local need_items = {}
+  local required_robots = 0
+  -- A hub robot requirement is injected on the destination unload stop (dwell
+  -- time, or item == 0 for zero-wait unload); a logistic-robot count on the load
+  -- stop is ordinary route cargo.
+  local robot_requirement = record_is_destination_stop(remote)
+  for _, cond in ipairs((remote and remote.wait_conditions) or {}) do
+    if type(cond) == "table" and cond.type == "item_count" and cond.compare_type ~= "or"
+        and type(cond.condition) == "table" and cond.condition.comparator == ">="
+        and type(cond.condition.first_signal) == "table" and cond.condition.first_signal.name then
+      local item = cond.condition.first_signal.name
+      local need = math.floor(tonumber(cond.condition.constant) or 0)
+      if item == "logistic-robot" and robot_requirement then
+        required_robots = math.max(required_robots, need)
+      elseif need > 0 then
+        need_items[item] = math.max(need_items[item] or 0, need)
+      end
+    end
+  end
+  return need_items, required_robots
+end
+
+--- Maximum magazines the hub can sensibly accept: the smaller of two times the
+--- configured firearm store target (3,200 for the inner freighters) and the free
+--- hub inventory space left after projected route cargo and other hub stores.
+--- A stay estimate above this cap means too few robots at the source; it must not
+--- turn into a hub request that cannot be reached before the wait timeout.
+local function item_stack_size(item)
+  local proto = prototypes.item[item]
+  local stack = proto and tonumber(proto.stack_size) or nil
+  if stack and stack > 0 then return math.floor(stack) end
+  return 1
+end
+
+local function hub_inventory_slots(inv)
+  if not inv then return nil end
+  local ok_l, n = pcall(function() return inv.length end)
+  if ok_l and type(n) == "number" and n > 0 then return math.floor(n) end
+  local ok_n, n2 = pcall(function() return #inv end)
+  if ok_n and type(n2) == "number" and n2 > 0 then return math.floor(n2) end
+  return nil
+end
+
+local function hub_store_capacity(p, inv, owner, route_items)
+  local target = math.floor(tonumber(owner and owner.hub_stores and owner.hub_stores["firearm-magazine"]) or 0)
+  local cap = target > 0 and target * 2 or nil
+  local slots = hub_inventory_slots(inv)
+  if slots then
+    local reserved_slots = 0
+    local seen = {}
+    local function reserve(item, count)
+      if item == "firearm-magazine" or seen[item] then return end
+      local have = 0
+      if inv then
+        local ok, n = pcall(function() return inv.get_item_count(item) end)
+        if ok and type(n) == "number" then have = n end
+      end
+      local store_count = math.floor(tonumber(owner and owner.hub_stores and owner.hub_stores[item]) or 0)
+      local total = math.max(count or 0, store_count, have)
+      if total > 0 then
+        seen[item] = true
+        reserved_slots = reserved_slots + math.ceil(total / item_stack_size(item))
+      end
+    end
+    for item, count in pairs(route_items or {}) do reserve(item, tonumber(count) or 0) end
+    for item, count in pairs((owner and owner.hub_stores) or {}) do reserve(item, tonumber(count) or 0) end
+    local free_slots = slots - reserved_slots
+    if free_slots < 0 then free_slots = 0 end
+    local free_cap = free_slots * item_stack_size("firearm-magazine")
+    if cap == nil or free_cap < cap then cap = free_cap end
+  end
+  if cap and cap > 0 then return math.floor(cap) end
+  if cap == 0 then return 0 end
+  return nil
+end
+
+local function source_stay_estimate(p, owner, recs)
+  local remote, src = nil, nil
+  local fallback_remote, fallback_src = nil, nil
+  local home = (owner and owner.stores_planet) or "nauvis"
+  for _, rec in ipairs(recs or {}) do
+    if type(rec) == "table" and type(rec.station) == "string" then
+      if not record_is_destination_stop(rec) then
+        local rec_need = route_need_items(rec)
+        if next(rec_need) ~= nil then
+          remote, src = rec, rec.station
+          break
+        end
+        if fallback_remote == nil and rec.station ~= home then
+          fallback_remote, fallback_src = rec, rec.station
+        end
+      end
+    end
+  end
+  if not remote then remote, src = fallback_remote, fallback_src end
+  if not remote or not src then return nil end
+  local need_items, required_robots = route_need_items(remote)
+  for _, rec in ipairs(recs or {}) do
+    local _, rec_bots = route_need_items(rec)
+    if rec_bots > required_robots then required_robots = rec_bots end
+  end
+  local requested_items = 0
+  local min_weight = nil
+  for item, need in pairs(need_items) do
+    requested_items = requested_items + need
+    local iproto = prototypes.item[item]
+    local w = iproto and iproto.weight or 0
+    if type(w) == "number" and w > 0 and (min_weight == nil or w < min_weight) then
+      min_weight = w
+    end
+  end
+  if requested_items <= 0 then return nil end
+  -- One automatic rocket fills to 1,000 kg; use the worst-case item count
+  -- (lightest requested item) so over-delivery cannot outrun the estimate.
+  local rocket_items = min_weight and math.floor(STORES_ROCKET_CAPACITY_GRAMS / min_weight) or requested_items
+  local items = math.max(requested_items, rocket_items)
+  local surf = game.surfaces[src]
+  if not surf or not surf.valid then return nil end
+  local silos = surf.find_entities_filtered { name = "rocket-silo", force = p.force }
+  if #silos == 0 then return nil end
+  local net = surf.find_logistic_network_by_position(silos[1].position, p.force)
+  if not (net and net.valid) then return nil end
+  local speed, cargo = logistic_robot_metrics(p.force)
+  local si = {}
+  for _, si_e in ipairs(silos) do si[#si + 1] = { si_e.position.x, si_e.position.y } end
+  local dist = load_distance_for_network(net, need_items, si)
+  local round_trip = (2 * dist / math.max(speed, 0.01)) * ROBOT_CHARGE_OVERHEAD
+  local source_robots = net.all_logistic_robots or 0
+  local hub_inv = p.hub and p.hub.valid and p.hub.get_inventory(defines.inventory.hub_main) or nil
+  local hub_robots = hub_inv and hub_inv.get_item_count("logistic-robot") or 0
+  local robots = source_robots + math.max(hub_robots, required_robots)
+  local cap = hub_store_capacity(p, hub_inv, owner, need_items)
+  local min_source_robots = nil
+  if cap and cap > 0 then
+    local fixed = FLIGHT_OUT_AMMO_COST + FLIGHT_RETURN_AMMO_COST + AMMO_RETURN_RESERVE
+    local max_stay = 0
+    if cap > fixed and AMMO_BURN_PER_TICK > 0 then
+      max_stay = math.floor((cap - fixed) / AMMO_BURN_PER_TICK + 0.000001)
+    end
+    if max_stay > 0 then
+      local needed_total = math.ceil(items * round_trip / (max_stay * math.max(cargo, 1)))
+      min_source_robots = math.max(0, needed_total - math.max(hub_robots, required_robots))
+    end
+  end
+  if robots <= 0 then
+    return {
+      source = src,
+      items = items,
+      robots = 0,
+      source_robots = source_robots,
+      hub_robots = hub_robots,
+      required_robots = required_robots,
+      distance = math.ceil(dist * 10) / 10,
+      round_trip_ticks = math.ceil(round_trip),
+      stay_ticks = 0,
+      escape_stay_ticks = 0,
+      required_magazines = nil,
+      magazine_cap = cap,
+      min_source_robots = min_source_robots,
+      cannot_load = true,
+      reason = "no_source_robots",
+    }
+  end
+  local stay_ticks = math.ceil(items * round_trip / (robots * math.max(cargo, 1)))
+  local magazines = math.ceil(
+    FLIGHT_OUT_AMMO_COST + FLIGHT_RETURN_AMMO_COST + stay_ticks * AMMO_BURN_PER_TICK + AMMO_RETURN_RESERVE
+  )
+  local uncapped_magazines = magazines
+  local too_few_robots = false
+  if cap and magazines > cap then
+    magazines = cap
+    too_few_robots = true
+  end
+  local fixed = FLIGHT_OUT_AMMO_COST + FLIGHT_RETURN_AMMO_COST + AMMO_RETURN_RESERVE
+  local budget_stay_ticks = 0
+  if magazines and magazines > fixed and AMMO_BURN_PER_TICK > 0 then
+    budget_stay_ticks = math.floor((magazines - fixed) / AMMO_BURN_PER_TICK + 0.000001)
+  end
+  local escape_stay_ticks = math.min(stay_ticks, budget_stay_ticks)
+  if escape_stay_ticks < 0 then escape_stay_ticks = 0 end
+  return {
+    source = src,
+    items = items,
+    robots = robots,
+    source_robots = source_robots,
+    hub_robots = hub_robots,
+    required_robots = required_robots,
+    distance = math.ceil(dist * 10) / 10,
+    round_trip_ticks = math.ceil(round_trip),
+    stay_ticks = stay_ticks,
+    escape_stay_ticks = escape_stay_ticks,
+    required_magazines = magazines,
+    uncapped_required_magazines = uncapped_magazines,
+    magazine_cap = cap,
+    min_source_robots = min_source_robots,
+    too_few_robots = too_few_robots,
+    reason = too_few_robots and "too_few_source_robots" or nil,
+  }
+end
+
+--- Shared source-robot departure block: a home stop must not build a
+--- self-starting schedule while robots at the source cannot load the route.
+local function source_robot_block_departure(estimate)
+  if type(estimate) ~= "table" then return nil end
+  local reason = nil
+  if estimate.cannot_load then
+    reason = "no_source_robots"
+  elseif estimate.too_few_robots then
+    reason = "too_few_source_robots"
+  end
+  if reason == nil then return nil end
+  return {
+    ready = false,
+    reason = reason,
+    source = estimate.source,
+    robots = estimate.robots,
+    source_robots = estimate.source_robots,
+    hub_robots = estimate.hub_robots,
+    required_robots = estimate.required_robots,
+    required_magazines = estimate.required_magazines,
+    uncapped_required_magazines = estimate.uncapped_required_magazines,
+    magazine_cap = estimate.magazine_cap,
+    min_source_robots = estimate.min_source_robots,
+  }
+end
+
+--- True only while the source network itself is short of the robots the route
+--- plans to bring. A robot-only trip is controller-started, never self-started.
+local function source_needs_replenish_robots(estimate)
+  if type(estimate) ~= "table" then return false end
+  local required = tonumber(estimate.required_robots) or 0
+  if required <= 0 then return false end
+  local source_robots = tonumber(estimate.source_robots) or 0
+  local needed = required
+  local min_source = tonumber(estimate.min_source_robots) or 0
+  if min_source > needed then needed = min_source end
+  return source_robots < needed
+end
+
+--- Single shared rule for a hub store condition/minimum: 80% of the configured
+--- target, raised to the route's required magazines for the gun-ammo store.
+local function ammunition_need_for(p, item, target, estimate)
+  local need = hub_store_min_need(p.force, item, target)
+  if item == "firearm-magazine" and estimate and not estimate.cannot_load then
+    local required = math.floor(tonumber(estimate.required_magazines) or 0)
+    if required > need then need = required end
+  end
+  return need
+end
+
+--- Keep the hub logistics filter at least at the raised departure requirement
+--- in the same call, so the wait condition and the request cannot diverge.
+local function raise_hub_store_request(p, owner, planet, item, need)
+  local configured = math.floor(tonumber(owner and owner.hub_stores and owner.hub_stores[item]) or 0)
+  if configured <= 0 or need <= configured then return false end
+  owner.hub_store_needs = owner.hub_store_needs or {}
+  if need > (tonumber(owner.hub_store_needs[item]) or 0) then
+    owner.hub_store_needs[item] = need
+  end
+  if owner.stores_suspended_by ~= nil then
+    -- Keep the raised need for restore, but do not re-enable this held ship's
+    -- cleared filter while the waiting target still owns the rockets.
+    return false
+  end
+  configure_hub_stores(p, planet, effective_hub_stores(owner))
+  return true
+end
+
 --- Read-only departure gate for hull repairs and hub stores: while parked above the launch planet,
 --- never depart with unrepaired entity/tile ghosts, and wait until available ground ammo/fuel/repair
 --- reserves reach the hub so armed hulls never depart damaged or empty.
@@ -1392,8 +2066,8 @@ local function hub_stores_departure_state(p, owner)
     return { ready = false, reason = "hub_missing" }
   end
   local has_stores = type(owner.hub_stores) == "table" and next(owner.hub_stores) ~= nil
-  if has_stores then
-    configure_hub_stores(p, home, owner.hub_stores)
+  if has_stores and owner.stores_suspended_by == nil then
+    configure_hub_stores(p, home, effective_hub_stores(owner))
   end
   local eg = p.surface.count_entities_filtered { name = "entity-ghost", force = p.force }
   local tg = p.surface.count_entities_filtered { name = "tile-ghost", force = p.force }
@@ -1416,13 +2090,37 @@ local function hub_stores_departure_state(p, owner)
     return { ready = true }
   end
   local hub_inv = p.hub.get_inventory(defines.inventory.hub_main)
+  local recs = nil
+  local ok_rec, sch = pcall(function() return p.get_schedule() end)
+  if ok_rec and sch and sch.valid then
+    local ok_r, r = pcall(function() return sch.get_records() end)
+    if ok_r then recs = r end
+  end
+  local estimate = source_stay_estimate(p, owner, owner.pending_route_recs or recs)
+  local robot_block = source_robot_block_departure(estimate)
+  if robot_block then return robot_block end
   local missing = {}
   local total_missing = 0
+  local capped_ammo_reason = nil
+  if estimate then
+    local need_bots = estimate.required_robots or 0
+    local have_bots = hub_inv and hub_inv.get_item_count("logistic-robot") or 0
+    if need_bots > 0 and have_bots < need_bots then
+      missing["logistic-robot"] = { have = have_bots, need = need_bots, target = need_bots }
+      total_missing = total_missing + (need_bots - have_bots)
+    end
+  end
   for _, item in ipairs(util.sorted_keys(owner.hub_stores)) do
     local target = math.floor(tonumber(owner.hub_stores[item]) or 0)
     local iproto = prototypes.item[item]
     if target > 0 and iproto then
-      local need = hub_store_min_need(p.force, item, target)
+      local need = ammunition_need_for(p, item, target, estimate)
+      if need > target then
+        raise_hub_store_request(p, owner, home, item, need)
+        if item == "firearm-magazine" then
+          capped_ammo_reason = "ammo_store_target_raised"
+        end
+      end
       local have = hub_inv and hub_inv.get_item_count(item) or 0
       if have < need then
         local w = iproto.weight or 0
@@ -1440,7 +2138,7 @@ local function hub_stores_departure_state(p, owner)
     owner.stores_wait_last_poll = nil
     owner.stores_wait_missing = nil
     owner.stores_wait_rockets = nil
-    return { ready = true }
+    return { ready = true, reason = capped_ammo_reason, ammo_estimate = estimate }
   end
   local launched = p.force and p.force.rockets_launched or 0
   local progressed = (owner.stores_wait_missing ~= nil and total_missing < owner.stores_wait_missing)
@@ -1459,7 +2157,341 @@ local function hub_stores_departure_state(p, owner)
     owner.stores_wait_rockets = nil
     return { ready = true, reason = "stores_wait_timeout", missing = missing }
   end
-  return { ready = false, reason = "awaiting_hub_stores", missing = missing, waited_ticks = waited }
+  return { ready = false, reason = "awaiting_hub_stores", missing = missing, ammo_estimate = estimate, waited_ticks = waited }
+end
+
+--- Route item counts come from the load stop's primary `item >= count` AND conditions.
+--- The load record has no dwell `time` condition; a destination unload stop does.
+local function condition_is_store_condition(cond, owner)
+  if not (type(cond) == "table" and cond.type == "item_count" and cond.compare_type ~= "or") then
+    return false
+  end
+  if type(cond.condition) ~= "table" or cond.condition.comparator ~= ">=" then return false end
+  local sig = cond.condition.first_signal
+  local item = type(sig) == "table" and sig.name or nil
+  return type(item) == "string" and type(owner) == "table"
+    and type(owner.hub_stores) == "table" and owner.hub_stores[item] ~= nil
+end
+
+local function route_counts_from_record(rec, owner)
+  local counts = {}
+  if type(rec) ~= "table" or type(rec.wait_conditions) ~= "table" then return counts end
+  for _, cond in ipairs(rec.wait_conditions) do
+    if type(cond) == "table" and cond.type == "item_count" and cond.compare_type ~= "or"
+        and type(cond.condition) == "table" and cond.condition.comparator == ">="
+        and type(cond.condition.first_signal) == "table"
+        and type(cond.condition.first_signal.name) == "string"
+        and not condition_is_store_condition(cond, owner) then
+      local item = cond.condition.first_signal.name
+      local need = math.floor(tonumber(cond.condition.constant) or 0)
+      if need > 0 and (counts[item] == nil or need > counts[item]) then
+        counts[item] = need
+      end
+    end
+  end
+  return counts
+end
+
+--- Find the route load stop by facts rather than scoring: store `>=` conditions
+--- are removed first, destination/unload stops are identified by dwell time or
+--- `item == 0`, and the load stop is the one remaining stop with positive `>=`
+--- route items. The home stop may itself be the load stop (nauvis -> aquilo).
+--- Returns route counts, the load record, and whether the shape is unclear.
+local function route_load_counts(recs, owner)
+  local load_rec, load_counts = nil, nil
+  local candidates = 0
+  local unload_recs = 0
+  for _, rec in ipairs(recs or {}) do
+    if type(rec) == "table" then
+      if record_is_destination_stop(rec) then
+        unload_recs = unload_recs + 1
+      else
+        local counts = route_counts_from_record(rec, owner)
+        if next(counts) ~= nil then
+          candidates = candidates + 1
+          if candidates == 1 then
+            load_rec = rec
+            load_counts = counts
+          end
+        end
+      end
+    end
+  end
+  if candidates == 1 and unload_recs == 1 then
+    return load_counts, load_rec, false
+  end
+  return {}, nil, not (candidates == 0 and unload_recs == 0)
+end
+
+local function route_destination_record(recs)
+  for _, rec in ipairs(recs or {}) do
+    if record_is_destination_stop(rec) then return rec end
+  end
+  return nil
+end
+
+local function route_is_home_return(recs, home)
+  local dest = route_destination_record(recs)
+  return dest ~= nil and dest.station == home
+end
+
+--- Controller departure gate: the useful-trip rule holds at the destination of
+--- every route: leave only when at least one route item is below its requested
+--- count. Leftover cargo at or above its count means the stop has nothing the
+--- route asks for.
+local function route_fetch_state(p, owner, recs)
+  if type(recs) ~= "table" or #recs < 2 then return nil end
+  local home = owner_home(owner)
+  local dest = route_destination_record(recs)
+  if dest == nil then return nil end
+  local counts = route_load_counts(recs, owner)
+  if next(counts) == nil then return nil end
+  local required_robots = 0
+  for _, rec in ipairs(recs) do
+    local _, rec_bots = route_need_items(rec)
+    if rec_bots > required_robots then required_robots = rec_bots end
+  end
+  local inv = p and p.hub and p.hub.valid and p.hub.get_inventory(defines.inventory.hub_main) or nil
+  if not inv then return nil end
+  local have = {}
+  local all_enough = true
+  for item, need in pairs(counts) do
+    local n = inv.get_item_count(item) or 0
+    have[item] = n
+    if n < need then all_enough = false end
+  end
+  local estimate = nil
+  if type(source_stay_estimate) == "function" then
+    estimate = source_stay_estimate(p, owner, recs)
+  end
+  local robot_trip = source_needs_replenish_robots(estimate)
+  return {
+    nothing = all_enough and not robot_trip,
+    hub_counts = have,
+    items = counts,
+    destination = dest.station,
+    destination_is_home = (dest.station == home),
+    required_robots = required_robots,
+    robot_replenish = robot_trip,
+    source_robots = estimate and estimate.source_robots or nil,
+  }
+end
+
+local function sanitize_source_conditions(conds)
+  local out = {}
+  local skip_inactivity = false
+  for _, cond in ipairs(conds or {}) do
+    local old_escape = type(cond) == "table" and cond.type == "item_count"
+      and cond.compare_type == "or" and type(cond.condition) == "table"
+      and cond.condition.comparator == ">="
+      and math.floor(tonumber(cond.condition.constant) or 0) == 1
+    if old_escape then
+      skip_inactivity = true
+    elseif skip_inactivity and type(cond) == "table" and cond.type == "inactivity"
+        and cond.compare_type == "and" then
+      skip_inactivity = false
+    else
+      skip_inactivity = false
+      out[#out + 1] = cond
+    end
+  end
+  return out
+end
+
+--- Bounded source-load escape: time at station >= T AND cargo inactive.
+--- Leftover cargo cannot satisfy it on arrival because station `time` starts at 0.
+--- T = max(3600, ceil(stay_ticks)) where stay_ticks is the loading stay the
+--- magazine estimate already budgets; the 300-magazine reserve covers the
+--- inactivity tail past T.
+local function ensure_source_load_escape(conds, estimate)
+  local inact = 3600
+  local stay = nil
+  if type(estimate) == "table" then
+    stay = tonumber(estimate.escape_stay_ticks)
+    if stay == nil then stay = tonumber(estimate.stay_ticks) end
+  end
+  local stay_ceil = 180000
+  if stay ~= nil then
+    stay_ceil = math.floor(stay)
+    if stay_ceil < stay then stay_ceil = stay_ceil + 1 end
+  end
+  local t = math.max(inact, stay_ceil)
+  local existing = nil
+  for idx, cond in ipairs(conds) do
+    if type(cond) == "table" and cond.type == "time"
+        and math.floor(tonumber(cond.ticks) or -1) ~= STORES_WAIT_MAX_TICKS then
+      existing = idx
+      break
+    end
+  end
+  if existing then
+    local copied = {}
+    for k, v in pairs(conds[existing]) do copied[k] = v end
+    copied.ticks = math.floor(t)
+    copied.compare_type = "or"
+    conds[existing] = copied
+    local nxt = conds[existing + 1]
+    if type(nxt) == "table" and nxt.type == "inactivity" and nxt.compare_type == "and" then
+      local ni = {}
+      for k, v in pairs(nxt) do ni[k] = v end
+      ni.ticks = inact
+      conds[existing + 1] = ni
+    else
+      table.insert(conds, existing + 1, { type = "inactivity", compare_type = "and", ticks = inact })
+    end
+  else
+    conds[#conds + 1] = { type = "time", compare_type = "or", ticks = math.floor(t) }
+    conds[#conds + 1] = { type = "inactivity", compare_type = "and", ticks = inact }
+  end
+end
+
+local function destination_timing(conds)
+  local dwell, inact = nil, nil
+  for _, cond in ipairs(conds or {}) do
+    if type(cond) == "table" then
+      if cond.type == "time" and cond.compare_type ~= "or" and tonumber(cond.ticks) then
+        local tv = math.floor(tonumber(cond.ticks))
+        if tv ~= STORES_WAIT_MAX_TICKS and (dwell == nil or tv > dwell) then dwell = tv end
+      elseif cond.type == "inactivity" and tonumber(cond.ticks) then
+        local iv = math.floor(tonumber(cond.ticks))
+        if iv < STORES_WAIT_MAX_TICKS and (inact == nil or iv > inact) then inact = iv end
+      end
+    end
+  end
+  return dwell or 6000, inact or 3600
+end
+
+local function store_item_is_magazine(item)
+  if type(item) ~= "string" then return false end
+  if item == "firearm-magazine" or item == "piercing-rounds-magazine"
+      or item == "uranium-rounds-magazine" or item == "rocket"
+      or item == "explosive-rocket" or item == "atomic-bomb"
+      or item == "railgun-ammo" or item == "tesla-ammo"
+      or item == "flamethrower-ammo" or item == "artillery-shell"
+      or item == "cannon-shell" or item == "explosive-cannon-shell"
+      or item == "uranium-cannon-shell" or item == "explosive-uranium-cannon-shell"
+      or item == "shotgun-shell" or item == "piercing-shotgun-shell" then
+    return true
+  end
+  local proto = prototypes.item[item]
+  if proto then
+    local ok_t, kind = pcall(function() return proto.type end)
+    if ok_t and kind == "ammunition" then return true end
+  end
+  return false
+end
+
+local function magazine_store_conditions(store_conds)
+  local out = {}
+  for _, sc in ipairs(store_conds or {}) do
+    if type(sc) == "table" and sc.type == "item_count" and type(sc.condition) == "table"
+        and type(sc.condition.first_signal) == "table"
+        and store_item_is_magazine(sc.condition.first_signal.name) then
+      out[#out + 1] = { type = sc.type, compare_type = "and", condition = sc.condition }
+    end
+  end
+  return out
+end
+
+local function build_destination_conditions(rec, route_counts, owner, store_conds, useful, is_home,
+                                            keep_robot_condition)
+  local dwell, inact = destination_timing(rec.wait_conditions)
+  local extras = {}
+  for _, cond in ipairs(rec.wait_conditions or {}) do
+    if type(cond) == "table" and cond.type == "item_count" and cond.compare_type ~= "or"
+        and type(cond.condition) == "table" and cond.condition.comparator == ">="
+        and type(cond.condition.first_signal) == "table"
+        and type(cond.condition.first_signal.name) == "string" then
+      local item = cond.condition.first_signal.name
+      local keep = true
+      if item == "logistic-robot" and keep_robot_condition == false then
+        keep = false
+      end
+      if keep and not (type(owner.hub_stores) == "table" and owner.hub_stores[item] ~= nil) then
+        local copy = {}
+        for k, v in pairs(cond) do copy[k] = v end
+        copy.compare_type = "and"
+        extras[#extras + 1] = copy
+      end
+    end
+  end
+  local merged = {}
+  local function add_tail()
+    merged[#merged + 1] = { type = "time", compare_type = "and", ticks = dwell }
+    merged[#merged + 1] = { type = "inactivity", compare_type = "and", ticks = inact }
+    for _, ex in ipairs(extras) do merged[#merged + 1] = ex end
+    if useful and is_home then
+      for _, sc in ipairs(store_conds) do
+        merged[#merged + 1] = { type = sc.type, compare_type = "and", condition = sc.condition }
+      end
+    end
+  end
+  if useful then
+    local items = util.sorted_keys(route_counts)
+    for idx, item in ipairs(items) do
+      merged[#merged + 1] = {
+        type = "item_count",
+        compare_type = (idx == 1 and "and" or "or"),
+        condition = {
+          first_signal = { type = "item", name = item },
+          comparator = "<",
+          constant = route_counts[item],
+        },
+      }
+      add_tail()
+    end
+    if #items > 0 and is_home then
+      local magazine_conds = magazine_store_conditions(store_conds)
+      for _, item in ipairs(items) do
+        merged[#merged + 1] = {
+          type = "item_count",
+          compare_type = "or",
+          condition = {
+            first_signal = { type = "item", name = item },
+            comparator = "<",
+            constant = route_counts[item],
+          },
+        }
+        for _, mc in ipairs(magazine_conds) do
+          merged[#merged + 1] = {
+            type = mc.type,
+            compare_type = "and",
+            condition = mc.condition,
+          }
+        end
+        merged[#merged + 1] = { type = "time", compare_type = "and", ticks = STORES_WAIT_MAX_TICKS }
+      end
+    end
+  else
+    add_tail()
+  end
+  if #merged == 0 then return nil end
+  return merged
+end
+
+local function merge_stores_into_conditions(conds, store_conds, with_timeout)
+  local merged = {}
+  local function append_stores()
+    for _, sc in ipairs(store_conds) do
+      merged[#merged + 1] = { type = sc.type, compare_type = "and", condition = sc.condition }
+    end
+  end
+  for cidx, cond in ipairs(conds or {}) do
+    if cidx > 1 and cond.compare_type == "or" then append_stores() end
+    merged[#merged + 1] = cond
+  end
+  append_stores()
+  if with_timeout then
+    merged[#merged + 1] = { type = "time", compare_type = "or", ticks = STORES_WAIT_MAX_TICKS }
+    for _, mc in ipairs(magazine_store_conditions(store_conds)) do
+      merged[#merged + 1] = {
+        type = mc.type,
+        compare_type = "and",
+        condition = mc.condition,
+      }
+    end
+  end
+  return merged
 end
 
 --- Append pure-vanilla hub-store refill wait conditions onto the home-planet stop of a
@@ -1471,13 +2503,33 @@ local function inject_home_stores_wait_conditions(p, owner, recs)
   end
   if owner.fusion_startup then return recs end
   local home = owner.stores_planet or "nauvis"
+  local estimate = nil
+  if type(source_stay_estimate) == "function" then
+    estimate = source_stay_estimate(p, owner, owner.pending_route_recs or recs)
+  end
+  if source_robot_block_departure(estimate) then return recs end
+  local route_counts, load_rec = route_load_counts(recs, owner)
+  local has_route_items = next(route_counts) ~= nil
+  local dest_rec = route_destination_record(recs)
+  local has_home_stop = false
+  for _, rec in ipairs(recs) do
+    if type(rec) == "table" and rec.station == home
+        and type(rec.wait_conditions) == "table" and #rec.wait_conditions > 0 then
+      has_home_stop = true
+      break
+    end
+  end
+  if not has_route_items and not has_home_stop then return recs end
   local store_conds = {}
   local ammo_floors = {}
   for _, item in ipairs(util.sorted_keys(owner.hub_stores)) do
     local target = math.floor(tonumber(owner.hub_stores[item]) or 0)
     local iproto = prototypes.item[item]
     if target > 0 and iproto then
-      local need = hub_store_min_need(p.force, item, target)
+      local need = ammunition_need_for(p, item, target, estimate)
+      if need > target then
+        raise_hub_store_request(p, owner, home, item, need)
+      end
       local w = iproto.weight or 0
       local cap = w > 0 and math.max(1, math.floor(STORES_ROCKET_CAPACITY_GRAMS / w)) or target
       local min_pack = math.min(target, cap)
@@ -1500,75 +2552,65 @@ local function inject_home_stores_wait_conditions(p, owner, recs)
       end
     end
   end
-  if #store_conds == 0 then return recs end
-  local has_home_stop = false
-  for _, rec in ipairs(recs) do
-    if type(rec) == "table" and rec.station == home and type(rec.wait_conditions) == "table" and #rec.wait_conditions > 0 then
-      has_home_stop = true
-      break
-    end
-  end
+  if #store_conds == 0 and not has_route_items then return recs end
   local out = {}
   for idx, rec in ipairs(recs) do
-    if type(rec) == "table" and rec.station == home and type(rec.wait_conditions) == "table" and #rec.wait_conditions > 0 then
-      local cloned = {}
-      for k, v in pairs(rec) do cloned[k] = v end
-      local merged = {}
-      local function append_stores()
-        for _, sc in ipairs(store_conds) do
-          merged[#merged + 1] = {
-            type = sc.type,
-            compare_type = "and",
-            condition = sc.condition,
-          }
+    if type(rec) == "table" and type(rec.wait_conditions) == "table" and #rec.wait_conditions > 0 then
+      local cloned = nil
+      local function ensure_clone()
+        if not cloned then
+          cloned = {}
+          for k, v in pairs(rec) do cloned[k] = v end
         end
+        return cloned
       end
-      for cidx, cond in ipairs(rec.wait_conditions) do
-        if cidx > 1 and cond.compare_type == "or" then
-          append_stores()
+      if load_rec ~= nil and rec == load_rec and has_route_items then
+        local newc = sanitize_source_conditions(rec.wait_conditions)
+        ensure_source_load_escape(newc, estimate)
+        if rec.station == home and dest_rec ~= rec then
+          newc = merge_stores_into_conditions(newc, store_conds, true)
         end
-        merged[#merged + 1] = cond
+        ensure_clone().wait_conditions = newc
+      elseif dest_rec ~= nil and rec == dest_rec and has_route_items then
+        local keep_robot = source_needs_replenish_robots(estimate)
+        local merged = build_destination_conditions(
+          rec, route_counts, owner, store_conds, true, rec.station == home, keep_robot)
+        if merged then ensure_clone().wait_conditions = merged end
+      elseif rec.station == home then
+        ensure_clone().wait_conditions = merge_stores_into_conditions(
+          rec.wait_conditions, store_conds, true)
       end
-      append_stores()
-      merged[#merged + 1] = {
-        type = "time",
-        compare_type = "or",
-        ticks = STORES_WAIT_MAX_TICKS,
-      }
-      cloned.wait_conditions = merged
-      out[idx] = cloned
-    elseif has_home_stop and #ammo_floors > 0 and type(rec) == "table" and rec.station ~= home
-        and type(rec.wait_conditions) == "table" and #rec.wait_conditions > 0 then
-      -- Remote planet orbits spawn continuous asteroids; return home to restock ammo
-      -- before exhausting turret magazines or rockets if remote cargo loading stalls.
-      local cloned = {}
-      for k, v in pairs(rec) do cloned[k] = v end
-      local merged = {}
-      local has_low_ammo = {}
-      for _, cond in ipairs(rec.wait_conditions) do
-        merged[#merged + 1] = cond
-        if type(cond) == "table" and cond.type == "item_count" and type(cond.condition) == "table"
-            and type(cond.condition.first_signal) == "table"
-            and type(cond.condition.first_signal.name) == "string"
-            and (cond.condition.comparator == "<" or cond.condition.comparator == "<=") then
-          has_low_ammo[cond.condition.first_signal.name] = true
+      if has_home_stop and #ammo_floors > 0 and rec.station ~= home then
+        local base = cloned and cloned.wait_conditions or rec.wait_conditions
+        local merged = {}
+        local has_low_ammo = {}
+        for _, cond in ipairs(base) do
+          merged[#merged + 1] = cond
+          if type(cond) == "table" and cond.type == "item_count" and type(cond.condition) == "table"
+              and type(cond.condition.first_signal) == "table"
+              and type(cond.condition.first_signal.name) == "string"
+              and (cond.condition.comparator == "<" or cond.condition.comparator == "<=") then
+            has_low_ammo[cond.condition.first_signal.name] = true
+          end
         end
-      end
-      for _, af in ipairs(ammo_floors) do
-        if not has_low_ammo[af.item] then
-          merged[#merged + 1] = {
-            type = "item_count",
-            compare_type = "or",
-            condition = {
-              first_signal = { type = "item", name = af.item },
-              comparator = "<",
-              constant = af.floor,
-            },
-          }
+        local changed = false
+        for _, af in ipairs(ammo_floors) do
+          if not has_low_ammo[af.item] then
+            merged[#merged + 1] = {
+              type = "item_count",
+              compare_type = "or",
+              condition = {
+                first_signal = { type = "item", name = af.item },
+                comparator = "<",
+                constant = af.floor,
+              },
+            }
+            changed = true
+          end
         end
+        if changed then ensure_clone().wait_conditions = merged end
       end
-      cloned.wait_conditions = merged
-      out[idx] = cloned
+      if cloned then out[idx] = cloned else out[idx] = rec end
     else
       out[idx] = rec
     end
@@ -1607,16 +2649,22 @@ local function is_single_station_schedule(p, station)
   return false
 end
 
+local function route_remote_record(recs, owner)
+  local home = (owner and owner.stores_planet) or "nauvis"
+  for _, rec in ipairs(recs or {}) do
+    if type(rec) == "table" and type(rec.station) == "string" and rec.station ~= home then
+      return rec, rec.station, home
+    end
+  end
+  return nil, nil, home
+end
+
 local function source_rocket_departure_state(p, owner, recs)
   if type(recs) ~= "table" or #recs < 2 then return { ready = true } end
-  local first = recs[1]
-  local second = recs[2]
-  local src = type(first) == "table" and first.station or nil
-  local dst = type(second) == "table" and second.station or nil
-  if not src or src == "nauvis" then
+  local first, src, safe_home = route_remote_record(recs, owner)
+  if not first or not src or src == "nauvis" then
     return { ready = true }
   end
-  local safe_home = (owner and owner.stores_planet) or dst or "nauvis"
   if safe_home == src then
     return { ready = true }
   end
@@ -1636,6 +2684,8 @@ local function source_rocket_departure_state(p, owner, recs)
   end
   if next(need_items) == nil then
     owner.source_ready_wait_tick = nil
+    owner.source_ready_first_tick = nil
+    owner.source_ready_missing_seen = nil
     return { ready = true }
   end
   if p.hub and p.hub.valid then
@@ -1649,6 +2699,8 @@ local function source_rocket_departure_state(p, owner, recs)
     end
     if hub_loaded then
       owner.source_ready_wait_tick = nil
+      owner.source_ready_first_tick = nil
+      owner.source_ready_missing_seen = nil
       return { ready = true, reason = "hub_already_loaded" }
     end
   end
@@ -1667,7 +2719,8 @@ local function source_rocket_departure_state(p, owner, recs)
       local rs_ok, rs = pcall(function() return si.rocket_silo_status end)
       local ready_status = (defines.entity_status and st == defines.entity_status.waiting_for_space_in_destination)
         or (rs_ok and defines.rocket_silo_status and (rs == defines.rocket_silo_status.rocket_ready or rs == defines.rocket_silo_status.launch_starting))
-      if parts >= 45 or ready_status then
+      local silo_ready = parts >= 45 or ready_status
+      if silo_ready then
         rocket_ready = true
       end
       local net = ssurf.find_logistic_network_by_position(si.position, p.force)
@@ -1675,35 +2728,93 @@ local function source_rocket_departure_state(p, owner, recs)
       silo_views[#silo_views + 1] = {
         net = (net and net.valid) and net or nil,
         inv = (inv_ok and rinv and rinv.valid) and rinv or nil,
+        ready = silo_ready,
       }
     end
   end
+  -- Match what the silo launch actually needs: the requested count of every
+  -- route item available from one silo network (and not already on the hub)
+  -- plus at least one ready rocket. The first (pack) item goes first; any
+  -- later item rockets can build while the freighter waits at the source and
+  -- the per-item inactivity branches still cover a late second rocket.
+  -- minimum_delivery_count on the hub filters makes sub-ton requests launch
+  -- without waiting for a full single-item rocket.
   local cargo_ready = true
   local missing_cargo = {}
-  for item, need in pairs(need_items) do
-    local have = 0
-    for _, sv in ipairs(silo_views) do
+  local have_max = {}
+  local launch_ready = false
+  for _, sv in ipairs(silo_views) do
+    local items_ok = true
+    for _, item in ipairs(util.sorted_keys(need_items)) do
+      local need = need_items[item]
       local c = 0
       if sv.net then c = c + (sv.net.get_item_count(item) or 0) end
       if sv.inv then c = c + (sv.inv.get_item_count(item) or 0) end
-      if c > have then have = c end
+      if c > (have_max[item] or 0) then have_max[item] = c end
+      if c < need then items_ok = false end
     end
+    if sv.ready and items_ok then
+      launch_ready = true
+    end
+  end
+  for _, item in ipairs(util.sorted_keys(need_items)) do
+    local need = need_items[item]
+    local have = have_max[item] or 0
     if have < need then
       cargo_ready = false
       missing_cargo[item] = { have = have, need = need }
     end
   end
-  if rocket_ready and cargo_ready then
+  if launch_ready then
     owner.source_ready_wait_tick = nil
+    owner.source_ready_first_tick = nil
+    owner.source_ready_missing_seen = nil
     return { ready = true }
   end
-  owner.source_ready_wait_tick = owner.source_ready_wait_tick or game.tick
-  local waited = game.tick - owner.source_ready_wait_tick
-  if waited >= SOURCE_ROCKET_WAIT_MAX_TICKS then
-    owner.source_ready_wait_tick = nil
-    return { ready = true, reason = "source_rocket_wait_timeout" }
+  local first_tick = owner.source_ready_first_tick or game.tick
+  owner.source_ready_first_tick = first_tick
+  local seen = type(owner.source_ready_missing_seen) == "table" and owner.source_ready_missing_seen or {}
+  local missing_grew = false
+  for item, need in pairs(need_items) do
+    local have = have_max[item] or 0
+    if have < need then
+      if seen[item] ~= nil and have > seen[item] then missing_grew = true end
+      seen[item] = have
+    else
+      seen[item] = nil
+    end
   end
+  owner.source_ready_missing_seen = seen
+  if owner.source_ready_wait_tick == nil or missing_grew then
+    owner.source_ready_wait_tick = game.tick
+  end
+  local waited = game.tick - owner.source_ready_wait_tick
+  local total = game.tick - first_tick
   local cur = p.space_location and p.space_location.name or nil
+  if waited >= SOURCE_ROCKET_WAIT_MAX_TICKS or total >= 3 * SOURCE_ROCKET_WAIT_MAX_TICKS then
+    local stock_total, need_total = 0, 0
+    for item, need in pairs(need_items) do
+      need_total = need_total + need
+      stock_total = stock_total + (have_max[item] or 0)
+    end
+    if stock_total >= need_total then
+      owner.source_ready_wait_tick = nil
+      owner.source_ready_first_tick = nil
+      owner.source_ready_missing_seen = nil
+      return { ready = true, reason = "source_rocket_wait_timeout" }
+    end
+    if cur == safe_home then pcall(function() p.paused = true end) end
+    return {
+      ready = false,
+      reason = "source_exhausted",
+      surface = src,
+      location = cur or "in_transit",
+      source_stock = stock_total,
+      route_need = need_total,
+      missing_cargo = missing_cargo,
+      waited_ticks = waited,
+    }
+  end
   if cur == safe_home then
     pcall(function() p.paused = true end)
     if owner.hub_stores then
@@ -1742,12 +2853,88 @@ local function source_rocket_departure_state(p, owner, recs)
   }
 end
 
+--- 提高源星发射井物流网的着陆台机器人馈送臂目标（仅 AI 建造、仅提高、幂等）。
+function P.raise_source_robot_feeder(a)
+  local surface = util.surface(a.surface)
+  local force = util.force()
+  local target = math.floor(tonumber(a.target_robots) or 0)
+  if target <= 0 then
+    return { ok = false, reason = "invalid_target", changed = 0, feeders = {} }
+  end
+  local net_ids = {}
+  for _, pos in ipairs(a.roboports or {}) do
+    local r = surface.find_entities_filtered { position = { pos[1], pos[2] }, name = "roboport", force = force }[1]
+    local net = r and r.logistic_network
+    if net then net_ids[net.network_id] = true end
+  end
+  if next(net_ids) == nil then
+    return { ok = true, changed = 0, target_robots = target, feeders = {}, found = 0,
+             warning = "no_silo_logistic_network" }
+  end
+  local feeders, changed = {}, 0
+  local seen = {}
+  for _, e in pairs(surface.find_entities_filtered { type = "inserter", force = force }) do
+    if e.valid and B.is_ai_built(e) then
+      local ok_f, flt = pcall(function() return e.get_filter(1) end)
+      if ok_f and flt and flt.name == "logistic-robot" then
+        local ok_cb, cb = pcall(function() return e.get_control_behavior() end)
+        local cc = ok_cb and cb and cb.circuit_condition or nil
+        local sig = type(cc) == "table" and cc.first_signal or nil
+        if type(sig) == "table" and sig.type == "virtual" and sig.name == "signal-Y"
+            and cc.comparator == "<" and type(cc.constant) == "number" then
+          local ok_p, pick = pcall(function() return e.pickup_position end)
+          local ok_d, drop = pcall(function() return e.drop_position end)
+          local pick_pad, drop_silo_net = false, false
+          if ok_p and pick then
+            local pad = surface.find_entities_filtered { position = pick, name = "cargo-landing-pad", force = force }[1]
+            pick_pad = pad ~= nil
+          end
+          if ok_d and drop then
+            local rp = surface.find_entities_filtered { position = drop, name = "roboport", force = force }[1]
+            if rp and rp.logistic_network and net_ids[rp.logistic_network.network_id] then
+              drop_silo_net = true
+            end
+          end
+          local key = tostring(e.position.x) .. ":" .. tostring(e.position.y)
+          if pick_pad and drop_silo_net and not seen[key] then
+            seen[key] = true
+            local old = math.floor(cc.constant)
+            local rec = { x = e.position.x, y = e.position.y, old_limit = old, new_limit = old }
+            if target > old then
+              local ok_set = pcall(function()
+                cb.circuit_condition = {
+                  first_signal = { type = "virtual", name = "signal-Y" },
+                  comparator = "<",
+                  constant = target,
+                }
+              end)
+              if ok_set then
+                rec.new_limit = target
+                changed = changed + 1
+              else
+                rec.error = "set_failed"
+              end
+            end
+            feeders[#feeders + 1] = rec
+          end
+        end
+      end
+    end
+  end
+  local warning = nil
+  if #feeders == 0 then warning = "no_ai_logistic_robot_feeder" end
+  return { ok = true, changed = changed, target_robots = target, feeders = feeders,
+           found = #feeders, warning = warning }
+end
+
 --- 设置太空平台星际航线时刻表（2.1 LuaSchedule set_records / add_record / schedule 全兼容）与暂停/启航状态。
 --- args: { name, records = { { station = "vulcanus", wait_conditions = {...} }, ... }, paused = false }
 function P.set_schedule(a)
   local p = find(a.name)
   if not p then error("没有平台 " .. tostring(a.name)) end
   local owner = owner_table(p.force)[a.name]
+  local recs = (type(a.records) == "table" and a.records) or (type(a.schedule) == "table" and a.schedule) or nil
+  local prior_suspended_by = owner and owner.index == p.index and owner.stores_suspended_by or nil
   if owner and owner.index == p.index
       and type(a.hub_stores) == "table" and next(a.hub_stores) ~= nil
       and (a.layout == nil or owner.layout == nil or owner.layout == a.layout) then
@@ -1762,15 +2949,22 @@ function P.set_schedule(a)
         end
       end
     end
+    local rk = route_shape_key(recs)
+    local route_changed = rk ~= nil and owner.hub_store_route_key ~= nil
+      and owner.hub_store_route_key ~= rk
+    if rk ~= nil then owner.hub_store_route_key = rk end
     owner.hub_stores = a.hub_stores
     owner.stores_planet = owner.stores_planet or owner.planet or "nauvis"
+    if stores_changed or route_changed then
+      owner.hub_store_needs = nil
+    end
     if stores_changed then
       owner.stores_wait_tick = nil
       owner.stores_wait_missing = nil
       owner.stores_wait_rockets = nil
     end
-    if not owner.fusion_startup then
-      configure_hub_stores(p, owner.stores_planet, owner.hub_stores)
+    if not owner.fusion_startup and owner.stores_suspended_by == nil then
+      configure_hub_stores(p, owner.stores_planet, effective_hub_stores(owner))
     end
   end
   if owner and owner.index == p.index
@@ -1791,7 +2985,8 @@ function P.set_schedule(a)
       configure_thruster_throttle(p, owner.throttle)
     end
   end
-  local recs = (type(a.records) == "table" and a.records) or (type(a.schedule) == "table" and a.schedule) or nil
+  if owner and owner.index == p.index then owner.pending_route_recs = recs end
+  local stores_result = nil
   local speed_limit
   local departure
   if a.paused == false and owner and owner.index == p.index then
@@ -1800,6 +2995,46 @@ function P.set_schedule(a)
     end
     if owner.propellant_gates then
       configure_propellant_gates(p, owner.propellant_gates)
+    end
+    if recs and #recs >= 2 then
+      local fetch = route_fetch_state(p, owner, recs)
+      if fetch and fetch.nothing and fetch.destination_is_home then
+        local home = owner_home(owner)
+        if platform_at_home(p, home) and route_is_home_return(recs, home) then
+          local estimate = source_stay_estimate(p, owner, owner.pending_route_recs or recs)
+          local robot_block = source_robot_block_departure(estimate)
+          if robot_block then
+            pcall(function() p.paused = true end)
+            release_store_holds_by_name(p.force, p.name)
+            owner.stores_hold_tick = nil
+            return { ok = true, name = p.name, stage = "prepare_departure", platform_index = p.index,
+                     paused = true, records_set = #(recs or {}), stops = #(recs or {}),
+                     departure = robot_block }
+          end
+          local injected = inject_home_stores_wait_conditions(p, owner, recs)
+          local home_idx = nil
+          for i, r in ipairs(injected) do
+            if type(r) == "table" and r.station == home then home_idx = i break end
+          end
+          local ordered = injected
+          if home_idx and home_idx > 1 then
+            ordered = {}
+            for i = home_idx, #injected do ordered[#ordered + 1] = injected[i] end
+            for i = 1, home_idx - 1 do ordered[#ordered + 1] = injected[i] end
+          end
+          if apply_schedule_records(p, ordered) then
+            owner.home_conditions_version = HOME_CONDITIONS_VERSION
+            pcall(function() p.paused = false end)
+          end
+        end
+        release_store_holds_by_name(p.force, p.name)
+        local paused = nil
+        pcall(function() paused = p.paused end)
+        return { ok = true, name = p.name, stage = "nothing_to_fetch", platform_index = p.index,
+                 paused = paused, records_set = #(recs or {}), stops = #(recs or {}),
+                 departure = { ready = false, reason = "nothing_to_fetch",
+                               hub_counts = fetch.hub_counts, items = fetch.items } }
+      end
     end
     if owner.fusion_startup and not owner.fusion_startup.departed then
       if owner.hub_stores then
@@ -1818,10 +3053,46 @@ function P.set_schedule(a)
           return { ok = true, stage = "prepare_departure", platform_index = p.index, departure = src_dep }
         end
         local stores = hub_stores_departure_state(p, owner)
+        stores_result = stores
         if not stores.ready then
           pcall(function() p.paused = true end)
+          local shortage = {}
+          local total_missing = 0
+          for item, row in pairs(stores.missing or {}) do
+            shortage[item] = true
+            if type(row) == "table" then
+              local need = math.floor(tonumber(row.need) or tonumber(row.target) or 0)
+              local have = math.floor(tonumber(row.have) or 0)
+              if need > have then total_missing = total_missing + (need - have) end
+            end
+          end
+          local retain_prior_holder = false
+          if prior_suspended_by ~= nil then
+            local map = owner_table(p.force)
+            local prior_owner = map[prior_suspended_by]
+            local prior_index = type(prior_owner) == "table" and prior_owner.index or nil
+            local prior_p = prior_index and find_platform_named(p.force, prior_suspended_by, prior_index) or nil
+            if type(prior_owner) == "table" and prior_p and prior_owner.index == prior_p.index
+                and prior_owner.stores_hold_missing ~= nil
+                and type(prior_owner.stores_hold_tick) == "number"
+                and game.tick - prior_owner.stores_hold_tick <= STORES_HOLD_STALE_TICKS
+                and platform_at_home(prior_p, owner_home(prior_owner))
+                and prior_owner.stores_hold_missing <= total_missing then
+              retain_prior_holder = true
+            end
+          end
+          if not retain_prior_holder then
+            if owner.stores_suspended_by ~= nil then
+              release_suspended_owner(p, owner)
+            end
+            hold_while_preparing(p, owner, shortage, total_missing)
+          end
           return { ok = true, stage = "prepare_departure", platform_index = p.index, departure = stores }
         end
+        if owner.stores_suspended_by ~= nil then
+          release_suspended_owner(p, owner)
+        end
+        hold_while_preparing(p, owner, {}, nil)
         local prop = propellant_departure_state(p, owner)
         if not prop.ready then
           if p.space_location and p.space_location.name == (owner.stores_planet or "nauvis") then
@@ -1834,7 +3105,10 @@ function P.set_schedule(a)
     if owner.throttle then
       local throttle_err
       speed_limit, throttle_err = configure_thruster_throttle(p, owner.throttle)
-      if throttle_err then return throttle_err end
+      if throttle_err then
+        release_store_holds_by_name(p.force, p.name)
+        return throttle_err
+      end
     end
   end
   if recs and #recs >= 2 and owner and owner.index == p.index and owner.hub_stores then
@@ -1868,8 +3142,15 @@ function P.set_schedule(a)
   if a.paused ~= nil then
     pcall(function() p.paused = a.paused and true or false end)
   end
+  if owner and owner.index == p.index then
+    if a.paused == false or a.paused == true then
+      release_store_holds_by_name(p.force, p.name)
+      owner.stores_hold_tick = nil
+    end
+  end
   if set_ok and owner and owner.index == p.index then
     owner.visited_locations = {}
+    owner.home_conditions_version = HOME_CONDITIONS_VERSION
   end
   local paused = nil
   pcall(function() paused = p.paused end)
@@ -1887,8 +3168,193 @@ function P.set_schedule(a)
     stops = n_set,
     speed_limit_km_s = speed_limit,
     departure = departure,
+    departure_reason = stores_result and stores_result.reason or nil,
+    ammo_estimate = stores_result and stores_result.ammo_estimate or nil,
   }
 end
+
+local function schedule_current_stop_index(p, sch)
+  local raw = nil
+  if sch then
+    local ok_c, c = pcall(function() return sch.current end)
+    if ok_c and type(c) == "number" then raw = c end
+  end
+  if raw == nil then
+    local ok_s, s = pcall(function() return p.schedule end)
+    if ok_s and type(s) == "table" and type(s.current) == "number" then raw = s.current end
+  end
+  if type(raw) ~= "number" then return nil end
+  return math.floor(raw)
+end
+
+local function migration_store_floor_condition(cond, owner)
+  if not (type(cond) == "table" and cond.type == "item_count" and cond.compare_type == "or") then
+    return false
+  end
+  if type(cond.condition) ~= "table" then return false end
+  if cond.condition.comparator ~= "<" and cond.condition.comparator ~= "<=" then return false end
+  local sig = cond.condition.first_signal
+  local item = type(sig) == "table" and sig.name or nil
+  return type(item) == "string" and type(owner.hub_stores) == "table"
+    and owner.hub_stores[item] ~= nil
+end
+
+local function migration_clean_records(owner, recs)
+  local _, load_rec, ambiguous = route_load_counts(recs, owner)
+  if ambiguous or load_rec == nil then return nil, true end
+  local out = {}
+  for _, rec in ipairs(recs) do
+    if type(rec) == "table" then
+      local copy = {}
+      for k, v in pairs(rec) do copy[k] = v end
+      if type(rec.wait_conditions) == "table" then
+        local filtered = sanitize_source_conditions(rec.wait_conditions)
+        local cleaned = {}
+        for _, cond in ipairs(filtered) do
+          local drop = false
+          if type(cond) == "table" then
+            if cond.type == "time" and cond.compare_type == "or"
+                and math.floor(tonumber(cond.ticks) or -1) == STORES_WAIT_MAX_TICKS then
+              drop = true
+            elseif condition_is_store_condition(cond, owner) then
+              drop = true
+            elseif migration_store_floor_condition(cond, owner) then
+              drop = true
+            end
+          end
+          if not drop then cleaned[#cleaned + 1] = cond end
+        end
+        copy.wait_conditions = cleaned
+      end
+      out[#out + 1] = copy
+    end
+  end
+  return out, false
+end
+
+local function migration_warn_once(owner, message)
+  if type(owner) ~= "table" or owner.home_conditions_warning ~= nil then return end
+  owner.home_conditions_warning = message
+  pcall(function()
+    local prefix = "[AI 工程师]"
+    local ok_cfg, cfg = pcall(function()
+      if type(util) == "table" and type(util.cfg) == "function" then return util.cfg() end
+      return nil
+    end)
+    if ok_cfg and type(cfg) == "table" and type(cfg.chat_prefix) == "string" then
+      prefix = cfg.chat_prefix
+    end
+    game.print(prefix .. " " .. message, { color = { r = 1, g = 0.75, b = 0.2, a = 1 } })
+  end)
+end
+
+local function migrate_one_home_conditions(owner, p)
+  if type(owner) ~= "table" or owner.index ~= p.index then return false end
+  if type(owner.hub_stores) ~= "table" or next(owner.hub_stores) == nil then return false end
+  if (tonumber(owner.home_conditions_version) or 0) >= HOME_CONDITIONS_VERSION then return false end
+  if owner.fusion_startup then
+    owner.home_conditions_version = HOME_CONDITIONS_VERSION
+    return false
+  end
+  if owner.stores_suspended_by ~= nil then return false end
+  if not (p.valid and p.hub and p.hub.valid) then return false end
+  local home = owner_home(owner)
+  if not platform_at_home(p, home) then return false end
+  local ok_g, sch = pcall(function() return p.get_schedule() end)
+  if not (ok_g and sch and sch.valid) then return false end
+  local ok_r, saved = pcall(function() return sch.get_records() end)
+  if not (ok_r and type(saved) == "table" and #saved >= 1) then return false end
+  local home_idx = nil
+  for i, rec in ipairs(saved) do
+    if type(rec) == "table" and rec.station == home then home_idx = i break end
+  end
+  if home_idx == nil then
+    owner.home_conditions_version = HOME_CONDITIONS_VERSION
+    return false
+  end
+  local cur = schedule_current_stop_index(p, sch)
+  if cur ~= nil then
+    local crec = saved[cur]
+    if (not crec or type(crec) ~= "table") and saved[cur + 1] then
+      cur = cur + 1
+      crec = saved[cur]
+    end
+    if type(crec) == "table" and crec.station ~= nil and crec.station ~= home then
+      return false
+    end
+  end
+  local _, saved_load, saved_ambiguous = route_load_counts(saved, owner)
+  if saved_load == nil or saved_ambiguous then
+    migration_warn_once(owner, "Home stop condition migration skipped for " .. tostring(p.name)
+      .. ": saved route stop shape is unclear")
+    return false
+  end
+  local base = nil
+  local pending = owner.pending_route_recs
+  if type(pending) == "table" and #pending == #saved then
+    local same = true
+    for i = 1, #saved do
+      if type(pending[i]) ~= "table" or type(saved[i]) ~= "table"
+          or pending[i].station ~= saved[i].station then
+        same = false
+        break
+      end
+    end
+    if same then
+      local cleaned_pending, pending_ambiguous = migration_clean_records(owner, pending)
+      if not pending_ambiguous and cleaned_pending ~= nil then base = cleaned_pending end
+    end
+  end
+  if base == nil then
+    local cleaned_saved, clean_ambiguous = migration_clean_records(owner, saved)
+    if clean_ambiguous or cleaned_saved == nil then
+      migration_warn_once(owner, "Home stop condition migration skipped for " .. tostring(p.name)
+        .. ": saved route stop shape is unclear")
+      return false
+    end
+    base = cleaned_saved
+  end
+  local estimate = source_stay_estimate(p, owner, base)
+  if source_robot_block_departure(estimate) then return false end
+  owner.pending_route_recs = base
+  local injected = inject_home_stores_wait_conditions(p, owner, base)
+  if type(injected) ~= "table" then return false end
+  local new_home_idx = nil
+  for i, rec in ipairs(injected) do
+    if type(rec) == "table" and rec.station == home then new_home_idx = i break end
+  end
+  if new_home_idx == nil then
+    owner.home_conditions_version = HOME_CONDITIONS_VERSION
+    return false
+  end
+  local ordered = injected
+  if new_home_idx > 1 then
+    ordered = {}
+    for i = new_home_idx, #injected do ordered[#ordered + 1] = injected[i] end
+    for i = 1, new_home_idx - 1 do ordered[#ordered + 1] = injected[i] end
+  end
+  if not apply_schedule_records(p, ordered) then return false end
+  configure_hub_stores(p, home, effective_hub_stores(owner))
+  owner.home_conditions_version = HOME_CONDITIONS_VERSION
+  return true
+end
+
+local function migrate_home_store_conditions()
+  local force = util.force()
+  local map = owner_table(force)
+  local migrated = 0
+  for _, p in pairs(force.platforms) do
+    if p.valid then
+      local owner = map[p.name]
+      if type(owner) == "table" and owner.index == p.index then
+        if migrate_one_home_conditions(owner, p) then migrated = migrated + 1 end
+      end
+    end
+  end
+  return migrated
+end
+
+P.migrate_home_store_conditions = migrate_home_store_conditions
 
 local function is_stranded_remote(
   hub_valid,
@@ -2250,9 +3716,13 @@ end
 --- 补给站的物流网：网里有没有起步包、各物品数、机器人数（看机器人送货是不是卡住）
 function P.network(a)
   local surf = util.surface(a.surface)
+  local force = util.force()
+  local route_items = type(a.route_items) == "table" and a.route_items or {}
+  local silos = type(a.silos) == "table" and a.silos or {}
+  local speed, cargo = logistic_robot_metrics(force)
   local out, seen = {}, {}
   for _, pos in ipairs(a.roboports or {}) do
-    local r = surf.find_entities_filtered { position = { pos[1], pos[2] }, name = "roboport", force = util.force() }[1]
+    local r = surf.find_entities_filtered { position = { pos[1], pos[2] }, name = "roboport", force = force }[1]
     local net = r and r.logistic_network
     if net and seen[net.network_id] then
       -- 同一张网只报一次
@@ -2260,8 +3730,17 @@ function P.network(a)
       seen[net.network_id] = true
       local items = {}
       for _, it in pairs(net.get_contents()) do items[it.name] = (items[it.name] or 0) + it.count end
+      local nports = 0
+      local okc, cells = pcall(function() return net.cells end)
+      if okc and type(cells) == "table" then
+        for _ in pairs(cells) do nports = nports + 1 end
+      end
+      if nports == 0 then nports = 1 end
+      local dist = load_distance_for_network(net, route_items, silos)
       out[#out + 1] = { x = r.position.x, y = r.position.y, robots = net.all_logistic_robots,
-                        idle = net.available_logistic_robots, items = items, cells = #net.cells }
+                        idle = net.available_logistic_robots, items = items, cells = #net.cells,
+                        roboports = nports, load_distance = dist,
+                        robot_speed = speed, robot_cargo = cargo }
     else
       out[#out + 1] = { x = pos[1], y = pos[2], missing = r == nil, no_network = r ~= nil }
     end

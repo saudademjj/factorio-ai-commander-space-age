@@ -26,11 +26,15 @@ pub struct MineSpec {
     pub drill: String,
     pub belt: String,
     pub pole: String,
+    /// Required output rate (items/s) when this site was requested; `None` uses the
+    /// capacity of `drills` electric drills. Drill-tier fallbacks keep the original target
+    /// so a shorter row cannot make a short-lived field look adequate.
+    pub target_rate: Option<f64>,
 }
 
 impl MineSpec {
     pub fn new(resource: &str, drills: i64) -> Self {
-        MineSpec { resource: resource.into(), drills, drill: "electric-mining-drill".into(), belt: "transport-belt".into(), pole: "small-electric-pole".into() }
+        MineSpec { resource: resource.into(), drills, drill: "electric-mining-drill".into(), belt: "transport-belt".into(), pole: "small-electric-pole".into(), target_rate: None }
     }
 }
 

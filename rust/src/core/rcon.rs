@@ -41,7 +41,7 @@ const PURE_READS: &[&str] = &[
     "check_placement", "trains_status", "rail_network_summary", "quota_status", "turret_status",
     "lightning_coverage", "thermal_status", "mine_power_status", "module_targets", "ai_sites",
     "platform_status", "platform_status_owned", "landing_pads", "inspect_entities", "ai_owned",
-    "research_supply", "enemy_mode", "export_prototypes",
+    "research_supply", "enemy_mode", "export_prototypes", "byproduct_scan", "spoilage_drain_probe",
 ];
 const CACHE_TTL: Duration = Duration::from_secs(15);
 const SCAN_CACHE_MAX_ENTRIES: usize = 64;

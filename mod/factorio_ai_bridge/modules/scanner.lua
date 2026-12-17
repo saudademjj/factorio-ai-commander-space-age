@@ -1239,13 +1239,16 @@ function S.production(args)
   local fstats = nil
   pcall(function() fstats = force.get_fluid_production_statistics(surf) end)
   local precision = defines.flow_precision_index[args.precision or "one_minute"] or defines.flow_precision_index.one_minute
+  local counts = args.count == true
   local out = {}
   for _, name in ipairs(args.items or {}) do
     local st = stats
     if prototypes.fluid[name] and fstats then st = fstats end
+    local made = util.flow_count(st, name, "input", precision, counts)
+    local used = util.flow_count(st, name, "output", precision, counts)
     out[name] = {
-      made = util.round(util.flow_count(st, name, "input", precision), 1),
-      used = util.round(util.flow_count(st, name, "output", precision), 1),
+      made = counts and made or util.round(made, 1),
+      used = counts and used or util.round(used, 1),
     }
   end
   return out
@@ -1325,21 +1328,28 @@ function S.research()
   }
 end
 
+local RESEARCH_SUPPLY_LAB_LIMIT = 256
+
 --- 科研科技包的即时库存、近期供给和实验室缺料。
 function S.research_supply(args)
   local surf, force = util.surface(args.surface), util.force()
   local tech = force.current_research
   local out = { surface = surf.name, packs = {}, labs = 0, compatible_labs = 0,
-    unpowered_labs = 0, missing_pack_labs = 0 }
+    unpowered_labs = 0, missing_pack_labs = 0, lab_positions = {} }
   if not tech then return out end
   out.research = tech.name
   out.progress = force.research_progress
+  local unit_count = safe_get(tech, "research_unit_count")
+  out.unit_count = type(unit_count) == "number" and unit_count or 0
   local names = {}
   for _, pack in ipairs(tech.research_unit_ingredients) do
     names[#names+1] = pack.name
     out.packs[pack.name] = { amount = pack.amount, missing_labs = 0, need_per_s = 0 }
   end
   local production = S.production({ surface = surf.name, items = names, precision = "one_minute" })
+  -- Long-window exact counts for the measured scrap -> electromagnetic pack ratio
+  -- (avoids one-decimal per-minute rounding; other S.production callers still get rounded averages).
+  out.production = S.production({ surface = surf.name, items = { "scrap", "electromagnetic-science-pack" }, precision = "fifty_hours", count = true })
   local status = defines.entity_status
   local input_types = {}
   for _, lab in pairs(surf.find_entities_filtered { type = "lab", force = force }) do
@@ -1354,15 +1364,19 @@ function S.research_supply(args)
     for _, name in ipairs(names) do
       if not accepted[name] then compatible = false; break end
     end
+    local powered = lab.status ~= status.no_power
+    local active = lab.active == true
+    local units = 0
+    local missing_names = {}
     if compatible then
       out.compatible_labs = out.compatible_labs + 1
-      if lab.status == status.no_power then
+      if not powered then
         out.unpowered_labs = out.unpowered_labs + 1
-      elseif lab.active then
+      elseif active then
         local inventory = lab.get_inventory(defines.inventory.lab_input)
         local speed = lab.prototype.get_researching_speed(lab.quality)
           * (1 + force.laboratory_speed_modifier) * (1 + lab.speed_bonus)
-        local units = tech.research_unit_energy > 0 and speed * 60 / tech.research_unit_energy or 0
+        units = tech.research_unit_energy > 0 and speed * 60 / tech.research_unit_energy or 0
         local missing = false
         for _, name in ipairs(names) do
           local row = out.packs[name]
@@ -1370,10 +1384,22 @@ function S.research_supply(args)
           if inventory and inventory.get_item_count(name) < row.amount then
             row.missing_labs = row.missing_labs + 1
             missing = true
+            missing_names[#missing_names + 1] = name
           end
         end
         if missing then out.missing_pack_labs = out.missing_pack_labs + 1 end
       end
+    end
+    if #out.lab_positions < RESEARCH_SUPPLY_LAB_LIMIT then
+      out.lab_positions[#out.lab_positions + 1] = {
+        x = math.floor(lab.position.x),
+        y = math.floor(lab.position.y),
+        compatible = compatible,
+        powered = powered,
+        active = active,
+        units = units,
+        missing = missing_names,
+      }
     end
   end
   table.sort(names)
@@ -1983,6 +2009,103 @@ local function resolve_recipe_proto(pr)
   return nil
 end
 
+--- Compact crafting-machine snapshot for locked byproduct repair:
+--- recipe, entity status, item output contents and fluid contents of every
+--- assembling-machine/furnace in the area (read-only, bounded to the district).
+function S.byproduct_scan(args)
+  args = args or {}
+  local surf = util.surface(args.surface)
+  local force = util.force()
+  local filter = { force = force, type = { "assembling-machine", "furnace" } }
+  if args.area then
+    filter.area = util.area(args.area)
+  elseif args.center and args.radius then
+    filter.area = util.area_around(util.pos(args.center), clamp_radius(args.radius, 128))
+  end
+  local names = {}
+  for k, v in pairs(defines.entity_status) do names[v] = k end
+  local out = {}
+  for _, e in pairs(surf.find_entities_filtered(filter)) do
+    local r = e.get_recipe()
+    if not r and e.type == "furnace" and e.previous_recipe then
+      r = resolve_recipe_proto(e.previous_recipe)
+    end
+    if r then
+      local output = {}
+      local oko, oinv = pcall(function() return e.get_inventory(defines.inventory.crafter_output) end)
+      if oko and oinv then output = util.contents_to_map(oinv.get_contents()) end
+      local fluids = {}
+      local okf, fc = pcall(function() return e.get_fluid_contents() end)
+      if okf and type(fc) == "table" then
+        for name, n in pairs(fc) do fluids[name] = n end
+      end
+      out[#out + 1] = {
+        name = e.name,
+        type = e.type,
+        x = util.round(e.position.x, 1),
+        y = util.round(e.position.y, 1),
+        recipe = r.name,
+        status = names[e.status] or tostring(e.status),
+        output = output,
+        fluids = fluids,
+      }
+    end
+  end
+  return { machines = out, tick = game.tick }
+end
+
+--- Live probe for existing lab-chain spoilage drains and their electrical network.
+--- module_area: box containing the recorded module; probe_area: expanded search box.
+--- Returns live poles with their electric_network_id, live consumers' networks,
+--- inserters with status/network/held stack, and heating-towers with fuel/status.
+function S.spoilage_drain_probe(args)
+  args = args or {}
+  local surf = util.surface(args.surface)
+  local force = util.force()
+  local marea = util.area(args.module_area or args.probe_area)
+  local parea = util.area(args.probe_area or args.module_area)
+  local status_names = {}
+  for k, v in pairs(defines.entity_status) do status_names[v] = k end
+  local out = { tick = game.tick, module_networks = {}, poles = {}, inserters = {}, towers = {} }
+  for _, e in pairs(surf.find_entities_filtered { area = marea, force = force }) do
+    local nid = e.electric_network_id
+    if nid and (e.type == "inserter" or e.type == "lab" or e.type == "assembling-machine"
+      or e.type == "furnace" or e.type == "mining-drill" or e.type == "roboport") then
+      local key = tostring(nid)
+      out.module_networks[key] = (out.module_networks[key] or 0) + 1
+    end
+  end
+  for _, e in pairs(surf.find_entities_filtered { area = parea, force = force, type = "electric-pole" }) do
+    out.poles[#out.poles + 1] = {
+      name = e.name, x = util.round(e.position.x, 1), y = util.round(e.position.y, 1),
+      network = e.electric_network_id,
+    }
+  end
+  for _, e in pairs(surf.find_entities_filtered { area = parea, force = force, type = "inserter" }) do
+    out.inserters[#out.inserters + 1] = {
+      name = e.name, x = util.round(e.position.x, 1), y = util.round(e.position.y, 1),
+      status = status_names[e.status] or tostring(e.status),
+      network = e.electric_network_id,
+    }
+  end
+  for _, e in pairs(surf.find_entities_filtered { area = parea, force = force, name = "heating-tower" }) do
+    local temp = nil
+    local okt, tt = pcall(function() return e.temperature end)
+    if okt and type(tt) == "number" then temp = util.round(tt, 1) end
+    local fuel = {}
+    local oki, inv = pcall(function() return e.get_fuel_inventory() end)
+    if oki and inv then fuel = util.contents_to_map(inv.get_contents()) end
+    local burning = false
+    local okb, b = pcall(function() return e.burning end)
+    if okb and b then burning = true end
+    out.towers[#out.towers + 1] = {
+      name = e.name, x = util.round(e.position.x, 1), y = util.round(e.position.y, 1),
+      status = status_names[e.status] or tostring(e.status), temp = temp, fuel = fuel, burning = burning,
+    }
+  end
+  return out
+end
+
 function S.module_targets(args)
   args = args or {}
   local surf = util.surface(args.surface)
@@ -2347,10 +2470,23 @@ function S.inspect_entities(args)
         rec.pickup = e.pickup_position
         rec.drop = e.drop_position
       end
-      if args.machine_state and e.type == "assembling-machine" then
-        local recipe = e.get_recipe()
+      if args.machine_state and (e.type == "assembling-machine" or e.name == "recycler") then
+        local okr, recipe = pcall(function() return e.get_recipe() end)
+        if not okr then recipe = nil end
         local status = defines.entity_status
+        local status_name = nil
+        for k, v in pairs(status) do
+          if v == e.status then status_name = k; break end
+        end
+        if not status_name then status_name = tostring(e.status) end
         rec.recipe = recipe and recipe.name or nil
+        rec.status = status_name
+        rec.status_name = status_name
+        rec.products_finished = e.type == "assembling-machine" and e.products_finished or nil
+        if e.name == "recycler" then
+          local okp, pf = pcall(function() return e.products_finished end)
+          if okp then rec.products_finished = pf end
+        end
         rec.ingredient_shortage = e.status == status.no_ingredients
           or e.status == status.item_ingredient_shortage
       end
@@ -2378,6 +2514,8 @@ function S.mine_power_status(a)
   local force = util.force()
   if type(a.drills) ~= "table" or #a.drills > 128 then error("expected up to 128 drills") end
   local stat = defines.entity_status
+  local status_name = {}
+  for k, v in pairs(stat) do status_name[v] = k end
   local function coordinate(p)
     return type(p) == "number" and p >= -1000000 and p <= 1000000 and p*2 == math.floor(p*2)
   end
@@ -2394,6 +2532,7 @@ function S.mine_power_status(a)
       row.unit = e.unit_number
       if type(job) == "number" then row.build_job = job end
       row.network = e.electric_network_id
+      row.raw_status = status_name[e.status]
       if job == nil or (wanted.job and job ~= wanted.job) then
         row.status = "foreign"
       elseif e.burner then

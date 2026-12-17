@@ -11,7 +11,7 @@ use crate::core::timing;
 use crate::core::utils::{as_f64, as_i64, as_str_lossy, lua_list, py_repr, py_round, py_round0, py_str_repr, py_tuple_repr, truthy, Error, Json, Map, Result, Tile};
 use crate::geometry::bus_layout::{BusManager, BusState};
 use crate::geometry::routers::belt_router::{FxSet, RouteError, Router};
-use crate::geometry::templates::base::{add, inserter_tiles, is_belt, is_splitter, is_ug, make, opposite, Entity, Layout, E, N, S, W};
+use crate::geometry::templates::base::{add, inserter_tiles, is_belt, is_splitter, is_ug, make, opposite, Entity, Layout, BELTS, E, N, S, W};
 use crate::geometry::templates::bus_tap::{cross_entities, BusGeom, GROUP, GROUP_PITCH};
 use crate::geometry::templates::mining::{build_two_row_mine, drill_kw, drill_rate, drills_for, left_of, mining_area, orient, right_of, MineSpec, ORIENTATIONS};
 use crate::geometry::templates::sa_mining::{big_drill_rate, big_drills_for, big_mining_area, build_big_mine, BigMineSpec, BIG_DRILL, BIG_DRILL_KW};
@@ -42,7 +42,7 @@ pub const GEO_REACH: i64 = 832;
 pub const UNREACHABLE_BELT_EST: f64 = 100_000.0;
 pub const TAP_FACTOR: f64 = 0.5;
 pub const TAP_SOURCES: usize = 60;
-pub const GATE_MIN: i64 = 3;
+pub const GATE_MIN: i64 = 2;
 pub const MINE_LIFE_H: f64 = 8.0;
 const MINE_LIFE_MIN_H: f64 = 2.0;
 const NEST_ROUTE_CLEAR: i64 = 36;
@@ -567,6 +567,105 @@ fn info_b(m: &Map, k: &str) -> bool {
     m.get(k).map(truthy).unwrap_or(false)
 }
 
+fn add_mine_life_fields(obj: &mut Map, mine: &Layout) {
+    for key in [
+        "short_lived",
+        "reserve",
+        "required_reserve",
+        "needed_rate",
+        "rate_shortfall",
+        "lifetime_ticks",
+        "required_ticks",
+        "clearable_tiles",
+    ] {
+        if let Some(value) = mine.info.get(key) {
+            obj.insert(key.into(), value.clone());
+        }
+    }
+}
+
+/// Measured scrap/pack ratio from the long-window production statistics returned by
+/// `research_supply.production` (scrap consumed / electromagnetic packs produced).
+fn scrap_ratio_from_production(raw: &Json) -> Option<f64> {
+    let flow = raw.get("production")?;
+    let used = flow.get("scrap")?.get("used").and_then(as_f64)?;
+    let made = flow.get("electromagnetic-science-pack")?.get("made").and_then(as_f64)?;
+    if used > 0.0 && made > 0.0 {
+        let ratio = used / made;
+        if ratio.is_finite() && (1.0..=2000.0).contains(&ratio) {
+            return Some(ratio);
+        }
+    }
+    None
+}
+
+/// Conservative recipe-tree fallback when production statistics are unavailable.
+/// Expands the full electromagnetic-pack recipe tree and maps each raw leaf to the
+/// scrap-recycled outputs that can supply it (iron gear wheels -> iron plates,
+/// scrap battery/stone/direct holmium ore, low-density-structure -> copper plates).
+/// The scarcest recycled leaf (holmium ore, 2.4/pack at 1% per scrap) sets the bound.
+fn theoretical_scrap_per_pack(data: &GameData) -> Option<f64> {
+    let scrap = crate::geometry::templates::planetary::yields("scrap")?;
+    let direct = |name: &str| scrap.1.iter().find(|(n, _)| *n == name).map(|(_, y)| *y);
+    let mut demand: HashMap<String, f64> = HashMap::new();
+    fn expand(item: &str, amount: f64, depth: usize, data: &GameData, demand: &mut HashMap<String, f64>) {
+        if !amount.is_finite() || amount <= 0.0 || depth > 16 {
+            return;
+        }
+        *demand.entry(item.to_string()).or_insert(0.0) += amount;
+        if matches!(
+            item,
+            "water" | "crude-oil" | "coal" | "iron-ore" | "copper-ore" | "stone" | "sulfur"
+                | "heavy-oil" | "light-oil" | "petroleum-gas" | "steam" | "holmium-ore" | "ice" | "scrap"
+        ) {
+            return;
+        }
+        let usable = |r: &&crate::rules::gamedata::Recipe| {
+            !r.categories.iter().any(|c| c == "recycling")
+                && !r.name.starts_with("empty-")
+                && r.products.iter().any(|p| p.name == item)
+        };
+        let recipe = data.recipes.get(item).filter(usable).or_else(|| data.recipes.values().find(usable));
+        let Some(recipe) = recipe else {
+            return;
+        };
+        let Some(out) = recipe.products.iter().find(|p| p.name == item).map(|p| p.amount) else {
+            return;
+        };
+        if out <= 0.0 {
+            return;
+        }
+        for ing in &recipe.ingredients {
+            expand(&ing.name, amount * ing.amount / out, depth + 1, data, demand);
+        }
+    }
+    expand("electromagnetic-science-pack", 1.0, 0, data, &mut demand);
+    let iron_plate_per_scrap = direct("iron-gear-wheel").unwrap_or(0.0)
+        * crate::geometry::templates::planetary::yields("iron-gear-wheel")
+            .and_then(|(_, ys)| ys.iter().find(|(n, _)| *n == "iron-plate").map(|(_, y)| *y))
+            .unwrap_or(0.0);
+    let copper_plate_per_scrap = direct("low-density-structure").unwrap_or(0.0)
+        * crate::geometry::templates::planetary::yields("low-density-structure")
+            .and_then(|(_, ys)| ys.iter().find(|(n, _)| *n == "copper-plate").map(|(_, y)| *y))
+            .unwrap_or(0.0);
+    let holmium_yield = direct("holmium-ore").unwrap_or(0.0);
+    let stone_yield = direct("stone").unwrap_or(0.0);
+    let mut worst: f64 = 0.0;
+    for (item, need) in &demand {
+        let per_scrap = match item.as_str() {
+            "holmium-ore" => holmium_yield,
+            "iron-ore" | "iron-plate" => iron_plate_per_scrap,
+            "copper-ore" | "copper-plate" => copper_plate_per_scrap,
+            "stone" => stone_yield,
+            _ => 0.0,
+        };
+        if per_scrap > 0.0 {
+            worst = worst.max(*need / per_scrap);
+        }
+    }
+    (worst > 0.0).then_some(worst)
+}
+
 /// 估带长：粗格 BFS 绕开禁区；走不到的格按曼哈顿距离 + 10 万。
 enum BeltEst {
     Manhattan(Tile),
@@ -619,6 +718,15 @@ pub struct Supplier {
     skip_full_footprint_first: bool,
     /// The inlet pocket of the port `supply` is routing to, which its own legs may use.
     port_exempt: HashSet<Tile>,
+    /// Cached remaining raw scrap needed to finish the current electromagnetic-science
+    /// research, or `None` when research is inactive/unavailable. Queried at most once.
+    research_scrap_need: Mutex<Option<Option<f64>>>,
+    grid_cache: Mutex<HashMap<(i64, i64, i64, i64), Arc<Grid>>>,
+    nests_cache: Mutex<HashMap<(i64, i64, u64), Vec<(f64, f64)>>>,
+    clusters_cache: Mutex<HashMap<(String, i64, i64, i64), Arc<Vec<Json>>>>,
+    resource_rows_cache: Mutex<HashMap<(String, i64, i64, i64, i64), Arc<HashMap<Tile, u8>>>>,
+    ore_amounts_cache: Mutex<HashMap<(String, i64, i64, i64, i64), Arc<HashMap<Tile, i64>>>>,
+    pending_probe: Mutex<Option<PendingExtend>>,
 }
 
 /// Tiles a belt-fed external inlet needs kept clear: the tile in front of it and the one
@@ -665,6 +773,101 @@ pub(super) fn detour_bounds(
     )
 }
 
+fn strict_is_ok(cached_strict: bool, current_strict: bool) -> bool {
+    cached_strict || !current_strict
+}
+
+/// Precomputed placement geometry for one oriented mine template.
+struct MineShapeInfo<'a> {
+    shp: &'a Layout,
+    rel_body: Vec<Tile>,
+    rel_areas: Vec<Vec<Tile>>,
+    rel_area_unique: Vec<Tile>,
+    rel_footprint_unique: Vec<Tile>,
+    rel_other: Vec<Tile>,
+    rel_start: Tile,
+    rel_f: Option<(Tile, Tile)>,
+    sx0: i64,
+    sy0: i64,
+    sx1: i64,
+    sy1: i64,
+}
+
+#[derive(Clone, PartialEq)]
+struct ProbeKey {
+    sid: String,
+    item: String,
+    need_bits: u64,
+    rate_bits: u64,
+    add_: bool,
+    attempts: usize,
+    goal_tries: usize,
+    mode: String,
+    belt: String,
+    pole: String,
+    drill: String,
+}
+
+struct PendingExtend {
+    key: ProbeKey,
+    mine: Layout,
+    goal: Tile,
+    path: Vec<Entity>,
+    fport: Option<crate::geometry::templates::base::Port>,
+    planned: Vec<Entity>,
+    st: Tile,
+    used_bypass: bool,
+    used_belt: String,
+    errs: Vec<String>,
+}
+
+#[derive(Clone)]
+struct CachedProbe {
+    out: Json,
+    best_reserve: f64,
+    target: Tile,
+    entities_len: usize,
+    mines_len: usize,
+    need_bits: u64,
+    at: Instant,
+}
+
+const PROBE_FAIL_TTL_S: f64 = 3600.0;
+const SITE_SEARCH_TTL_S: f64 = 3600.0;
+
+#[derive(Clone)]
+enum CachedSiteResult {
+    Ok(Layout),
+    SupplyErr(String),
+}
+
+#[derive(Clone)]
+struct CachedSite {
+    result: CachedSiteResult,
+    strict: bool,
+    at: Instant,
+}
+
+fn site_search_cache() -> &'static Mutex<HashMap<String, CachedSite>> {
+    static C: OnceLock<Mutex<HashMap<String, CachedSite>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn avoid_fingerprint(avoid: &TS) -> (usize, u64) {
+    let mut h = 0u64;
+    for &(x, y) in avoid.iter() {
+        let v = (x as u64).wrapping_mul(0x9E3779B97F4A7C15)
+            ^ (y as u64).wrapping_mul(0xC2B2AE3D27D4EB4F);
+        h ^= v.rotate_left((x as u32).wrapping_add(y as u32) & 63);
+    }
+    (avoid.len(), h)
+}
+
+fn probe_failures() -> &'static Mutex<HashMap<String, CachedProbe>> {
+    static C: OnceLock<Mutex<HashMap<String, CachedProbe>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 impl Supplier {
     pub fn new(c: LogisticsContext) -> Result<Supplier> {
         let mut s = Supplier {
@@ -675,6 +878,13 @@ impl Supplier {
             relax_east_bus_reserve: false,
             skip_full_footprint_first: false,
             port_exempt: HashSet::new(),
+            research_scrap_need: Mutex::new(None),
+            grid_cache: Mutex::new(HashMap::new()),
+            nests_cache: Mutex::new(HashMap::new()),
+            clusters_cache: Mutex::new(HashMap::new()),
+            resource_rows_cache: Mutex::new(HashMap::new()),
+            ore_amounts_cache: Mutex::new(HashMap::new()),
+            pending_probe: Mutex::new(None),
         };
         s.load();
         Ok(s)
@@ -682,6 +892,60 @@ impl Supplier {
 
     fn data(&self) -> Arc<GameData> {
         self.c.data()
+    }
+
+    fn scan_grid_cached(&self, x0: i64, y0: i64, x1: i64, y1: i64) -> Result<Arc<Grid>> {
+        let key = (x0, y0, x1, y1);
+        if let Some(g) = self.grid_cache.lock().unwrap().get(&key) {
+            return Ok(g.clone());
+        }
+        let g = Arc::new(self.c.scan_grid(x0, y0, x1, y1)?);
+        self.grid_cache.lock().unwrap().insert(key, g.clone());
+        Ok(g)
+    }
+
+    pub fn clear_caches(&self) {
+        self.grid_cache.lock().unwrap().clear();
+        self.nests_cache.lock().unwrap().clear();
+        self.clusters_cache.lock().unwrap().clear();
+        self.resource_rows_cache.lock().unwrap().clear();
+        self.ore_amounts_cache.lock().unwrap().clear();
+        *self.pending_probe.lock().unwrap() = None;
+    }
+
+    fn shield_lightning_tiles(&self, planned: &[Entity], mode: &str) -> Option<Json> {
+        if crate::rules::surface_ctx::canonical_planet(&self.c.surface()) != "fulgora" {
+            return None;
+        }
+        let mut tiles: Vec<Tile> = planned.iter().flat_map(|e| e.tiles()).collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        Some(match crate::execution::power::shield_tiles_lightning(&self.c, &tiles, mode, true) {
+            Ok(report) => report,
+            Err(ex) => json!({
+                "ok": false,
+                "tiles": tiles.len(),
+                "rods_built": 0,
+                "uncovered_count": tiles.len(),
+                "uncovered_tiles": tiles.iter().take(32).map(|t| json!([t.0, t.1])).collect::<Vec<_>>(),
+                "uncovered_tiles_truncated": tiles.len() > 32,
+                "error": ex.to_string(),
+            }),
+        })
+    }
+
+    fn attach_lightning_report(out: &mut Json, report: &Json) {
+        let Some(obj) = out.as_object_mut() else { return };
+        obj.insert("lightning_shield".into(), report.clone());
+        if report["ok"] != true {
+            let count = report["uncovered_count"].as_i64().unwrap_or(0);
+            let note = format!("lightning shield could not cover {} new tile(s)", count);
+            let merged = match obj.get("warning").and_then(Value::as_str) {
+                Some(old) if !old.is_empty() => format!("{old}；{note}"),
+                _ => note,
+            };
+            obj.insert("warning".into(), json!(merged));
+        }
     }
 
     // ---- 持久化（统一存入 WorldStore）----
@@ -872,9 +1136,14 @@ impl Supplier {
 
     // ---- 选址 ----
 
-    fn resource_rows(&self, bx: (i64, i64, i64, i64), ore: &str) -> Result<HashMap<Tile, u8>> {
+    fn resource_rows(&self, bx: (i64, i64, i64, i64), ore: &str) -> Result<Arc<HashMap<Tile, u8>>> {
         let (x0, y0, x1, y1) = bx;
-        let r = self.c.bridge().call("resource_grid", json!({"area": [[x0, y0], [x1, y1]], "ore": ore, "surface": self.c.surface()}))?;
+        let surface = self.c.surface();
+        let key = (format!("{surface}|{ore}"), x0, y0, x1, y1);
+        if let Some(hit) = self.resource_rows_cache.lock().unwrap().get(&key) {
+            return Ok(hit.clone());
+        }
+        let r = self.c.bridge().call("resource_grid", json!({"area": [[x0, y0], [x1, y1]], "ore": ore, "surface": surface}))?;
         let rx0 = r.get("x0").and_then(as_i64).unwrap_or(x0);
         let ry0 = r.get("y0").and_then(as_i64).unwrap_or(y0);
         let mut out = HashMap::new();
@@ -885,17 +1154,54 @@ impl Supplier {
                 }
             }
         }
-        Ok(out)
+        let arc = Arc::new(out);
+        self.resource_rows_cache.lock().unwrap().insert(key, arc.clone());
+        Ok(arc)
+    }
+
+    fn ore_amounts(&self, bx: (i64, i64, i64, i64), ore: &str) -> Result<Arc<HashMap<Tile, i64>>> {
+        let (x0, y0, x1, y1) = bx;
+        let surface = self.c.surface();
+        let key = (format!("{surface}|{ore}"), x0, y0, x1, y1);
+        if let Some(hit) = self.ore_amounts_cache.lock().unwrap().get(&key) {
+            return Ok(hit.clone());
+        }
+        let r = self.c.bridge().call(
+            "resource_entities",
+            json!({"area": [[x0, y0], [x1, y1]], "name": ore, "limit": 2000, "surface": surface}),
+        )?;
+        let mut out = HashMap::new();
+        for e in lua_list(r.get("entities").unwrap_or(&Value::Null)) {
+            if e.get("name").and_then(Value::as_str).is_some_and(|n| n != ore) {
+                continue;
+            }
+            let (Some(x), Some(y)) = (e.get("x").and_then(as_f64), e.get("y").and_then(as_f64)) else { continue };
+            let amount = e.get("amount").filter(|v| truthy(v)).and_then(as_i64).unwrap_or(0);
+            if amount > 0 {
+                out.insert((x.floor() as i64, y.floor() as i64), amount);
+            }
+        }
+        let arc = Arc::new(out);
+        self.ore_amounts_cache.lock().unwrap().insert(key, arc.clone());
+        Ok(arc)
     }
 
     pub fn clusters(&self, resource: &str, near: Tile, radius: i64) -> Result<Vec<Json>> {
+        let surface = self.c.surface();
+        let key = (format!("{surface}|{resource}"), near.0, near.1, radius);
+        if let Some(hit) = self.clusters_cache.lock().unwrap().get(&key) {
+            return Ok((**hit).clone());
+        }
         let is_fulgora = crate::rules::surface_ctx::canonical_planet(&self.c.surface()) == "fulgora";
         let limit = if radius > MINE_RADIUS || is_fulgora { 16 } else { 8 };
         let res = self.c.bridge().call(
             "scan_resources",
-            json!({"center": {"x": near.0, "y": near.1}, "radius": radius, "names": [resource], "limit": limit, "surface": self.c.surface()}),
+            json!({"center": {"x": near.0, "y": near.1}, "radius": radius, "names": [resource], "limit": limit, "surface": surface}),
         )?;
-        Ok(lua_list(res.get("clusters").unwrap_or(&Value::Null)).iter().filter(|c| c.get("resource").and_then(|v| v.as_str()) == Some(resource)).cloned().collect())
+        let list: Vec<Json> = lua_list(res.get("clusters").unwrap_or(&Value::Null)).iter().filter(|c| c.get("resource").and_then(|v| v.as_str()) == Some(resource)).cloned().collect();
+        let arc = Arc::new(list);
+        self.clusters_cache.lock().unwrap().insert(key, arc.clone());
+        Ok((*arc).clone())
     }
 
     fn box_of(c: &Json) -> (i64, i64, i64, i64) {
@@ -967,13 +1273,19 @@ impl Supplier {
 
     /// near 周围 radius 以内的虫巢、虫塔位置；老 Mod 没有这个命令时返回空。
     fn nests(&self, near: Tile, radius: f64) -> Vec<(f64, f64)> {
-        match self.c.bridge().call("enemy_bases", json!({"center": [near.0, near.1], "radius": radius, "raw": true, "surface": self.c.surface()})) {
+        let key = (near.0, near.1, radius.to_bits());
+        if let Some(points) = self.nests_cache.lock().unwrap().get(&key) {
+            return points.clone();
+        }
+        let points: Vec<(f64, f64)> = match self.c.bridge().call("enemy_bases", json!({"center": [near.0, near.1], "radius": radius, "raw": true, "surface": self.c.surface()})) {
             Ok(r) => lua_list(r.get("points").unwrap_or(&Value::Null)).iter().filter_map(|p| Some((as_f64(p.get(0)?)?, as_f64(p.get(1)?)?))).collect(),
             Err(ex) => {
                 crate::log_debug!("fai.supply", "enemy_bases 失败：{}", ex);
                 vec![]
             }
-        }
+        };
+        self.nests_cache.lock().unwrap().insert(key, points.clone());
+        points
     }
 
     /// 外框到最近虫巢的距离（框内为 0）；没有虫巢返回无穷大。
@@ -1023,6 +1335,7 @@ impl Supplier {
                 None
             }
         };
+        let original_rate = self.target_rate(spec)?;
         let min_drills = if spec.drill == BIG_DRILL || spec.resource == "scrap" { 1 } else { SPLIT_MIN };
         let first = match self.find_mine(spec, near, avoid) {
             Ok(m) => {
@@ -1049,6 +1362,9 @@ impl Supplier {
             }
             let mut s2 = spec.clone();
             s2.drills = n;
+            if s2.target_rate.is_none() {
+                s2.target_rate = Some(original_rate);
+            }
             match self.find_mine(&s2, near, avoid) {
                 Ok(m) => {
                     if let Some(reason) = check_remote(&m, spec.drills) {
@@ -1083,6 +1399,9 @@ impl Supplier {
         let key = |m: &Layout| (
             info_b(&m.info, "demolisher_warn"),
             info_b(&m.info, "nest_warn"),
+            info_f(&m.info, "rate_shortfall") > 1e-6,
+            info_i(&m.info, "reserve") as f64 + 1e-6 < info_f(&m.info, "required_reserve"),
+            -info_i(&m.info, "lifetime_ticks"),
             site_cost(info_f(&m.info, "site_score"), info_i(&m.info, "drills")),
             -info_i(&m.info, "drills"),
         );
@@ -1093,6 +1412,23 @@ impl Supplier {
             }
         }
         Ok(cands.swap_remove(best))
+    }
+
+    /// Exact drill-count site lookup for the extension drill-tier loop: unlike
+    /// `fit_mine_opt`, it does not recurse into smaller mine layouts itself, so trying
+    /// a tier list does not re-run the same shrinking search from every tier.
+    fn fit_mine_exact(&self, spec: &MineSpec, near: Tile, avoid: &TS, supplemental: bool) -> Result<Layout> {
+        let m = self.find_mine(spec, near, avoid)?;
+        let drills = info_i(&m.info, "drills");
+        let dist = info_f(&m.info, "site_score");
+        let rate = info_f(&m.info, "rate");
+        if is_degenerate_remote_micro_mine(spec.drills, drills, dist, rate, supplemental) {
+            return Err(supply_err(format!(
+                "{} 仅剩过远小矿点（{} 台钻机 {:.2}/s，估距 {:.0} 格），拒绝拉超长传送带",
+                spec.resource, drills, rate, dist
+            )));
+        }
+        Ok(m)
     }
 
     /// 硬矿（钨矿 hard-solid）强制升级到 5×5 大型采矿机。
@@ -1116,6 +1452,137 @@ impl Supplier {
             drills_for(resource, rate, drill, &self.data())
         }
     }
+
+    /// Remaining scrap needed to finish the active research that consumes electromagnetic
+    /// science packs. Uses the measured long-window production ratio when available, otherwise
+    /// the conservative full-recipe-tree fallback. Stock is intentionally not counted (no
+    /// bounded live inventory query), so this is conservative.
+    fn compute_research_scrap_need(&self) -> Option<f64> {
+        let raw = self
+            .c
+            .bridge()
+            .call("research_supply", json!({"surface": self.c.surface()}))
+            .ok()?;
+        let data = self.data();
+        let per_pack = scrap_ratio_from_production(&raw).or_else(|| theoretical_scrap_per_pack(&data))?;
+        let research = raw.get("research").and_then(Value::as_str)?.to_string();
+        let packs = raw.get("packs").and_then(Value::as_object)?;
+        let pack = "electromagnetic-science-pack";
+        let row = packs.get(pack)?;
+        let amount = row.get("amount").and_then(as_f64).unwrap_or(1.0).max(0.0);
+        let unit_count = raw
+            .get("unit_count")
+            .and_then(as_f64)
+            .or_else(|| self.c.tech().techs.get(&research).map(|t| t.count))?;
+        if unit_count <= 0.0 {
+            return None;
+        }
+        let progress = raw.get("progress").and_then(as_f64).unwrap_or(0.0).clamp(0.0, 1.0);
+        let remaining_units = (unit_count * (1.0 - progress)).max(0.0);
+        let remaining_packs = (remaining_units * amount - 1e-6).max(0.0).ceil();
+        Some(remaining_packs * per_pack)
+    }
+
+    pub(crate) fn research_scrap_need(&self) -> Option<f64> {
+        let mut cache = self.research_scrap_need.lock().unwrap();
+        if let Some(value) = *cache {
+            return value;
+        }
+        let value = self.compute_research_scrap_need();
+        *cache = Some(value);
+        value
+    }
+
+    /// Required reserve for a replacement mine at `needed_rate`: for scrap during
+    /// electromagnetic-science research it is the total scrap still needed to finish the
+    /// research; otherwise the historical `MINE_LIFE_H` horizon at the required rate.
+    fn required_reserve_for_rate(&self, resource: &str, needed_rate: f64) -> f64 {
+        if resource == "scrap" {
+            if let Some(need) = self.research_scrap_need() {
+                return need.max(1.0);
+            }
+        }
+        needed_rate.max(0.0) * MINE_LIFE_H * 3600.0
+    }
+
+    fn target_rate(&self, spec: &MineSpec) -> Result<f64> {
+        let own = spec.drills as f64 * self.drill_rate(&spec.resource, &spec.drill)?;
+        Ok(spec.target_rate.unwrap_or(own).max(0.0))
+    }
+
+    fn required_reserve_for(&self, spec: &MineSpec) -> Result<f64> {
+        Ok(self.required_reserve_for_rate(&spec.resource, self.target_rate(spec)?))
+    }
+
+    fn nearest_lasting_field(&self, resource: &str, near: Tile, required_reserve: f64) -> Option<Json> {
+        let clusters = self.clusters(resource, near, WIDE_MINE_RADIUS).ok()?;
+        let mut lasting: Vec<&Json> = clusters
+            .iter()
+            .filter(|c| c.get("amount").and_then(as_f64).unwrap_or(0.0) >= required_reserve)
+            .collect();
+        lasting.sort_by_key(|c| {
+            let (cx, cy) = xy(c.get("center")).unwrap_or((near.0 as f64, near.1 as f64));
+            ((cx - near.0 as f64).abs() + (cy - near.1 as f64).abs()).round() as i64
+        });
+        lasting.first().map(|c| {
+            json!({
+                "at": c.get("center").cloned().unwrap_or(Value::Null),
+                "amount": c.get("amount").cloned().unwrap_or(Value::Null),
+                "tiles": c.get("tiles").cloned().unwrap_or(Value::Null),
+                "box": c.get("box").cloned().unwrap_or(Value::Null),
+            })
+        })
+    }
+
+    fn lasting_field_info(
+        &self,
+        resource: &str,
+        near: Tile,
+        required_reserve: f64,
+        errs: &[String],
+    ) -> (String, Option<Json>) {
+        let nearest = self.nearest_lasting_field(resource, near, required_reserve);
+        let field = nearest
+            .as_ref()
+            .map(|f| {
+                let at = f.get("at").map(py_repr).unwrap_or_else(|| "(未知)".into());
+                let amount = f.get("amount").and_then(as_f64).unwrap_or(0.0);
+                format!("最近持久矿场在 {at} 约 {:.0} 件", amount)
+            })
+            .unwrap_or_else(|| "附近没有储量足够的持久矿场".into());
+        let why = errs
+            .iter()
+            .rev()
+            .find(|e| {
+                e.contains("oil-ocean")
+                    || e.contains("油海")
+                    || e.contains("不连通")
+                    || e.contains("找不到路线")
+            })
+            .or_else(|| errs.last())
+            .cloned()
+            .unwrap_or_else(|| "没有可接入的路线".into());
+        (format!("{field}，但没有可达的持久矿场：{}", trunc_chars(&why, 800)), nearest)
+    }
+
+    fn annotate_mine_life(&self, m: &mut Layout, reserve: i64, needed_rate: f64, required_reserve: f64) {
+        let rate = info_f(&m.info, "rate").max(0.0);
+        let rate_shortfall = (needed_rate - rate).max(0.0);
+        let lifetime_ticks = if rate > 0.0 { (reserve as f64 / rate * 60.0).floor() as i64 } else { 0 };
+        let required_ticks = if needed_rate > 0.0 {
+            (required_reserve / needed_rate * 60.0).ceil() as i64
+        } else {
+            0
+        };
+        let short_lived = (reserve as f64 + 1e-6 < required_reserve) || rate_shortfall > 1e-6;
+        m.info.insert("reserve".into(), json!(reserve));
+        m.info.insert("required_reserve".into(), json!(py_round(required_reserve, 3)));
+        m.info.insert("needed_rate".into(), json!(py_round(needed_rate, 3)));
+        m.info.insert("rate_shortfall".into(), json!(py_round(rate_shortfall, 3)));
+        m.info.insert("lifetime_ticks".into(), json!(lifetime_ticks));
+        m.info.insert("required_ticks".into(), json!(required_ticks));
+        m.info.insert("short_lived".into(), json!(short_lived));
+    }
     fn mining_area(&self, e: &Entity) -> Vec<Tile> {
         if e.name == BIG_DRILL {
             big_mining_area(e, Some(&self.data()))
@@ -1136,13 +1603,68 @@ impl Supplier {
 
     /// 有多处安全矿时，在储量和送料距离之间按 0.2.7 的选址规则取舍。
     pub fn find_mine(&self, spec: &MineSpec, near: Tile, avoid: &TS) -> Result<Layout> {
+        let root = self.c.store.as_ref().map(|s| s.state_root.to_string_lossy().to_string()).unwrap_or_default();
+        let (alen, ahash) = avoid_fingerprint(avoid);
+        let strict = !self.relax_east_bus_reserve && !self.skip_full_footprint_first;
+        let lookup_key = format!(
+            "{root}|{}|{}|{}|{}|{},{}|{:?}|{}|{}",
+            self.c.surface(), spec.resource, spec.drill, spec.drills,
+            near.0, near.1, spec.target_rate.map(f64::to_bits), alen, ahash
+        );
+        {
+            let mut cache = site_search_cache().lock().unwrap();
+            if let Some(hit) = cache.get(&lookup_key) {
+                let fresh = hit.at.elapsed().as_secs_f64() <= SITE_SEARCH_TTL_S;
+                let usable = strict_is_ok(hit.strict, strict);
+                if fresh && usable {
+                    return match &hit.result {
+                        CachedSiteResult::Ok(layout) => Ok(layout.clone()),
+                        CachedSiteResult::SupplyErr(msg) => Err(supply_err(msg.clone())),
+                    };
+                }
+                if !fresh {
+                    cache.remove(&lookup_key);
+                }
+            }
+        }
+        let res = self.find_mine_uncached(spec, near, avoid);
+        let to_cache = match &res {
+            Ok(layout) => Some(CachedSiteResult::Ok(layout.clone())),
+            Err(ex) if is_supply_err(ex) => Some(CachedSiteResult::SupplyErr(ex.to_string())),
+            Err(_) => None,
+        };
+        if let Some(result) = to_cache {
+            let mut cache = site_search_cache().lock().unwrap();
+            if cache.len() > 4096 {
+                cache.clear();
+            }
+            cache.insert(lookup_key, CachedSite { result, strict, at: Instant::now() });
+        }
+        res
+    }
+
+    fn find_mine_uncached(&self, spec: &MineSpec, near: Tile, avoid: &TS) -> Result<Layout> {
         let _tg = timing::stage("site_select");
         match self.find_mine_in_radius(spec, near, avoid, MINE_RADIUS) {
-            Ok(m) if info_f(&m.info, "site_score") >= UNREACHABLE_BELT_EST => {
-                // Only an unreachable cross-keepout patch fit inside MINE_RADIUS;
-                // widen to WIDE_MINE_RADIUS to prefer a reachable same-side patch.
+            Ok(m)
+                if info_f(&m.info, "site_score") >= UNREACHABLE_BELT_EST
+                    || info_b(&m.info, "short_lived") =>
+            {
+                // Only a short-lived or unreachable patch fit inside MINE_RADIUS; widen to
+                // WIDE_MINE_RADIUS to prefer a lasting, reachable field before falling back.
                 match self.find_mine_in_radius(spec, near, avoid, WIDE_MINE_RADIUS) {
-                    Ok(wide) if info_f(&wide.info, "site_score") < UNREACHABLE_BELT_EST => Ok(wide),
+                    Ok(wide)
+                        if !info_b(&wide.info, "short_lived")
+                            && info_f(&wide.info, "site_score") < UNREACHABLE_BELT_EST =>
+                    {
+                        Ok(wide)
+                    }
+                    Ok(wide)
+                        if info_f(&m.info, "site_score") >= UNREACHABLE_BELT_EST
+                            && info_f(&wide.info, "site_score") < UNREACHABLE_BELT_EST =>
+                    {
+                        Ok(wide)
+                    }
                     _ => Ok(m),
                 }
             }
@@ -1170,7 +1692,8 @@ impl Supplier {
     fn find_mine_with_coverage(
         &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, require_full_footprint: bool,
     ) -> Result<Layout> {
-        let need = spec.drills as f64 * self.drill_rate(&spec.resource, &spec.drill)? * MINE_LIFE_H * 3600.0;
+        let needed_rate = self.target_rate(spec)?;
+        let need = self.required_reserve_for(spec)?;
         let mut best: Option<Layout> = None;
         let mut near_ok: Option<Layout> = None;
         let score = |mine: &Layout| info_f(&mine.info, "site_score");
@@ -1219,7 +1742,7 @@ impl Supplier {
                 }
                 continue;
             }
-            m.info.insert("reserve".into(), json!(reserve));
+            self.annotate_mine_life(&mut m, reserve, needed_rate, need);
             let key = |l: &Layout| (
                 info_f(&l.info, "site_score") >= UNREACHABLE_BELT_EST,
                 info_b(&l.info, "demolisher_warn"),
@@ -1232,10 +1755,18 @@ impl Supplier {
             let safe = score(&m) < UNREACHABLE_BELT_EST
                 && !info_b(&m.info, "nest_warn")
                 && !info_b(&m.info, "demolisher_warn");
-            if safe && reserve as f64 >= need {
+            let rate_ok = info_f(&m.info, "rate") + 1e-6 >= needed_rate;
+            if safe && reserve as f64 + 1e-6 >= need && rate_ok {
+                // Keep the historical cost rule for ordinary ores (and scrap without
+                // active research): a near 2h-8h field is still kept when the farther
+                // full-horizon field costs more than 1.5x + 24. Scrap during active
+                // electromagnetic research must prefer the lasting field.
+                if spec.resource == "scrap" && self.research_scrap_need().is_some() {
+                    return Ok(m);
+                }
                 return Ok(near_ok.filter(|near| score(&m) > 1.5 * score(near) + 24.0).unwrap_or(m));
             }
-            if safe && reserve as f64 >= need * MINE_LIFE_MIN_H / MINE_LIFE_H
+            if safe && rate_ok && reserve as f64 >= need * MINE_LIFE_MIN_H / MINE_LIFE_H
                 && near_ok.as_ref().is_none_or(|near| score(&m) < score(near)) {
                 near_ok = Some(m.clone());
             }
@@ -1247,6 +1778,17 @@ impl Supplier {
                 if !seen_boxes.contains(&t) {
                     seen_boxes.push(t);
                 }
+            }
+            if spec.resource == "scrap"
+                && self.research_scrap_need().is_some()
+                && safe
+                && rate_ok
+                && reserve as f64 + 1e-6 < need
+            {
+                // find_mine_once already scanned all candidate clusters/placements and picked
+                // the highest-reserve placement; retrying with the avoid set can only shrink
+                // that placement and cannot improve reserve when no single site meets the need.
+                break;
             }
         }
         let Some(best) = best else {
@@ -1326,15 +1868,57 @@ impl Supplier {
         let min_ore = min_required_ore_tiles(spec.drills, &spec.drill, require_full_footprint, &data);
         let drill_pad = if spec.drill == BIG_DRILL { 4 } else { 2 };
         let mut tried: Vec<String> = Vec::new();
-        let mut best: Option<(i64, Layout, [i64; 4])> = None;
+        // (site_score, ore_reserve_under_drills, clearable_tiles_in_layout, layout, cluster_box)
+        let mut best: Option<(i64, i64, i64, Layout, [i64; 4])> = None;
         // far = (demo_key, nd, score, layout, box, in_demo)
         let mut far: Option<(i64, f64, i64, Layout, [i64; 4], bool)> = None;
         let mut best_nd = f64::INFINITY;
         let margin = self.c.s_margin();
+        let prefer_rich = spec.resource == "scrap" && self.research_scrap_need().is_some();
+        let required_reserve = self.required_reserve_for(spec).unwrap_or(0.0);
+        let shape_infos: Vec<MineShapeInfo> = shapes
+            .iter()
+            .map(|shp| -> Result<MineShapeInfo> {
+                let drills: Vec<&Entity> = shp.entities.iter().filter(|e| e.role == "drill").collect();
+                let rel_body: Vec<Tile> = drills.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+                let rel_areas: Vec<Vec<Tile>> = drills.iter().map(|e| self.mining_area(e)).collect();
+                let mut area_set: TS = TS::default();
+                for area in &rel_areas {
+                    area_set.extend(area.iter().copied());
+                }
+                let mut rel_area_unique: Vec<Tile> = area_set.iter().copied().collect();
+                rel_area_unique.sort_unstable();
+                let rel_other: Vec<Tile> = shp.entities.iter().filter(|e| e.role != "drill").flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+                let mut foot_set: TS = TS::default();
+                foot_set.extend(rel_body.iter().copied());
+                foot_set.extend(rel_other.iter().copied());
+                let mut rel_footprint_unique: Vec<Tile> = foot_set.iter().copied().collect();
+                rel_footprint_unique.sort_unstable();
+                let port = shp.ports.iter().find(|p| p.kind == "out").ok_or_else(|| supply_err("矿场布局缺出口"))?;
+                let fport = shp.ports.iter().find(|p| p.kind == "in" && p.external);
+                let rel_start = port.outside();
+                let rel_f = fport.map(|f| (f.outside(), add(f.outside(), opposite(f.d), 1)));
+                let (sx0, sy0, sx1, sy1) = shp.bbox();
+                Ok(MineShapeInfo {
+                    shp, rel_body, rel_areas, rel_area_unique, rel_footprint_unique, rel_other,
+                    rel_start, rel_f, sx0, sy0, sx1, sy1,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         for (c_demo, lb, (px, py), ci) in order {
             if let Some(b) = &best {
-                if c_demo > 0 || lb >= b.0 {
+                if c_demo > 0 || (!prefer_rich && lb >= b.0) {
                     break;
+                }
+                // Upper bound: this cluster cannot beat best rich even if every ore tile
+                // in the cluster sat under the preferred placement.
+                if prefer_rich
+                    && cl[ci]
+                        .get("amount")
+                        .and_then(as_f64)
+                        .is_some_and(|amt| amt < b.1 as f64)
+                {
+                    continue;
                 }
             }
             let (bx0, by0, bx1, by1) = cboxes[ci];
@@ -1344,6 +1928,11 @@ impl Supplier {
             // 资源格查询比选址窗口外扩 drill_pad，确保边界钻机的完整采矿半径都在杂矿校验覆盖内。
             let (rx0, ry0, rx1, ry1) = (wx0 - drill_pad, wy0 - drill_pad, wx1 + drill_pad, wy1 + drill_pad);
             let ore = self.resource_rows((rx0, ry0, rx1, ry1), &spec.resource)?;
+            let amounts = if prefer_rich {
+                self.ore_amounts((rx0, ry0, rx1, ry1), &spec.resource)?
+            } else {
+                Arc::new(HashMap::new())
+            };
             let usable_ore = ore
                 .iter()
                 .filter(|(&(x, y), &c)| {
@@ -1355,8 +1944,25 @@ impl Supplier {
                 tried.push(if let Value::String(s) = &c { s.clone() } else { py_repr(&c) });
                 continue;
             }
-            let in_res_box = |t: Tile| rx0 <= t.0 && t.0 < rx1 && ry0 <= t.1 && t.1 < ry1;
-            let g = self.c.scan_grid(wx0, wy0, wx1, wy1)?;
+            // Dense per-window maps: placement search touches these thousands of times per
+            // cluster, so array indexing replaces repeated hash lookups.
+            let res_w = (rx1 - rx0).max(0) as usize;
+            let res_h = (ry1 - ry0).max(0) as usize;
+            let mut ore_dense = vec![0u8; res_w * res_h];
+            for (&(x, y), &c) in ore.iter() {
+                if x >= rx0 && x < rx1 && y >= ry0 && y < ry1 {
+                    ore_dense[(y - ry0) as usize * res_w + (x - rx0) as usize] = c;
+                }
+            }
+            let mut amount_dense = vec![0i64; if prefer_rich { res_w * res_h } else { 0 }];
+            if prefer_rich {
+                for (&(x, y), &amount) in amounts.iter() {
+                    if x >= rx0 && x < rx1 && y >= ry0 && y < ry1 {
+                        amount_dense[(y - ry0) as usize * res_w + (x - rx0) as usize] = amount;
+                    }
+                }
+            }
+            let g = self.scan_grid_cached(wx0, wy0, wx1, wy1)?;
             let mut bad = self.forbidden((wx0, wy0, wx1, wy1), true, false, true)?;
             bad.extend(avoid.iter().copied());
             for y in wy0..wy1 {
@@ -1375,10 +1981,14 @@ impl Supplier {
             let wh = (wy1 - wy0).max(0) as usize;
             let mut target = vec![false; ww * wh];
             let mut okt = vec![false; ww * wh];
+            let res_off_x = (wx0 - rx0) as usize;
+            let res_off_y = (wy0 - ry0) as usize;
             for j in 0..wh {
                 for i in 0..ww {
                     let t = (wx0 + i as i64, wy0 + j as i64);
-                    target[j * ww + i] = ore.get(&t) == Some(&b'O');
+                    let rx = res_off_x + i;
+                    let ry = res_off_y + j;
+                    target[j * ww + i] = rx < res_w && ry < res_h && ore_dense[ry * res_w + rx] == b'O';
                     okt[j * ww + i] = is_free_ch(g.at(t)) && !bad.contains(&t);
                 }
             }
@@ -1403,16 +2013,14 @@ impl Supplier {
                 .filter(|q| (wx0 as f64) - clear - 8.0 <= q.0 && q.0 <= wx1 as f64 + clear + 8.0 && (wy0 as f64) - clear - 8.0 <= q.1 && q.1 <= wy1 as f64 + clear + 8.0)
                 .collect();
             let mut found = false;
-            for shp in &shapes {
-                let drills: Vec<&Entity> = shp.entities.iter().filter(|e| e.role == "drill").collect();
-                let rel_body: Vec<Tile> = drills.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
-                let rel_areas: Vec<Vec<Tile>> = drills.iter().map(|e| self.mining_area(e)).collect();
-                let rel_other: Vec<Tile> = shp.entities.iter().filter(|e| e.role != "drill").flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
-                let port = shp.ports.iter().find(|p| p.kind == "out").ok_or_else(|| supply_err("矿场布局缺出口"))?;
-                let fport = shp.ports.iter().find(|p| p.kind == "in" && p.external);
-                let rel_start = port.outside();
-                let rel_f = fport.map(|f| (f.outside(), add(f.outside(), opposite(f.d), 1)));
-                let (sx0, sy0, sx1, sy1) = shp.bbox();
+            for si in &shape_infos {
+                let shp = si.shp;
+                let rel_body = &si.rel_body;
+                let rel_areas = &si.rel_areas;
+                let rel_other = &si.rel_other;
+                let rel_start = si.rel_start;
+                let rel_f = si.rel_f;
+                let (sx0, sy0, sx1, sy1) = (si.sx0, si.sy0, si.sx1, si.sy1);
                 for oy in (wy0 - sy0)..=(wy1 - sy1) {
                     for ox in (wx0 - sx0)..=(wx1 - sx1) {
                         // A drill can collect ore within its mining radius even if some
@@ -1425,9 +2033,12 @@ impl Supplier {
                         if !has_ore {
                             continue;
                         }
-                        if rel_areas.iter().flatten().any(|&(x, y)| {
-                            let tile = (x + ox, y + oy);
-                            !in_res_box(tile) || ore.get(&tile) == Some(&b'R')
+                        if si.rel_area_unique.iter().any(|&(x, y)| {
+                            let (tx, ty) = (x + ox, y + oy);
+                            if tx < rx0 || tx >= rx1 || ty < ry0 || ty >= ry1 {
+                                return true;
+                            }
+                            ore_dense[(ty - ry0) as usize * res_w + (tx - rx0) as usize] == b'R'
                         }) {
                             continue;
                         }
@@ -1460,10 +2071,50 @@ impl Supplier {
                                 in_demo = Self::in_danger_boxes(dbox, &demo_boxes, 8.0);
                             }
                         }
+                        let rich = if prefer_rich {
+                            let mut total = 0i64;
+                            for &(x, y) in &si.rel_area_unique {
+                                let (tx, ty) = (x + ox, y + oy);
+                                if tx >= rx0 && tx < rx1 && ty >= ry0 && ty < ry1 {
+                                    total += amount_dense[(ty - ry0) as usize * res_w + (tx - rx0) as usize];
+                                }
+                            }
+                            total
+                        } else {
+                            0
+                        };
+                        let clears = if prefer_rich {
+                            si.rel_footprint_unique
+                                .iter()
+                                .filter(|&&(x, y)| g.at((x + ox, y + oy)) == b'T')
+                                .count() as i64
+                        } else {
+                            0
+                        };
                         let ok_safe = nd >= clear && !in_demo;
                         if ok_safe {
                             if let Some(b) = &best {
-                                if score >= b.0 {
+                                let better = if prefer_rich {
+                                    let adequate = required_reserve <= 0.0 || rich as f64 >= required_reserve;
+                                    let best_adequate = required_reserve <= 0.0 || b.1 as f64 >= required_reserve;
+                                    match (adequate, best_adequate) {
+                                        (true, false) => true,
+                                        (false, true) => false,
+                                        (true, true) => {
+                                            clears < b.2
+                                                || (clears == b.2
+                                                    && (rich > b.1 || (rich == b.1 && score < b.0)))
+                                        }
+                                        (false, false) => {
+                                            rich > b.1
+                                                || (rich == b.1
+                                                    && (clears < b.2 || (clears == b.2 && score < b.0)))
+                                        }
+                                    }
+                                } else {
+                                    score < b.0
+                                };
+                                if !better {
                                     continue;
                                 }
                             }
@@ -1475,15 +2126,14 @@ impl Supplier {
                                 }
                             }
                         }
-                        let own: HashSet<Tile> = rel_body.iter().chain(rel_other.iter()).map(|&(x, y)| (x + ox, y + oy)).collect();
-                        if !Self::has_exit(st, &own, &ok_tile, (wx0, wy0, wx1, wy1)) {
+                        if !Self::has_exit_offset(st, &si.rel_footprint_unique, ox, oy, &ok_tile, (wx0, wy0, wx1, wy1)) {
                             continue;
                         }
                         if !ok_safe {
                             far = Some((if in_demo { -1 } else { 0 }, nd, score, shp.moved(ox, oy), [bx0, by0, bx1, by1], in_demo));
                             continue;
                         }
-                        best = Some((score, shp.moved(ox, oy), [bx0, by0, bx1, by1]));
+                        best = Some((score, rich, clears, shp.moved(ox, oy), [bx0, by0, bx1, by1]));
                         best_nd = nd;
                         found = true;
                     }
@@ -1494,7 +2144,7 @@ impl Supplier {
                 tried.push(if let Value::String(s) = &c { s.clone() } else { py_repr(&c) });
             }
         }
-        if let Some((score, mut lay, bx)) = best {
+        if let Some((score, _rich, _clears, mut lay, bx)) = best {
             // If every currently generated candidate is behind a blocking bus/keepout
             // wall (est >= UNREACHABLE_BELT_EST), generate unexplored chunks in this
             // radius before accepting an unreachable cross-bus patch.
@@ -1506,6 +2156,9 @@ impl Supplier {
             }
             lay.info.insert("site_score".into(), json!(score));
             lay.info.insert("cluster_box".into(), json!(bx));
+            if prefer_rich {
+                lay.info.insert("clearable_tiles".into(), json!(_clears));
+            }
             if !nests.is_empty() {
                 let drills: Vec<&Entity> = lay.entities.iter().filter(|e| e.role == "drill").collect();
                 let b = (
@@ -1539,17 +2192,26 @@ impl Supplier {
     }
 
     /// 出口格往外（不穿过矿场自己）至少连着 EXIT_MIN 格空地，或者能走到搜索窗口边上。
-    fn has_exit(start: Tile, own: &HashSet<Tile>, ok_tile: &dyn Fn(Tile) -> bool, window: (i64, i64, i64, i64)) -> bool {
+    fn has_exit_offset(
+        start: Tile,
+        own_rel: &[Tile],
+        ox: i64,
+        oy: i64,
+        ok_tile: &dyn Fn(Tile) -> bool,
+        window: (i64, i64, i64, i64),
+    ) -> bool {
         let (wx0, wy0, wx1, wy1) = window;
-        let mut seen: HashSet<Tile> = [start].into_iter().collect();
+        let own = |t: Tile| own_rel.iter().any(|&(x, y)| x + ox == t.0 && y + oy == t.1);
+        let mut seen: Vec<Tile> = Vec::with_capacity(EXIT_MIN + 4);
+        seen.push(start);
         let mut todo = vec![start];
         while let Some((x, y)) = todo.pop() {
             if seen.len() >= EXIT_MIN || !(wx0 < x && x < wx1 - 1 && wy0 < y && y < wy1 - 1) {
                 return true;
             }
             for n in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
-                if !seen.contains(&n) && !own.contains(&n) && ok_tile(n) {
-                    seen.insert(n);
+                if !seen.contains(&n) && !own(n) && ok_tile(n) {
+                    seen.push(n);
                     todo.push(n);
                 }
             }
@@ -1590,6 +2252,31 @@ impl Supplier {
             boxes.push(wide);
         }
         boxes
+    }
+
+    /// Belt tiers to try for a repair leg on Fulgora: the chosen belt first, then faster
+    /// unlocked belt tiers (with their matching underground belts) when an oil crossing
+    /// needs a longer underground span. Other planets keep exactly the chosen belt.
+    fn route_belt_tiers(&self, belt: &str) -> Vec<String> {
+        let mut tiers = vec![belt.to_string()];
+        if crate::rules::surface_ctx::canonical_planet(&self.c.surface()) != "fulgora" {
+            return tiers;
+        }
+        let data = self.data();
+        let tech = self.c.tech();
+        let Some(pos) = BELTS.iter().position(|b| *b == belt) else {
+            return tiers;
+        };
+        for candidate in BELTS.iter().skip(pos + 1) {
+            if !data.belts.contains_key(*candidate) {
+                continue;
+            }
+            let Ok(ug) = data.underground_for(candidate) else { continue };
+            if tech.recipe_enabled(candidate) && tech.recipe_enabled(&ug) {
+                tiers.push((*candidate).to_string());
+            }
+        }
+        tiers
     }
 
     /// wide=false：只试 ROUTE_PADS 两档；narrow=false：只试绕总线那一档。
@@ -1669,8 +2356,20 @@ impl Supplier {
         let allow_landfill = matches!(planet.as_str(), "nauvis" | "gleba")
             && self.c.tech().recipe_enabled("landfill");
         let allow_i = allow_ocean && (allow_aquilo_i || allow_landfill);
+        let mut oil_shallow = 0usize;
+        let mut oil_deep = 0usize;
+        let mut oil_at: Option<Tile> = None;
         for &bx in &use_ {
-            let mut g = self.c.scan_grid(bx.0, bx.1, bx.2, bx.3)?;
+            let mut g = (*self.scan_grid_cached(bx.0, bx.1, bx.2, bx.3)?).clone();
+            if planet == "fulgora" {
+                for (idx, &cell) in g.cells.iter().enumerate() {
+                    if matches!(cell, b'O' | b'D') {
+                        let t = (g.x0 + (idx % g.w) as i64, g.y0 + (idx / g.w) as i64);
+                        if cell == b'O' { oil_shallow += 1; } else { oil_deep += 1; }
+                        if oil_at.is_none() { oil_at = Some(t); }
+                    }
+                }
+            }
             if allow_aquilo_m || (allow_i && allow_landfill) {
                 for cell in &mut g.cells {
                     if (allow_aquilo_m && *cell == b'M')
@@ -1764,7 +2463,23 @@ impl Supplier {
                 }
             }
         }
-        Err(supply_err(format!("送料带 {} → {} 找不到路线：{}", tile_repr(start), tile_repr(goal), trunc_chars(&reason, 160))))
+        let mut detail = trunc_chars(&reason, 160);
+        if planet == "fulgora" && (oil_shallow > 0 || oil_deep > 0) {
+            let mut kinds = Vec::new();
+            if oil_shallow > 0 { kinds.push(format!("oil-ocean-shallow {oil_shallow} 格")); }
+            if oil_deep > 0 { kinds.push(format!("oil-ocean-deep {oil_deep} 格")); }
+            let at = oil_at.map(tile_repr).unwrap_or_else(|| "(未知)".into());
+            let max_gap = data
+                .underground_for(belt)
+                .ok()
+                .and_then(|ug| data.undergrounds.get(&ug))
+                .map_or(0, |u| (u.max_distance - 1).max(0));
+            detail.push_str(&format!(
+                "；原因：Fulgora 油海格（{}，例 {}）的 tile collision_mask 含 water_tile（oil-ocean-shallow={{water_tile,resource}}，oil-ocean-deep 另含 rail_support），传送带、地下带端点、电线杆和地面铁轨都不能铺在油海上；地下带只能由两岸陆地端点跨过不超过 {max_gap} 格的窄缺口（{} 的 max_distance），本次油海缺口更宽或两岸电线杆无法跨接；已尝试窄口与绕行，跨过油海需要 foundation/elevated-rail/rail-support-foundations（当前不可用），因此无法跨过油海",
+                kinds.join("、"), at, belt
+            ));
+        }
+        Err(supply_err(format!("送料带 {} → {} 找不到路线：{}", tile_repr(start), tile_repr(goal), detail)))
     }
 
     /// 智能送料寻路：先近距直连，再绕领地外缘走廊；全部干地候选框无解后再启用填水兜底。
@@ -1910,7 +2625,7 @@ impl Supplier {
             {
                 continue;
             }
-            let scan = self.c.scan_grid(c - margin, top.1 - margin, c + margin + 1, exit.1 + margin + 1)?;
+            let scan = self.scan_grid_cached(c - margin, top.1 - margin, c + margin + 1, exit.1 + margin + 1)?;
             let tile_ok = |t: Tile, allow_wet: bool| -> bool {
                 if is_tile_in_boxes(t, &no_ai) {
                     return false;
@@ -2004,6 +2719,16 @@ impl Supplier {
         self.poles_along_with_access(path, start_poles, anchors, pole, taken, box_pad, None, None)
     }
 
+    /// Like `poles_along`, but allows specific corridor tiles through the bus keepout
+    /// (used by Vulcanus detached north-buffer lava sinks). `taken` still blocks all
+    /// already-used tiles and assets.
+    pub(crate) fn poles_along_with_allowed(
+        &self, path: &[Entity], start_poles: &[Tile], anchors: &[Tile], pole: &str,
+        taken: &TS, box_pad: i64, allowed: Option<&HashSet<Tile>>,
+    ) -> Result<Vec<Entity>> {
+        self.poles_along_with_access_inner(path, start_poles, anchors, pole, taken, box_pad, None, None, allowed)
+    }
+
     pub(crate) fn poles_along_on_fill(
         &self, path: &[Entity], start_poles: &[Tile], anchors: &[Tile], pole: &str,
         taken: &TS, fillable: Option<&TS>,
@@ -2015,7 +2740,7 @@ impl Supplier {
         &self, path: &[Entity], start_poles: &[Tile], anchors: &[Tile], pole: &str, taken: &TS,
         box_pad: i64, port_access: Option<&TS>, fillable: Option<&TS>,
     ) -> Result<Vec<Entity>> {
-        match self.poles_along_with_access_inner(path, start_poles, anchors, pole, taken, box_pad, port_access, fillable) {
+        match self.poles_along_with_access_inner(path, start_poles, anchors, pole, taken, box_pad, port_access, fillable, None) {
             Ok(out) => Ok(out),
             Err(err)
                 if fillable.is_none()
@@ -2044,7 +2769,7 @@ impl Supplier {
                 };
                 let pad = (box_pad + 12).max(16);
                 let b = (xmin - pad, ymin - pad, xmax + pad + 1, ymax + pad + 1);
-                let g = self.c.scan_grid(b.0, b.1, b.2, b.3)?;
+                let g = self.scan_grid_cached(b.0, b.1, b.2, b.3)?;
                 let (_, no_ai) = self.c.zones()?;
                 let margin = self.c.s_margin().max(2);
                 let mut fill = TS::default();
@@ -2074,6 +2799,7 @@ impl Supplier {
                     box_pad,
                     port_access,
                     Some(&fill),
+                    None,
                 )
             }
             Err(err) => Err(err),
@@ -2083,7 +2809,7 @@ impl Supplier {
     #[allow(clippy::too_many_arguments)]
     fn poles_along_with_access_inner(
         &self, path: &[Entity], start_poles: &[Tile], anchors: &[Tile], pole: &str, taken: &TS,
-        box_pad: i64, port_access: Option<&TS>, fillable: Option<&TS>,
+        box_pad: i64, port_access: Option<&TS>, fillable: Option<&TS>, allowed: Option<&HashSet<Tile>>,
     ) -> Result<Vec<Entity>> {
         let data = self.data();
         let wire = data.poles.get(pole).ok_or_else(|| Error::Key(pole.into()))?.wire_distance;
@@ -2099,9 +2825,28 @@ impl Supplier {
         let eff_access = cross_access.as_ref().or(port_access);
         let load_box = |pad: i64| -> Result<((i64, i64, i64, i64), TS)> {
             let b = (xmin - pad, ymin - pad, xmax + pad + 1, ymax + pad + 1);
-            let g = self.c.scan_grid(b.0, b.1, b.2, b.3)?;
+            let g = self.scan_grid_cached(b.0, b.1, b.2, b.3)?;
             let mut blk = g.blocked_tiles(self.c.s_margin(), fillable);
-            blk.extend(self.forbidden_with_access(b, true, false, true, eff_access)?);
+            // Small poles adjacent to a cliff/X tile are rejected by the real
+            // check_placement collision check even when the tile itself is free.
+            for j in 0..g.h {
+                for i in 0..g.w {
+                    if g.cells[j * g.w + i] == b'X' {
+                        let x = g.x0 + i as i64;
+                        let y = g.y0 + j as i64;
+                        for dx in -1..=1 {
+                            for dy in -1..=1 {
+                                blk.insert((x + dx, y + dy));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut forbidden = self.forbidden_with_access(b, true, false, true, eff_access)?;
+            if let Some(at) = allowed {
+                forbidden.retain(|t| !at.contains(t));
+            }
+            blk.extend(forbidden);
             blk.extend(taken.iter().copied());
             blk.extend(bm_tiles.iter().copied());
             Ok((b, blk))
@@ -2422,7 +3167,7 @@ impl Supplier {
         let wire = ps.wire_distance;
         let pad = wire as i64 * 3;
         let bx = (xs.iter().min().unwrap() - pad, ys.iter().min().unwrap() - pad, xs.iter().max().unwrap() + pad + 1, ys.iter().max().unwrap() + pad + 1);
-        let g = self.c.scan_grid(bx.0, bx.1, bx.2, bx.3)?;
+        let g = self.scan_grid_cached(bx.0, bx.1, bx.2, bx.3)?;
         let obs = self.obstacles(&g, planned);
         let occ: TS = obs.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
         let mut inflow: HashSet<Tile> = HashSet::new();
@@ -2550,7 +3295,7 @@ impl Supplier {
             }
         }
         let r = POLE_MOVE_RADIUS;
-        let g = self.c.scan_grid(old.0 - r - 1, old.1 - r - 1, old.0 + r + 2, old.1 + r + 2)?;
+        let g = self.scan_grid_cached(old.0 - r - 1, old.1 - r - 1, old.0 + r + 2, old.1 + r + 2)?;
         Ok(pick_pole_spot(old, spec.supply_distance, reach, &neighbours, &consumers, &others, blocked, &|t| is_free_ch(g.at(t)), POLE_MOVE_RADIUS))
     }
 
@@ -2794,9 +3539,17 @@ impl Supplier {
                     let extra_r = if is_fuel(item) && opt.tappable { opt.reserve.get(item).copied().unwrap_or(0.0) } else { 0.0 };
                     let use_drill = self.drill_for(item, &opt.drill);
                     let mut n = self.drills_for(item, r + extra_r, &use_drill)?;
-                    let spec = MineSpec { resource: item.clone(), drills: n, drill: use_drill.clone(), belt: belt.into(), pole: pole.into() };
+                    let spec = MineSpec {
+                        resource: item.clone(),
+                        drills: n,
+                        drill: use_drill.clone(),
+                        belt: belt.into(),
+                        pole: pole.into(),
+                        target_rate: Some((r + extra_r).max(0.0)),
+                    };
                     let mut tried = TS::default();
                     let mut rejected_route = None;
+                    let mut route_errs: Vec<String> = Vec::new();
                     let mut chosen: Option<(Layout, Vec<Entity>, Option<crate::geometry::templates::base::Port>, HashSet<Tile>)> = None;
                     let max_sites = if crate::rules::surface_ctx::canonical_planet(&self.c.surface()) == "fulgora" { 12 } else { MINE_SITES };
                     for site in 0..max_sites {
@@ -2846,11 +3599,19 @@ impl Supplier {
                                         }
                                     }
                                 }
+                                route_errs.push(ex.to_string());
                                 rejected_route = Some(ex.to_string());
                             }
                         }
                     }
                     let (mine, path, fport, f_keep) = chosen.unwrap();
+                    let lasting_field = if info_b(&mine.info, "short_lived") {
+                        let required = info_f(&mine.info, "required_reserve")
+                            .max(self.required_reserve_for(&spec).unwrap_or(0.0));
+                        Some(self.lasting_field_info(&item, *goal, required, &route_errs))
+                    } else {
+                        None
+                    };
                     let port = mine.ports.iter().find(|p| p.kind == "out").cloned().unwrap();
                     planned.extend(mine.entities.iter().cloned());
                     planned.extend(path.iter().cloned());
@@ -2863,6 +3624,17 @@ impl Supplier {
                     feeds.insert(item.clone(), Feed { tiles: Self::feed_tiles(&fb), cap: info_f(&mine.info, "rate"), load: *r, parent: None, tappable: opt.tappable });
                     let mut rec_m = json!({"item": item, "drills": n, "at": [port.outside().0, port.outside().1], "rate": py_round(info_f(&mine.info, "rate"), 3),
                                            "belts": path.iter().filter(|e| is_belt(&e.name) || is_ug(&e.name)).count(), "nest": mine.info.get("nest_dist").cloned().unwrap_or(Value::Null)});
+                    if let Some(obj) = rec_m.as_object_mut() {
+                        add_mine_life_fields(obj, &mine);
+                        if let Some((note, nearest)) = &lasting_field {
+                            obj.insert("lasting_field_error".into(), json!(note));
+                            obj.insert("warning".into(), json!(note));
+                            if let Some(field) = nearest {
+                                obj.insert("nearest_lasting_field".into(), field.clone());
+                            }
+                            obj.insert("nearest_reachable_lasting_field".into(), Value::Null);
+                        }
+                    }
                     if let Some(f) = &fport {
                         rec_m["fluid_port"] = json!({"port": f.name, "items": f.items, "at": [f.outside().0, f.outside().1], "d": f.d, "rate": py_round(f.rate, 3)});
                         avoid.extend(f_keep.iter().copied());
@@ -2981,11 +3753,16 @@ impl Supplier {
                     district_data_updates: ddu,
                     ..Default::default()
                 })?;
+                let lightning = self.shield_lightning_tiles(&planned, mode);
                 let kw: f64 = planned.iter().map(|e| if e.name == BIG_DRILL { BIG_DRILL_KW } else { drill_kw(&e.name) }).sum();
                 let mut fluid_ports: Vec<Json> = mines.iter().filter_map(|m| m.get("fluid_port").filter(|v| v.is_object()).cloned()).collect();
                 let missing = sub.get("missing").filter(|v| truthy(v)).cloned().unwrap_or(Value::Null);
                 let mut out = json!({"ok": true, "id": sid, "job": sub.get("job").cloned().unwrap_or(Value::Null), "entities": planned.len(), "mines": mines,
                                      "poles": power_poles.len() + tap_poles.len(), "power_kw": kw, "missing": missing});
+                if let Some(report) = &lightning {
+                    Self::attach_lightning_report(&mut out, report);
+                }
+                self.clear_caches();
                 failed().lock().unwrap().remove(&(self.c.surface(), sid.to_string()));
                 if !relocated.is_empty() {
                     out["moved_poles"] = json!(relocated.iter().map(|(o, e)| json!({"from": [o.0, o.1], "to": [e.x, e.y]})).collect::<Vec<_>>());
@@ -2998,6 +3775,28 @@ impl Supplier {
                     }
                 }
                 out["mines"] = json!(mines_now);
+                if let Some(rows) = out.get("mines").and_then(Value::as_array) {
+                    let short_rows: Vec<Json> = rows.iter().filter(|m| m["short_lived"] == true).cloned().collect();
+                    if !short_rows.is_empty() {
+                        out["short_lived"] = json!(true);
+                        if let Some(first) = short_rows.first() {
+                            for key in [
+                                "lasting_field_error",
+                                "nearest_lasting_field",
+                                "nearest_reachable_lasting_field",
+                                "warning",
+                            ] {
+                                if let Some(value) = first.get(key) {
+                                    out[key] = value.clone();
+                                }
+                            }
+                        }
+                        out["short_lived_mines"] = json!(short_rows);
+                        if out.get("warning").is_none() {
+                            out["warning"] = json!("新矿场储量或出矿速率不足以持续满足需求（short_lived）");
+                        }
+                    }
+                }
                 if !fluid_ports.is_empty() {
                     out["fluid_ports"] = json!(fluid_ports);
                 }
@@ -3025,7 +3824,7 @@ impl Supplier {
                 exhausted = false;
                 break;
             }
-            let r = self.extend_inner(sid, item, anchors, mode, belt, pole, drill, Some(need), 3, 6, true, true)?;
+            let r = self.extend_inner(sid, item, anchors, mode, belt, pole, drill, Some(need), 3, 6, true, true, false)?;
             if !r.get("ok").map(truthy).unwrap_or(false) {
                 warns.push(format!("{} 主矿场放不下全部采矿机，补开矿场失败（还差 {:.2}/s）：{}", item, need, r.get("reason").map(|v| if v.is_string() { as_str_lossy(v) } else { py_repr(v) }).unwrap_or_else(|| "None".into())));
                 exhausted = false;
@@ -3033,6 +3832,22 @@ impl Supplier {
             }
             need -= r.get("rate").and_then(as_f64).unwrap_or(0.0);
             let mut mrec = json!({"item": item, "drills": r["drills"], "rate": r["rate"], "joins": r["joins"], "extends": true});
+            for key in [
+                "short_lived",
+                "reserve",
+                "required_reserve",
+                "needed_rate",
+                "rate_shortfall",
+                "lifetime_ticks",
+                "required_ticks",
+                "lasting_field_error",
+                "nearest_lasting_field",
+                "warning",
+            ] {
+                if let Some(value) = r.get(key) {
+                    mrec[key] = value.clone();
+                }
+            }
             if r["bypass"] == true {
                 mrec["bypass"] = json!(true);
             }
@@ -3117,34 +3932,185 @@ impl Supplier {
         Ok(total)
     }
 
-    /// 自己开矿的送料线：剩下的储量按当前负荷不够挖 LOW_LIFE_H 小时、但还没挖空。
-    pub fn running_low(&self) -> Result<Vec<Json>> {
-        let mut out = Vec::new();
+    fn drill_power_rows(&self, drills: &[Entity]) -> Option<Vec<Json>> {
+        let wanted: Vec<Json> = drills
+            .iter()
+            .map(|e| {
+                let (x, y) = e.center();
+                json!({"name": e.name, "x": x, "y": y})
+            })
+            .collect();
+        let surface = self.c.surface();
+        let mut rows = Vec::with_capacity(drills.len());
+        for chunk in wanted.chunks(128) {
+            let reply = self
+                .c
+                .bridge()
+                .call("mine_power_status", json!({"surface": surface, "drills": chunk}))
+                .ok()?;
+            if reply.get("surface").and_then(Value::as_str) != Some(surface.as_str()) {
+                return None;
+            }
+            let got = reply.get("rows").and_then(Value::as_array)?;
+            if got.len() != chunk.len() {
+                return None;
+            }
+            rows.extend(got.iter().cloned());
+        }
+        Some(rows)
+    }
+
+    fn main_network_id(&self) -> Option<i64> {
+        let view = self
+            .c
+            .bridge()
+            .call("pole_networks", json!({"surface": self.c.surface()}))
+            .ok()?;
+        let nets = view.get("networks").and_then(Value::as_array)?;
+        let bus = self.c.bus_poles(None);
+        if !bus.is_empty() {
+            for net in nets {
+                let Some(id) = net.get("id").and_then(as_i64) else { continue };
+                let Some(poles) = net.get("poles").and_then(Value::as_array) else { continue };
+                for p in poles {
+                    let (Some(px), Some(py)) = (p.get(0).and_then(as_f64), p.get(1).and_then(as_f64)) else { continue };
+                    let (tx, ty) = (px.floor() as i64, py.floor() as i64);
+                    if bus.iter().any(|t| (t.0 - tx).abs() <= 1 && (t.1 - ty).abs() <= 1) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        nets.iter()
+            .filter_map(|n| Some((n.get("id")?.as_i64()?, n.get("poles")?.as_array()?.len())))
+            .max_by_key(|(_, count)| *count)
+            .map(|(id, _)| id)
+    }
+
+    /// Mine-line health rows: `(low, short_lived)`. `low` keeps the legacy rule
+    /// (remaining life < LOW_LIFE_H); `short_lived` reports reserve below the required
+    /// lifetime (remaining research scrap for scrap), load > cap, or an isolated network.
+    pub fn running_life_reports(&self) -> Result<(Vec<Json>, Vec<Json>)> {
+        let mut lows = Vec::new();
+        let mut shorts = Vec::new();
         for (sid, rec) in &self.recs {
             if rec.fluid.is_some() {
                 continue;
             }
-            let mut per: IndexMap<String, i64> = IndexMap::new();
+            let mut per_drills: IndexMap<String, Vec<Entity>> = IndexMap::new();
             for (item, drills) in Self::legs(rec) {
-                let a = self.ore_amount(&drills, &item)?;
-                *per.entry(item).or_insert(0) += a;
+                per_drills.entry(item).or_default().extend(drills);
             }
-            for (item, left) in per {
+            for (item, drills) in per_drills {
                 let Some(feed) = rec.feeds.get(&item) else { continue };
-                if feed.parent.is_some() || left <= 0 {
+                let power_rows = self.drill_power_rows(&drills);
+                let main_net = if power_rows.is_some() { self.main_network_id() } else { None };
+                let mut reserve_drills = Vec::new();
+                let mut missing_drills = 0i64;
+                let mut isolated_drills = 0i64;
+                let mut low_power_drills = 0i64;
+                let mut unpowered_drills = 0i64;
+                match power_rows {
+                    Some(rows) => {
+                        for (drill, row) in drills.iter().zip(rows.iter()) {
+                            let status = row.get("status").and_then(Value::as_str).unwrap_or("unknown");
+                            let raw = row.get("raw_status").and_then(Value::as_str).unwrap_or(status);
+                            let network = row.get("network").and_then(as_i64);
+                            match status {
+                                "powered" | "burner" => reserve_drills.push(drill.clone()),
+                                "missing" | "foreign" => missing_drills += 1,
+                                _ => {
+                                    unpowered_drills += 1;
+                                    if raw == "low_power" {
+                                        low_power_drills += 1;
+                                    }
+                                    let on_main = network.is_some() && main_net.is_none_or(|m| network == Some(m));
+                                    if on_main {
+                                        reserve_drills.push(drill.clone());
+                                    } else {
+                                        isolated_drills += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => reserve_drills = drills.clone(),
+                }
+                let left = self.ore_amount(&reserve_drills, &item)?;
+                let power_issue = isolated_drills > 0;
+                if feed.parent.is_some() || (left <= 0 && !power_issue && missing_drills == 0) {
                     continue;
                 }
                 let use_ = if feed.cap > 0.0 { feed.load.min(feed.cap) } else { feed.load };
                 if use_ <= 0.0 {
                     continue;
                 }
+                let needed_rate = feed.load.max(0.0);
+                let required_reserve = self.required_reserve_for_rate(&item, needed_rate);
+                let rate_shortfall = (needed_rate - use_).max(0.0);
+                let lifetime_ticks = (left as f64 / use_ * 60.0).floor() as i64;
+                let required_ticks = if needed_rate > 0.0 {
+                    (required_reserve / needed_rate * 60.0).ceil() as i64
+                } else {
+                    0
+                };
+                let short_by_reserve = left as f64 + 1e-6 < required_reserve;
+                let short_by_rate = rate_shortfall > 1e-6;
+                let short_lived = short_by_reserve || short_by_rate || power_issue;
                 let hours = left as f64 / use_ / 3600.0;
-                if hours < LOW_LIFE_H {
-                    out.push(json!({"id": sid, "item": item, "left": left, "rate": py_round(use_, 4), "hours": py_round(hours, 2)}));
+                let legacy_low = hours < LOW_LIFE_H;
+                if !legacy_low && !short_lived {
+                    continue;
+                }
+                let mut row = json!({
+                    "id": sid,
+                    "item": item,
+                    "left": left,
+                    "rate": py_round(use_, 4),
+                    "needed_rate": py_round(needed_rate, 4),
+                    "rate_shortfall": py_round(rate_shortfall, 4),
+                    "hours": py_round(hours, 2),
+                    "reserve": left,
+                    "required_reserve": py_round(required_reserve, 3),
+                    "lifetime_ticks": lifetime_ticks,
+                    "required_ticks": required_ticks,
+                    "short_lived": short_lived,
+                    "unpowered_drills": unpowered_drills,
+                    "isolated_drills": isolated_drills,
+                    "low_power_drills": low_power_drills,
+                    "missing_drills": missing_drills,
+                    "power_state": if power_issue { "isolated" } else if low_power_drills > 0 { "low_power" } else { "ready" },
+                });
+                if short_lived {
+                    row["short_lived_reason"] = json!(match (short_by_reserve, short_by_rate, power_issue) {
+                        (true, true, true) => "reserve_and_rate_and_power",
+                        (true, false, true) => "reserve_and_power",
+                        (false, true, true) => "rate_and_power",
+                        (false, false, true) => "power",
+                        (true, true, false) => "reserve_and_rate",
+                        (true, false, false) => "reserve",
+                        _ => "rate",
+                    });
+                }
+                if legacy_low {
+                    lows.push(row.clone());
+                }
+                if short_lived {
+                    shorts.push(row);
                 }
             }
         }
-        Ok(out)
+        Ok((lows, shorts))
+    }
+
+    /// 自己开矿的送料线：剩下的储量按当前负荷不够挖 LOW_LIFE_H 小时（旧的修复触发规则）。
+    pub fn running_low(&self) -> Result<Vec<Json>> {
+        Ok(self.running_life_reports()?.0)
+    }
+
+    /// Separate report list for short-lived lines (reserve below required lifetime or load > cap).
+    pub fn running_short_lived(&self) -> Result<Vec<Json>> {
+        Ok(self.running_life_reports()?.1)
     }
 
     /// 每条送料线、每种矿：原矿场和后来并进来的矿场采矿范围里都没有这种矿了，就算挖空。
@@ -3179,10 +4145,73 @@ impl Supplier {
     /// sid 这条送料线的 item 矿挖空了：就近新开一处同种矿，送料带并进原来那条送料腿；
     /// 若旧送料腿被地形/建筑围死无法回接，自动尝试末端旁路补矿 fallback。
     pub fn extend(&mut self, sid: &str, item: &str, anchors: &[Tile], mode: &str, belt: &str, pole: &str, drill: &str, rate: Option<f64>, attempts: usize, goal_tries: usize, add_: bool) -> Result<Json> {
-        self.extend_inner(sid, item, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, false)
+        self.extend_inner(sid, item, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, false, false)
     }
 
-    fn extend_inner(&mut self, sid: &str, item: &str, anchors: &[Tile], mode: &str, belt: &str, pole: &str, drill: &str, rate: Option<f64>, attempts: usize, goal_tries: usize, add_: bool, supplemental: bool) -> Result<Json> {
+    /// Probe whether an extension site can be selected and routed without building/committing.
+    /// Failed or exhausted site searches are memoized for the same world/field/need so the
+    /// next periodic check does not repeat a multi-minute scan.
+    pub(crate) fn probe_extend(&mut self, sid: &str, item: &str, anchors: &[Tile], mode: &str, belt: &str, pole: &str, drill: &str, rate: Option<f64>, attempts: usize, goal_tries: usize, add_: bool) -> Result<Json> {
+        let Some((target, feed_load, entities_len, mines_len)) = self.recs.get(sid).map(|r| {
+            (
+                r.target,
+                r.feeds.get(item).map(|f| f.load),
+                r.entities.len(),
+                r.mines.len(),
+            )
+        }) else {
+            return self.extend_inner(sid, item, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, false, true);
+        };
+        let Some(feed_load) = feed_load else {
+            return self.extend_inner(sid, item, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, false, true);
+        };
+        let need = rate.unwrap_or(feed_load);
+        let required = self.required_reserve_for_rate(item, need);
+        let root = self.c.store.as_ref().map(|s| s.state_root.to_string_lossy().to_string()).unwrap_or_default();
+        let key = format!(
+            "{root}|{}|{sid}|{item}|{:?}",
+            self.c.surface(),
+            (target, need.to_bits(), mode, belt, pole, drill, add_, attempts, goal_tries, entities_len, mines_len)
+        );
+        {
+            let mut cache = probe_failures().lock().unwrap();
+            if let Some(hit) = cache.get(&key) {
+                let fresh = hit.at.elapsed().as_secs_f64() <= PROBE_FAIL_TTL_S;
+                let still_short = required + 1e-6 >= hit.best_reserve;
+                if fresh && still_short && hit.target == target && hit.entities_len == entities_len && hit.mines_len == mines_len && hit.need_bits == need.to_bits() {
+                    return Ok(hit.out.clone());
+                }
+                if !fresh || !still_short || hit.entities_len != entities_len || hit.mines_len != mines_len || hit.need_bits != need.to_bits() {
+                    cache.remove(&key);
+                }
+            }
+        }
+        let out = self.extend_inner(sid, item, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, false, true)?;
+        let failed_or_exhausted = out.get("ok").and_then(Value::as_bool) != Some(true)
+            || out.get("short_lived").and_then(Value::as_bool) == Some(true);
+        if failed_or_exhausted {
+            let best_reserve = if out.get("ok").and_then(Value::as_bool) == Some(true) {
+                out.get("reserve").and_then(as_f64).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            probe_failures().lock().unwrap().insert(
+                key,
+                CachedProbe {
+                    out: out.clone(),
+                    best_reserve,
+                    target,
+                    entities_len,
+                    mines_len,
+                    need_bits: need.to_bits(),
+                    at: Instant::now(),
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    fn extend_inner(&mut self, sid: &str, item: &str, anchors: &[Tile], mode: &str, belt: &str, pole: &str, drill: &str, rate: Option<f64>, attempts: usize, goal_tries: usize, add_: bool, supplemental: bool, dry_run: bool) -> Result<Json> {
         let (rec, feed) = match self.recs.get(sid) {
             Some(r) => match r.feeds.get(item) {
                 Some(f) => (r.clone(), f.clone()),
@@ -3194,7 +4223,7 @@ impl Supplier {
             return Err(supply_err(format!("{} 的 {} 是从别的线分接来的，要修上游那条", sid, item)));
         }
         let first = self.extend_inner_pass(
-            sid, item, &rec, &feed, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, supplemental, false,
+            sid, item, &rec, &feed, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, supplemental, false, dry_run,
         );
         let should_fallback = match &first {
             Ok(v) => v.get("ok").and_then(Value::as_bool) != Some(true)
@@ -3208,7 +4237,7 @@ impl Supplier {
         // (e.g. finite Fulgora dry island where speculative +192 east bus growth reserve
         // covers the island's remaining sparse scrap patches and existing leg join points).
         let fallback = self.extend_inner_pass(
-            sid, item, &rec, &feed, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, supplemental, true,
+            sid, item, &rec, &feed, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, supplemental, true, dry_run,
         );
         match (&first, &fallback) {
             (_, Ok(v)) if v.get("ok").and_then(Value::as_bool) == Some(true) => fallback,
@@ -3235,13 +4264,14 @@ impl Supplier {
         add_: bool,
         supplemental: bool,
         fallback_relaxed: bool,
+        dry_run: bool,
     ) -> Result<Json> {
         let prev_relax = self.relax_east_bus_reserve;
         let prev_skip = self.skip_full_footprint_first;
         self.relax_east_bus_reserve = fallback_relaxed;
         self.skip_full_footprint_first = fallback_relaxed;
         let res = self.extend_inner_pass_body(
-            sid, item, rec, feed, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, supplemental, fallback_relaxed,
+            sid, item, rec, feed, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, supplemental, fallback_relaxed, dry_run,
         );
         self.relax_east_bus_reserve = prev_relax;
         self.skip_full_footprint_first = prev_skip;
@@ -3266,12 +4296,27 @@ impl Supplier {
         add_: bool,
         supplemental: bool,
         fallback_relaxed: bool,
+        dry_run: bool,
     ) -> Result<Json> {
+        use std::cell::Cell;
+        let t_start = Instant::now();
+        let site_ns = Cell::new(0u64);
+        let route_ns = Cell::new(0u64);
+        let check_ns = Cell::new(0u64);
+        let build_ns = Cell::new(0u64);
+        let shield_ns = Cell::new(0u64);
         let data = self.data();
         let need = rate.unwrap_or(feed.load);
         let use_drill = self.drill_for(item, drill);
         let n = self.drills_for(item, need, &use_drill)?;
-        let spec = MineSpec { resource: item.into(), drills: n, drill: use_drill, belt: belt.into(), pole: pole.into() };
+        let spec = MineSpec {
+            resource: item.into(),
+            drills: n,
+            drill: use_drill,
+            belt: belt.into(),
+            pole: pole.into(),
+            target_rate: Some(need.max(0.0)),
+        };
         let port_access = self.c.district_port_access(rec.target, Some(opposite(rec.d)));
         let filter_goals = |raw: Vec<(Tile, i64)>| -> Result<Vec<(Tile, i64)>> {
             if raw.is_empty() {
@@ -3303,14 +4348,43 @@ impl Supplier {
             rec.target
         };
         let max_goal_tries = goal_tries.max(6);
+        let probe_key = ProbeKey {
+            sid: sid.to_string(),
+            item: item.to_string(),
+            need_bits: need.to_bits(),
+            rate_bits: rate.map(f64::to_bits).unwrap_or(0),
+            add_,
+            attempts,
+            goal_tries,
+            mode: mode.to_string(),
+            belt: belt.to_string(),
+            pole: pole.to_string(),
+            drill: drill.to_string(),
+        };
+        let mut cached_plan = if dry_run {
+            None
+        } else {
+            let mut pending = self.pending_probe.lock().unwrap();
+            if pending.as_ref().is_some_and(|p| p.key == probe_key) {
+                pending.take()
+            } else {
+                None
+            }
+        };
         let mut avoid: TS = TS::default();
         let mut last_err = String::new();
         for attempt in 0..attempts {
             let mut tried: TS = TS::default();
             let mut errs: Vec<String> = Vec::new();
-            let res: Result<(Layout, Tile, Vec<Entity>, Option<crate::geometry::templates::base::Port>, Vec<Entity>, Tile, bool)> = (|| {
+            let cached_this = if attempt == 0 { cached_plan.take() } else { None };
+            if let Some(cp) = &cached_this {
+                errs = cp.errs.clone();
+            }
+            let res: Result<(Layout, Tile, Vec<Entity>, Option<crate::geometry::templates::base::Port>, Vec<Entity>, Tile, bool, String)> = if let Some(cp) = cached_this {
+                Ok((cp.mine, cp.goal, cp.path, cp.fport, cp.planned, cp.st, cp.used_bypass, cp.used_belt))
+            } else { (|| {
                 let own: TS = self.built_entities().iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
-                let mut chosen: Option<(Layout, Tile, Vec<Entity>, Option<crate::geometry::templates::base::Port>, HashSet<Tile>, bool)> = None;
+                let mut chosen: Option<(Layout, Tile, Vec<Entity>, Option<crate::geometry::templates::base::Port>, HashSet<Tile>, bool, String)> = None;
                 let max_sites = if crate::rules::surface_ctx::canonical_planet(&self.c.surface()) == "fulgora" {
                     FULGORA_SCAN_CLUSTERS
                 } else {
@@ -3318,15 +4392,17 @@ impl Supplier {
                 };
                 let min_drills = if spec.drill == BIG_DRILL || spec.resource == "scrap" { 1 } else { SPLIT_MIN };
                 let drill_tiers = repair_drill_tiers(spec.drills, min_drills);
-                let try_phase = |phase_goals: &[(Tile, i64)], is_bypass: bool, tried: &mut TS, errs: &mut Vec<String>| -> Result<Option<(Layout, Tile, Vec<Entity>, Option<crate::geometry::templates::base::Port>, HashSet<Tile>, bool)>> {
+                let try_phase = |phase_goals: &[(Tile, i64)], is_bypass: bool, tried: &mut TS, errs: &mut Vec<String>| -> Result<Option<(Layout, Tile, Vec<Entity>, Option<crate::geometry::templates::base::Port>, HashSet<Tile>, bool, String)>> {
                     if phase_goals.is_empty() {
                         return Ok(None);
                     }
                     let mut any_disconnected = false;
+                    let mut allow_smaller = false;
                     'tiers: for (tier_idx, &tier_drills) in drill_tiers.iter().enumerate() {
-                        if tier_idx > 0 && !any_disconnected {
+                        if tier_idx > 0 && !any_disconnected && !allow_smaller {
                             break;
                         }
+                        let mut tier_not_fit = false;
                         let mut tier_spec = spec.clone();
                         tier_spec.drills = tier_drills;
                         let site_budget = if tier_idx == 0 { max_sites } else { MINE_SITES };
@@ -3334,12 +4410,16 @@ impl Supplier {
                             let mut av = avoid.clone();
                             av.extend(tried.iter().copied());
                             av.extend(own.iter().copied());
-                            let mine = match self.fit_mine_opt(&tier_spec, search_near, &av, supplemental) {
+                            let t_site = Instant::now();
+                            let fit_mine = self.fit_mine_exact(&tier_spec, search_near, &av, supplemental);
+                            site_ns.set(site_ns.get() + t_site.elapsed().as_nanos() as u64);
+                            let mine = match fit_mine {
                                 Ok(m) => m,
                                 Err(ex) if is_supply_err(&ex) => {
                                     errs.push(trunc_chars(&ex.to_string(), 120));
                                     if mine_does_not_fit(&ex) {
-                                        break 'tiers;
+                                        tier_not_fit = true;
+                                        break;
                                     }
                                     break;
                                 }
@@ -3360,16 +4440,39 @@ impl Supplier {
                                 let mut av2 = mt.clone();
                                 av2.extend(avoid.iter().copied());
                                 av2.extend(f_keep.iter().copied());
-                                let routed = if is_bypass {
-                                    self.route_smart_with_access(
-                                        belt, st, port.d, goal, gdir, &mine.entities, &av2, None, true, port_access.as_ref(),
-                                    )
-                                } else {
-                                    self.mine_leg(belt, st, port.d, goal, gdir, &mine.entities, &av2, port_access.as_ref())
-                                };
+                                let mut routed: Result<(Vec<Entity>, String)> = Err(supply_err("没有可试的送料带"));
+                                let mut tier_errs: Vec<String> = Vec::new();
+                                for tier in self.route_belt_tiers(belt) {
+                                    let t_route = Instant::now();
+                                    let attempt = if is_bypass {
+                                        self.route_smart_with_access(
+                                            &tier, st, port.d, goal, gdir, &mine.entities, &av2, None, true, port_access.as_ref(),
+                                        )
+                                    } else {
+                                        self.mine_leg(&tier, st, port.d, goal, gdir, &mine.entities, &av2, port_access.as_ref())
+                                    };
+                                    route_ns.set(route_ns.get() + t_route.elapsed().as_nanos() as u64);
+                                    match attempt {
+                                        Ok(path) => {
+                                            routed = Ok((path, tier));
+                                            break;
+                                        }
+                                        Err(ex) if is_supply_err(&ex) => {
+                                            tier_errs.push(format!("{tier}：{}", trunc_chars(&ex.to_string(), 800)));
+                                        }
+                                        Err(ex) => return Err(ex),
+                                    }
+                                }
+                                if routed.is_err() {
+                                    if tier_errs.len() > 1 {
+                                        routed = Err(supply_err(tier_errs.join("；")));
+                                    } else if !tier_errs.is_empty() {
+                                        routed = Err(supply_err(tier_errs.remove(0)));
+                                    }
+                                }
                                 match routed {
-                                    Ok(path) => {
-                                        return Ok(Some((mine.clone(), goal, path, fport.clone(), f_keep.clone(), is_bypass)));
+                                    Ok((path, used_belt)) => {
+                                        return Ok(Some((mine.clone(), goal, path, fport.clone(), f_keep.clone(), is_bypass, used_belt)));
                                     }
                                     Err(ex) if is_supply_err(&ex) => {
                                         let msg = ex.to_string();
@@ -3380,7 +4483,7 @@ impl Supplier {
                                         if should_blacklist_mine_cluster(&msg) {
                                             blacklist_cluster = true;
                                         }
-                                        errs.push(trunc_chars(&msg, 120));
+                                        errs.push(trunc_chars(&msg, 800));
                                     }
                                     Err(ex) => return Err(ex),
                                 }
@@ -3408,6 +4511,7 @@ impl Supplier {
                                 }
                             }
                         }
+                        allow_smaller = any_disconnected || tier_not_fit;
                     }
                     Ok(None)
                 };
@@ -3419,8 +4523,15 @@ impl Supplier {
                         chosen = Some(hit);
                     }
                 }
-                let Some((mine, goal, path, fport, f_keep, used_bypass)) = chosen else {
-                    return Err(supply_err(format!("{} 处新矿场都接不回旧送料腿（含旁路兜底）：{}", max_sites, errs.iter().take(3).cloned().collect::<Vec<_>>().join("；"))));
+                let Some((mine, goal, path, fport, f_keep, used_bypass, used_belt)) = chosen else {
+                    let required = self.required_reserve_for(&spec).unwrap_or(0.0);
+                    let (lasting_note, _) = self.lasting_field_info(&spec.resource, search_near, required, &errs);
+                    return Err(supply_err(format!(
+                        "{} 处新矿场都接不回旧送料腿（含旁路兜底）：{}；{}",
+                        max_sites,
+                        errs.iter().take(3).cloned().collect::<Vec<_>>().join("；"),
+                        lasting_note
+                    )));
                 };
                 let st = mine.ports.iter().find(|p| p.kind == "out").unwrap().outside();
                 let mut planned: Vec<Entity> = mine.entities.iter().cloned().chain(path.iter().cloned()).collect();
@@ -3433,19 +4544,41 @@ impl Supplier {
                 anc.extend(built);
                 let poles = self.poles_along_with_access(&path, &mpoles, &anc, pole, &taken, 4, port_access.as_ref(), None)?;
                 planned.extend(poles.iter().cloned());
-                Ok((mine, goal, path, fport, planned, st, used_bypass))
-            })();
-            let (mine, goal, path, fport, planned, st, used_bypass) = match res {
+                Ok((mine, goal, path, fport, planned, st, used_bypass, used_belt))
+            })() };
+            let (mine, goal, path, fport, planned, st, used_bypass, used_belt) = match res {
                 Ok(v) => v,
                 Err(ex) if is_supply_err(&ex) => return Ok(json!({"ok": false, "id": sid, "item": item, "reason": ex.to_string(), "attempt": attempt + 1})),
                 Err(ex) => return Err(ex),
             };
+            let short_lived = info_b(&mine.info, "short_lived");
+            let lasting_field = if short_lived {
+                let required = info_f(&mine.info, "required_reserve").max(self.required_reserve_for(&spec).unwrap_or(0.0));
+                let (note, nearest) = self.lasting_field_info(&spec.resource, search_near, required, &errs);
+                Some((note, nearest))
+            } else {
+                None
+            };
             let n_poles = planned.iter().filter(|e| data.poles.contains_key(&e.name)).count() - mine.entities.iter().filter(|e| data.poles.contains_key(&e.name)).count();
             let specs = self.c.to_specs(&planned);
+            let t_check = Instant::now();
             let mut pre = self.c.bridge().call("check_placement", json!({"entities": specs, "mode": mode, "surface": self.c.surface()}))?;
+            check_ns.set(check_ns.get() + t_check.elapsed().as_nanos() as u64);
             let mut conflicts: Vec<Json> = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
             let mut pf = pre.get("preflight").and_then(|p| p.get("conflict")).and_then(as_i64).unwrap_or(0);
+            let timing_json = || {
+                let ms = |ns: u64| py_round((ns as f64 / 1_000_000.0 * 10.0).round() / 10.0, 1);
+                json!({
+                    "site_search_ms": ms(site_ns.get()),
+                    "route_ms": ms(route_ns.get()),
+                    "check_placement_ms": ms(check_ns.get()),
+                    "build_ms": ms(build_ns.get()),
+                    "shield_ms": ms(shield_ns.get()),
+                    "total_ms": (t_start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+                })
+            };
             if mode == "instant"
+                && !dry_run
                 && (!conflicts.is_empty() || pf != 0)
                 && conflicts
                     .iter()
@@ -3462,7 +4595,9 @@ impl Supplier {
                     &mut diff,
                     false,
                 )? {
+                    let t_check = Instant::now();
                     pre = self.c.bridge().call("check_placement", json!({"entities": specs, "mode": mode, "surface": self.c.surface()}))?;
+                    check_ns.set(check_ns.get() + t_check.elapsed().as_nanos() as u64);
                     conflicts = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
                     pf = pre
                         .get("preflight")
@@ -3472,17 +4607,62 @@ impl Supplier {
                 }
             }
             if conflicts.is_empty() && pf == 0 {
+                if dry_run {
+                    *self.pending_probe.lock().unwrap() = Some(PendingExtend {
+                        key: probe_key.clone(),
+                        mine: mine.clone(),
+                        goal,
+                        path: path.clone(),
+                        fport: fport.clone(),
+                        planned: planned.clone(),
+                        st,
+                        used_bypass,
+                        used_belt: used_belt.clone(),
+                        errs: errs.clone(),
+                    });
+                    let rate_new = py_round(info_f(&mine.info, "rate"), 3);
+                    let nd = info_i(&mine.info, "drills");
+                    let underground_pairs = path.iter().filter(|e| is_ug(&e.name) && e.ug.as_deref() == Some("input")).count();
+                    let mut out = json!({
+                        "ok": true, "dry_run": true, "id": sid, "item": item,
+                        "drills": nd, "rate": rate_new,
+                        "belt": used_belt, "belt_length": path.len(), "underground_pairs": underground_pairs,
+                    });
+                    if let Some(obj) = out.as_object_mut() {
+                        add_mine_life_fields(obj, &mine);
+                        obj.insert("timing".into(), timing_json());
+                        if let Some((note, nearest)) = &lasting_field {
+                            obj.insert("lasting_field_error".into(), json!(note));
+                            obj.insert("warning".into(), json!(note));
+                            if let Some(field) = nearest {
+                                obj.insert("nearest_lasting_field".into(), field.clone());
+                            }
+                            obj.insert("nearest_reachable_lasting_field".into(), Value::Null);
+                        }
+                    }
+                    return Ok(out);
+                }
+                let t_build = Instant::now();
                 let sub = self.c.bridge().call("build", json!({"entities": specs, "mode": mode, "label": format!("resupply:{}:{}", sid, item), "atomic": true, "surface": self.c.surface()}))?;
+                build_ns.set(build_ns.get() + t_build.elapsed().as_nanos() as u64);
                 if !sub.get("accepted").map(truthy).unwrap_or(false) {
                     return Ok(json!({"ok": false, "id": sid, "item": item, "reason": format!("游戏拒绝施工：{}", sub.get("reason").map(py_repr).unwrap_or_else(|| "None".into()))}));
                 }
                 let rate_new = py_round(info_f(&mine.info, "rate"), 3);
                 let nd = info_i(&mine.info, "drills");
                 self.note_nest(item, &mine);
+                let underground_pairs = path.iter().filter(|e| is_ug(&e.name) && e.ug.as_deref() == Some("input")).count();
                 let mut rec_m = json!({"item": item, "drills": nd, "at": [st.0, st.1], "rate": rate_new, "joins": [goal.0, goal.1],
                                        "belts": path.iter().filter(|e| is_belt(&e.name) || is_ug(&e.name)).count(), "extends": true,
+                                       "belt": used_belt.clone(), "underground_pairs": underground_pairs,
                                        "bypass": used_bypass,
                                        "nest": mine.info.get("nest_dist").cloned().unwrap_or(Value::Null)});
+                if let Some(obj) = rec_m.as_object_mut() {
+                    add_mine_life_fields(obj, &mine);
+                    if let Some((note, _)) = &lasting_field {
+                        obj.insert("warning".into(), json!(note));
+                    }
+                }
                 if let Some(f) = &fport {
                     rec_m["fluid_port"] = json!({"port": f.name, "items": f.items, "at": [f.outside().0, f.outside().1], "d": f.d, "rate": py_round(f.rate, 3)});
                 }
@@ -3512,12 +4692,39 @@ impl Supplier {
                     district_data_updates: ddu,
                     ..Default::default()
                 })?;
+                let t_shield = Instant::now();
+                let lightning = self.shield_lightning_tiles(&planned, mode);
+                shield_ns.set(shield_ns.get() + t_shield.elapsed().as_nanos() as u64);
                 let mut out = json!({"ok": true, "id": sid, "item": item, "job": sub.get("job").cloned().unwrap_or(Value::Null), "drills": nd, "rate": rate_new,
                                      "joins": [goal.0, goal.1], "bypass": used_bypass, "entities": planned.len(), "poles": n_poles,
+                                     "belt": used_belt, "belt_length": path.len(), "underground_pairs": underground_pairs,
                                      "missing": sub.get("missing").filter(|v| truthy(v)).cloned().unwrap_or(Value::Null)});
+                if let Some(obj) = out.as_object_mut() {
+                    add_mine_life_fields(obj, &mine);
+                    obj.insert("timing".into(), timing_json());
+                    if let Some((note, nearest)) = &lasting_field {
+                        obj.insert("lasting_field_error".into(), json!(note));
+                        obj.insert("warning".into(), json!(note));
+                        if let Some(field) = nearest {
+                            obj.insert("nearest_lasting_field".into(), field.clone());
+                        }
+                        obj.insert("nearest_reachable_lasting_field".into(), Value::Null);
+                    }
+                }
                 if let Some(fp) = rec_m.get("fluid_port") {
                     out["fluid_port"] = fp.clone();
                 }
+                if let Some(report) = &lightning {
+                    Self::attach_lightning_report(&mut out, report);
+                }
+                if let Some(timing) = out.get("timing") {
+                    crate::log_info!(
+                        "fai.mining",
+                        "extend timing ms: {} dispatching",
+                        timing
+                    );
+                }
+                self.clear_caches();
                 return Ok(out);
             }
             let mut cliffs: Vec<(f64, f64)> = Vec::new();
@@ -4259,7 +5466,7 @@ fn repair_drill_tiers(requested: i64, min_drills: i64) -> Vec<i64> {
 mod repair_mine_fallback_tests {
     use super::{
         bus_keepout_boxes, bus_keepout_boxes_with_reserve, extend_fallback_search_near,
-        repair_drill_tiers, Feed, SupplyRec, FULGORA_SCAN_CLUSTERS,
+        repair_drill_tiers, Feed, SupplyRec, FULGORA_SCAN_CLUSTERS, GATE_MIN,
     };
     use crate::core::BoxI;
     use crate::geometry::bus_layout::{BusState, Lane};
@@ -4349,5 +5556,1719 @@ mod repair_mine_fallback_tests {
             extend_fallback_search_near(&rec, "scrap", &[], &[]),
             (276, 196)
         );
+    }
+
+    #[test]
+    fn coal_tap_gate_threshold_fits_the_side_load_junction_lane() {
+        // The gate sensor reads the side-load junction tile, which holds at most 2 coal per lane.
+        assert_eq!(GATE_MIN, 2);
+    }
+}
+
+#[cfg(test)]
+mod fulgora_scrap_lifetime_tests {
+    use super::*;
+    use crate::core::config::Settings;
+    use crate::core::rcon::Bridge;
+    use crate::logistics::base::LogisticsContext;
+    use crate::perception::PerceptionEngine;
+    use crate::rules::TechState;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, RwLock};
+
+    struct ScrapScans {
+        surface: String,
+        resource: String,
+        ore: HashMap<Tile, i64>,
+        clusters: Vec<Json>,
+        research: Json,
+        oil_columns: Option<(i64, i64)>,
+        builds: Arc<AtomicUsize>,
+        power_rows: Option<Vec<Json>>,
+        pole_networks: Option<Json>,
+        block_scan_after_build: bool,
+    }
+
+    impl ScrapScans {
+        fn fulgora() -> Self {
+            Self {
+                surface: "fulgora".into(),
+                resource: "scrap".into(),
+                ore: HashMap::new(),
+                clusters: vec![],
+                research: json!({
+                    "research": "electromagnetics",
+                    "progress": 0.0,
+                    "unit_count": 790,
+                    "packs": {
+                        "electromagnetic-science-pack": {"amount": 1}
+                    },
+                    "production": {
+                        "scrap": {"used": 29739.0},
+                        "electromagnetic-science-pack": {"made": 170.6}
+                    }
+                }),
+                oil_columns: None,
+                builds: Arc::new(AtomicUsize::new(0)),
+                power_rows: None,
+                pole_networks: None,
+                block_scan_after_build: false,
+            }
+        }
+
+        fn iron() -> Self {
+            Self {
+                surface: "nauvis".into(),
+                resource: "iron-ore".into(),
+                ore: HashMap::new(),
+                clusters: vec![],
+                research: json!({}),
+                oil_columns: None,
+                builds: Arc::new(AtomicUsize::new(0)),
+                power_rows: None,
+                pole_networks: None,
+                block_scan_after_build: false,
+            }
+        }
+
+        fn context(&self) -> LogisticsContext {
+            self.context_with_store(None)
+        }
+
+        fn context_with_store(&self, store: Option<Arc<crate::world::WorldStore>>) -> LogisticsContext {
+            let settings = Arc::new(RwLock::new(Settings {
+                surface: self.surface.clone(),
+                ..Settings::default()
+            }));
+            let bridge: Arc<dyn Bridge> = Arc::new(ScrapBridge {
+                surface: self.surface.clone(),
+                resource: self.resource.clone(),
+                ore: self.ore.clone(),
+                clusters: self.clusters.clone(),
+                research: self.research.clone(),
+                oil_columns: self.oil_columns,
+                builds: self.builds.clone(),
+                power_rows: self.power_rows.clone(),
+                pole_networks: self.pole_networks.clone(),
+                block_scan_after_build: self.block_scan_after_build,
+            });
+            let perception = Arc::new(PerceptionEngine::new(
+                settings.clone(),
+                bridge,
+                Some(crate::rules::gamedata::bundled_space_age()),
+                Some(TechState::everything()),
+            ));
+            LogisticsContext::new(settings, perception, store, None, None)
+        }
+    }
+
+    struct ScrapBridge {
+        surface: String,
+        resource: String,
+        ore: HashMap<Tile, i64>,
+        clusters: Vec<Json>,
+        research: Json,
+        oil_columns: Option<(i64, i64)>,
+        builds: Arc<AtomicUsize>,
+        power_rows: Option<Vec<Json>>,
+        pole_networks: Option<Json>,
+        block_scan_after_build: bool,
+    }
+
+    impl Bridge for ScrapBridge {
+        fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+            match cmd {
+                "ping" => Ok(json!({"ok": true, "tick": 1})),
+                "get_config" => Ok(json!({"human_margin": 2, "build_mode": "instant", "free_materials": false})),
+                "generate_chunks" => Ok(json!({"missing": 0, "chunks": 1})),
+                "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                "enemy_bases" => Ok(json!({"points": []})),
+                "lightning_coverage" => Ok(json!({"attractors": [{"name": "lightning-collector", "x": 0.0, "y": 0.0, "range": 100000.0}]})),
+                "research_supply" => Ok(self.research.clone()),
+                "check_placement" => Ok(json!({"conflicts": [], "preflight": {"conflict": 0, "exists": 0}})),
+                "build" => {
+                    self.builds.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"accepted": true, "job": 1}))
+                }
+                "job_status" => {
+                    if args.get("id").is_some() {
+                        Ok(json!({"id": 1, "state": "done"}))
+                    } else {
+                        Ok(json!([]))
+                    }
+                }
+                "mine_power_status" => {
+                    if let Some(rows) = &self.power_rows {
+                        return Ok(json!({"surface": self.surface, "rows": rows.clone()}));
+                    }
+                    let n = args["drills"].as_array().map_or(0, |a| a.len());
+                    Ok(json!({
+                        "surface": self.surface,
+                        "rows": (0..n).map(|_| json!({"status": "powered"})).collect::<Vec<_>>(),
+                    }))
+                }
+                "pole_networks" => Ok(self.pole_networks.clone().unwrap_or_else(|| json!({"networks": []}))),
+                "scan_resources" => Ok(json!({"clusters": self.clusters.clone(), "total_clusters": self.clusters.len()})),
+                "resource_grid" => {
+                    let area = args["area"].as_array().unwrap();
+                    let x0 = area[0][0].as_i64().unwrap();
+                    let y0 = area[0][1].as_i64().unwrap();
+                    let x1 = area[1][0].as_i64().unwrap();
+                    let y1 = area[1][1].as_i64().unwrap();
+                    let mut rows = Vec::new();
+                    for y in y0..y1 {
+                        let mut row = String::new();
+                        for x in x0..x1 {
+                            row.push(if self.ore.contains_key(&(x, y)) { 'O' } else { '.' });
+                        }
+                        rows.push(json!(row));
+                    }
+                    Ok(json!({"x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows}))
+                }
+                "resource_entities" => {
+                    if args.get("name").and_then(Value::as_str).is_some_and(|name| name != self.resource) {
+                        return Ok(json!({"entities": []}));
+                    }
+                    let area = args["area"].as_array().unwrap();
+                    let x0 = area[0][0].as_i64().unwrap();
+                    let y0 = area[0][1].as_i64().unwrap();
+                    let x1 = area[1][0].as_i64().unwrap();
+                    let y1 = area[1][1].as_i64().unwrap();
+                    let mut entities = Vec::new();
+                    let mut tiles: Vec<Tile> = self
+                        .ore
+                        .keys()
+                        .copied()
+                        .filter(|&(x, y)| x0 <= x && x < x1 && y0 <= y && y < y1)
+                        .collect();
+                    tiles.sort_unstable();
+                    for (x, y) in tiles {
+                        entities.push(json!({
+                            "name": self.resource,
+                            "x": x as f64 + 0.5,
+                            "y": y as f64 + 0.5,
+                            "amount": self.ore[&(x, y)],
+                        }));
+                    }
+                    Ok(json!({"entities": entities}))
+                }
+                "scan_area" => {
+                    let area = args["area"].as_array().unwrap();
+                    let x0 = area[0][0].as_i64().unwrap();
+                    let y0 = area[0][1].as_i64().unwrap();
+                    let x1 = area[1][0].as_i64().unwrap();
+                    let y1 = area[1][1].as_i64().unwrap();
+                    let blocked = self.block_scan_after_build && self.builds.load(Ordering::SeqCst) > 0;
+                    let mut rows = Vec::new();
+                    for _y in y0..y1 {
+                        let mut row = String::new();
+                        for x in x0..x1 {
+                            let oil = self
+                                .oil_columns
+                                .is_some_and(|(a, b)| a <= x && x <= b);
+                            row.push(if blocked { 'X' } else if oil { 'O' } else { '.' });
+                        }
+                        rows.push(json!(row));
+                    }
+                    Ok(json!({"surface": self.surface, "x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows, "belts": []}))
+                }
+                other => Err(Error::Command(format!("unexpected scrap mock call: {other}"))),
+            }
+        }
+    }
+
+    fn cluster(resource: &str, box_: [i64; 4], amount: i64, center: (f64, f64)) -> Json {
+        json!({
+            "resource": resource,
+            "center": {"x": center.0, "y": center.1},
+            "amount": amount,
+            "tiles": 1,
+            "box": box_,
+            "dist": 0.0,
+        })
+    }
+
+    #[derive(Clone)]
+    struct MapEntity {
+        name: String,
+        kind: String,
+        l: i64,
+        t: i64,
+        r: i64,
+        b: i64,
+        d: i64,
+        force: String,
+    }
+
+    struct RealMap {
+        x0: i64,
+        y0: i64,
+        w: i64,
+        h: i64,
+        grid: Vec<Vec<u8>>,
+        occupied: HashSet<Tile>,
+        cliff_tiles: HashSet<Tile>,
+        ruins: Vec<MapEntity>,
+        scrap: Vec<(i64, i64, i64)>,
+        scrap_map: HashMap<Tile, i64>,
+        entities: Vec<MapEntity>,
+        clusters: Vec<Json>,
+    }
+
+    impl RealMap {
+        fn load() -> Self {
+            let raw: Json = serde_json::from_str(include_str!("../../tests/fixtures/fulgora-real-map.json")).unwrap();
+            let x0 = raw["x0"].as_i64().unwrap();
+            let y0 = raw["y0"].as_i64().unwrap();
+            let w = raw["w"].as_i64().unwrap();
+            let h = raw["h"].as_i64().unwrap();
+            let mut grid: Vec<Vec<u8>> = raw["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_str().unwrap().as_bytes().to_vec())
+                .collect();
+            assert_eq!(grid.len(), h as usize);
+            let mut entities = Vec::new();
+            let mut occupied = HashSet::new();
+            let mut cliff_tiles = HashSet::new();
+            let mut ruins = Vec::new();
+            for e in raw["entities"].as_array().unwrap() {
+                let arr = e.as_array().unwrap();
+                let name = arr[0].as_str().unwrap().to_string();
+                let kind = arr[1].as_str().unwrap().to_string();
+                let l = arr[2].as_i64().unwrap();
+                let t = arr[3].as_i64().unwrap();
+                let r = arr[4].as_i64().unwrap();
+                let b = arr[5].as_i64().unwrap();
+                let d = arr[6].as_i64().unwrap();
+                let force = arr[7].as_str().unwrap().to_string();
+                let clearable = kind == "simple-entity" && force == "neutral";
+                for y in t..b {
+                    for x in l..r {
+                        let (dx, dy) = (x - x0, y - y0);
+                        if dx >= 0 && dy >= 0 && dx < w && dy < h {
+                            let tile = &mut grid[dy as usize][dx as usize];
+                            if clearable {
+                                if *tile == b'.' {
+                                    *tile = b'T';
+                                }
+
+                            } else {
+                                occupied.insert((x, y));
+                                if kind == "cliff" {
+                                    cliff_tiles.insert((x, y));
+                                }
+                                *tile = b'X';
+                            }
+                        }
+                    }
+                }
+                let me = MapEntity { name, kind, l, t, r, b, d, force };
+                if clearable {
+                    ruins.push(me.clone());
+                }
+                entities.push(me);
+            }
+            let mut scrap = Vec::new();
+            let mut scrap_map = HashMap::new();
+            for e in raw["scrap"].as_array().unwrap() {
+                let arr = e.as_array().unwrap();
+                let x = arr[0].as_i64().unwrap();
+                let y = arr[1].as_i64().unwrap();
+                let amount = arr[2].as_i64().unwrap();
+                scrap.push((x, y, amount));
+                *scrap_map.entry((x, y)).or_insert(0) += amount;
+            }
+            let clusters = Self::build_clusters(&scrap);
+            Self { x0, y0, w, h, grid, occupied, cliff_tiles, ruins, scrap, scrap_map, entities, clusters }
+        }
+
+        fn build_clusters(scrap: &[(i64, i64, i64)]) -> Vec<Json> {
+            const CELL: i64 = 8;
+            let mut cells: HashMap<(i64, i64), (i64, i64, f64, f64)> = HashMap::new();
+            for &(x, y, a) in scrap {
+                let entry = cells.entry((x.div_euclid(CELL), y.div_euclid(CELL))).or_insert((0, 0, 0.0, 0.0));
+                entry.0 += a;
+                entry.1 += 1;
+                entry.2 += x as f64 * a as f64;
+                entry.3 += y as f64 * a as f64;
+            }
+            let mut seen: HashSet<(i64, i64)> = HashSet::new();
+            let mut out = Vec::new();
+            for &key in cells.keys() {
+                if !seen.insert(key) {
+                    continue;
+                }
+                let mut stack = vec![key];
+                let (mut amount, mut tiles, mut sx, mut sy) = (0i64, 0i64, 0.0, 0.0);
+                let (mut minx, mut miny, mut maxx, mut maxy) = (key.0, key.1, key.0, key.1);
+                while let Some(c) = stack.pop() {
+                    let v = cells[&c];
+                    amount += v.0;
+                    tiles += v.1;
+                    sx += v.2;
+                    sy += v.3;
+                    minx = minx.min(c.0);
+                    miny = miny.min(c.1);
+                    maxx = maxx.max(c.0);
+                    maxy = maxy.max(c.1);
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            let n = (c.0 + dx, c.1 + dy);
+                            if cells.contains_key(&n) && seen.insert(n) {
+                                stack.push(n);
+                            }
+                        }
+                    }
+                }
+                out.push(json!({
+                    "resource": "scrap",
+                    "center": {"x": sx / amount as f64, "y": sy / amount as f64},
+                    "amount": amount,
+                    "tiles": tiles,
+                    "box": [minx * CELL, miny * CELL, (maxx + 1) * CELL, (maxy + 1) * CELL],
+                    "dist": 0.0,
+                }));
+            }
+            out.sort_by(|a, b| {
+                b["amount"].as_i64().unwrap_or(0).cmp(&a["amount"].as_i64().unwrap_or(0))
+            });
+            out
+        }
+
+        fn terrain(&self, t: Tile) -> u8 {
+            let (dx, dy) = (t.0 - self.x0, t.1 - self.y0);
+            if dx >= 0 && dy >= 0 && dx < self.w && dy < self.h {
+                self.grid[dy as usize][dx as usize]
+            } else {
+                b'X'
+            }
+        }
+    }
+
+    struct RealMapBridge {
+        map: Arc<RealMap>,
+        research: Json,
+        cluster_filter: Option<[i64; 4]>,
+        builds: Arc<AtomicUsize>,
+    }
+
+    impl Bridge for RealMapBridge {
+        fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+            match cmd {
+                "ping" => Ok(json!({"ok": true, "tick": 1})),
+                "get_config" => Ok(json!({"human_margin": 2, "build_mode": "instant", "free_materials": true})),
+                "generate_chunks" => Ok(json!({"missing": 0, "chunks": 1})),
+                "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                "enemy_bases" => Ok(json!({"points": []})),
+                "lightning_coverage" => Ok(json!({"attractors": [{"name": "lightning-collector", "x": 0.0, "y": 0.0, "range": 100000.0}]})),
+                "research_supply" => Ok(self.research.clone()),
+                "check_placement" => {
+                    let mut conflicts = Vec::new();
+                    for (idx, spec) in args["entities"].as_array().into_iter().flatten().enumerate() {
+                        let name = spec["n"].as_str().unwrap_or("");
+                        if name != "small-electric-pole" {
+                            continue;
+                        }
+                        let x = spec["x"].as_f64().unwrap_or(0.0);
+                        let y = spec["y"].as_f64().unwrap_or(0.0);
+                        let (tx, ty) = (x.floor() as i64, y.floor() as i64);
+                        for dx in -1..=1 {
+                            for dy in -1..=1 {
+                                let t = (tx + dx, ty + dy);
+                                if self.map.cliff_tiles.contains(&t) {
+                                    conflicts.push(json!({
+                                        "i": idx + 1,
+                                        "name": name,
+                                        "x": x,
+                                        "y": y,
+                                        "reason": "cliff",
+                                        "at": {"x": t.0 as f64 + 0.5, "y": t.1 as f64 + 0.5},
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    let pf = conflicts.len();
+                    Ok(json!({"conflicts": conflicts, "preflight": {"conflict": pf, "exists": 0}}))
+                }
+                "build" => {
+                    self.builds.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"accepted": true, "job": 1}))
+                }
+                "job_status" => {
+                    if args.get("id").is_some() {
+                        Ok(json!({"id": 1, "state": "done"}))
+                    } else {
+                        Ok(json!([]))
+                    }
+                }
+                "mine_power_status" => {
+                    let n = args["drills"].as_array().map_or(0, |a| a.len());
+                    Ok(json!({
+                        "surface": "fulgora",
+                        "rows": (0..n).map(|_| json!({"status": "powered"})).collect::<Vec<_>>(),
+                    }))
+                }
+                "scan_resources" => {
+                    let cx = args["center"]["x"].as_f64().unwrap_or(0.0);
+                    let cy = args["center"]["y"].as_f64().unwrap_or(0.0);
+                    let radius = args["radius"].as_f64().unwrap_or(512.0);
+                    let limit = args["limit"].as_i64().unwrap_or(24) as usize;
+                    let mut list: Vec<(f64, Json)> = self
+                        .map
+                        .clusters
+                        .iter()
+                        .filter_map(|c| {
+                            let x = c["center"]["x"].as_f64()?;
+                            let y = c["center"]["y"].as_f64()?;
+                            let (d, dist) = ((x - cx).powi(2) + (y - cy).powi(2), (y - cy).abs() + (x - cx).abs());
+                            let _ = dist;
+                            if d > radius * radius {
+                                return None;
+                            }
+                            if let Some(f) = self.cluster_filter {
+                                if !(f[0] as f64 <= x && x <= f[2] as f64 && f[1] as f64 <= y && y <= f[3] as f64) {
+                                    return None;
+                                }
+                            }
+                            let mut row = c.clone();
+                            row["dist"] = json!(((d.sqrt()) * 10.0).round() / 10.0);
+                            Some((d, row))
+                        })
+                        .collect();
+                    list.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let out: Vec<Json> = list.into_iter().take(limit).map(|(_, c)| c).collect();
+                    Ok(json!({"clusters": out, "total_clusters": out.len(), "scanned": out.len()}))
+                }
+                "resource_grid" => {
+                    let area = args["area"].as_array().unwrap();
+                    let x0 = area[0][0].as_i64().unwrap();
+                    let y0 = area[0][1].as_i64().unwrap();
+                    let x1 = area[1][0].as_i64().unwrap();
+                    let y1 = area[1][1].as_i64().unwrap();
+                    let mut rows = Vec::new();
+                    for y in y0..y1 {
+                        let mut row = String::new();
+                        for x in x0..x1 {
+                            row.push(if self.map.scrap_map.contains_key(&(x, y)) { 'O' } else { '.' });
+                        }
+                        rows.push(json!(row));
+                    }
+                    Ok(json!({"x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows}))
+                }
+                "resource_entities" => {
+                    if args.get("name").and_then(Value::as_str).is_some_and(|name| name != "scrap") {
+                        return Ok(json!({"entities": []}));
+                    }
+                    let area = args["area"].as_array().unwrap();
+                    let x0 = area[0][0].as_i64().unwrap();
+                    let y0 = area[0][1].as_i64().unwrap();
+                    let x1 = area[1][0].as_i64().unwrap();
+                    let y1 = area[1][1].as_i64().unwrap();
+                    let limit = args["limit"].as_i64().unwrap_or(400).max(0) as usize;
+                    let mut out = Vec::new();
+                    for &(x, y, amount) in &self.map.scrap {
+                        if x0 <= x && x < x1 && y0 <= y && y < y1 && out.len() < limit {
+                            out.push(json!({
+                                "name": "scrap",
+                                "x": x as f64 + 0.5,
+                                "y": y as f64 + 0.5,
+                                "amount": amount,
+                            }));
+                        }
+                    }
+                    Ok(json!({"entities": out}))
+                }
+                "scan_area" => {
+                    let area = args["area"].as_array().unwrap();
+                    let x0 = area[0][0].as_i64().unwrap();
+                    let y0 = area[0][1].as_i64().unwrap();
+                    let x1 = area[1][0].as_i64().unwrap();
+                    let y1 = area[1][1].as_i64().unwrap();
+                    let mut rows = Vec::new();
+                    for y in y0..y1 {
+                        let mut row = String::new();
+                        for x in x0..x1 {
+                            row.push(self.map.terrain((x, y)) as char);
+                        }
+                        rows.push(json!(row));
+                    }
+                    Ok(json!({"surface": args["surface"], "x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows, "belts": []}))
+                }
+                other => Err(Error::Command(format!("unexpected real-map mock call: {other}"))),
+            }
+        }
+    }
+
+    fn fast_belt_tech() -> TechState {
+        let mut tech = TechState { offline: false, ..Default::default() };
+        for recipe in [
+            "transport-belt", "underground-belt", "splitter",
+            "fast-transport-belt", "fast-underground-belt", "fast-splitter",
+            "electric-mining-drill", "small-electric-pole", "lightning-rod",
+        ] {
+            tech.enabled.insert(recipe.into());
+        }
+        tech
+    }
+
+    fn real_map_old_supply_rec(map: &RealMap) -> SupplyRec {
+        real_map_old_supply_rec_with(map, "p2:s1-recycle:in", 8.0, 8.0)
+    }
+
+    fn real_map_old_supply_rec_with(map: &RealMap, id: &str, load: f64, cap: f64) -> SupplyRec {
+        let mut entities = Vec::new();
+        let mut feed_tiles = Vec::new();
+        for e in &map.entities {
+            if e.force != "player" {
+                continue;
+            }
+            let ai_entity = matches!(
+                e.name.as_str(),
+                "fast-transport-belt" | "fast-underground-belt" | "fast-splitter" | "small-electric-pole"
+                    | "electric-mining-drill" | "big-mining-drill"
+            );
+            if !ai_entity {
+                continue;
+            }
+            let old_field = 475 <= e.l && e.r <= 575 && 120 <= e.t && e.b <= 210;
+            let old_feed = e.t >= 206 && e.b <= 208 && 297 <= e.l && e.l <= 529;
+            if !(old_field || old_feed) {
+                continue;
+            }
+            let role = if e.kind == "mining-drill" {
+                "drill"
+            } else if matches!(e.name.as_str(), "small-electric-pole") {
+                "power"
+            } else {
+                "mine"
+            };
+            let mut ent = Entity::new(&e.name, e.l, e.t, e.r - e.l, e.b - e.t, e.d);
+            ent.role = role.into();
+            if matches!(e.name.as_str(), "fast-transport-belt") && (e.t >= 206 || e.l == 488) {
+                feed_tiles.push((e.l, e.t));
+            }
+            entities.push(ent);
+        }
+        let drills = entities.iter().filter(|e| e.role == "drill").count() as i64;
+        feed_tiles.sort_unstable();
+        feed_tiles.dedup();
+        SupplyRec {
+            id: id.into(),
+            items: vec!["scrap".into()],
+            target: (297, 193),
+            d: 0,
+            entities,
+            job: Some(1),
+            mines: vec![json!({"item": "scrap", "drills": drills})],
+            feeds: IndexMap::from([("scrap".into(), Feed {
+                tiles: feed_tiles,
+                cap,
+                load,
+                parent: None,
+                tappable: true,
+            })]),
+            fluid: None,
+        }
+    }
+
+    fn real_map_research(packs: f64) -> Json {
+        real_map_research_progress(packs, 0.0)
+    }
+
+    fn real_map_research_progress(units: f64, progress: f64) -> Json {
+        json!({
+            "research": "electromagnetics",
+            "progress": progress,
+            "unit_count": units,
+            "packs": {
+                "electromagnetic-science-pack": {"amount": 1}
+            },
+            "production": {
+                "scrap": {"used": 29739.0},
+                "electromagnetic-science-pack": {"made": 170.6}
+            }
+        })
+    }
+
+    #[test]
+    fn mine_choice_prefers_lasting_field_over_near_exhausted_scrap_leftover() {
+        let mut scans = ScrapScans::fulgora();
+        // Near field: 45 tiles (15x3) holding exactly the live game's 68,203 leftover scrap.
+        // Requested rate is 2/s (two electric drills): the old 8h horizon needed only 57,600
+        // and accepted it, while the ~790-pack measured-ratio horizon needs ~137,700.
+        let mut near_total = 0i64;
+        for y in 0..3 {
+            for x in 1..=15 {
+                let amount = if (x, y) == (15, 2) { 1499 } else { 1516 };
+                scans.ore.insert((x, y), amount);
+                near_total += amount;
+            }
+        }
+        assert_eq!(near_total, 68_203);
+        // Farther field: 27 tiles (9x3) holding 162,000 scrap; two drills cover 24 tiles
+        // (144,000 scrap), enough for both the old 8h and measured-ratio research horizons.
+        for y in 0..3 {
+            for x in 120..129 {
+                scans.ore.insert((x, y), 6_000);
+            }
+        }
+        scans.clusters = vec![
+            cluster("scrap", [0, 0, 20, 10], 68_203, (8.0, 2.0)),
+            cluster("scrap", [115, 0, 135, 10], 162_000, (124.0, 2.0)),
+        ];
+        let ctx = scans.context();
+        let supplier = Supplier::new(ctx).unwrap();
+        let spec = MineSpec::new("scrap", 2);
+        let mine = supplier.find_mine(&spec, (0, 0), &TS::default()).unwrap();
+        assert_eq!(info_i(&mine.info, "reserve"), 162_000, "chosen mine: {:?}", mine.info);
+        assert_eq!(info_i(&mine.info, "drills"), 2);
+        assert!(!info_b(&mine.info, "short_lived"), "rich field should not be short-lived: {:?}", mine.info);
+        assert!(info_f(&mine.info, "required_reserve") > 130_000.0);
+        assert_eq!(mine.info.get("cluster_box").and_then(|v| v.as_array()).map(|v| v.iter().map(|x| x.as_i64().unwrap()).collect::<Vec<_>>()), Some(vec![115, 0, 135, 10]));
+    }
+
+    #[test]
+    fn route_refuses_oil_ocean_shallow_across_12_tiles_but_tunnels_narrow_gaps() {
+        for width in [1i64, 4] {
+            let mut scans = ScrapScans::fulgora();
+            scans.oil_columns = Some((20, 20 + width - 1));
+            let ctx = scans.context();
+            let supplier = Supplier::new(ctx).unwrap();
+            let path = supplier
+                .route(
+                    "transport-belt",
+                    (5, 10),
+                    E,
+                    (45, 10),
+                    E,
+                    &[],
+                    &TS::default(),
+                    true,
+                    true,
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("width {width} is bridgeable by underground-belt: {e}"));
+            assert!(
+                path.iter().any(|e| e.name == "underground-belt"),
+                "width {width} should route an underground-belt under the shallow oil"
+            );
+            assert!(
+                path.iter().all(|e| !(20..20 + width).contains(&e.x) || e.name == "underground-belt" || e.name == "transport-belt" || !e.tiles().any(|t| (20..20 + width).contains(&t.0))),
+                "width {width}: no placed entity may sit on an oil tile"
+            );
+            // Underground endpoints are on land, not on oil-ocean-shallow.
+            for e in path.iter().filter(|e| e.name == "underground-belt") {
+                assert!(!(20..20 + width).contains(&e.x), "width {width}: underground endpoint on oil: {e:?}");
+            }
+        }
+        for width in [5i64, 12] {
+            let mut scans = ScrapScans::fulgora();
+            scans.oil_columns = Some((20, 20 + width - 1));
+            let ctx = scans.context();
+            let supplier = Supplier::new(ctx).unwrap();
+            let err = supplier
+                .route(
+                    "transport-belt",
+                    (5, 10),
+                    E,
+                    (45, 10),
+                    E,
+                    &[],
+                    &TS::default(),
+                    true,
+                    true,
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .expect_err("transport-belt cannot cross a 5/12-tile oil-ocean-shallow gap")
+                .to_string();
+            assert!(err.contains("oil-ocean-shallow"), "width {width}: {err}");
+            assert!(err.contains("water_tile"), "width {width}: {err}");
+            assert!(err.contains("max_distance"), "width {width}: {err}");
+            assert!(err.contains("foundation"), "width {width}: {err}");
+            assert!(err.contains("elevated-rail"), "width {width}: {err}");
+            assert!(err.contains("rail-support-foundations"), "width {width}: {err}");
+            assert!(err.contains("地面铁轨"), "width {width}: {err}");
+        }
+        let mut land = ScrapScans::fulgora();
+        land.oil_columns = None;
+        let ctx = land.context();
+        let supplier = Supplier::new(ctx).unwrap();
+        assert!(
+            supplier
+                .route(
+                    "transport-belt",
+                    (5, 10),
+                    E,
+                    (45, 10),
+                    E,
+                    &[],
+                    &TS::default(),
+                    true,
+                    true,
+                    None,
+                    false,
+                    None,
+                    None
+                )
+                .is_ok(),
+            "control route on dry land should succeed"
+        );
+    }
+
+    #[test]
+    fn extend_marks_unreachable_lasting_field_and_reports_short_lived_bridge() {
+        let mut scans = ScrapScans::fulgora();
+        for y in 0..3 {
+            for x in 1..=14 {
+                let amount = if (x, y) == (14, 2) { 1619 } else { 1624 };
+                scans.ore.insert((x, y), amount);
+            }
+        }
+        for y in 0..3 {
+            for x in 120..138 {
+                scans.ore.insert((x, y), 3_000);
+            }
+        }
+        scans.clusters = vec![
+            cluster("scrap", [0, 0, 20, 10], 68_203, (8.0, 2.0)),
+            cluster("scrap", [115, 0, 145, 10], 162_000, (129.0, 2.0)),
+        ];
+        // Twelve-tile shallow oil strip separates the lasting field from the old leg
+        // (beyond turbo underground max distance 11 too).
+        scans.oil_columns = Some((40, 51));
+        let ctx = scans.context();
+        let mut supplier = Supplier::new(ctx).unwrap();
+        let mut old_belt = Entity::new("transport-belt", 0, 0, 1, 1, E);
+        old_belt.role = "mine".into();
+        let rec = SupplyRec {
+            id: "p2:s1-recycle:in".into(),
+            items: vec!["scrap".into()],
+            target: (0, 0),
+            d: E,
+            entities: vec![old_belt],
+            job: Some(1),
+            mines: vec![json!({"item": "scrap", "drills": 5})],
+            feeds: IndexMap::from([("scrap".into(), Feed {
+                tiles: vec![(0, 0)],
+                cap: 5.0,
+                load: 5.0,
+                parent: None,
+                tappable: true,
+            })]),
+            fluid: None,
+        };
+        supplier.recs.insert(rec.id.clone(), rec);
+        let out = supplier
+            .extend(
+                "p2:s1-recycle:in",
+                "scrap",
+                &[],
+                "instant",
+                "transport-belt",
+                "small-electric-pole",
+                "electric-mining-drill",
+                None,
+                3,
+                6,
+                false,
+            )
+            .unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["short_lived"], true, "must not report plain ok=true: {out}");
+        let ticks = out["lifetime_ticks"].as_i64().unwrap();
+        let required_ticks = out["required_ticks"].as_i64().unwrap();
+        assert!(ticks > 0 && ticks < required_ticks, "{out}");
+        assert_eq!(out["nearest_reachable_lasting_field"], Value::Null, "{out}");
+        assert_eq!(out["nearest_lasting_field"]["amount"], 162_000, "{out}");
+        let why = out["lasting_field_error"].as_str().unwrap_or("");
+        assert!(why.contains("oil-ocean-shallow"), "{out}");
+        assert!(why.contains("water_tile"), "{out}");
+        assert!(why.contains("162000"), "{out}");
+        assert!(out["warning"].as_str().unwrap_or("").contains("oil-ocean-shallow"), "{out}");
+        let rec = supplier.recs.get("p2:s1-recycle:in").unwrap();
+        let last = rec.mines.last().unwrap();
+        assert_eq!(last["short_lived"], true, "{last}");
+        assert_eq!(last["lifetime_ticks"], ticks, "{last}");
+        assert_eq!(last["extends"], true, "{last}");
+    }
+
+    #[test]
+    fn running_low_counts_overlapping_old_and_new_mine_areas_once() {
+        let mut scans = ScrapScans::fulgora();
+        scans.ore.insert((11, 11), 68_203);
+        let ctx = scans.context();
+        let mut supplier = Supplier::new(ctx).unwrap();
+        let mut old = Entity::new("electric-mining-drill", 10, 10, 3, 3, 0);
+        old.role = "drill".into();
+        let mut new = old.clone();
+        new.y = 11; // overlapping mining area
+        let rec = SupplyRec {
+            id: "p2:s1-recycle:in".into(),
+            items: vec!["scrap".into()],
+            target: (0, 0),
+            d: E,
+            entities: vec![old, new],
+            job: Some(1),
+            mines: vec![json!({"item": "scrap", "drills": 1}), json!({"item": "scrap", "drills": 1, "extends": true})],
+            feeds: IndexMap::from([("scrap".into(), Feed {
+                tiles: vec![(0, 0)],
+                cap: 10.0,
+                load: 10.0,
+                parent: None,
+                tappable: true,
+            })]),
+            fluid: None,
+        };
+        supplier.recs.insert(rec.id.clone(), rec);
+        let rows = supplier.running_low().unwrap();
+        let row = rows.iter().find(|r| r["id"] == "p2:s1-recycle:in").expect("low row");
+        assert_eq!(row["reserve"], 68_203, "overlap must not be double counted: {row}");
+        assert_eq!(row["short_lived"], true, "{row}");
+        let (_, shorts) = supplier.running_life_reports().unwrap();
+        assert!(
+            shorts.iter().any(|r| r["id"] == "p2:s1-recycle:in" && r["reserve"] == 68_203),
+            "short_lived report must also list it: {shorts:?}"
+        );
+    }
+
+    #[test]
+    fn scrap_drill_tier_fallback_is_short_lived_below_requested_rate() {
+        let mut scans = ScrapScans::fulgora();
+        // A single rich ore tile can support at most two drill mining areas, never the
+        // five electric drills requested for 5/s; the tier fallback must be marked short-lived.
+        scans.ore.insert((11, 11), 300_000);
+        scans.clusters = vec![cluster("scrap", [0, 0, 30, 30], 300_000, (11.5, 11.5))];
+        let ctx = scans.context();
+        let supplier = Supplier::new(ctx).unwrap();
+        let spec = MineSpec::new("scrap", 5);
+        let mine = supplier.fit_mine_opt(&spec, (0, 0), &TS::default(), false).unwrap();
+        assert!(info_i(&mine.info, "drills") < 5, "tier fallback should reduce drills: {:?}", mine.info);
+        assert_eq!(info_b(&mine.info, "short_lived"), true, "{:?}", mine.info);
+        assert!(info_f(&mine.info, "rate_shortfall") > 1.9, "{:?}", mine.info);
+        assert_eq!(info_i(&mine.info, "reserve"), 300_000, "{:?}", mine.info);
+    }
+
+    #[test]
+    fn measured_scrap_ratio_matches_live_samples_and_790_pack_need() {
+        for (used, made) in [(29_739.0, 170.6), (5_135.0, 30.0)] {
+            let raw = json!({
+                "production": {
+                    "scrap": {"used": used},
+                    "electromagnetic-science-pack": {"made": made}
+                }
+            });
+            let ratio = scrap_ratio_from_production(&raw).expect("measured production ratio");
+            assert!((ratio - 172.0).abs() < 4.0, "used={used} made={made} ratio={ratio}");
+            let need = ratio * 790.0;
+            assert!((130_000.0..=142_000.0).contains(&need), "need for 790 packs: {need}");
+        }
+        // Live fifty_hours values are per-minute averages: 44.4457 and 0.2540.
+        // The old one-decimal rounded output was 44.4 / 0.3 = 148, not ~175.
+        let rate = scrap_ratio_from_production(&json!({
+            "production": {
+                "scrap": {"used": 44.4457},
+                "electromagnetic-science-pack": {"made": 0.2540}
+            }
+        }))
+        .expect("unrounded rate ratio");
+        assert!((rate - 175.0).abs() < 2.0, "rate ratio={rate}");
+        let fallback = theoretical_scrap_per_pack(&crate::rules::gamedata::bundled_space_age())
+            .expect("full recipe tree fallback");
+        assert!(fallback > 172.0 && fallback < 400.0, "conservative fallback={fallback}");
+    }
+
+    #[test]
+    fn scrap_research_lifetime_uses_measured_ratio_not_holmium_only() {
+        let scans = ScrapScans::fulgora();
+        let ctx = scans.context();
+        let supplier = Supplier::new(ctx).unwrap();
+        let need = supplier.research_scrap_need().expect("active electromagnetic research");
+        assert!((130_000.0..=142_000.0).contains(&need), "unexpected scrap need {need}");
+    }
+
+    #[test]
+    fn iron_ore_repair_keeps_near_2h_8h_field_when_far_field_costs_more() {
+        let mut scans = ScrapScans::iron();
+        // Near field: 27 tiles of 740 = 19,980 iron ore (between 2h and 8h for 2 drills).
+        let mut near_total = 0i64;
+        for y in 0..3 {
+            for x in 1..=9 {
+                scans.ore.insert((x, y), 740);
+                near_total += 740;
+            }
+        }
+        assert_eq!(near_total, 19_980);
+        // Farther field: 27 tiles of 2,000; costs much more than 1.5x the near site.
+        for y in 0..3 {
+            for x in 120..129 {
+                scans.ore.insert((x, y), 2_000);
+            }
+        }
+        scans.clusters = vec![
+            cluster("iron-ore", [0, 0, 20, 10], 19_980, (5.0, 2.0)),
+            cluster("iron-ore", [115, 0, 135, 10], 54_000, (124.0, 2.0)),
+        ];
+        let ctx = scans.context();
+        let supplier = Supplier::new(ctx).unwrap();
+        let spec = MineSpec::new("iron-ore", 2);
+        let mine = supplier.find_mine(&spec, (0, 0), &TS::default()).unwrap();
+        assert_eq!(
+            mine.info.get("cluster_box").and_then(|v| v.as_array()).map(|v| v.iter().map(|x| x.as_i64().unwrap()).collect::<Vec<_>>()),
+            Some(vec![0, 0, 20, 10]),
+            "ordinary ore must keep the near 2h-8h site as at 94da584: {:?}",
+            mine.info
+        );
+        assert!(info_i(&mine.info, "reserve") >= 7_200 && info_i(&mine.info, "reserve") < 28_800);
+    }
+
+    fn real_map_context_with_store(
+        map: Arc<RealMap>,
+        research: Json,
+        cluster_filter: Option<[i64; 4]>,
+        store: Option<Arc<crate::world::WorldStore>>,
+        builds: Arc<AtomicUsize>,
+    ) -> LogisticsContext {
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "fulgora".into(),
+            ..Settings::default()
+        }));
+        let bridge: Arc<dyn Bridge> = Arc::new(RealMapBridge { map, research, cluster_filter, builds });
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge,
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(fast_belt_tech()),
+        ));
+        LogisticsContext::new(settings, perception, store, None, None)
+    }
+
+    fn real_map_context(
+        map: Arc<RealMap>,
+        research: Json,
+        cluster_filter: Option<[i64; 4]>,
+    ) -> LogisticsContext {
+        real_map_context_with_store(map, research, cluster_filter, None, Arc::new(AtomicUsize::new(0)))
+    }
+
+    #[test]
+    fn real_map_repair_crosses_shallow_oil_with_fast_underground() {
+        let map = Arc::new(RealMap::load());
+        let ctx = real_map_context(map.clone(), real_map_research(790.0), None);
+        let mut supplier = Supplier::new(ctx).unwrap();
+        let rec = real_map_old_supply_rec(&map);
+        let sid = rec.id.clone();
+        let old_len = rec.entities.len();
+        supplier.recs.insert(sid.clone(), rec);
+        let out = supplier
+            .extend(
+                &sid,
+                "scrap",
+                &[],
+                "instant",
+                "fast-transport-belt",
+                "small-electric-pole",
+                "electric-mining-drill",
+                None,
+                3,
+                6,
+                false,
+            )
+            .unwrap();
+        let rec = supplier.recs.get(&sid).unwrap();
+        let new_ents = &rec.entities[old_len..];
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["short_lived"], false, "{out}");
+        assert_eq!(out["belt"], "fast-transport-belt", "{out}");
+        let drills: Vec<&Entity> = new_ents.iter().filter(|e| e.name == "electric-mining-drill").collect();
+        assert_eq!(drills.len(), 8, "drills={}", drills.len());
+        let reserve = out["reserve"].as_f64().unwrap_or(0.0);
+        let required = out["required_reserve"].as_f64().unwrap_or(f64::INFINITY);
+        assert!(reserve >= required, "reserve={reserve} required={required} out={out}");
+        assert!(required > 130_000.0 && required < 142_000.0, "required={required}");
+        for d in &drills {
+            let (cx, cy) = d.center();
+            assert!(470.0 <= cx && cx <= 559.0 && 326.0 <= cy && cy <= 419.0,
+                "drill outside southern lasting field: {} at ({cx},{cy})", d.name);
+        }
+        // The fast underground pair must tunnel under the 5-tile shallow oil strip at y=292.
+        let mut crossing = None;
+        for e in new_ents.iter().filter(|e| e.name == "fast-underground-belt" && e.ug.as_deref() == Some("input")) {
+            let (dx, dy) = match e.d {
+                0 => (0, -1),
+                4 => (1, 0),
+                8 => (0, 1),
+                12 => (-1, 0),
+                _ => continue,
+            };
+            for k in 2..=10 {
+                let exit = (e.x + dx * k, e.y + dy * k);
+                if new_ents.iter().any(|o| {
+                    o.name == "fast-underground-belt"
+                        && o.ug.as_deref() == Some("output")
+                        && o.tile() == exit
+                }) {
+                    if (1..k).any(|j| {
+                        let t = (e.x + dx * j, e.y + dy * j);
+                        map.terrain(t) == b'O' || map.terrain(t) == b'D'
+                    }) {
+                        crossing = Some((e.x, e.y, exit.0, exit.1));
+                    }
+                }
+            }
+        }
+        assert!(crossing.is_some(), "expected a fast-underground pair crossing the shallow oil: {out}");
+        // No new entity may collide with cliffs or player/blocking entities; neutral
+        // simple-entity ruins are clearable by the real builder (builder.lua clear_naturals)
+        // and are counted explicitly.
+        let new_tiles: HashSet<Tile> = new_ents.iter().flat_map(|e| e.tiles()).collect();
+        for e in new_ents {
+            for t in e.tiles() {
+                assert!(
+                    !map.occupied.contains(&t),
+                    "new {} at {:?} collides with a cliff/entity at {t:?}",
+                    e.name, (e.x, e.y)
+                );
+                assert!(
+                    matches!(map.terrain(t), b'.' | b'T'),
+                    "new {} at {:?} is on non-land tile {t:?} ({:?})",
+                    e.name, (e.x, e.y), map.terrain(t) as char
+                );
+            }
+        }
+        let mut cleared: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut cleared_entities = 0usize;
+        for r in &map.ruins {
+            let hit = (r.l..r.r).any(|x| (r.t..r.b).any(|y| new_tiles.contains(&(x, y))));
+            if hit {
+                cleared_entities += 1;
+                *cleared.entry(r.name.as_str()).or_default() += 1;
+            }
+        }
+        let cleared_tiles = new_tiles.iter().filter(|t| map.terrain(**t) == b'T').count();
+        println!("REAL_MAP_REPAIR cleared_ruins={} cleared_tiles={} breakdown={:?}", cleared_entities, cleared_tiles, cleared);
+        assert!(cleared_entities < 20, "layout clears too many ruins: {cleared_entities} {cleared:?}");
+        let mut items: BTreeMap<&str, usize> = BTreeMap::new();
+        for e in new_ents {
+            *items.entry(e.name.as_str()).or_default() += 1;
+        }
+        println!(
+            "REAL_MAP_REPAIR belt={} belt_length={} underground_pairs={} drills={} rate={} reserve={} required_reserve={} mine_clearable_tiles={} crossing={:?} items={:?} missing={}",
+            out["belt"], out["belt_length"], out["underground_pairs"], out["drills"], out["rate"],
+            out["reserve"], out["required_reserve"], out["clearable_tiles"], crossing, items, out["missing"]
+        );
+    }
+
+    #[test]
+    fn old_field_bridge_drills_cover_the_richest_remaining_tiles() {
+        let map = Arc::new(RealMap::load());
+        // Only the old-field clusters (x470..570, y135..175); the map is already crowded
+        // with the old mine, so drill-tier fallback may select fewer than five drills.
+        let ctx = real_map_context(map.clone(), real_map_research(790.0), Some([470, 135, 570, 175]));
+        let supplier = Supplier::new(ctx).unwrap();
+        let spec = MineSpec::new("scrap", 5);
+        let mine = supplier.fit_mine_opt(&spec, (548, 160), &TS::default(), false).unwrap();
+        assert_eq!(info_b(&mine.info, "short_lived"), true, "{:?}", mine.info);
+        let drills: Vec<&Entity> = mine.entities.iter().filter(|e| e.role == "drill").collect();
+        assert!(!drills.is_empty());
+        let mut covered: HashSet<Tile> = HashSet::new();
+        for d in &drills {
+            covered.extend(supplier.mining_area(d));
+        }
+        let cluster = mine.info.get("cluster_box").and_then(|v| v.as_array()).unwrap();
+        let (bx0, by0, bx1, by1) = (
+            cluster[0].as_i64().unwrap(), cluster[1].as_i64().unwrap(),
+            cluster[2].as_i64().unwrap(), cluster[3].as_i64().unwrap(),
+        );
+        let (richest_tile, richest) = map
+            .scrap_map
+            .iter()
+            .filter(|((x, y), _)| bx0 <= *x && *x < bx1 && by0 <= *y && *y < by1)
+            .max_by_key(|(_, amount)| **amount)
+            .map(|(t, amount)| (*t, *amount))
+            .expect("scrap in bridge cluster");
+        assert!(
+            covered.contains(&richest_tile),
+            "drills must cover richest tile {richest_tile:?} worth {richest}: drills={drills:?} reserve={} info={:?}",
+            info_i(&mine.info, "reserve"), mine.info
+        );
+        assert!(info_i(&mine.info, "reserve") >= 20_000, "rich bridge placement reserve: {:?}", mine.info);
+        println!(
+            "OLD_FIELD_BRIDGE reserve={} drills={} rate={} richest_tile={:?} amount={} positions={:?}",
+            info_i(&mine.info, "reserve"), info_i(&mine.info, "drills"), info_f(&mine.info, "rate"),
+            richest_tile, richest, drills.iter().map(|d| d.center()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn repair_tries_faster_unlocked_belt_tier_across_five_tile_oil_gap() {
+        let mut scans = ScrapScans::fulgora();
+        for y in 0..3 {
+            for x in 30..60 {
+                scans.ore.insert((x, y), 4_000);
+            }
+        }
+        scans.clusters = vec![cluster("scrap", [28, 0, 64, 10], 360_000, (45.0, 1.5))];
+        // Five-tile oil strip between the old feed at x=0 and the lasting field x>=30.
+        scans.oil_columns = Some((10, 14));
+        let ctx = scans.context();
+        let mut supplier = Supplier::new(ctx).unwrap();
+        let mut old_belt = Entity::new("fast-transport-belt", 0, 0, 1, 1, E);
+        old_belt.role = "mine".into();
+        let rec = SupplyRec {
+            id: "p2:s1-recycle:in".into(),
+            items: vec!["scrap".into()],
+            target: (0, 0),
+            d: E,
+            entities: vec![old_belt],
+            job: Some(1),
+            mines: vec![json!({"item": "scrap", "drills": 5})],
+            feeds: IndexMap::from([("scrap".into(), Feed {
+                tiles: vec![(0, 0)],
+                cap: 8.0,
+                load: 8.0,
+                parent: None,
+                tappable: true,
+            })]),
+            fluid: None,
+        };
+        supplier.recs.insert(rec.id.clone(), rec);
+        let out = supplier
+            .extend(
+                "p2:s1-recycle:in", "scrap", &[], "instant",
+                "transport-belt", "small-electric-pole", "electric-mining-drill",
+                None, 3, 6, false,
+            )
+            .unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["belt"], "fast-transport-belt", "must retry faster unlocked tier: {out}");
+        assert_eq!(out["short_lived"], false, "{out}");
+        let rec = supplier.recs.get("p2:s1-recycle:in").unwrap();
+        assert!(
+            rec.entities.iter().any(|e| e.name == "fast-underground-belt" && e.ug.as_deref() == Some("input")),
+            "repair must place a fast-underground pair across the 5-tile gap"
+        );
+    }
+
+    fn seed_old_ore(scans: &mut ScrapScans, drill: &Entity, total: i64) {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let area = mining_area(drill, &data);
+        let n = area.len() as i64;
+        assert!(n > 0);
+        for (i, tile) in area.into_iter().enumerate() {
+            let amount = if i == 0 { total - (total / n) * (n - 1) } else { total / n };
+            scans.ore.insert(tile, amount);
+        }
+    }
+
+    fn seed_iron_line(id: &str, load: f64, cap: f64, old_drill: Entity) -> SupplyRec {
+        let old_belt = Entity::new("transport-belt", 20, 10, 1, 1, E);
+        let mut old_belt = old_belt;
+        old_belt.role = "mine".into();
+        let drill_count = 1;
+        let mut entities = vec![old_drill];
+        entities.push(old_belt);
+        SupplyRec {
+            id: id.into(),
+            items: vec!["iron-ore".into()],
+            target: (20, 10),
+            d: E,
+            entities,
+            job: Some(1),
+            mines: vec![json!({"item": "iron-ore", "drills": drill_count})],
+            feeds: IndexMap::from([("iron-ore".into(), Feed {
+                tiles: vec![(20, 10)],
+                cap,
+                load,
+                parent: None,
+                tappable: true,
+            })]),
+            fluid: None,
+        }
+    }
+
+    fn run_check_world(scans: &ScrapScans, rec: SupplyRec, checks: usize) -> (usize, Vec<Json>) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-mine-check-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::world::WorldStore::new(&dir, &scans.surface);
+        let mut tx = crate::world::WorldTransaction::new("seed-old-line");
+        tx.district_data_updates.insert(
+            "_logistics_supply:bus-main".into(),
+            json!({rec.id.clone(): serde_json::to_value(&rec).unwrap()}),
+        );
+        store.commit(&tx, Some(&scans.surface)).unwrap();
+        let ctx = scans.context_with_store(Some(store));
+        let mut results = Vec::new();
+        for _ in 0..checks {
+            results.push(crate::execution::mining::check(&ctx, true, Some("instant")).unwrap());
+        }
+        let builds = scans.builds.load(Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+        (builds, results)
+    }
+
+    #[test]
+    fn check_repair_does_not_build_for_short_lived_iron_line_above_low_life() {
+        let mut scans = ScrapScans::iron();
+        let mut old_drill = Entity::new("electric-mining-drill", 10, 10, 3, 3, 0);
+        old_drill.role = "drill".into();
+        // 54,000 iron ore under the old drill at use rate min(6.88, 3.0) = 3/s is 5 h of ore.
+        seed_old_ore(&mut scans, &old_drill, 54_000);
+        for y in 1..8 {
+            for x in 40..99 {
+                scans.ore.insert((x, y), 1_000);
+            }
+        }
+        scans.clusters = vec![cluster("iron-ore", [38, 0, 102, 10], 59 * 7 * 1_000, (69.0, 4.0))];
+        let rec = seed_iron_line("iron-long", 6.88, 3.0, old_drill);
+        let (builds, results) = run_check_world(&scans, rec, 4);
+        assert_eq!(builds, 0, "short-lived iron report must not trigger repair: {results:?}");
+        for result in &results {
+            assert!(result["low"].as_array().unwrap().is_empty(), "5 h > LOW_LIFE_H: {result}");
+            assert!(
+                result["short_lived"].as_array().unwrap().iter().any(|row| row["item"] == "iron-ore"),
+                "short-lived report should still exist: {result}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_repair_builds_near_8h_iron_field_once_and_stops() {
+        let mut scans = ScrapScans::iron();
+        let mut old_drill = Entity::new("electric-mining-drill", 10, 10, 3, 3, 0);
+        old_drill.role = "drill".into();
+        // Old ore is 3,000 at 1/s = 50 min, so it is in the legacy low list.
+        seed_old_ore(&mut scans, &old_drill, 3_000);
+        // Near field: 27 tiles * 740 = 19,980 (between 2 h and 8 h at 1/s).
+        for y in 0..3 {
+            for x in 30..=38 {
+                scans.ore.insert((x, y), 740);
+            }
+        }
+        // Far field: 27 tiles * 2,000 = 54,000 (8 h lasting field, costs >1.5x near + 24).
+        for y in 0..3 {
+            for x in 90..=98 {
+                scans.ore.insert((x, y), 2_000);
+            }
+        }
+        scans.clusters = vec![
+            cluster("iron-ore", [28, 0, 42, 10], 19_980, (34.0, 1.5)),
+            cluster("iron-ore", [85, 0, 105, 10], 54_000, (94.0, 1.5)),
+        ];
+        let rec = seed_iron_line("iron-near", 1.0, 1.0, old_drill);
+        let (builds, results) = run_check_world(&scans, rec, 4);
+        assert_eq!(builds, 1, "near 2-8 h field must be built once, not every check: {results:?}");
+        let first_repair = results[0]["repaired"].as_array().unwrap();
+        assert_eq!(first_repair.len(), 1, "{:?}", results[0]);
+        let reserve = first_repair[0]["reserve"].as_i64().unwrap_or(0);
+        assert!((7_200..28_800).contains(&reserve), "must choose near 2-8 h field: {:?}", first_repair[0]);
+    }
+
+    fn real_map_repair_case(
+        map: &Arc<RealMap>,
+        id: &str,
+        load: f64,
+        cap: f64,
+        research: Json,
+    ) -> (Json, Vec<Entity>) {
+        let ctx = real_map_context(map.clone(), research, None);
+        let mut supplier = Supplier::new(ctx).unwrap();
+        let rec = real_map_old_supply_rec_with(map, id, load, cap);
+        let sid = rec.id.clone();
+        let old_len = rec.entities.len();
+        supplier.recs.insert(sid.clone(), rec);
+        let out = supplier
+            .extend(
+                &sid, "scrap", &[], "instant",
+                "fast-transport-belt", "small-electric-pole", "electric-mining-drill",
+                None, 3, 6, false,
+            )
+            .unwrap();
+        let new_ents = supplier.recs.get(&sid).unwrap().entities[old_len..].to_vec();
+        (out, new_ents)
+    }
+
+    fn assert_real_map_layout_clean(map: &RealMap, out: &Json, new_ents: &[Entity]) -> Option<(i64, i64, i64, i64)> {
+        assert_eq!(out["ok"], true, "{out}");
+        let drills: Vec<&Entity> = new_ents.iter().filter(|e| e.name == "electric-mining-drill").collect();
+        for d in &drills {
+            let (cx, cy) = d.center();
+            assert!(470.0 <= cx && cx <= 559.0 && 326.0 <= cy && cy <= 419.0,
+                "drill outside southern lasting field: {} at ({cx},{cy})", d.name);
+        }
+        for e in new_ents {
+            for t in e.tiles() {
+                assert!(!map.occupied.contains(&t), "new {} collides at {t:?}", e.name);
+                assert!(matches!(map.terrain(t), b'.' | b'T'), "new {} on non-land {t:?}", e.name);
+            }
+        }
+        let mut crossing = None;
+        for e in new_ents.iter().filter(|e| e.name == "fast-underground-belt" && e.ug.as_deref() == Some("input")) {
+            let (dx, dy) = match e.d {
+                0 => (0, -1),
+                4 => (1, 0),
+                8 => (0, 1),
+                12 => (-1, 0),
+                _ => continue,
+            };
+            for k in 2..=10 {
+                let exit = (e.x + dx * k, e.y + dy * k);
+                if new_ents.iter().any(|o| {
+                    o.name == "fast-underground-belt"
+                        && o.ug.as_deref() == Some("output")
+                        && o.tile() == exit
+                }) {
+                    if (1..k).any(|j| {
+                        let t = (e.x + dx * j, e.y + dy * j);
+                        map.terrain(t) == b'O' || map.terrain(t) == b'D'
+                    }) {
+                        crossing = Some((e.x, e.y, exit.0, exit.1));
+                    }
+                }
+            }
+        }
+        assert!(crossing.is_some(), "expected fast underground crossing under shallow oil: {out}");
+        crossing
+    }
+
+    fn real_ledger_store() -> (std::path::PathBuf, Arc<crate::world::WorldStore>) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-real-ledger-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(dir.join("worlds")).unwrap();
+        std::fs::write(
+            dir.join("worlds/fulgora.world.json"),
+            include_str!("../../tests/fixtures/fulgora-real-ledger.json"),
+        )
+        .unwrap();
+        let store = crate::world::WorldStore::new(&dir, "fulgora");
+        (dir, store)
+    }
+
+    #[test]
+    fn real_ledger_repair_builds_southern_mine_at_both_progresses() {
+        let map = Arc::new(RealMap::load());
+        for (progress, min_drills) in [(0.7039, 12), (0.266, 12)] {
+            let (dir, store) = real_ledger_store();
+            let builds = Arc::new(AtomicUsize::new(0));
+            let ctx = real_map_context_with_store(
+                map.clone(),
+                real_map_research_progress(3000.0, progress),
+                None,
+                Some(store),
+                builds.clone(),
+            );
+            let result = crate::execution::mining::check(&ctx, true, Some("instant")).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let repaired = result["repaired"].as_array().cloned().unwrap_or_default();
+            let mine = repaired
+                .iter()
+                .find(|row| row["id"] == "p2:s1-recycle:in" && row["ok"] == true)
+                .unwrap_or_else(|| panic!("progress {progress}: p2 was not repaired: {result}"));
+            assert!(
+                mine["drills"].as_i64().unwrap_or(0) >= min_drills,
+                "progress {progress}: {mine}"
+            );
+            assert!(mine["reserve"].as_i64().unwrap_or(0) >= 120_000, "progress {progress}: {mine}");
+            assert_eq!(mine["short_lived"], true, "progress {progress}: {mine}");
+            let shield = mine.get("lightning_shield").unwrap_or_else(|| panic!("progress {progress}: mine repair did not shield lightning: {mine}"));
+            assert_eq!(shield["ok"], true, "progress {progress}: {shield}");
+            assert!(shield["tiles"].as_u64().unwrap_or(0) >= 200, "progress {progress}: {shield}");
+            assert!(
+                result["lightning_shield"].as_array().is_some_and(|rows| !rows.is_empty()),
+                "progress {progress}: check_mines must report lightning shield status: {result}"
+            );
+            assert!(builds.load(Ordering::SeqCst) >= 1, "progress {progress}");
+        }
+    }
+
+    #[test]
+    fn real_map_repair_matches_formal_p2_and_p3_loads() {
+        let map = Arc::new(RealMap::load());
+        let research = real_map_research_progress(3000.0, 0.6208);
+        let (out, ents) = real_map_repair_case(&map, "p2:s1-recycle:in", 19.5556, 1.0, research.clone());
+        let crossing = assert_real_map_layout_clean(&map, &out, &ents);
+        let drills = ents.iter().filter(|e| e.name == "electric-mining-drill").count();
+        let reserve = out["reserve"].as_i64().unwrap_or(0);
+        assert_eq!(drills, 20, "p2 real load drills: {out}");
+        assert_eq!(out["rate"], 20.0, "p2 real load rate: {out}");
+        assert_eq!(crossing, Some((477, 293, 477, 286)), "p2 crossing: {out}");
+        assert!(reserve >= 125_000, "p2 reserve={reserve} out={out}");
+        println!("REAL_MAP_P2_LOAD drills={drills} rate={} reserve={} crossing={:?}", out["rate"], reserve, crossing);
+
+        let (out3, ents3) = real_map_repair_case(&map, "p3:s1-recycle:in", 7.142857, 3.0, research);
+        let crossing3 = assert_real_map_layout_clean(&map, &out3, &ents3);
+        let drills3 = ents3.iter().filter(|e| e.name == "electric-mining-drill").count();
+        let reserve3 = out3["reserve"].as_i64().unwrap_or(0);
+        assert_eq!(drills3, 8, "p3 real load drills: {out3}");
+        assert_eq!(reserve3, 160_685, "p3 reserve: {out3}");
+        assert_eq!(crossing3, Some((477, 293, 477, 286)), "p3 crossing: {out3}");
+        println!("REAL_MAP_P3_LOAD drills={drills3} rate={} reserve={} crossing={:?}", out3["rate"], reserve3, crossing3);
+    }
+
+    #[test]
+    fn check_repair_scrap_real_load_builds_once_then_stops_while_covered() {
+        let map = Arc::new(RealMap::load());
+        let rec = real_map_old_supply_rec_with(&map, "p3:s1-recycle:in", 7.142857, 3.0);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-scrap-check-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::world::WorldStore::new(&dir, "fulgora");
+        let mut tx = crate::world::WorldTransaction::new("seed-scrap-old");
+        tx.district_data_updates.insert(
+            "_logistics_supply:bus-main".into(),
+            json!({rec.id.clone(): serde_json::to_value(&rec).unwrap()}),
+        );
+        store.commit(&tx, Some("fulgora")).unwrap();
+        let builds = Arc::new(AtomicUsize::new(0));
+        let ctx = real_map_context_with_store(
+            map.clone(),
+            real_map_research(790.0),
+            None,
+            Some(store),
+            builds.clone(),
+        );
+        let mut results = Vec::new();
+        for _ in 0..4 {
+            results.push(crate::execution::mining::check(&ctx, true, Some("instant")).unwrap());
+        }
+        let total = builds.load(Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(total, 1, "scrap line should build once then stay covered: {results:?}");
+        let repaired = results[0]["repaired"].as_array().unwrap();
+        assert_eq!(repaired.len(), 1, "first check must build: {:?}", results[0]);
+        assert_eq!(repaired[0]["ok"], true, "{:?}", repaired[0]);
+        assert!(
+            results[1]["short_lived"].as_array().unwrap().is_empty(),
+            "new mine covers remaining need, so no short-lived report/build after first check: {:?}",
+            results[1]
+        );
+        assert!(results[1]["low"].as_array().unwrap().is_empty(), "{:?}", results[1]);
+
+        // Formal p2 line: load 19.5556, cap 1.0, research 3000 at progress 0.6208.
+        // Check 0 builds the 20-drill mine, check 1 may repair the legacy <2h low line,
+        // then checks 2..5 must not build once reserve covers the need.
+        let rec2 = real_map_old_supply_rec_with(&map, "p2:s1-recycle:in", 19.5556, 1.0);
+        let stamp2 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir2 = std::env::temp_dir().join(format!("fai-scrap-check-p2-{}-{stamp2}", std::process::id()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let store2 = crate::world::WorldStore::new(&dir2, "fulgora");
+        let mut tx2 = crate::world::WorldTransaction::new("seed-scrap-p2");
+        tx2.district_data_updates.insert(
+            "_logistics_supply:bus-main".into(),
+            json!({rec2.id.clone(): serde_json::to_value(&rec2).unwrap()}),
+        );
+        store2.commit(&tx2, Some("fulgora")).unwrap();
+        let builds2 = Arc::new(AtomicUsize::new(0));
+        let ctx2 = real_map_context_with_store(
+            map.clone(),
+            real_map_research_progress(3000.0, 0.6208),
+            None,
+            Some(store2),
+            builds2.clone(),
+        );
+        let mut results2 = Vec::new();
+        let mut deltas = Vec::new();
+        for _ in 0..6 {
+            let before = builds2.load(Ordering::SeqCst);
+            results2.push(crate::execution::mining::check(&ctx2, true, Some("instant")).unwrap());
+            deltas.push(builds2.load(Ordering::SeqCst) - before);
+        }
+        let total2 = builds2.load(Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let first = results2[0]["repaired"].as_array().unwrap();
+        assert!(!first.is_empty(), "first check must build: {:?}", results2[0]);
+        assert_eq!(first[0]["drills"], 20, "first p2 build must be 20 drills: {:?}", first[0]);
+        assert!(total2 <= 3, "p2 total builds should be at most 3, deltas={deltas:?} results={results2:?}");
+        assert!(
+            deltas[3] == 0 && deltas[4] == 0 && deltas[5] == 0,
+            "last 3 p2 checks must build nothing, deltas={deltas:?} results={results2:?}"
+        );
+    }
+
+    fn low_iron_scan_for_check() -> (ScrapScans, Entity) {
+        let mut scans = ScrapScans::iron();
+        let mut old_drill = Entity::new("electric-mining-drill", 10, 10, 3, 3, 0);
+        old_drill.role = "drill".into();
+        seed_old_ore(&mut scans, &old_drill, 3_000);
+        for y in 0..3 {
+            for x in 30..=38 {
+                scans.ore.insert((x, y), 740);
+            }
+        }
+        scans.clusters = vec![cluster("iron-ore", [28, 0, 42, 10], 19_980, (34.0, 1.5))];
+        (scans, old_drill)
+    }
+
+    #[test]
+    fn low_iron_line_with_low_power_on_main_network_still_extends() {
+        let (mut scans, old_drill) = low_iron_scan_for_check();
+        scans.power_rows = Some(vec![json!({
+            "status": "needs_power", "raw_status": "low_power", "network": 603
+        })]);
+        scans.pole_networks = Some(json!({"networks": [{
+            "id": 603, "poles": [[0.5, 0.5], [2.5, 0.5]],
+            "gen_ready": 1, "gen_total": 1, "consumers": 1, "starved": 0
+        }]}));
+        let rec = seed_iron_line("iron-low-power", 1.0, 1.0, old_drill);
+        let (builds, results) = run_check_world(&scans, rec, 1);
+        assert_eq!(builds, 1, "low_power on main network must not block extension: {results:?}");
+        assert_eq!(results[0]["repaired"][0]["ok"], true, "{results:?}");
+        let row = results[0]["low"].as_array().unwrap().iter()
+            .find(|r| r["id"] == "iron-low-power").expect("low row");
+        assert_eq!(row["low_power_drills"], 1, "{row}");
+        assert_eq!(row["isolated_drills"], 0, "{row}");
+        assert_eq!(row["power_state"], "low_power", "{row}");
+        assert!(row["reserve"].as_i64().unwrap_or(0) >= 3_000, "{row}");
+        assert!(row["repair_skipped_reason"].is_null(), "{row}");
+    }
+
+    #[test]
+    fn low_iron_line_with_one_missing_drill_still_extends() {
+        let (mut scans, old_drill) = low_iron_scan_for_check();
+        let mut missing_drill = Entity::new("electric-mining-drill", 10, 16, 3, 3, 0);
+        missing_drill.role = "drill".into();
+        let old_belt = {
+            let mut b = Entity::new("transport-belt", 20, 10, 1, 1, E);
+            b.role = "mine".into();
+            b
+        };
+        scans.power_rows = Some(vec![
+            json!({"status": "powered", "raw_status": "working", "network": 603}),
+            json!({"status": "missing"}),
+        ]);
+        let rec = SupplyRec {
+            id: "iron-missing-drill".into(),
+            items: vec!["iron-ore".into()],
+            target: (20, 10),
+            d: E,
+            entities: vec![old_drill, missing_drill, old_belt],
+            job: Some(1),
+            mines: vec![json!({"item": "iron-ore", "drills": 2})],
+            feeds: IndexMap::from([("iron-ore".into(), Feed {
+                tiles: vec![(20, 10)],
+                cap: 1.0,
+                load: 1.0,
+                parent: None,
+                tappable: true,
+            })]),
+            fluid: None,
+        };
+        let (builds, results) = run_check_world(&scans, rec, 1);
+        assert_eq!(builds, 1, "missing drill must only lower the line count, not block extension: {results:?}");
+        assert_eq!(results[0]["repaired"][0]["ok"], true, "{results:?}");
+        let row = results[0]["low"].as_array().unwrap().iter()
+            .find(|r| r["id"] == "iron-missing-drill").expect("low row");
+        assert_eq!(row["missing_drills"], 1, "{row}");
+        assert_eq!(row["isolated_drills"], 0, "{row}");
+        assert!(row["repair_skipped_reason"].is_null(), "{row}");
+    }
+
+    #[test]
+    fn isolated_line_with_failed_link_repair_is_reported_not_covered() {
+        let (mut scans, old_drill) = low_iron_scan_for_check();
+        let mut old_pole = Entity::new("small-electric-pole", 12, 10, 1, 1, N);
+        old_pole.role = "power".into();
+        let old_belt = {
+            let mut b = Entity::new("transport-belt", 20, 10, 1, 1, E);
+            b.role = "mine".into();
+            b
+        };
+        scans.power_rows = Some(vec![json!({
+            "status": "needs_power", "raw_status": "no_power", "network": 734
+        })]);
+        scans.pole_networks = Some(json!({"networks": [
+            {
+                "id": 603, "poles": [[10000.5, 10000.5], [10002.5, 10000.5]],
+                "gen_ready": 1, "gen_total": 1, "consumers": 4, "starved": 0
+            },
+            {
+                "id": 734, "poles": [[12.5, 10.5]],
+                "gen_ready": 0, "gen_total": 0, "consumers": 1, "starved": 1
+            }
+        ]}));
+        let rec = SupplyRec {
+            id: "iron-isolated".into(),
+            items: vec!["iron-ore".into()],
+            target: (20, 10),
+            d: E,
+            entities: vec![old_drill, old_pole, old_belt],
+            job: Some(1),
+            mines: vec![json!({"item": "iron-ore", "drills": 1})],
+            feeds: IndexMap::from([("iron-ore".into(), Feed {
+                tiles: vec![(20, 10)],
+                cap: 1.0,
+                load: 1.0,
+                parent: None,
+                tappable: true,
+            })]),
+            fluid: None,
+        };
+        let (builds, results) = run_check_world(&scans, rec, 1);
+        assert_eq!(builds, 0, "isolated line whose link repair failed must not extend: {results:?}");
+        assert_eq!(results[0]["repaired"], json!([]), "{results:?}");
+        let row = results[0]["short_lived"].as_array().unwrap().iter()
+            .find(|r| r["id"] == "iron-isolated").expect("isolated short-lived row");
+        assert_eq!(row["isolated_drills"], 1, "{row}");
+        assert_eq!(row["reserve"], 0, "isolated reserve must not count as covered: {row}");
+        assert_eq!(row["repair_skipped_reason"], "network_isolated_repair_failed", "{row}");
+        assert_eq!(results[0]["power_repair"]["ok"], false, "{results:?}");
+    }
+
+    #[test]
+    fn check_repairs_two_low_iron_lines_with_fresh_map_cache_between_builds() {
+        let (mut scans, old_drill) = low_iron_scan_for_check();
+        scans.block_scan_after_build = true;
+        let rec_a = seed_iron_line("iron-a", 1.0, 1.0, old_drill.clone());
+        let rec_b = seed_iron_line("iron-b", 1.0, 1.0, old_drill);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-two-lines-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::world::WorldStore::new(&dir, "nauvis");
+        let mut tx = crate::world::WorldTransaction::new("seed-two-lines");
+        tx.district_data_updates.insert(
+            "_logistics_supply:bus-main".into(),
+            json!({
+                "iron-a": serde_json::to_value(&rec_a).unwrap(),
+                "iron-b": serde_json::to_value(&rec_b).unwrap(),
+            }),
+        );
+        store.commit(&tx, Some("nauvis")).unwrap();
+        let ctx = scans.context_with_store(Some(store));
+        let result = crate::execution::mining::check(&ctx, true, Some("instant")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(scans.builds.load(Ordering::SeqCst), 1,
+            "second line must see the map after the first build (caches cleared): {result}");
+        let repaired = result["repaired"].as_array().unwrap();
+        assert_eq!(repaired.len(), 2, "{result}");
+        assert_eq!(repaired[0]["id"], "iron-a", "{result}");
+        assert_eq!(repaired[0]["ok"], true, "{result}");
+        assert_eq!(repaired[1]["id"], "iron-b", "{result}");
+        assert_eq!(repaired[1]["ok"], false, "{result}");
     }
 }

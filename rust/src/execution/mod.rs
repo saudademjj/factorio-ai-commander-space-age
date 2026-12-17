@@ -1,4 +1,6 @@
 pub(crate) mod bootstrap;
+pub(crate) mod byproduct_sink;
+pub(crate) mod lab_spoilage_sink;
 pub(crate) mod bots;
 mod character;
 mod chemical_manifold;
@@ -25,6 +27,7 @@ pub mod lane_selection;
 mod mining_crossing;
 mod mining_rail;
 pub(crate) mod rail_supply;
+pub(crate) mod recycler_repair;
 mod retrofits;
 mod repair;
 mod producer_repair;

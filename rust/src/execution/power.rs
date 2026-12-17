@@ -1408,9 +1408,9 @@ fn build_verified_rods(
     candidates: Vec<crate::geometry::templates::base::Entity>,
     mode: &str,
     label: &str,
-) -> Result<()> {
+) -> Result<usize> {
     if candidates.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let surface = ctx.surface();
     let check = ctx.bridge().call("check_placement", json!({
@@ -1431,8 +1431,9 @@ fn build_verified_rods(
         .map(|(_, e)| e)
         .collect();
     if ok_rods.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
+    let count = ok_rods.len();
     let built = ctx.bridge().call("build", json!({
         "entities": ctx.to_specs(&ok_rods),
         "surface": surface,
@@ -1456,8 +1457,10 @@ fn build_verified_rods(
                 super::district::store(ctx)?.commit_tx(&tx, Some(&surface))?;
             }
         }
+        Ok(count)
+    } else {
+        Ok(0)
     }
-    Ok(())
 }
 
 fn existing_fulgora_rods(ctx: &LogisticsContext) -> Result<Vec<((f64, f64), f64)>> {
@@ -1550,27 +1553,40 @@ pub(super) fn shield_bus_lightning(ctx: &LogisticsContext, mode: &str) -> Result
             }
         }
     }
-    build_verified_rods(ctx, planned, mode, "fulgora-bus-shield")
+    let _ = build_verified_rods(ctx, planned, mode, "fulgora-bus-shield")?;
+    Ok(())
 }
 
 /// Protect a specific set of Fulgora tiles (e.g. newly built mines, belts,
 /// pipes, pumps, or power relays) with nearby 1x1 lightning rods so every tile
 /// stays strictly inside Factorio's 15-tile lightning-rod protection radius.
-pub(super) fn shield_tiles_lightning(
+pub(crate) fn shield_tiles_lightning(
     ctx: &LogisticsContext,
     tiles: &[Tile],
     mode: &str,
     avoid_future_bus: bool,
-) -> Result<()> {
+) -> Result<Json> {
     if mode == "ghost"
         || tiles.is_empty()
         || crate::rules::surface_ctx::canonical_planet(&ctx.surface()) != "fulgora"
     {
-        return Ok(());
+        return Ok(json!({
+            "ok": true, "skipped": true, "tiles": tiles.len(), "rods_built": 0,
+            "uncovered_count": 0, "uncovered_tiles": [], "uncovered_tiles_truncated": false
+        }));
     }
     let data = ctx.data();
     if !ctx.tech().entity_enabled("lightning-rod", &data) {
-        return Ok(());
+        let mut sample: Vec<Tile> = tiles.to_vec();
+        sample.sort_unstable();
+        sample.dedup();
+        return Ok(json!({
+            "ok": false, "tiles": sample.len(), "rods_built": 0,
+            "uncovered_count": sample.len(),
+            "uncovered_tiles": sample.iter().take(32).map(|t| json!([t.0, t.1])).collect::<Vec<_>>(),
+            "uncovered_tiles_truncated": sample.len() > 32,
+            "reason": "lightning-rod technology not enabled",
+        }));
     }
     let (_, banned) = ctx.zones()?;
     let active_bus = if avoid_future_bus {
@@ -1610,6 +1626,7 @@ pub(super) fn shield_tiles_lightning(
         false
     };
     let mut taken: HashSet<Tile> = tiles.iter().copied().collect();
+    let mut rods_built = 0usize;
     for _pass in 0..2 {
         let mut rods = existing_fulgora_rods(ctx)?;
         let mut exposed: Vec<(f64, f64)> = tiles
@@ -1618,7 +1635,7 @@ pub(super) fn shield_tiles_lightning(
             .filter(|&pt| rods.iter().all(|&(pos, rad)| dist_f(pos, pt) > rad))
             .collect();
         if exposed.is_empty() {
-            return Ok(());
+            break;
         }
         let mut planned = Vec::new();
         while let Some(pt) = exposed.first().copied() {
@@ -1677,9 +1694,27 @@ pub(super) fn shield_tiles_lightning(
         if planned.is_empty() {
             break;
         }
-        build_verified_rods(ctx, planned, mode, "fulgora-shield")?;
+        rods_built += build_verified_rods(ctx, planned, mode, "fulgora-shield")?;
     }
-    Ok(())
+    let final_rods = existing_fulgora_rods(ctx)?;
+    let mut uncovered: Vec<Tile> = tiles
+        .iter()
+        .copied()
+        .filter(|&(x, y)| {
+            let pt = (x as f64 + 0.5, y as f64 + 0.5);
+            final_rods.iter().all(|&(pos, rad)| dist_f(pos, pt) > rad)
+        })
+        .collect();
+    uncovered.sort_unstable();
+    uncovered.dedup();
+    Ok(json!({
+        "ok": uncovered.is_empty(),
+        "tiles": tiles.len(),
+        "rods_built": rods_built,
+        "uncovered_count": uncovered.len(),
+        "uncovered_tiles": uncovered.iter().take(32).map(|t| json!([t.0, t.1])).collect::<Vec<_>>(),
+        "uncovered_tiles_truncated": uncovered.len() > 32,
+    }))
 }
 
 /// Shield all logistics supply records (mines, belts, pipes, pumps) and AI assets
@@ -1688,9 +1723,9 @@ pub(crate) fn shield_fulgora_logistics(
     ctx: &LogisticsContext,
     mode: &str,
     avoid_future_bus: bool,
-) -> Result<()> {
+) -> Result<Json> {
     if mode == "ghost" || crate::rules::surface_ctx::canonical_planet(&ctx.surface()) != "fulgora" {
-        return Ok(());
+        return Ok(json!({"ok": true, "skipped": true, "tiles": 0, "rods_built": 0, "uncovered_count": 0, "uncovered_tiles": []}));
     }
     let mut tiles: Vec<Tile> = Vec::new();
     if let Ok(sup) = crate::logistics::mining::Supplier::new(ctx.clone()) {

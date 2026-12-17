@@ -423,6 +423,15 @@ impl<'a> FluidSupplier<'a> {
     }
 
     fn route(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>) -> Result<Vec<Entity>> {
+        self.route_oriented(fluid, start, goals, world, planned, avoid, first, false)
+    }
+
+    fn route_branch(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS) -> Result<Vec<Entity>> {
+        self.route_oriented(fluid, start, goals, world, planned, avoid, Some(FIRST_CRUDE), true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_oriented(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>, branch_from_source: bool) -> Result<Vec<Entity>> {
         let pts: Vec<Tile> = std::iter::once(start).chain(goals.iter().copied()).collect();
         let occ: HashSet<Tile> = world.iter().chain(planned.iter()).filter(|e| is_sa_fluid_entity(&e.name)).flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
         let back: Vec<i64> = [N, E, S, W].into_iter().filter(|d| occ.contains(&add(start, opposite(*d), 1))).collect();
@@ -467,8 +476,19 @@ impl<'a> FluidSupplier<'a> {
                     };
                     let bad = Self::self_issues(&path);
                     if bad.is_empty() {
-                        match router.with_pumps(&path, first, PUMP_SPAN) {
-                            Ok(p) => return Ok(p),
+                        let reversed: Vec<Entity> = if branch_from_source {
+                            path.iter().rev().cloned().collect()
+                        } else {
+                            path.clone()
+                        };
+                        match router.with_pumps(&reversed, first, PUMP_SPAN) {
+                            Ok(p) => {
+                                return Ok(if branch_from_source {
+                                    p.into_iter().rev().collect()
+                                } else {
+                                    p
+                                });
+                            }
                             Err(e) if is_pipe_err(&e) => {
                                 err = e.to_string();
                                 break;
@@ -1250,7 +1270,7 @@ impl<'a> FluidSupplier<'a> {
                     let pipe_tiles: HashSet<Tile> = planned.iter().filter(|e| e.name == PIPE).map(|e| e.tile()).collect();
                     let all_t: HashSet<Tile> = planned.iter().map(|e| e.tile()).collect();
                     let goals: HashSet<Tile> = neighbours(&pipe_tiles).into_iter().filter(|t| !all_t.contains(t)).collect();
-                    let br = self.route(fluid, *o, &goals, world, &planned, avoid, None)?;
+                    let br = self.route_branch(fluid, *o, &goals, world, &planned, avoid)?;
                     planned.extend(br.iter().cloned());
                     branches.push(br);
                 }
@@ -1316,7 +1336,12 @@ impl<'a> FluidSupplier<'a> {
                 }
                 let mut anc: Vec<Tile> = anchors.to_vec();
                 anc.extend(poles.iter().chain(pj_poles.iter()).map(|e| e.tile()));
-                let pp = self.pump_poles_on_fill(&main, &anc, pole, &mut taken, avoid, pole_fill.as_ref())?;
+                let mut pp = Vec::new();
+                for path in std::iter::once(&main).chain(branches.iter()) {
+                    let added = self.pump_poles_on_fill(path, &anc, pole, &mut taken, avoid, pole_fill.as_ref())?;
+                    anc.extend(added.iter().map(|e| e.tile()));
+                    pp.extend(added);
+                }
                 let n_poles = (poles.len() + pj_poles.len() + pp.len()) as i64;
                 planned.extend(poles);
                 planned.extend(pp);
@@ -2186,6 +2211,196 @@ mod tests {
         assert_eq!(tee_distance_band(1141.0, true), TeeBand::Skip);
         // Manufactured fluids without a natural source keep Primary regardless of distance.
         assert_eq!(tee_distance_band(1141.0, false), TeeBand::Primary);
+    }
+
+    struct FluidSupplyBridge {
+        wells: Vec<(i64, i64, f64)>,
+    }
+
+    impl crate::core::Bridge for FluidSupplyBridge {
+        fn call(&self, cmd: &str, args: Json) -> crate::core::Result<Json> {
+            match cmd {
+                "ping" => Ok(json!({"ok": true, "tick": 1})),
+                "get_config" => Ok(json!({"human_margin": 2, "build_mode": "instant", "free_materials": false})),
+                "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                "enemy_bases" => Ok(json!({"points": []})),
+                "generate_chunks" => Ok(json!({"missing": 0})),
+                "scan_area" => {
+                    let a = args["area"].as_array().unwrap();
+                    let x0 = a[0][0].as_i64().unwrap();
+                    let y0 = a[0][1].as_i64().unwrap();
+                    let x1 = a[1][0].as_i64().unwrap();
+                    let y1 = a[1][1].as_i64().unwrap();
+                    let w = (x1 - x0).max(1) as usize;
+                    let h = (y1 - y0).max(1) as usize;
+                    Ok(json!({
+                        "x0": x0, "y0": y0, "w": w, "h": h,
+                        "rows": vec![json!(".".repeat(w)); h],
+                        "belts": []
+                    }))
+                }
+                "scan_resources" => {
+                    let wants_crude = args["names"]
+                        .as_array()
+                        .is_some_and(|names| names.iter().any(|n| n == CRUDE));
+                    let clusters: Vec<Json> = if wants_crude {
+                        self.wells
+                            .iter()
+                            .map(|&(x, y, _)| {
+                                json!({
+                                    "resource": CRUDE,
+                                    "box": [x - 3, y - 3, x + 4, y + 4],
+                                    "center": {"x": x as f64 + 0.5, "y": y as f64 + 0.5}
+                                })
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(json!({"clusters": clusters}))
+                }
+                "resource_entities" => {
+                    let a = args["area"].as_array().unwrap();
+                    let x0 = a[0][0].as_f64().unwrap();
+                    let y0 = a[0][1].as_f64().unwrap();
+                    let x1 = a[1][0].as_f64().unwrap();
+                    let y1 = a[1][1].as_f64().unwrap();
+                    let rows: Vec<Json> = self
+                        .wells
+                        .iter()
+                        .filter(|&&(x, y, _)| {
+                            let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+                            x >= x0 && x <= x1 && y >= y0 && y <= y1
+                        })
+                        .map(|&(x, y, amount)| {
+                            json!({"name": CRUDE, "x": x as f64 + 0.5, "y": y as f64 + 0.5, "amount": amount})
+                        })
+                        .collect();
+                    Ok(json!({"entities": rows}))
+                }
+                "check_placement" => Ok(json!({
+                    "preflight": {"conflict": 0, "exists": 0, "ok": 1},
+                    "conflicts": []
+                })),
+                "build" => Ok(json!({"accepted": true, "job": 1})),
+                "job_status" => Ok(json!({"id": 1, "state": "done"})),
+                other => Err(crate::core::Error::Command(format!(
+                    "unexpected fluid supply mock call: {other}"
+                ))),
+            }
+        }
+    }
+
+    fn crude_supply_entities(wells: Vec<(i64, i64, f64)>, target: Tile) -> Vec<Entity> {
+        use crate::core::Settings;
+        use crate::logistics::base::LogisticsContext;
+        use crate::perception::scanner::PerceptionEngine;
+        use crate::rules::TechState;
+        use std::sync::{Arc, RwLock};
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-fluid-branch-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::world::WorldStore::new(&dir, "nauvis");
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            state_file: dir.join("world_state.json"),
+            ..Settings::default()
+        }));
+        let bridge: Arc<dyn crate::core::Bridge> =
+            Arc::new(FluidSupplyBridge { wells });
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge,
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store),
+            Some("bus-test".into()),
+            None,
+        );
+        let mut sup = Supplier::new(ctx.clone()).unwrap();
+        let mut fl = FluidSupplier::new(ctx, &mut sup);
+        let result = fl
+            .supply(
+                "oil-test",
+                CRUDE,
+                target,
+                3.0,
+                &[],
+                "instant",
+                "small-electric-pole",
+                0.0,
+                1,
+                &[],
+                false,
+            )
+            .unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        let entities = fl.sup.recs.get("oil-test").unwrap().entities.clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        entities
+    }
+
+    #[test]
+    fn far_well_side_branches_get_properly_directed_covered_pumps() {
+        let target = (50, 50);
+        let cases = [
+            ("horizontal", vec![(70, 50, 60_000.0), (470, 50, 60_000.0)]),
+            ("vertical", vec![(50, 70, 60_000.0), (50, 470, 60_000.0)]),
+            ("bent", vec![(70, 50, 60_000.0), (270, 270, 60_000.0)]),
+        ];
+        let data = crate::rules::gamedata::bundled_space_age();
+        for (label, wells) in cases {
+            let entities = crude_supply_entities(wells, target);
+            let pumps: Vec<&Entity> = entities.iter().filter(|e| e.name == PUMP).collect();
+            assert!(!pumps.is_empty(), "{label}: far branch must contain a pump");
+            let poles: Vec<&Entity> = entities
+                .iter()
+                .filter(|e| data.poles.contains_key(&e.name))
+                .collect();
+            for pump in &pumps {
+                let next = add(pump.tile(), pump.d, 1);
+                assert!(
+                    dist_i(next, target) < dist_i(pump.tile(), target),
+                    "{label}: branch pump at {:?} dir {} must push from the well toward the trunk (next {:?})",
+                    pump.tile(),
+                    pump.d,
+                    next
+                );
+                let covered = poles.iter().any(|pole| {
+                    data.poles
+                        .get(&pole.name)
+                        .is_some_and(|spec| pole_covers_entity(pole.tile(), spec, pump))
+                });
+                assert!(
+                    covered,
+                    "{label}: branch pump at {:?} is not covered by any placed pole",
+                    pump.tile()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_well_side_branch_gets_no_pump() {
+        let entities = crude_supply_entities(
+            vec![(70, 50, 60_000.0), (90, 50, 60_000.0)],
+            (50, 50),
+        );
+        assert!(
+            !entities.iter().any(|e| e.name == PUMP),
+            "a short side branch must not add a pump"
+        );
     }
 
     #[test]

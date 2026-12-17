@@ -27,7 +27,7 @@ use crate::rules::{GameData, TechState};
 use crate::world::{ExecUnit, Plan, PlanStep, WorldTransaction};
 use indexmap::IndexMap;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Step kinds placement puts on the bus as a module slot, east of the ones there.
@@ -149,6 +149,8 @@ pub(crate) struct ResearchBottleneckReport {
     pub unpowered_labs: u64,
     pub active_labs: u64,
     pub missing_pack_labs: u64,
+    pub unfed_labs: u64,
+    pub unfed_labs_by_missing_pack: IndexMap<String, u64>,
     pub idle_labs_by_missing_pack: IndexMap<String, u64>,
     pub bottleneck_pack: Option<String>,
     pub deficit_per_s: f64,
@@ -195,6 +197,8 @@ impl ResearchBottleneckReport {
             "unpowered_labs": self.unpowered_labs,
             "active_labs": self.active_labs,
             "missing_pack_labs": self.missing_pack_labs,
+            "unfed_labs": self.unfed_labs,
+            "unfed_labs_by_missing_pack": self.unfed_labs_by_missing_pack,
             "idle_labs_by_missing_pack": self.idle_labs_by_missing_pack,
             "bottleneck": self.bottleneck_pack,
             "bottleneck_pack": self.bottleneck_pack,
@@ -221,10 +225,84 @@ impl ResearchBottleneckReport {
             "bottleneck_pack": self.bottleneck_pack,
             "deficit_per_s": py_round(self.deficit_per_s, 3),
             "missing_pack_labs": self.missing_pack_labs,
+            "unfed_labs": self.unfed_labs,
             "idle_labs_by_missing_pack": self.idle_labs_by_missing_pack,
             "summary": self.summary,
         })
     }
+}
+
+/// Attach the world store's lab-block feed routes to a `research_supply` reply.
+pub(crate) fn attach_lab_blocks(raw: &mut Json, ctx: &LogisticsContext, surface: &str) {
+    let blocks = lab_block_feeds(ctx, surface);
+    if blocks.is_empty() {
+        return;
+    }
+    let rows: Vec<Json> = blocks
+        .into_iter()
+        .map(|(x, y, packs)| json!({"x": x, "y": y, "packs": packs}))
+        .collect();
+    raw["lab_blocks"] = json!(rows);
+}
+
+/// Lab world center tile -> packs routed to that lab's `lab_chain`/`sa_biolab` block.
+pub(crate) fn lab_block_feeds(ctx: &LogisticsContext, surface: &str) -> Vec<(i64, i64, Vec<String>)> {
+    let Some(store) = ctx.store.as_ref() else {
+        return Vec::new();
+    };
+    store
+        .with_snapshot(Some(surface), |snapshot| {
+            let mut out = Vec::new();
+            for blob in snapshot.district_data.values() {
+                let Some(state) = blob.get("bus_state") else {
+                    continue;
+                };
+                let Ok(bus) = serde_json::from_value::<BusState>(state.clone()) else {
+                    continue;
+                };
+                for module in bus.modules.iter().chain(bus.detached.iter()) {
+                    if !matches!(module.kind.as_str(), "lab_chain" | "sa_biolab") {
+                        continue;
+                    }
+                    let mut packs: Vec<String> = module
+                        .info
+                        .get("packs")
+                        .and_then(Json::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Json::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    if packs.is_empty() {
+                        for port in &module.ports {
+                            if port.kind == "in" {
+                                for item in &port.items {
+                                    if !packs.contains(item) {
+                                        packs.push(item.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if packs.is_empty() {
+                        continue;
+                    }
+                    for entity in &module.entities {
+                        if !matches!(entity.name.as_str(), "lab" | "biolab") {
+                            continue;
+                        }
+                        let center = entity.center();
+                        out.push((
+                            center.0.floor() as i64,
+                            center.1.floor() as i64,
+                            packs.clone(),
+                        ));
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn analyze_research_bottleneck(
@@ -264,6 +342,8 @@ pub(crate) fn analyze_research_bottleneck(
             unpowered_labs: 0,
             active_labs: 0,
             missing_pack_labs: 0,
+            unfed_labs: 0,
+            unfed_labs_by_missing_pack: IndexMap::new(),
             idle_labs_by_missing_pack: IndexMap::new(),
             bottleneck_pack: None,
             deficit_per_s: 0.0,
@@ -309,6 +389,8 @@ pub(crate) fn analyze_research_bottleneck(
             unpowered_labs,
             active_labs: raw_compatible.saturating_sub(unpowered_labs),
             missing_pack_labs: 0,
+            unfed_labs: 0,
+            unfed_labs_by_missing_pack: IndexMap::new(),
             idle_labs_by_missing_pack: IndexMap::new(),
             bottleneck_pack: None,
             deficit_per_s: 0.0,
@@ -361,14 +443,135 @@ pub(crate) fn analyze_research_bottleneck(
         );
     }
 
+    let mut unfed_labs: u64 = 0;
+    let mut powered_unfed_any: u64 = 0;
+    let mut powered_unfed_by_pack: IndexMap<String, u64> = IndexMap::new();
+    let mut removed_missing_pack_labs: u64 = 0;
+    let mut lab_blocks: HashMap<(i64, i64), HashSet<&str>> = HashMap::new();
+    for block in raw["lab_blocks"].as_array().into_iter().flatten() {
+        let Some((x, y)) = block["x"].as_i64().zip(block["y"].as_i64()) else {
+            continue;
+        };
+        let packs: HashSet<&str> = block["packs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+            .collect();
+        lab_blocks.insert((x, y), packs);
+    }
+    let mut adjusted_packs: HashSet<String> = HashSet::new();
+    if !lab_blocks.is_empty() {
+        if let Some(details) = raw["lab_positions"].as_array() {
+            for detail in details {
+                let Some((x, y)) = detail["x"].as_i64().zip(detail["y"].as_i64()) else {
+                    continue;
+                };
+                let Some(fed) = lab_blocks.get(&(x, y)) else {
+                    continue;
+                };
+                if detail["compatible"].as_bool() == Some(false) {
+                    continue;
+                }
+                let powered = detail["powered"].as_bool().unwrap_or(false);
+                let active = detail["active"].as_bool().unwrap_or(false);
+                let units = detail["units"].as_f64().unwrap_or(0.0).max(0.0);
+                let missing: HashSet<&str> = detail["missing"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Json::as_str)
+                    .collect();
+                let mut lab_unfed = false;
+                let mut has_routed_missing = false;
+                for pack in &required_packs {
+                    let Some(row) = packs.get_mut(pack) else {
+                        continue;
+                    };
+                    if fed.contains(pack.as_str()) {
+                        if powered && active && missing.contains(pack.as_str()) {
+                            has_routed_missing = true;
+                        }
+                    } else {
+                        lab_unfed = true;
+                        if powered {
+                            *powered_unfed_by_pack.entry(pack.clone()).or_insert(0) += 1;
+                        }
+                        if powered && active {
+                            row.need_per_s = (row.need_per_s - units * row.amount).max(0.0);
+                            if missing.contains(pack.as_str()) {
+                                row.missing_labs = row.missing_labs.saturating_sub(1);
+                            }
+                            adjusted_packs.insert(pack.clone());
+                        }
+                    }
+                }
+                if lab_unfed {
+                    unfed_labs += 1;
+                    if powered {
+                        powered_unfed_any += 1;
+                    }
+                }
+                if powered && active && !missing.is_empty() && !has_routed_missing {
+                    removed_missing_pack_labs += 1;
+                }
+            }
+        }
+    }
+    for pack in &adjusted_packs {
+        if let Some(row) = packs.get_mut(pack) {
+            row.need_per_s = py_round(row.need_per_s, 3);
+            row.deficit_per_s = (row.need_per_s - row.made_per_s).max(0.0);
+            row.surplus_per_s = (row.made_per_s - row.need_per_s).max(0.0);
+        }
+    }
+    let mut unfed_labs_by_missing_pack = IndexMap::new();
+    if unfed_labs > 0 {
+        for pack in &required_packs {
+            let count = raw["lab_positions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|detail| {
+                    let (x, y) = detail["x"].as_i64().zip(detail["y"].as_i64())?;
+                    let fed = lab_blocks.get(&(x, y))?;
+                    (detail["compatible"].as_bool() != Some(false) && !fed.contains(pack.as_str()))
+                        .then_some(())
+                })
+                .count() as u64;
+            if count > 0 {
+                unfed_labs_by_missing_pack.insert(pack.clone(), count);
+            }
+        }
+    }
+    idle_labs_by_missing_pack.clear();
+    for (pack, row) in &packs {
+        if row.missing_labs > 0 {
+            idle_labs_by_missing_pack.insert(pack.clone(), row.missing_labs);
+        }
+    }
+
     let max_missing = packs.values().map(|p| p.missing_labs).max().unwrap_or(0);
-    let missing_pack_labs = raw["missing_pack_labs"].as_u64().unwrap_or(max_missing).max(max_missing);
+    let raw_missing_pack_labs = raw["missing_pack_labs"].as_u64();
+    let missing_pack_labs = match raw_missing_pack_labs {
+        Some(v) => v.saturating_sub(removed_missing_pack_labs).max(max_missing),
+        None => max_missing,
+    };
     let mut compatible_labs = raw_compatible;
     if compatible_labs == 0 && missing_pack_labs > 0 {
         compatible_labs = missing_pack_labs + unpowered_labs;
     }
     let labs = raw_labs.max(compatible_labs);
     let active_labs = compatible_labs.saturating_sub(unpowered_labs);
+    let no_fed_pack = if active_labs > 0 {
+        required_packs.iter().find_map(|pack| {
+            let n = powered_unfed_by_pack.get(pack).copied().unwrap_or(0);
+            (n > 0 && n >= active_labs).then(|| pack.clone())
+        })
+    } else {
+        None
+    };
+    let running_labs = active_labs.saturating_sub(powered_unfed_any);
 
     let mut bottleneck_pack: Option<String> = None;
     if active_labs > 0 {
@@ -398,6 +601,9 @@ pub(crate) fn analyze_research_bottleneck(
         }
     }
 
+    if let Some(pack) = &no_fed_pack {
+        bottleneck_pack = Some(pack.clone());
+    }
     let deficit_per_s = bottleneck_pack
         .as_deref()
         .and_then(|bp| packs.get(bp))
@@ -451,6 +657,17 @@ pub(crate) fn analyze_research_bottleneck(
                 "当前研究 {name}{pct_str} 有 {compatible_labs} 台兼容实验室但全部断电，请先恢复供电"
             ),
         )
+    } else if let Some(pack) = no_fed_pack.as_deref() {
+        let n = unfed_labs_by_missing_pack
+            .get(pack)
+            .copied()
+            .unwrap_or(unfed_labs);
+        (
+            "no_fed_labs",
+            format!(
+                "当前研究 {name}{pct_str} 所需 {pack} 没有任何已供电实验室接入供料路线（{n} 台实验室没有 {pack} 供料路线），研究已停止；请先给实验室接入 {pack}"
+            ),
+        )
     } else if let Some(bp) = bottleneck_pack.as_deref() {
         let row = &packs[bp];
         if row.deficit_per_s > 1e-4 {
@@ -476,10 +693,15 @@ pub(crate) fn analyze_research_bottleneck(
             )
         }
     } else {
+        let unfed_note = if unfed_labs > 0 {
+            format!("，另有 {unfed_labs} 台实验室缺少供料路线")
+        } else {
+            String::new()
+        };
         (
             "healthy",
             format!(
-                "当前研究 {name}{pct_str} 科技包供给正常，{active_labs} 台实验室运行中（所需：{}）",
+                "当前研究 {name}{pct_str} 科技包供给正常，{running_labs} 台实验室运行中{unfed_note}（所需：{}）",
                 required_packs.join("、")
             ),
         )
@@ -501,6 +723,8 @@ pub(crate) fn analyze_research_bottleneck(
         unpowered_labs,
         active_labs,
         missing_pack_labs,
+        unfed_labs,
+        unfed_labs_by_missing_pack,
         idle_labs_by_missing_pack,
         bottleneck_pack,
         deficit_per_s,
@@ -639,6 +863,33 @@ fn evaluate_research_lab_guard(
     let Some(bp_row) = report.packs.get(bp) else {
         return ScienceGuardDecision::Allow;
     };
+    if !tech_uses_bottleneck {
+        return ScienceGuardDecision::Allow;
+    }
+    if report.status == "no_fed_labs" && bp_row.made_per_s <= 1e-4 {
+        let research = report.research.as_deref().unwrap_or("当前研究");
+        let unfed = report
+            .unfed_labs_by_missing_pack
+            .get(bp)
+            .copied()
+            .unwrap_or(report.unfed_labs);
+        let severe = report.active_labs >= 4
+            && (unfed >= 2 || (unfed > 0 && unfed * 2 >= report.active_labs));
+        let msg = format!(
+            "研究瓶颈护栏拦截：当前研究 {research} 所需 {bp} 没有任何实验室接入供料路线（{unfed} 台实验室没有 {bp} 路线），且 {bp} 没有产出；请先规划 {bp} 产线，确需继续请传 spec.force=true"
+        );
+        return if severe {
+            if force {
+                ScienceGuardDecision::Warn(format!("已通过 force=true 跳过{msg}"))
+            } else {
+                ScienceGuardDecision::Reject(msg)
+            }
+        } else {
+            ScienceGuardDecision::Warn(format!(
+                "当前研究 {research} 所需 {bp} 没有产出且没有实验室接入供料路线（{unfed} 台缺路线），新增实验室可能空转；请先补齐 {bp} 产线"
+            ))
+        };
+    }
     if bp_row.missing_labs == 0 && bp_row.deficit_per_s <= 1e-4 {
         return ScienceGuardDecision::Allow;
     }
@@ -675,8 +926,7 @@ fn evaluate_research_lab_guard(
     let severe = report.active_labs >= 4
         && (bp_row.missing_labs >= 2
             || (bp_row.missing_labs > 0 && bp_row.missing_labs * 2 >= report.active_labs));
-    let worsens_bottleneck =
-        effective_deficit > 1e-4 || !tech_uses_bottleneck || !local_bus_has_bottleneck;
+    let worsens_bottleneck = effective_deficit > 1e-4 || !local_bus_has_bottleneck;
 
     if severe && worsens_bottleneck {
         let msg = format!(
@@ -715,9 +965,10 @@ fn apply_science_guard(
         return Ok(());
     }
     let surface = ctx.surface();
-    let Ok(raw) = ctx.bridge().call("research_supply", json!({"surface": surface})) else {
+    let Ok(mut raw) = ctx.bridge().call("research_supply", json!({"surface": surface})) else {
         return Ok(());
     };
+    attach_lab_blocks(&mut raw, ctx, &surface);
     let report = analyze_research_bottleneck(&raw, &compiler.tech, &surface);
     let force = spec["force"] == true;
     let decision = if checks_pack {
@@ -2523,7 +2774,7 @@ impl Compiler {
         for _ in 0..groups as i64 {
             let count = (flow/per - 1e-9).ceil().max(1.0) as i64;
             let void_recyclers = if item == planetary::SCRAP {
-                ((count + 1) / 2).clamp(2, 8)
+                planetary::scrap_void_recyclers(flow)
             } else {
                 count.div_euclid(3).clamp(1, 4)
             };
@@ -3572,6 +3823,9 @@ impl Compiler {
         step.params = district::map(params.clone());
         step.params.insert("_no_meter".into(), json!(true));
         step.params.insert("_share_inputs".into(), json!(true));
+        // Every Vulcanus stone surplus line gets a last way out to lava, built once the
+        // buffer module is placed. Normal stone consumers were already subtracted above.
+        step.params.insert("_overflow_lava".into(), json!(true));
         step.inputs.insert("stone".into(), rate);
         step.rate = rate;
         step.needs = self
@@ -5467,6 +5721,319 @@ mod research_bottleneck_guard_tests {
         analyze_research_bottleneck(&raw, &TechState::default(), "nauvis")
     }
 
+    fn blue_research_with_partial_lab_blocks(blue_fed_starved: bool, with_records: bool) -> Json {
+        let mut positions = Vec::new();
+        let mut blocks = Vec::new();
+        let mut blue_missing = 0;
+        for (block, base_x, packs) in [
+            ("red-green-only", 10i64, vec!["automation-science-pack", "logistic-science-pack"]),
+            (
+                "red-green-blue",
+                100i64,
+                vec!["automation-science-pack", "logistic-science-pack", "chemical-science-pack"],
+            ),
+        ] {
+            for i in 0..5 {
+                let x = base_x + i * 4;
+                let y = 20;
+                let fed_blue = packs.contains(&"chemical-science-pack");
+                let missing_blue = !fed_blue || blue_fed_starved;
+                if missing_blue {
+                    blue_missing += 1;
+                }
+                positions.push(json!({
+                    "x": x, "y": y,
+                    "compatible": true,
+                    "powered": true,
+                    "active": true,
+                    "units": 0.1,
+                    "missing": if missing_blue { json!(["chemical-science-pack"]) } else { json!([]) }
+                }));
+                if with_records {
+                    blocks.push(json!({"x": x, "y": y, "packs": packs.clone(), "_block": block}));
+                }
+            }
+        }
+        for block in &mut blocks {
+            if let Some(obj) = block.as_object_mut() {
+                obj.remove("_block");
+            }
+        }
+        let mut raw = json!({
+            "surface": "nauvis",
+            "research": "electric-engine",
+            "progress": 0.5,
+            "labs": 10,
+            "compatible_labs": 10,
+            "unpowered_labs": 0,
+            "missing_pack_labs": blue_missing,
+            "packs": {
+                "automation-science-pack": {
+                    "amount": 1, "made_per_s": 2.0, "used_per_s": 1.0,
+                    "need_per_s": 1.0, "shortfall_per_s": 0.0, "missing_labs": 0
+                },
+                "logistic-science-pack": {
+                    "amount": 1, "made_per_s": 2.0, "used_per_s": 1.0,
+                    "need_per_s": 1.0, "shortfall_per_s": 0.0, "missing_labs": 0
+                },
+                "chemical-science-pack": {
+                    "amount": 1, "made_per_s": if blue_fed_starved { 0.1 } else { 0.6 },
+                    "used_per_s": 0.1, "need_per_s": 1.0,
+                    "shortfall_per_s": 0.9, "missing_labs": blue_missing
+                }
+            },
+            "lab_positions": positions
+        });
+        if with_records {
+            raw["lab_blocks"] = json!(blocks);
+        }
+        raw
+    }
+
+    #[test]
+    fn blue_research_ignores_labs_whose_block_is_not_fed_blue() {
+        let raw = blue_research_with_partial_lab_blocks(false, true);
+        let report = analyze_research_bottleneck(&raw, &TechState::default(), "nauvis");
+        assert_eq!(report.bottleneck_pack, None);
+        assert_eq!(report.packs["chemical-science-pack"].missing_labs, 0);
+        assert!((report.packs["chemical-science-pack"].need_per_s - 0.5).abs() < 1e-6);
+        assert_eq!(report.unfed_labs, 5);
+        assert_eq!(report.unfed_labs_by_missing_pack["chemical-science-pack"], 5);
+        assert_eq!(report.status, "healthy");
+        assert!(
+            report.summary.contains("5 台实验室运行中") && !report.summary.contains("10 台实验室运行中"),
+            "{}",
+            report.summary
+        );
+        assert_eq!(report.to_json()["unfed_labs"], 5);
+    }
+
+    #[test]
+    fn blue_research_counts_only_blue_fed_labs_when_they_starve() {
+        let raw = blue_research_with_partial_lab_blocks(true, true);
+        let report = analyze_research_bottleneck(&raw, &TechState::default(), "nauvis");
+        assert_eq!(report.bottleneck_pack.as_deref(), Some("chemical-science-pack"));
+        assert_eq!(report.packs["chemical-science-pack"].missing_labs, 5);
+        assert!((report.packs["chemical-science-pack"].need_per_s - 0.5).abs() < 1e-6);
+        assert_eq!(report.missing_pack_labs, 5);
+        assert_eq!(report.unfed_labs, 5);
+        assert!(
+            matches!(
+                evaluate_research_lab_guard(&report, "electric-engine", true, 2, false, false, 0.0, false),
+                ScienceGuardDecision::Reject(_)
+            ),
+            "a real blue shortage in blue-fed labs must still block new labs"
+        );
+    }
+
+    #[test]
+    fn labs_without_block_records_keep_present_counting() {
+        let raw = blue_research_with_partial_lab_blocks(false, false);
+        let report = analyze_research_bottleneck(&raw, &TechState::default(), "nauvis");
+        assert_eq!(report.bottleneck_pack.as_deref(), Some("chemical-science-pack"));
+        assert_eq!(report.packs["chemical-science-pack"].missing_labs, 5);
+        assert!((report.packs["chemical-science-pack"].need_per_s - 1.0).abs() < 1e-6);
+        assert_eq!(report.unfed_labs, 0);
+        assert!(report.unfed_labs_by_missing_pack.is_empty());
+    }
+
+    #[test]
+    fn lab_block_feeds_map_store_modules_to_lab_center_tiles() {
+        use crate::geometry::templates::base::Entity;
+        use std::sync::{Arc, RwLock};
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-lab-block-feeds-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::world::WorldStore::new(&dir, "nauvis");
+        let lab = serde_json::to_value(Entity::new("lab", 10, 20, 3, 3, 0)).unwrap();
+        let bus = json!({
+            "x0": 0, "B": 0, "end_x": 40,
+            "modules": [{
+                "id": "m1", "name": "lab_chain", "kind": "lab_chain",
+                "x": 0, "y": 0, "width": 40, "height": 30,
+                "entities": [lab], "ports": [],
+                "info": {"kind": "lab_chain", "packs": ["automation-science-pack", "logistic-science-pack"]}
+            }]
+        });
+        let mut tx = crate::world::WorldTransaction::new("seed-lab-module");
+        tx.district_data_updates
+            .insert("bus-main".into(), json!({"bus_state": bus}));
+        store.commit(&tx, Some("nauvis")).unwrap();
+        let settings = Arc::new(RwLock::new(crate::core::Settings {
+            surface: "nauvis".into(),
+            state_file: dir.join("world_state.json"),
+            ..Default::default()
+        }));
+        let perception = Arc::new(crate::perception::PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(PlanningGuardMockBridge { research_supply: json!({}) }),
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(TechState::default()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store),
+            Some("bus-main".into()),
+            None,
+        );
+        let feeds = lab_block_feeds(&ctx, "nauvis");
+        assert_eq!(
+            feeds,
+            vec![(
+                11,
+                21,
+                vec![
+                    "automation-science-pack".to_string(),
+                    "logistic-science-pack".to_string()
+                ]
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn blue_research_without_any_blue_fed_lab(made_blue: f64) -> Json {
+        let mut raw = blue_research_with_partial_lab_blocks(false, true);
+        let positions: Vec<Json> = raw["lab_positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|detail| detail["x"].as_i64().is_some_and(|x| x < 100))
+            .cloned()
+            .collect();
+        let blocks: Vec<Json> = raw["lab_blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|block| block["x"].as_i64().is_some_and(|x| x < 100))
+            .cloned()
+            .collect();
+        assert_eq!(positions.len(), 5);
+        raw["lab_positions"] = json!(positions);
+        raw["lab_blocks"] = json!(blocks);
+        raw["labs"] = json!(5);
+        raw["compatible_labs"] = json!(5);
+        raw["missing_pack_labs"] = json!(5);
+        raw["packs"]["chemical-science-pack"]["missing_labs"] = json!(5);
+        raw["packs"]["chemical-science-pack"]["need_per_s"] = json!(0.5);
+        raw["packs"]["chemical-science-pack"]["made_per_s"] = json!(made_blue);
+        raw
+    }
+
+    #[test]
+    fn all_powered_labs_without_blue_route_reports_no_fed_labs() {
+        let raw = blue_research_without_any_blue_fed_lab(0.6);
+        let report = analyze_research_bottleneck(&raw, &TechState::default(), "nauvis");
+        assert_eq!(report.status, "no_fed_labs");
+        assert_eq!(report.bottleneck_pack.as_deref(), Some("chemical-science-pack"));
+        assert_eq!(report.unfed_labs, 5);
+        assert!(
+            report.summary.contains("chemical-science-pack") && report.summary.contains('5'),
+            "{}",
+            report.summary
+        );
+        assert!(!report.summary.contains("供给正常"), "{}", report.summary);
+        assert_eq!(
+            evaluate_research_lab_guard(
+                &report,
+                "electric-engine",
+                true,
+                2,
+                false,
+                true,
+                0.0,
+                false
+            ),
+            ScienceGuardDecision::Allow,
+            "a new blue-fed lab block must be allowed when blue is produced"
+        );
+    }
+
+    #[test]
+    fn no_fed_labs_guard_blocks_when_pack_is_not_produced_unless_plan_builds_it() {
+        let raw = blue_research_without_any_blue_fed_lab(0.0);
+        let report = analyze_research_bottleneck(&raw, &TechState::default(), "nauvis");
+        assert_eq!(report.status, "no_fed_labs");
+        assert!(matches!(
+            evaluate_research_lab_guard(&report, "electric-engine", true, 6, false, false, 0.0, false),
+            ScienceGuardDecision::Reject(_)
+        ));
+        assert!(matches!(
+            evaluate_research_lab_guard(&report, "electric-engine", true, 6, false, false, 0.0, true),
+            ScienceGuardDecision::Warn(_)
+        ));
+        assert_eq!(
+            evaluate_research_lab_guard(&report, "electric-engine", true, 6, true, false, 0.0, false),
+            ScienceGuardDecision::Allow
+        );
+    }
+
+    #[test]
+    fn red_green_labs_are_not_counted_as_missing_blue() {
+        let raw = json!({
+            "surface": "nauvis",
+            "research": "automation-2",
+            "progress": 0.3,
+            "labs": 12,
+            "compatible_labs": 12,
+            "unpowered_labs": 0,
+            "missing_pack_labs": 0,
+            "packs": {
+                "automation-science-pack": {
+                    "amount": 1, "made_per_s": 1.0, "used_per_s": 0.5,
+                    "need_per_s": 0.5, "shortfall_per_s": 0.0, "missing_labs": 0
+                },
+                "logistic-science-pack": {
+                    "amount": 1, "made_per_s": 1.0, "used_per_s": 0.5,
+                    "need_per_s": 0.5, "shortfall_per_s": 0.0, "missing_labs": 0
+                }
+            }
+        });
+        let tech = TechState::from_export(
+            &json!({
+                "automation-2": {
+                    "i": [["automation-science-pack", 1], ["logistic-science-pack", 1]],
+                    "n": 100, "s": 15.0, "u": []
+                }
+            }),
+            &json!({}),
+        );
+        let report = analyze_research_bottleneck(&raw, &tech, "nauvis");
+        assert_eq!(
+            report.required_packs,
+            vec!["automation-science-pack".to_string(), "logistic-science-pack".to_string()]
+        );
+        assert!(!report.packs.contains_key("chemical-science-pack"));
+        assert_eq!(report.missing_pack_labs, 0);
+        assert_eq!(report.idle_labs_by_missing_pack.len(), 0);
+        assert_eq!(report.bottleneck_pack, None);
+        assert_eq!(report.status, "healthy");
+    }
+
+    #[test]
+    fn research_lab_guard_ignores_active_blue_bottleneck_for_red_green_target() {
+        let report = blue_starved_report();
+        assert_eq!(report.bottleneck_pack.as_deref(), Some("chemical-science-pack"));
+        let decision = evaluate_research_lab_guard(
+            &report,
+            "steel-processing",
+            false,
+            6,
+            false,
+            false,
+            0.0,
+            false,
+        );
+        assert_eq!(decision, ScienceGuardDecision::Allow);
+    }
+
     #[test]
     fn production_guard_rejects_surplus_pack_and_allows_bottleneck_or_force() {
         let report = blue_starved_report();
@@ -5763,16 +6330,22 @@ mod research_bottleneck_guard_tests {
         assert!(err.contains("0.98"), "{err}");
         assert!(ctx.store.as_ref().unwrap().plans(Some("nauvis")).unwrap().is_empty());
 
-        // 2. Adding labs for a tech that does not produce blue science is rejected.
-        let blocked_labs = plan(
+        // 2. Adding labs for a red-only tech is allowed: the plan queues that tech first,
+        //    so its labs only need red packs and the active blue shortage does not apply.
+        let allowed_labs = plan(
             &ctx,
             "research",
             &json!({"tech": "steel-processing", "labs": 6, "mine": false, "reuse": false, "measure": false, "import": false}),
-        );
-        let err_labs = blocked_labs.unwrap_err().to_string();
-        assert!(err_labs.contains("研究瓶颈护栏拦截"), "{err_labs}");
-        assert!(err_labs.contains("chemical-science-pack"), "{err_labs}");
-        assert!(ctx.store.as_ref().unwrap().plans(Some("nauvis")).unwrap().is_empty());
+        )
+        .expect("red-only research labs must not be blocked by the active blue shortage");
+        assert!(allowed_labs["id"].as_str().is_some(), "{allowed_labs}");
+        let saved_labs = ctx.store.as_ref().unwrap().plans(Some("nauvis")).unwrap();
+        let lab_steps = &saved_labs[allowed_labs["id"].as_str().unwrap()].plan.steps;
+        let queue_pos = lab_steps.iter().position(|s| s.id == "queue-research").unwrap();
+        let lab_pos = lab_steps.iter().position(|s| s.kind == "lab_chain").unwrap();
+        assert_eq!(lab_steps[queue_pos].kind, "research");
+        assert_eq!(lab_steps[queue_pos].params["techs"], json!(["steel-processing"]));
+        assert!(queue_pos < lab_pos, "queue-research must run before the new lab block");
 
         // 3. Explicit force=true overrides the guard and records a warning.
         let forced = plan(
@@ -6619,6 +7192,11 @@ mod research_bottleneck_guard_tests {
                     last_stone_idx + 1,
                     "vulcanus {prod} stone byproduct_buffer should be placed immediately after last stone step"
                 );
+                assert_eq!(
+                    vulc.plan.steps[buf_idx].params.get("_overflow_lava"),
+                    Some(&json!(true)),
+                    "vulcanus {prod} stone byproduct_buffer must guarantee a lava overflow sink"
+                );
             }
         }
     }
@@ -7187,12 +7765,14 @@ mod research_bottleneck_guard_tests {
             .expect("electromagnetic-science-pack must emit a primary scrap recycler");
         let recyclers = scrap_step.params["recyclers"].as_i64().unwrap_or(0);
         let voids = scrap_step.params["void_recyclers"].as_i64().unwrap_or(0);
+        let rate = scrap_step.params["in_rate"].as_f64().unwrap_or(0.0);
         assert!(recyclers >= 4, "expected >= 4 scrap recyclers, got {recyclers}");
         assert_eq!(
             voids,
-            ((recyclers + 1) / 2).clamp(2, 8),
-            "void_recyclers must scale to half of scrap recyclers to prevent overflow backpressure"
+            planetary::scrap_void_recyclers(rate),
+            "void_recyclers must cover the full recursive recycling workload of every scrap product"
         );
+        assert!(voids > ((recyclers + 1) / 2).clamp(2, 8), "new void bank must cover all-products-to-void with margin over the old half-capacity rule");
     }
 
     struct OverflowMockBridge {

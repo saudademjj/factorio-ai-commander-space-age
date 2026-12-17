@@ -3469,6 +3469,22 @@
      "dict_numeric_only": false
     },
     {
+     "name": "all",
+     "required": false,
+     "default": false,
+     "has_factory": false,
+     "factory": null,
+     "type": {
+      "kind": "bool"
+     },
+     "constraints": {},
+     "alias": null,
+     "numeric": false,
+     "allows_bool": true,
+     "list_numeric_only": false,
+     "dict_numeric_only": false
+    },
+    {
      "name": "build_mode",
      "required": false,
      "default": null,

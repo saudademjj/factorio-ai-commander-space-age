@@ -375,7 +375,7 @@ pub(super) fn run(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 extra_warnings.extend(src_warns);
                 source_export = Some(src_summary);
                 let (rep_bots, rep_summary, rep_warns) =
-                    ensure_source_silo_logistic_robots(ctx, &src, &dst, &src_silos)?;
+                    ensure_source_silo_logistic_robots(ctx, &src, &dst, &src_silos, &route_items)?;
                 replenish_src_robots = rep_bots;
                 source_robot_replenish = rep_summary;
                 extra_warnings.extend(rep_warns);
@@ -3351,11 +3351,7 @@ fn ensure_gleba_input_spoilage_drain_throughput(
     Ok((retrofitted, warnings))
 }
 
-/// Retrofits Vulcanus `byproduct_buffer` stone sinks so finite steel chests (e.g. 8x2,400 = 19,200)
-/// never fill up and deadlock `molten-copper-from-lava` / `molten-iron-from-lava` foundries.
-/// Extends the dead-end belt tail of each `buffer:stone` module to the nearest reachable `lava` /
-/// `lava-hot` shore tile and places 1–2 locally-craftable inserters dropping excess stone directly
-/// into lava (pure-vanilla Space Age `destroys_dropped_items = true`). Idempotent and non-fatal.
+/// Retrofits Vulcanus `byproduct_buffer` stone sinks so finite steel chests never fill up.
 fn ensure_vulcanus_stone_lava_sink(
     ctx: &LogisticsContext,
     src: &str,
@@ -3363,376 +3359,13 @@ fn ensure_vulcanus_stone_lava_sink(
     bus: &BusState,
     mode: BuildMode,
 ) -> Result<(usize, Vec<String>)> {
-    if mode == BuildMode::Ghost || crate::rules::surface_ctx::canonical_planet(src) != "vulcanus" {
-        return Ok((0, vec![]));
-    }
-    let data = ctx.data();
-    let belt_name = bus.belt_now();
-    let sink_inserter = ctx.tech().best("inserter", &data, None);
-    // Prefer medium-electric-pole on Vulcanus (wood-free: iron/copper/steel only) when unlocked.
-    let pole_name = if data.poles.contains_key("medium-electric-pole")
-        && ctx.tech().entity_enabled("medium-electric-pole", &data)
-    {
-        "medium-electric-pole".to_string()
-    } else if data.poles.contains_key(&bus.pole) {
-        bus.pole.clone()
-    } else {
-        "small-electric-pole".to_string()
-    };
-    let Some(pole_proto) = data.poles.get(&pole_name).cloned() else {
-        return Ok((0, vec![]));
-    };
-
-    let store = district::store(ctx)?;
-    let (mut asset_tiles, mut existing_poles) = store.with_snapshot(Some(src), |snap| {
-        let mut tiles: HashSet<(i64, i64)> = HashSet::new();
-        let mut poles: Vec<(i64, i64)> = Vec::new();
-        for a in snap.assets.assets.values() {
-            if a.owner != "ai" {
-                continue;
-            }
-            for dx in 0..a.w.max(1) {
-                for dy in 0..a.h.max(1) {
-                    tiles.insert((a.x + dx, a.y + dy));
-                }
-            }
-            if data.poles.contains_key(&a.name) {
-                poles.push((a.x, a.y));
-            }
-        }
-        (tiles, poles)
-    })?;
-
-    let banned = ctx.zones()?.1;
-    let mut occupied_bus_tiles: HashSet<(i64, i64)> = HashSet::new();
-    for m in bus.modules.iter().chain(&bus.detached) {
-        for e in &m.entities {
-            occupied_bus_tiles.extend(e.tiles());
-            if data.poles.contains_key(&e.name) {
-                existing_poles.push((e.x, e.y));
-            }
-        }
-    }
-    for e in &bus.poles {
-        occupied_bus_tiles.extend(e.tiles());
-        if data.poles.contains_key(&e.name) {
-            existing_poles.push((e.x, e.y));
-        }
-    }
-
-    let supplier = crate::logistics::mining::Supplier::new(ctx.clone())?;
-    let mut retrofitted = 0usize;
-    let mut warnings = Vec::new();
-
-    for m in bus.modules.iter().filter(|m| {
-        m.kind == "byproduct_buffer"
-            && m.ports
-                .iter()
-                .any(|p| p.kind == "in" && p.items.iter().any(|it| it == "stone"))
-    }) {
-        let mod_belts: HashSet<(i64, i64)> = m
-            .entities
-            .iter()
-            .filter(|e| data.belts.contains_key(&e.name))
-            .map(|e| (e.x, e.y))
-            .collect();
-        let Some((start, start_dir)) = m
-            .entities
-            .iter()
-            .filter(|e| data.belts.contains_key(&e.name))
-            .find_map(|e| {
-                let next = crate::geometry::templates::base::add((e.x, e.y), e.d, 1);
-                (!mod_belts.contains(&next)).then_some((next, e.d))
-            })
-        else {
-            continue;
-        };
-
-        let plan_id = format!(
-            "vulcanus-stone-lava-sink-{src}-{}",
-            short_hash(&[src, district_id, &m.id])
-        );
-        let mut recorded =
-            store.with_snapshot(Some(src), |s| s.plans.get(&plan_id).cloned())?;
-        if recorded.as_ref().is_some_and(|r| {
-            r.status == "done"
-                || (!r.plan.steps.is_empty() && r.plan.steps.iter().all(|s| s.status == "done"))
-        }) {
-            continue;
-        }
-        if occupied_bus_tiles.contains(&start) || asset_tiles.contains(&start) {
-            continue;
-        }
-
-        if recorded.as_ref().is_none_or(|r| r.status == "abandoned") {
-            let radius = 140i64;
-            let gx0 = start.0 - radius;
-            let gy0 = start.1 - radius;
-            let gx1 = start.0 + radius;
-            let gy1 = start.1 + radius;
-            let g = ctx.scan_grid(gx0, gy0, gx1, gy1)?;
-            let is_free_dry = |t: (i64, i64)| {
-                g.at(t) == b'.'
-                    && !occupied_bus_tiles.contains(&t)
-                    && !asset_tiles.contains(&t)
-                    && !crate::logistics::base::is_tile_in_boxes(t, &banned)
-            };
-
-            // Collect dry shore tiles adjacent to lava ('L') with a dry belt tile directly behind.
-            let mut raw_shores: Vec<(i64, (i64, i64), i64)> = Vec::new();
-            for y in (gy0 + 2)..(gy1 - 2) {
-                for x in (gx0 + 2)..(gx1 - 2) {
-                    if !is_free_dry((x, y)) {
-                        continue;
-                    }
-                    for lava_dir in [N, E, S, W] {
-                        let lava_tile = crate::geometry::templates::base::add((x, y), lava_dir, 1);
-                        let belt_tile = crate::geometry::templates::base::add(
-                            (x, y),
-                            crate::geometry::templates::base::opposite(lava_dir),
-                            1,
-                        );
-                        if g.at(lava_tile) == b'L' && is_free_dry(belt_tile) {
-                            let d = (x - start.0).abs() + (y - start.1).abs();
-                            raw_shores.push((d, (x, y), lava_dir));
-                            break;
-                        }
-                    }
-                }
-            }
-            raw_shores.sort_by_key(|r| (r.0, r.1 .0, r.1 .1));
-            let mut shore_cands: Vec<((i64, i64), i64)> = Vec::new();
-            for (_, pos, ldir) in raw_shores {
-                if shore_cands
-                    .iter()
-                    .all(|(p, _)| (p.0 - pos.0).abs() + (p.1 - pos.1).abs() >= 6)
-                {
-                    shore_cands.push((pos, ldir));
-                    if shore_cands.len() >= 12 {
-                        break;
-                    }
-                }
-            }
-
-            let mut relax: HashSet<(i64, i64)> = HashSet::new();
-            for step in 0..=4 {
-                relax.insert(crate::geometry::templates::base::add(start, start_dir, step));
-            }
-            let pw = pole_proto.size.0.max(1);
-            let ph = pole_proto.size.1.max(1);
-            let pole_covers = |p: (i64, i64), t: (i64, i64)| {
-                let cx = p.0 as f64 + pw as f64 / 2.0;
-                let cy = p.1 as f64 + ph as f64 / 2.0;
-                ((t.0 as f64 + 0.5) - cx).abs() <= pole_proto.supply_distance + 1e-6
-                    && ((t.1 as f64 + 0.5) - cy).abs() <= pole_proto.supply_distance + 1e-6
-            };
-
-            let mut chosen: Option<Vec<Entity>> = None;
-            let mut already_live = false;
-            'shore: for (shore_pos, lava_dir) in shore_cands {
-                let ins_dir = crate::geometry::templates::base::opposite(lava_dir);
-                let belt1 = crate::geometry::templates::base::add(shore_pos, ins_dir, 1);
-                let perp_dirs = if lava_dir == N || lava_dir == S { [E, W] } else { [S, N] };
-                let second_pair = perp_dirs.into_iter().find_map(|tdir| {
-                    let s2 = crate::geometry::templates::base::add(shore_pos, tdir, 1);
-                    let l2 = crate::geometry::templates::base::add(s2, lava_dir, 1);
-                    let b2 = crate::geometry::templates::base::add(s2, ins_dir, 1);
-                    (is_free_dry(s2) && g.at(l2) == b'L' && is_free_dry(b2))
-                        .then_some((s2, b2, tdir))
-                });
-                let (goal_dir, extra_tail) = match second_pair {
-                    Some((s2, b2, tdir)) => (tdir, Some((s2, b2, tdir))),
-                    None => (lava_dir, None),
-                };
-
-                let mut av: crate::geometry::routers::belt_router::FxSet<(i64, i64)> = Default::default();
-                av.insert(shore_pos);
-                if let Some((s2, b2, _)) = extra_tail {
-                    av.insert(s2);
-                    av.insert(b2);
-                }
-                let Ok(belt_path) = supplier.route_smart(
-                    &belt_name,
-                    start,
-                    start_dir,
-                    belt1,
-                    goal_dir,
-                    &[],
-                    &av,
-                    Some(&relax),
-                    true,
-                ) else {
-                    continue;
-                };
-
-                let mut cand: Vec<Entity> = belt_path.clone();
-                let mut ins_tiles = vec![shore_pos];
-                cand.push(Entity::new(&sink_inserter, shore_pos.0, shore_pos.1, 1, 1, ins_dir).role("lava-sink"));
-                if let Some((s2, b2, tdir)) = extra_tail {
-                    cand.push(Entity::new(&belt_name, b2.0, b2.1, 1, 1, tdir).role("lava-sink"));
-                    cand.push(Entity::new(&sink_inserter, s2.0, s2.1, 1, 1, ins_dir).role("lava-sink"));
-                    ins_tiles.push(s2);
-                }
-                let mut taken: crate::geometry::routers::belt_router::FxSet<(i64, i64)> = Default::default();
-                for e in &cand {
-                    for t in e.tiles() {
-                        taken.insert(t);
-                    }
-                }
-                taken.extend(occupied_bus_tiles.iter().copied());
-                taken.extend(asset_tiles.iter().copied());
-
-                // Place a pole covering the lava-shore inserter(s) and chain poles back to the bus grid.
-                let mut pole_cands: Vec<(i64, (i64, i64))> = Vec::new();
-                for dy in -3..=3 {
-                    for dx in -3..=3 {
-                        let p = (shore_pos.0 + dx, shore_pos.1 + dy);
-                        let mut ok_box = true;
-                        for oy in 0..ph {
-                            for ox in 0..pw {
-                                let t = (p.0 + ox, p.1 + oy);
-                                if !is_free_dry(t) || taken.contains(&t) {
-                                    ok_box = false;
-                                }
-                            }
-                        }
-                        if ok_box && ins_tiles.iter().all(|&it| pole_covers(p, it)) {
-                            pole_cands.push((dx.abs() + dy.abs(), p));
-                        }
-                    }
-                }
-                pole_cands.sort_by_key(|r| (r.0, r.1 .0, r.1 .1));
-                let Some((_, shore_pole_pos)) = pole_cands.first().copied() else {
-                    continue;
-                };
-                let shore_pole = Entity::new(&pole_name, shore_pole_pos.0, shore_pole_pos.1, pw, ph, N).role("power");
-                taken.extend(shore_pole.tiles());
-                // Reverse belt_path so tiles[0] is at the lava shore matching start_poles = [shore_pole_pos],
-                // and filter anchor poles to a local +/-48 bbox around the belt so poles_along never
-                // expands scan_grid across distant unrelated districts.
-                let mut rev_path = belt_path.clone();
-                rev_path.reverse();
-                let bmin_x = belt_path.iter().map(|e| e.x).min().unwrap_or(start.0) - 48;
-                let bmax_x = belt_path.iter().map(|e| e.x).max().unwrap_or(start.0) + 48;
-                let bmin_y = belt_path.iter().map(|e| e.y).min().unwrap_or(start.1) - 48;
-                let bmax_y = belt_path.iter().map(|e| e.y).max().unwrap_or(start.1) + 48;
-                let mut near_poles: Vec<(i64, i64)> = existing_poles
-                    .iter()
-                    .copied()
-                    .filter(|&(px, py)| px >= bmin_x && px <= bmax_x && py >= bmin_y && py <= bmax_y)
-                    .collect();
-                if near_poles.is_empty() && !existing_poles.is_empty() {
-                    let mut by_dist = existing_poles.clone();
-                    by_dist.sort_by_key(|&(px, py)| (px - start.0).abs() + (py - start.1).abs());
-                    by_dist.truncate(8);
-                    near_poles = by_dist;
-                }
-                let Ok(line_poles) = supplier.poles_along(
-                    &rev_path,
-                    &[shore_pole_pos],
-                    &near_poles,
-                    &pole_name,
-                    &taken,
-                    6,
-                ) else {
-                    continue;
-                };
-                cand.push(shore_pole);
-                cand.extend(line_poles);
-
-                let check = ctx.bridge().call(
-                    "check_placement",
-                    json!({
-                        "surface": src,
-                        "mode": mode.as_str(),
-                        "entities": ctx.to_specs(&cand),
-                    }),
-                )?;
-                let conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
-                let pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
-                let exists = check["preflight"]["exists"].as_u64().unwrap_or(0);
-                if conflict == 0 && pblock == 0 {
-                    if exists as usize == cand.len() {
-                        already_live = true;
-                    } else {
-                        chosen = Some(cand);
-                    }
-                    break 'shore;
-                }
-            }
-
-            if already_live {
-                continue;
-            }
-            let Some(entities) = chosen else {
-                warnings.push(format!(
-                    "{src} 模块 {} 石头岩浆排渣受阻（140 格内无可达熔岩岸线或供电受阻）",
-                    m.id
-                ));
-                continue;
-            };
-            let mut plan = Plan::new(&plan_id, &format!("vulcanus-stone-lava-sink:{src}"), 0.0);
-            plan.district_id = district_id.to_string();
-            let mut step = PlanStep::new(
-                "lava_sink",
-                "standalone",
-                &format!("为 {src} 模块 {} 铺设石头岩浆排渣带", m.id),
-            );
-            step.params
-                .insert("entities".into(), serde_json::to_value(&entities)?);
-            step.params.insert("_skip_follow_up".into(), json!(true));
-            plan.steps.push(step);
-            let snap = store.save_plan(&plan, Some(src), "pending")?;
-            recorded = snap.plans.get(&plan_id).cloned();
-        }
-
-        let Some(rec) = recorded else {
-            continue;
-        };
-        let placed_entities: Vec<Entity> = rec
-            .plan
-            .steps
-            .first()
-            .and_then(|s| s.params.get("entities"))
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        match plan_run::run_locked(
-            ctx,
-            rec.clone(),
-            plan_run::Options {
-                mode: Some(mode),
-                max_steps: 1,
-                wait: true,
-                timeout: 120.0,
-            },
-        ) {
-            Ok(progress) if progress.list_of("left").is_empty() => {
-                for e in &placed_entities {
-                    occupied_bus_tiles.extend(e.tiles());
-                    asset_tiles.extend(e.tiles());
-                    if data.poles.contains_key(&e.name) {
-                        existing_poles.push((e.x, e.y));
-                    }
-                }
-                retrofitted += 1;
-            }
-            Ok(progress) => {
-                let _ = store.save_plan(&rec.plan, Some(src), "abandoned");
-                warnings.push(format!(
-                    "{src} 模块 {} 石头岩浆排渣补装未完成（{plan_id}）：{progress}",
-                    m.id
-                ));
-            }
-            Err(err) => {
-                let _ = store.save_plan(&rec.plan, Some(src), "abandoned");
-                warnings.push(format!(
-                    "{src} 模块 {} 石头岩浆排渣补装失败（{plan_id}）：{err}",
-                    m.id
-                ));
-            }
-        }
-    }
-    Ok((retrofitted, warnings))
+    crate::execution::byproduct_sink::ensure_vulcanus_stone_lava_sink(
+        ctx,
+        src,
+        district_id,
+        bus,
+        mode,
+    )
 }
 
 fn gleba_kickstart_cooldowns(
@@ -5641,6 +5274,52 @@ fn pick_silo_covering_roboports(ports: &[Point], silos: &[Point]) -> Vec<Point> 
     }
 }
 
+fn update_feeder_ledger_target(
+    store: &crate::world::WorldStore,
+    surface: &str,
+    new_target: i64,
+) -> Result<Vec<Json>> {
+    let mut district_updates: indexmap::IndexMap<String, Json> = indexmap::IndexMap::new();
+    let mut changed: Vec<Json> = Vec::new();
+    store.with_snapshot(Some(surface), |snap| {
+        for (did, blob) in &snap.district_data {
+            let Some(mut copy) = blob.as_object().cloned().map(Json::Object) else { continue };
+            let Some(bs) = copy.get_mut("bus_state") else { continue };
+            let mut did_change = false;
+            for key in ["modules", "detached"] {
+                let Some(mods) = bs.get_mut(key).and_then(Json::as_array_mut) else { continue };
+                for m in mods {
+                    let kind = m.pointer("/info/kind").and_then(Json::as_str);
+                    if kind != Some("landing_robot_feeder") {
+                        continue;
+                    }
+                    let Some(info) = m.get_mut("info").and_then(Json::as_object_mut) else { continue };
+                    let old = info.get("logistic_target").and_then(Json::as_i64).unwrap_or(0);
+                    if old > 0 && old < new_target {
+                        info.insert("logistic_target".into(), json!(new_target));
+                        changed.push(json!({
+                            "district": did,
+                            "module": m.get("id").cloned().unwrap_or(Json::Null),
+                            "old_target": old,
+                            "new_target": new_target,
+                        }));
+                        did_change = true;
+                    }
+                }
+            }
+            if did_change {
+                district_updates.insert(did.clone(), copy);
+            }
+        }
+    })?;
+    if !district_updates.is_empty() {
+        let mut tx = crate::world::WorldTransaction::new("raise source landing robot feeder target");
+        tx.district_data_updates = district_updates;
+        store.commit(&tx, Some(surface))?;
+    }
+    Ok(changed)
+}
+
 /// Detect off-world export silo logistic networks depleted of logistic robots (e.g. Fulgora
 /// lightning attrition across inter-island corridors) and schedule pure-vanilla replacement
 /// delivery from `dst` (`nauvis`) via the route's freighter and source AI landing pad.
@@ -5649,7 +5328,13 @@ fn ensure_source_silo_logistic_robots(
     src: &str,
     dst: &str,
     src_silos: &[Vec<f64>],
+    route_items: &std::collections::BTreeMap<String, i64>,
 ) -> Result<(i64, Option<Json>, Vec<String>)> {
+    const SOURCE_LOAD_TARGET_TICKS: f64 = 30_000.0;
+    const ROBOT_CHARGE_OVERHEAD: f64 = 1.2;
+    const ROBOT_CHARGE_TIME_TICKS: f64 = 180.0;
+    const ROBOPORT_ROBOT_SLOTS: i64 = 7 * 50;
+    const ROBOPORT_CHARGE_SLOTS: i64 = 4;
     if src == "nauvis" || dst != "nauvis" || src_silos.is_empty() {
         return Ok((0, None, Vec::new()));
     }
@@ -5668,10 +5353,15 @@ fn ensure_source_silo_logistic_robots(
         return Ok((0, None, warnings));
     }
     let src_coords: Vec<[f64; 2]> = src_probe.iter().map(|&(x, y)| [x, y]).collect();
-    let src_net_val = match ctx
-        .bridge()
-        .call("platform_network", json!({"surface": src, "roboports": src_coords}))
-    {
+    let src_net_val = match ctx.bridge().call(
+        "platform_network",
+        json!({
+            "surface": src,
+            "roboports": src_coords,
+            "silos": silo_pts.iter().map(|&(x, y)| json!([x, y])).collect::<Vec<_>>(),
+            "route_items": route_items,
+        }),
+    ) {
         Ok(v) => v,
         Err(err) => {
             warnings.push(format!("{src} 发射井物流机器人巡检失败：{err}"));
@@ -5679,21 +5369,72 @@ fn ensure_source_silo_logistic_robots(
         }
     };
     let mut min_src_robots: Option<i64> = None;
+    let mut target_robots: Option<i64> = None;
+    let mut metrics = json!({});
+    let requested_items: i64 = route_items.values().copied().sum();
+    let min_weight_kg = route_items
+        .keys()
+        .map(|it| crate::geometry::templates::platform::weight_kg(it))
+        .filter(|&w| w > 0)
+        .min()
+        .unwrap_or(1);
+    let rocket_items = (1000 / min_weight_kg).max(1);
+    let items_to_load = requested_items.max(rocket_items);
     for row in crate::core::utils::lua_list(&src_net_val) {
         if row["missing"] == true || row["no_network"] == true {
             continue;
         }
-        if let Some(n) = row["robots"].as_i64() {
-            min_src_robots = Some(min_src_robots.map_or(n, |cur| cur.min(n)));
-        }
+        let Some(n) = row["robots"].as_i64() else { continue };
+        min_src_robots = Some(min_src_robots.map_or(n, |cur| cur.min(n)));
+        let distance = row["load_distance"].as_f64().unwrap_or(0.0).max(0.0);
+        let speed = row["robot_speed"].as_f64().unwrap_or(0.05).max(0.01);
+        let cargo = row["robot_cargo"].as_f64().unwrap_or(1.0).max(1.0);
+        let roboports = row["roboports"].as_i64().unwrap_or(1).max(1);
+        let round_trip = (2.0 * distance / speed) * ROBOT_CHARGE_OVERHEAD;
+        let computed = if items_to_load > 0 && round_trip > 0.0 {
+            ((items_to_load as f64) * round_trip / (SOURCE_LOAD_TARGET_TICKS * cargo)).ceil() as i64
+        } else {
+            0
+        };
+        let hold_cap = roboports.saturating_mul(ROBOPORT_ROBOT_SLOTS);
+        let charge_cap = (roboports.saturating_mul(ROBOPORT_CHARGE_SLOTS) as f64
+            * (round_trip / ROBOT_CHARGE_TIME_TICKS).max(1.0))
+            .floor() as i64;
+        let capped = computed
+            .max(MIN_SILO_LOGISTIC_ROBOTS)
+            .min(hold_cap)
+            .min(charge_cap);
+        target_robots = Some(target_robots.map_or(capped, |cur: i64| cur.max(capped)));
+        metrics = json!({
+            "items_to_load": items_to_load,
+            "distance": distance,
+            "robot_speed": speed,
+            "robot_cargo": cargo,
+            "roboports": roboports,
+            "round_trip_ticks": round_trip.ceil() as i64,
+            "computed_target": computed,
+            "target_robots": capped,
+        });
     }
     let Some(src_robots) = min_src_robots else {
         return Ok((0, None, warnings));
     };
-    if src_robots >= MIN_SILO_LOGISTIC_ROBOTS {
+    let target_robots = target_robots.unwrap_or(SILO_LOGISTIC_ROBOT_REPLENISH_TARGET)
+        .max(SILO_LOGISTIC_ROBOT_REPLENISH_TARGET);
+    let one_rocket_robots = (1_000_000
+        / (crate::geometry::templates::platform::weight_kg("logistic-robot").max(1) * 1000))
+        .max(1);
+    let needed = (target_robots - src_robots).max(0).min(one_rocket_robots);
+    if needed <= 0 {
         return Ok((
             0,
-            Some(json!({"needed": false, "src_robots": src_robots})),
+            Some(json!({
+                "needed": false,
+                "src_robots": src_robots,
+                "target_robots": target_robots,
+                "one_rocket_robots": one_rocket_robots,
+                "metrics": metrics,
+            })),
             warnings,
         ));
     }
@@ -5760,20 +5501,77 @@ fn ensure_source_silo_logistic_robots(
         }
     }
     let replenish = if home_available >= SILO_LOGISTIC_ROBOT_REPLENISH_MIN_HOME {
-        home_available.min(SILO_LOGISTIC_ROBOT_REPLENISH_TARGET)
+        home_available.min(needed)
     } else {
         0
     };
     if replenish == 0 {
         warnings.push(format!(
-            "{src} 发射井物流网仅剩 {src_robots} 台物流机器人，但 {dst} 发射井物流网可用库存仅 {home_available}，暂跳过自动补机"
+            "{src} 发射井物流网仅剩 {src_robots} 台物流机器人，但 {dst} 发射井物流网可用库存仅 {home_available}（低于 {SILO_LOGISTIC_ROBOT_REPLENISH_MIN_HOME}），暂跳过自动补机"
         ));
         return Ok((
             0,
-            Some(json!({"needed": true, "src_robots": src_robots, "home_available": home_available, "replenish": 0})),
+            Some(json!({
+                "needed": true,
+                "src_robots": src_robots,
+                "home_available": home_available,
+                "min_home_robots": SILO_LOGISTIC_ROBOT_REPLENISH_MIN_HOME,
+                "replenish": 0,
+                "reason": "home_robots_below_min",
+                "target_robots": target_robots,
+                "one_rocket_robots": one_rocket_robots,
+                "metrics": metrics,
+            })),
             warnings,
         ));
     }
+    let feeder_val = match ctx.bridge().call(
+        "source_robot_feeder",
+        json!({
+            "surface": src,
+            "roboports": src_coords.iter().map(|p| json!([p[0], p[1]])).collect::<Vec<_>>(),
+            "silos": silo_pts.iter().map(|&(x, y)| json!([x, y])).collect::<Vec<_>>(),
+            "target_robots": target_robots,
+        }),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            warnings.push(format!("{src} 着陆台机器人馈送臂巡检失败：{err}"));
+            json!({"ok": false, "error": err.to_string()})
+        }
+    };
+    let feeder_found = feeder_val.get("found").and_then(Json::as_i64).unwrap_or(0);
+    if feeder_found <= 0 {
+        let reason = feeder_val
+            .get("warning")
+            .and_then(Json::as_str)
+            .unwrap_or("no_ai_logistic_robot_feeder");
+        warnings.push(format!(
+            "{src} 未找到可提高目标的 AI 着陆台机器人馈送臂（{reason}），跳过跨星补机"
+        ));
+        return Ok((
+            0,
+            Some(json!({
+                "needed": true,
+                "src_robots": src_robots,
+                "home_available": home_available,
+                "replenish": 0,
+                "skipped": reason,
+                "target_robots": target_robots,
+                "one_rocket_robots": one_rocket_robots,
+                "metrics": metrics,
+                "feeder": feeder_val,
+            })),
+            warnings,
+        ));
+    }
+    let ledger_updates = match ctx.store.as_deref() {
+        Some(store) => update_feeder_ledger_target(store, src, target_robots).unwrap_or_else(|err| {
+            warnings.push(format!("{src} 着陆台馈送臂账本目标更新失败：{err}"));
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
     if let Err(err) = ctx.bridge().call(
         "landing_request",
         json!({
@@ -5786,7 +5584,8 @@ fn ensure_source_silo_logistic_robots(
         warnings.push(format!("{src} 着陆台设置补机请求失败：{err}"));
         return Ok((
             0,
-            Some(json!({"needed": true, "src_robots": src_robots, "home_available": home_available, "replenish": 0})),
+            Some(json!({"needed": true, "src_robots": src_robots, "home_available": home_available, "replenish": 0,
+                        "target_robots": target_robots, "feeder": feeder_val, "ledger": ledger_updates})),
             warnings,
         ));
     }
@@ -5800,7 +5599,12 @@ fn ensure_source_silo_logistic_robots(
             "src_robots": src_robots,
             "home_available": home_available,
             "replenish": replenish,
+            "target_robots": target_robots,
+            "one_rocket_robots": one_rocket_robots,
+            "metrics": metrics,
             "pads": src_pad_coords.len(),
+            "feeder": feeder_val,
+            "ledger": ledger_updates,
         })),
         warnings,
     ))
@@ -10227,7 +10031,7 @@ mod tests {
                         let surf = args["surface"].as_str().unwrap_or("");
                         if surf == "fulgora" {
                             let r = *self.fg_robots.lock().unwrap();
-                            Ok(json!([{"x": 383.0, "y": 46.0, "robots": r, "idle": r, "cells": 8, "items": {"electromagnetic-science-pack": 771}}]))
+                            Ok(json!([{"x": 383.0, "y": 46.0, "robots": r, "idle": r, "cells": 8, "roboports": 8, "load_distance": 154.0, "robot_speed": 0.05, "robot_cargo": 1, "items": {"electromagnetic-science-pack": 771}}]))
                         } else if surf == "nauvis" {
                             let stock = *self.nau_stock.lock().unwrap();
                             Ok(json!([
@@ -10238,6 +10042,10 @@ mod tests {
                             Ok(json!([]))
                         }
                     }
+                    "source_robot_feeder" => Ok(json!({
+                        "ok": true, "changed": 1, "found": 1, "target_robots": args["target_robots"],
+                        "feeders": [{"x": 268.5, "y": 180.5, "old_limit": 20, "new_limit": args["target_robots"]}],
+                    })),
                     "landing_pads" => Ok(json!({"pads": [{"x": 270.0, "y": 186.0, "ai": true}]})),
                     "landing_request" => {
                         self.landing_reqs.lock().unwrap().push(args);
@@ -10313,29 +10121,40 @@ mod tests {
         ));
         let ctx = LogisticsContext::new(settings, perception, Some(store), None, None);
 
-        // Case 1: Fulgora silo network depleted (0 robots), Nauvis has 50 -> replenish 20 & set landing pad request.
+        let route_items: std::collections::BTreeMap<String, i64> =
+            [("electromagnetic-science-pack".to_string(), 500), ("holmium-plate".to_string(), 200)]
+                .into_iter()
+                .collect();
+        // Case 1: far Fulgora silo network depleted (0 robots) -> demand-based target capped by one robot rocket (50).
         let (rep, summary, warns) = ensure_source_silo_logistic_robots(
             &ctx,
             "fulgora",
             "nauvis",
             &[vec![389.5, 46.5]],
+            &route_items,
         )
         .unwrap();
-        assert_eq!(rep, 20);
-        assert_eq!(summary.as_ref().unwrap()["replenish"], 20);
+        assert_eq!(rep, 50);
+        assert_eq!(summary.as_ref().unwrap()["replenish"], 50);
+        assert!(summary.as_ref().unwrap()["target_robots"].as_i64().unwrap() > 50);
+        assert_eq!(
+            summary.as_ref().unwrap()["feeder"]["feeders"][0]["new_limit"],
+            summary.as_ref().unwrap()["target_robots"]
+        );
         assert_eq!(warns.len(), 1);
         let lreqs = bridge.landing_reqs.lock().unwrap().clone();
         assert_eq!(lreqs.len(), 1);
         assert_eq!(lreqs[0]["surface"], "fulgora");
-        assert_eq!(lreqs[0]["items"]["logistic-robot"], 20);
+        assert_eq!(lreqs[0]["items"]["logistic-robot"], 50);
 
-        // Case 2: Fulgora silo network healthy (20 robots) -> replenish 0, no landing_request call.
-        *bridge.fg_robots.lock().unwrap() = 20;
+        // Case 2: source robot fleet at/above demand target -> healthy, no landing_request call.
+        *bridge.fg_robots.lock().unwrap() = 500;
         let (rep2, summary2, warns2) = ensure_source_silo_logistic_robots(
             &ctx,
             "fulgora",
             "nauvis",
             &[vec![389.5, 46.5]],
+            &route_items,
         )
         .unwrap();
         assert_eq!(rep2, 0);
@@ -10343,7 +10162,7 @@ mod tests {
         assert!(warns2.is_empty());
         assert_eq!(bridge.landing_reqs.lock().unwrap().len(), 1);
 
-        // Case 3: Fulgora depleted (0 robots), Nauvis stock empty (0) -> replenish 0 with warning (no deadlock).
+        // Case 3: source depleted (0 robots), Nauvis stock empty (0) -> replenish 0 with warning (no deadlock).
         *bridge.fg_robots.lock().unwrap() = 0;
         *bridge.nau_stock.lock().unwrap() = 0;
         let (rep3, summary3, warns3) = ensure_source_silo_logistic_robots(
@@ -10351,10 +10170,13 @@ mod tests {
             "fulgora",
             "nauvis",
             &[vec![389.5, 46.5]],
+            &route_items,
         )
         .unwrap();
         assert_eq!(rep3, 0);
         assert_eq!(summary3.as_ref().unwrap()["home_available"], 0);
+        assert_eq!(summary3.as_ref().unwrap()["reason"], "home_robots_below_min");
+        assert_eq!(summary3.as_ref().unwrap()["min_home_robots"], 5);
         assert_eq!(warns3.len(), 1);
         assert_eq!(bridge.landing_reqs.lock().unwrap().len(), 1);
 

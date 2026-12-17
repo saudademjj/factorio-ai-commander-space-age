@@ -1052,7 +1052,11 @@
          },
          "repair": {
           "type": "boolean",
-          "description": "[check_mines] 发现枯竭/欠产矿场时是否自动补建修复"
+          "description": "[check_mines] 发现枯竭/欠产矿场时是否自动补建修复（默认只修当前领地）"
+         },
+         "all": {
+          "type": "boolean",
+          "description": "[check_mines] 是否完整检查/修复所有领地（默认只完整检查当前领地，其他领地只报枯竭和欠产）"
          },
          "max_gap": {
           "type": "number",
@@ -1291,7 +1295,7 @@
        }
       ],
       "default": null,
-      "description": "按 kind 严格校验（未知键报错，*必填）：mining={items*, x*, y*, rate=15.0, direction='N', build_mode?}; check_mines={repair=false, build_mode?}; power_link={max_gap=128.0, dry_run=false, build_mode?}; supply_ports={plan_id*, run=true, build_mode?}; rail_direct={resource*, rate=15.0, max_radius=2048, wagons=2, min_dist=0.0, build_mode?, elevated='auto', allow_foundation=false, signals=false}; rail_station={kind*, item?, x?, y?, wagons=2, max_trains=2, fuel_item='auto', station_name?, build_mode?}; rail_segment={kind*, x*, y*, length=32, direction='E', build_mode?}; rail_dispatch={item*, count=1, wagons?, fuel_item='auto', fuel_threshold?, enable_refuel_interrupt=true, build_mode?}; robonet={area*, x0?, y0?, x1?, y1?, spacing=48, charging_cluster=2, storage_chests=6, include_feeder=false, logistic_target=200, construction_target=100, build_mode?}; trains_status={}; rail_network_status={low_fuel_threshold=20}"
+      "description": "按 kind 严格校验（未知键报错，*必填）：mining={items*, x*, y*, rate=15.0, direction='N', build_mode?}; check_mines={repair=false, all=false, build_mode?}; power_link={max_gap=128.0, dry_run=false, build_mode?}; supply_ports={plan_id*, run=true, build_mode?}; rail_direct={resource*, rate=15.0, max_radius=2048, wagons=2, min_dist=0.0, build_mode?, elevated='auto', allow_foundation=false, signals=false}; rail_station={kind*, item?, x?, y?, wagons=2, max_trains=2, fuel_item='auto', station_name?, build_mode?}; rail_segment={kind*, x*, y*, length=32, direction='E', build_mode?}; rail_dispatch={item*, count=1, wagons?, fuel_item='auto', fuel_threshold?, enable_refuel_interrupt=true, build_mode?}; robonet={area*, x0?, y0?, x1?, y1?, spacing=48, charging_cluster=2, storage_chests=6, include_feeder=false, logistic_target=200, construction_target=100, build_mode?}; trains_status={}; rail_network_status={low_fuel_threshold=20}"
      }
     },
     "required": [

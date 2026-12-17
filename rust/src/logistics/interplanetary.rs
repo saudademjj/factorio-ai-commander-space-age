@@ -336,30 +336,29 @@ impl InterplanetaryLogistics {
         };
         let mut sorted: Vec<(&String, &i64)> = clean.iter().collect();
         sorted.sort();
-        let mut load: Vec<Json> = sorted
+        // Load = all requested hub counts (AND). Leftover cargo only satisfies its own
+        // hub request; it must never finish another missing item or create an OR escape
+        // that is already true on arrival.
+        let load: Vec<Json> = sorted
             .iter()
             .map(|(it, cnt)| json!({"type": "item_count", "compare_type": "and", "condition": {"first_signal": {"type": "item", "name": it}, "comparator": ">=", "constant": cnt}}))
             .collect();
-        let mut unload: Vec<Json> = sorted
-            .iter()
-            .map(|(it, _)| json!({"type": "item_count", "compare_type": "and", "condition": {"first_signal": {"type": "item", "name": it}, "comparator": "=", "constant": 0}}))
-            .collect();
-        if wait_ticks > 0 {
+        // Unload = minimum dwell AND cargo settled (inactivity). Requiring item == 0
+        // would block forever on leftover cargo that no landing pad requests; drop pods
+        // unload instantly, so inactivity after arrival means nothing more can unload.
+        let mut unload: Vec<Json> = if wait_ticks > 0 {
             let min_dwell = wait_ticks.max(6000);
             let load_inact = wait_ticks.max(3600);
-            for (it, _) in &sorted {
-                load.push(json!({"type": "item_count", "compare_type": "or", "condition": {"first_signal": {"type": "item", "name": it}, "comparator": ">=", "constant": 1}}));
-                load.push(json!({"type": "inactivity", "compare_type": "and", "ticks": load_inact}));
-            }
-            unload.push(json!({"type": "time", "compare_type": "and", "ticks": min_dwell}));
-            if sorted.len() > 1 {
-                for (it, _) in &sorted {
-                    unload.push(json!({"type": "item_count", "compare_type": "or", "condition": {"first_signal": {"type": "item", "name": it}, "comparator": "=", "constant": 0}}));
-                    unload.push(json!({"type": "inactivity", "compare_type": "and", "ticks": load_inact}));
-                    unload.push(json!({"type": "time", "compare_type": "and", "ticks": min_dwell}));
-                }
-            }
-        }
+            vec![
+                json!({"type": "time", "compare_type": "and", "ticks": min_dwell}),
+                json!({"type": "inactivity", "compare_type": "and", "ticks": load_inact}),
+            ]
+        } else {
+            sorted
+                .iter()
+                .map(|(it, _)| json!({"type": "item_count", "compare_type": "and", "condition": {"first_signal": {"type": "item", "name": it}, "comparator": "=", "constant": 0}}))
+                .collect()
+        };
         if replenish_bots > 0 {
             let bot_cond = json!({
                 "type": "item_count",
@@ -676,32 +675,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res["ok"], true);
+        let src_waits = res["schedule"]["records"][0]["wait_conditions"]
+            .as_array()
+            .expect("source load stop should include wait_conditions");
+        assert_eq!(src_waits.len(), 2, "load stop is the AND of requested item counts: {src_waits:?}");
+        assert!(src_waits.iter().all(|w| w["type"] == "item_count"
+            && w["compare_type"] == "and"
+            && w["condition"]["comparator"] == ">="), "load stop must not have leftover-sensitive OR escape branches: {src_waits:?}");
         let dst_waits = res["schedule"]["records"][1]["wait_conditions"]
             .as_array()
             .expect("multi-item destination stop should include wait_conditions");
+        assert_eq!(dst_waits.len(), 2, "unload stop is dwell AND inactivity, no per-item zero branches: {dst_waits:?}");
+        assert_eq!(dst_waits[0]["type"], "time");
+        assert_eq!(dst_waits[0]["compare_type"], "and");
+        assert!(dst_waits[0]["ticks"].as_i64().unwrap_or(0) >= 6000);
+        assert_eq!(dst_waits[1]["type"], "inactivity");
+        assert_eq!(dst_waits[1]["compare_type"], "and");
+        assert!(dst_waits[1]["ticks"].as_i64().unwrap_or(0) >= 3600);
         assert!(
-            !dst_waits.iter().any(|w| w["type"] == "inactivity" && w["compare_type"] == "or"),
-            "multi-item unload must never allow bare OR inactivity: {dst_waits:?}"
-        );
-        let mut or_items: Vec<&str> = Vec::new();
-        for (i, w) in dst_waits.iter().enumerate() {
-            if w["type"] == "item_count" && w["compare_type"] == "or" {
-                assert_eq!(w["condition"]["comparator"], "=");
-                assert_eq!(w["condition"]["constant"], 0);
-                let name = w["condition"]["first_signal"]["name"].as_str().unwrap();
-                or_items.push(name);
-                assert_eq!(dst_waits[i + 1]["type"], "inactivity");
-                assert_eq!(dst_waits[i + 1]["compare_type"], "and");
-                assert!(dst_waits[i + 1]["ticks"].as_i64().unwrap_or(0) >= 3600);
-                assert_eq!(dst_waits[i + 2]["type"], "time");
-                assert_eq!(dst_waits[i + 2]["compare_type"], "and");
-                assert!(dst_waits[i + 2]["ticks"].as_i64().unwrap_or(0) >= 6000);
-            }
-        }
-        assert_eq!(
-            or_items,
-            vec!["electromagnetic-science-pack", "holmium-plate"],
-            "each cargo item must have a partial-unload DNF escape branch: {dst_waits:?}"
+            !dst_waits.iter().any(|w| w["type"] == "item_count" && w["condition"]["comparator"] == "="),
+            "unload must not require hub item == 0 (leftover cargo nobody requests must not block): {dst_waits:?}"
         );
     }
 
@@ -773,8 +766,8 @@ mod tests {
             })
             .count();
         assert_eq!(
-            bot_conds, 3,
-            "logistic-robot >= 20 must guard all 3 DNF OR branches on nauvis stop: {dst_waits:?}"
+            bot_conds, 1,
+            "logistic-robot >= 20 must guard the single unload group on nauvis stop: {dst_waits:?}"
         );
 
         // Once the freighter already carries >= 20 logistic-robots, keep [fulgora, nauvis]
