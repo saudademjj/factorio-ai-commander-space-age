@@ -1722,17 +1722,20 @@ fn preflight_fluid_ports(
     let mut response = ctx
         .bridge()
         .call("check_placement", request(ctx, &probes, surface, label, mode))?;
-    if response["preflight"]["conflict"] == 0 {
-        // A pipe already standing there would join the new port to its line.
-        let standing = response["preflight"]["exists"].as_u64().unwrap_or(0);
-        if standing == 0 {
-            return Ok(None);
-        }
+    // A pipe already standing there would join the new port to its line, and filling
+    // water under the other ports does not change that.
+    let standing = response["preflight"]["exists"].as_u64().unwrap_or(0);
+    if standing > 0
+        && response.list_of("conflicts").iter().all(|row| matches!(row["reason"].as_str(), Some("water" | "meltable")))
+    {
         return Ok(Some(json!({
             "stage": "fluid_port_approach",
             "preflight": {"ok": 0, "exists": 0, "clearable": 0, "conflict": standing, "self_block": 0, "player_block": 0},
             "conflicts": probes.add.iter().map(|pipe| json!({"reason": "port_already_piped", "x": pipe.x, "y": pipe.y, "name": "pipe"})).collect::<Vec<_>>(),
         })));
+    }
+    if response["preflight"]["conflict"] == 0 {
+        return Ok(None);
     }
     if mode == "instant" && allow_fill {
         let has_water = response.list_of("conflicts").iter().any(|row| {
@@ -4258,26 +4261,29 @@ mod wall_tests {
         use crate::rules::{gamedata::bundled_space_age, TechState};
         use std::sync::{Arc, RwLock};
 
-        struct PipeBridge(u64);
+        struct PipeBridge(u64, u64);
         impl Bridge for PipeBridge {
             fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
-                Ok(if cmd == "check_placement" { json!({"preflight": {"conflict": 0, "exists": self.0}, "conflicts": []}) } else { json!({}) })
+                Ok(if cmd == "check_placement" { json!({"preflight": {"conflict": self.1, "exists": self.0}, "conflicts": vec![json!({"i": 1, "reason": "water"}); self.1 as usize]}) } else { json!({}) })
             }
         }
-        let probe = |standing| {
+        let probe = |standing, water| {
             let settings = Arc::new(RwLock::new(Settings::default()));
             let perception = Arc::new(PerceptionEngine::new(
-                settings.clone(), Arc::new(PipeBridge(standing)), Some(bundled_space_age()), Some(TechState::everything()),
+                settings.clone(), Arc::new(PipeBridge(standing, water)), Some(bundled_space_age()), Some(TechState::everything()),
             ));
             let ctx = LogisticsContext::new(settings, perception, None, Some("bus-orbit".into()), None);
             let port = Port::new("in", "in:sulfuric-acid", vec!["sulfuric-acid".into()], -52, 194, S, 0.2).external();
             preflight_fluid_ports(&ctx, &[port], &[], &Diff::default(), "nauvis", "p10:s26-chemical", "instant", true).unwrap()
         };
-        assert!(probe(0).is_none());
-        let blocked = probe(1).expect("the old manifold's end pipe would join the new port");
-        assert_eq!(blocked["stage"], "fluid_port_approach");
-        assert_eq!(blocked["preflight"]["conflict"], 1);
-        assert_eq!((blocked["conflicts"][0]["x"].as_i64(), blocked["conflicts"][0]["y"].as_i64()), (Some(-52), Some(193)));
+        assert!(probe(0, 0).is_none());
+        for water in [0, 1] {
+            let blocked = probe(1, water).expect("the old manifold's end pipe would join the new port");
+            assert_eq!(blocked["stage"], "fluid_port_approach");
+            assert_eq!(blocked["preflight"]["conflict"], 1);
+            assert_eq!(blocked["conflicts"][0]["reason"], "port_already_piped");
+            assert_eq!((blocked["conflicts"][0]["x"].as_i64(), blocked["conflicts"][0]["y"].as_i64()), (Some(-52), Some(193)));
+        }
     }
 
     #[test]
