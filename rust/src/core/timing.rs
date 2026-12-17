@@ -93,6 +93,16 @@ pub fn add(name: &'static str, secs: f64) {
     });
 }
 
+/// 记入已知耗时和实际发生次数（次数可以为 0，同时保证阶段存在）。
+pub fn add_with_count(name: &'static str, secs: f64, count: u64) {
+    ACC.with(|a| {
+        let mut a = a.borrow_mut();
+        let e = a.entry(name).or_insert((0.0, 0));
+        e.0 += secs;
+        e.1 += count;
+    });
+}
+
 pub fn reset() {
     ACC.with(|a| a.borrow_mut().clear());
     RCON.with(|entries| entries.borrow_mut().clear());

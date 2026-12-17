@@ -1,7 +1,7 @@
 use super::{district, placement::Proposal, plan_run, planning};
 use crate::core::{BuildMode, Error, Json, JsonExt, Result};
 use crate::geometry::{
-    bus_layout::BusManager,
+    bus_layout::{BusManager, Diff},
     templates::base::{check_power, make, Entity, Layout, N},
     upgrade_math::{power_capacity_w, POWER_HEADROOM},
 };
@@ -332,6 +332,26 @@ pub(super) fn placement(
     label: &str,
     mode: &str,
 ) -> Result<Proposal> {
+    placement_inner(ctx, step, label, mode, false)
+}
+
+/// Validate a retrofit without changing world terrain (preview responses).
+pub(super) fn placement_preview(
+    ctx: &LogisticsContext,
+    step: &PlanStep,
+    label: &str,
+    mode: &str,
+) -> Result<Proposal> {
+    placement_inner(ctx, step, label, mode, true)
+}
+
+fn placement_inner(
+    ctx: &LogisticsContext,
+    step: &PlanStep,
+    label: &str,
+    mode: &str,
+    preview: bool,
+) -> Result<Proposal> {
     let id = step
         .module_id
         .as_deref()
@@ -357,11 +377,11 @@ pub(super) fn placement(
         .state
         .module_mut(id)
         .ok_or_else(|| Error::Command(format!("找不到产线 {id}")))?;
-    if retrofit_kind == "gas-sink" {
-        // Do not mark terminal `retrofit:gas-sink` until both water connection
-        // and verified power linking succeed; keep a non-terminal pending marker.
+    if matches!(retrofit_kind.as_str(), "gas-sink" | "gas-lane") {
+        // Do not mark the terminal retrofit until connection and verified power
+        // linking succeed; keep a non-terminal pending marker.
         module.info.insert(
-            "retrofit:gas-sink:pending".into(),
+            format!("retrofit:{retrofit_kind}:pending"),
             json!(entities.len()),
         );
         let mut x0 = i64::MAX;
@@ -377,12 +397,19 @@ pub(super) fn placement(
         let mut info = crate::core::Map::new();
         info.insert("detached".into(), json!(true));
         info.insert("parent_module".into(), json!(id));
-        let detached_id = format!("{id}:gas-sink");
+        info.insert(
+            format!("retrofit:{retrofit_kind}:pending"),
+            json!(entities.len()),
+        );
+        if let Some(target) = step.params.get("_gas_lane") {
+            info.insert("gas_lane_target".into(), target.clone());
+        }
+        let detached_id = format!("{id}:{retrofit_kind}");
         bus.state.detached.retain(|m| m.id != detached_id);
         bus.state.detached.push(crate::geometry::bus_layout::ModuleRec {
             id: detached_id,
-            name: format!("gas-sink:{id}"),
-            kind: "gas_sink".into(),
+            name: format!("{retrofit_kind}:{id}"),
+            kind: retrofit_kind.replace('-', "_"),
             x: x0,
             y: y0,
             width: (x1 - x0).max(1),
@@ -407,9 +434,32 @@ pub(super) fn placement(
     let proposal = Layout::with_entities(entities.clone());
     let request = json!({"surface":ctx.surface(),"mode":mode,"label":label,"atomic":true,
         "agent":ctx.settings().agent_id,"entities":ctx.to_specs(&entities)});
-    let pre = ctx.bridge().call("check_placement", request.clone())?;
+    let surface = ctx.surface();
+    let mut pre = ctx.bridge().call("check_placement", request.clone())?;
     if pre["preflight"]["conflict"] != 0 || pre["preflight"]["exists"] != 0 {
-        return Err(Error::Command(format!("存在施工冲突 {}", pre["conflicts"])));
+        if !preview
+            && mode == "instant"
+            && pre["preflight"]["exists"] == 0
+            && super::placement::can_fill_surface_water(ctx, &surface)
+        {
+            let mut diff = Diff { add: entities.clone(), remove: vec![] };
+            if super::terrain::fill_blocking_water(ctx, label, &mut pre, &mut diff, false)? {
+                pre = ctx.bridge().call("check_placement", request.clone())?;
+            }
+        }
+        let conflicts = pre.list_of("conflicts");
+        let preview_water = preview
+            && pre["preflight"]["exists"] == 0
+            && pre["preflight"]["self_block"] == 0
+            && pre["preflight"]["player_block"] == 0
+            && !conflicts.is_empty()
+            && conflicts
+                .iter()
+                .all(|row| matches!(row["reason"].as_str(), Some("water" | "meltable")))
+            && super::placement::can_fill_surface_water(ctx, &surface);
+        if !preview_water && (pre["preflight"]["conflict"] != 0 || pre["preflight"]["exists"] != 0) {
+            return Err(Error::Command(format!("存在施工冲突 {}", pre["conflicts"])));
+        }
     }
     let mut delta = WorldTransaction::new(label);
     district::bus_delta(

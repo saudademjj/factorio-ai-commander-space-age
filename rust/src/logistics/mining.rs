@@ -131,9 +131,9 @@ fn min_required_ore_tiles(
         let (w, h) = data.size_of(drill_name).unwrap_or((3, 3));
         drills.saturating_mul((w.max(1) * h.max(1)) as usize)
     } else {
-        // 3×3 电动钻机 5×5 采矿区至多 4 台共格；5×5 大型钻机 13×13 采矿区至多 9 台共格。
-        let share = if drill_name == BIG_DRILL { 9 } else { 4 };
-        drills.div_ceil(share).max(1)
+        // A field needs at least one ore tile per drill; a single shared tile
+        // for several drills is too thin to keep them all mining.
+        drills.max(1)
     }
 }
 
@@ -726,6 +726,8 @@ pub struct Supplier {
     clusters_cache: Mutex<HashMap<(String, i64, i64, i64), Arc<Vec<Json>>>>,
     resource_rows_cache: Mutex<HashMap<(String, i64, i64, i64, i64), Arc<HashMap<Tile, u8>>>>,
     ore_amounts_cache: Mutex<HashMap<(String, i64, i64, i64, i64), Arc<HashMap<Tile, i64>>>>,
+    ore_amount_cache: Mutex<HashMap<(String, i64, i64, i64, i64), i64>>,
+    main_network_cache: Mutex<Option<Option<i64>>>,
     pending_probe: Mutex<Option<PendingExtend>>,
 }
 
@@ -884,6 +886,8 @@ impl Supplier {
             clusters_cache: Mutex::new(HashMap::new()),
             resource_rows_cache: Mutex::new(HashMap::new()),
             ore_amounts_cache: Mutex::new(HashMap::new()),
+            ore_amount_cache: Mutex::new(HashMap::new()),
+            main_network_cache: Mutex::new(None),
             pending_probe: Mutex::new(None),
         };
         s.load();
@@ -910,6 +914,8 @@ impl Supplier {
         self.clusters_cache.lock().unwrap().clear();
         self.resource_rows_cache.lock().unwrap().clear();
         self.ore_amounts_cache.lock().unwrap().clear();
+        self.ore_amount_cache.lock().unwrap().clear();
+        *self.main_network_cache.lock().unwrap() = None;
         *self.pending_probe.lock().unwrap() = None;
     }
 
@@ -1493,6 +1499,18 @@ impl Supplier {
         value
     }
 
+    /// Measured scrap consumed per electromagnetic science pack (production statistics),
+    /// falling back to the conservative recipe-tree theoretical ratio.
+    pub(crate) fn scrap_per_pack(&self) -> Option<f64> {
+        let raw = self
+            .c
+            .bridge()
+            .call("research_supply", json!({"surface": self.c.surface()}))
+            .ok()?;
+        let data = self.data();
+        scrap_ratio_from_production(&raw).or_else(|| theoretical_scrap_per_pack(&data))
+    }
+
     /// Required reserve for a replacement mine at `needed_rate`: for scrap during
     /// electromagnetic-science research it is the total scrap still needed to finish the
     /// research; otherwise the historical `MINE_LIFE_H` horizon at the required rate.
@@ -1606,10 +1624,21 @@ impl Supplier {
         let root = self.c.store.as_ref().map(|s| s.state_root.to_string_lossy().to_string()).unwrap_or_default();
         let (alen, ahash) = avoid_fingerprint(avoid);
         let strict = !self.relax_east_bus_reserve && !self.skip_full_footprint_first;
+        // The cached layout also contains belt/pole tier entities and reserve/short-lived
+        // annotations derived from the current electromagnetic research scrap need.
+        let research_key = if spec.resource == "scrap" {
+            self.research_scrap_need()
+        } else {
+            None
+        };
+        let nest_clear = self.c.s.read().unwrap().nest_clear;
+        let margin = self.c.s_margin();
         let lookup_key = format!(
-            "{root}|{}|{}|{}|{}|{},{}|{:?}|{}|{}",
+            "{root}|{}|{}|{}|{}|{}|{}|{},{}|{:?}|{}|{}|{:?}|{}|{}",
             self.c.surface(), spec.resource, spec.drill, spec.drills,
-            near.0, near.1, spec.target_rate.map(f64::to_bits), alen, ahash
+            spec.belt, spec.pole,
+            near.0, near.1, spec.target_rate.map(f64::to_bits), alen, ahash,
+            research_key.map(f64::to_bits), nest_clear, margin
         );
         {
             let mut cache = site_search_cache().lock().unwrap();
@@ -1874,7 +1903,10 @@ impl Supplier {
         let mut far: Option<(i64, f64, i64, Layout, [i64; 4], bool)> = None;
         let mut best_nd = f64::INFINITY;
         let margin = self.c.s_margin();
-        let prefer_rich = spec.resource == "scrap" && self.research_scrap_need().is_some();
+        // Scrap fields are ranked by the ore actually under the drills even
+        // when no research is active; otherwise edge drills are placed on a
+        // thin rim of the field and run dry while the rest of the patch lasts.
+        let prefer_rich = spec.resource == "scrap";
         let required_reserve = self.required_reserve_for(spec).unwrap_or(0.0);
         let shape_infos: Vec<MineShapeInfo> = shapes
             .iter()
@@ -2101,11 +2133,25 @@ impl Supplier {
                                         (true, false) => true,
                                         (false, true) => false,
                                         (true, true) => {
-                                            clears < b.2
-                                                || (clears == b.2
-                                                    && (rich > b.1 || (rich == b.1 && score < b.0)))
+                                            // Several fields meet the 1.25x reserve bar:
+                                            // prefer the cheaper/closer field, but within one
+                                            // field keep the placement with the most ore under
+                                            // the drills so no drill sits on a thin rim.
+                                            if cboxes[ci] == (b.4[0], b.4[1], b.4[2], b.4[3]) {
+                                                rich > b.1
+                                                    || (rich == b.1
+                                                        && (clears < b.2
+                                                            || (clears == b.2 && score < b.0)))
+                                            } else {
+                                                score < b.0
+                                                    || (score == b.0
+                                                        && (rich > b.1
+                                                            || (rich == b.1 && clears < b.2)))
+                                            }
                                         }
                                         (false, false) => {
+                                            // Otherwise take the largest reachable field,
+                                            // maximizing ore actually under the drills.
                                             rich > b.1
                                                 || (rich == b.1
                                                     && (clears < b.2 || (clears == b.2 && score < b.0)))
@@ -2451,7 +2497,9 @@ impl Supplier {
                     let route = router.route(start, d_in, goal, goal_dir, expansion_budget);
                     timing::add("route_build", router.stats.build_s);
                     timing::add("route_precheck", router.stats.precheck_s);
-                    timing::add("route_astar", router.stats.astar_s);
+                    timing::add_with_count("route_reach", router.stats.reach_s, router.stats.reach_calls);
+                    timing::add_with_count("route_count", router.stats.count_s, router.stats.count_calls);
+                    timing::add_with_count("route_astar", router.stats.astar_s, router.stats.astar_calls);
                     match route {
                         Ok(rr) => {
                             if pass == 1 { crate::log_warn!("fai.logistics", "送料带 {:?} → {:?} 绕不开虫巢，贴着虫巢走", start, goal); }
@@ -3713,6 +3761,10 @@ impl Supplier {
                 }
             }
             if conflicts.is_empty() && pf == 0 {
+                // Shield the planned supply footprint before the entities exist so
+                // a lightning strike during the build job cannot break the belt or
+                // power-pole chain before the safeguard is in place.
+                let lightning = self.shield_lightning_tiles(&planned, mode);
                 let mut bargs = json!({"entities": specs, "mode": mode, "label": format!("supply:{}", sid), "atomic": true, "surface": self.c.surface()});
                 if !remove_boxes.is_empty() {
                     bargs["remove_ai"] = json!(remove_boxes);
@@ -3753,7 +3805,6 @@ impl Supplier {
                     district_data_updates: ddu,
                     ..Default::default()
                 })?;
-                let lightning = self.shield_lightning_tiles(&planned, mode);
                 let kw: f64 = planned.iter().map(|e| if e.name == BIG_DRILL { BIG_DRILL_KW } else { drill_kw(&e.name) }).sum();
                 let mut fluid_ports: Vec<Json> = mines.iter().filter_map(|m| m.get("fluid_port").filter(|v| v.is_object()).cloned()).collect();
                 let missing = sub.get("missing").filter(|v| truthy(v)).cloned().unwrap_or(Value::Null);
@@ -3875,6 +3926,11 @@ impl Supplier {
         let mut out = Vec::new();
         let mut k = 0usize;
         for m in &rec.mines {
+            if m.get("superseded").and_then(Value::as_bool) == Some(true)
+                || m.get("source").and_then(Value::as_str) == Some("rail")
+            {
+                continue;
+            }
             let n = m.get("drills").filter(|v| truthy(v)).and_then(as_i64).unwrap_or(0);
             if n <= 0 {
                 continue;
@@ -3884,6 +3940,64 @@ impl Supplier {
             k += n as usize;
         }
         out
+    }
+
+    /// The rail-source marker on a supply record whose old belt mine has been
+    /// superseded by a rail receiver joining its feed belt.
+    pub(crate) fn rec_rail_source(rec: &SupplyRec) -> Option<&Json> {
+        rec.mines.iter().find(|m| m.get("source").and_then(Value::as_str) == Some("rail"))
+    }
+
+    /// The rail line id on a remote field-mine supply record created by rail_direct.
+    pub(crate) fn rec_rail_line(rec: &SupplyRec) -> Option<&str> {
+        rec.mines.iter().find_map(|m| {
+            if let Some(line) = m.get("rail_line").and_then(Value::as_str) {
+                return Some(line);
+            }
+            if m.get("source").and_then(Value::as_str) == Some("rail_mine") {
+                return m.get("line").and_then(Value::as_str);
+            }
+            None
+        })
+    }
+
+    /// Turn an existing external-input supply record into the rail receiver's
+    /// consumer state: old depleted belt mines are marked superseded (so legs,
+    /// depleted and belt repair ignore them) and a rail source entry is added.
+    pub(crate) fn mark_rail_source(rec: &mut SupplyRec, line: &str, plan: &str, rate: f64, receiver: &str, cap: f64) {
+        for m in &mut rec.mines {
+            if let Some(obj) = m.as_object_mut() {
+                if obj.get("source").and_then(Value::as_str) != Some("rail") {
+                    obj.insert("superseded".into(), json!(true));
+                    obj.insert("superseded_by".into(), json!(line));
+                }
+            }
+        }
+        if let Some(feed) = rec.feeds.get_mut("scrap") {
+            feed.cap = cap.max(0.0);
+            feed.tappable = false;
+        }
+        rec.mines.push(json!({
+            "item": "scrap",
+            "source": "rail",
+            "line": line,
+            "plan": plan,
+            "receiver": receiver,
+            "rate": py_round(rate, 4),
+            "superseded": false,
+        }));
+    }
+
+    /// Tag a rail_direct remote mine supply record with its owning rail line id.
+    pub(crate) fn mark_rail_mine(rec: &mut SupplyRec, line: &str) {
+        for m in &mut rec.mines {
+            if let Some(obj) = m.as_object_mut() {
+                if obj.get("drills").is_some() && obj.get("source").is_none() {
+                    obj.insert("rail_line".into(), json!(line));
+                    break;
+                }
+            }
+        }
     }
 
     /// 这几台采矿机采矿范围里还剩多少格 item 矿（格数）。
@@ -3919,7 +4033,12 @@ impl Supplier {
         }
         let (x0, x1) = (area.iter().map(|t| t.0).min().unwrap(), area.iter().map(|t| t.0).max().unwrap());
         let (y0, y1) = (area.iter().map(|t| t.1).min().unwrap(), area.iter().map(|t| t.1).max().unwrap());
-        let r = self.c.bridge().call("resource_entities", json!({"area": [[x0, y0], [x1 + 1, y1 + 1]], "name": item, "limit": 2000, "surface": self.c.surface()}))?;
+        let surface = self.c.surface();
+        let key = (format!("{surface}|{item}"), x0, y0, x1 + 1, y1 + 1);
+        if let Some(hit) = self.ore_amount_cache.lock().unwrap().get(&key) {
+            return Ok(*hit);
+        }
+        let r = self.c.bridge().call("resource_entities", json!({"area": [[x0, y0], [x1 + 1, y1 + 1]], "name": item, "limit": 2000, "surface": surface}))?;
         let mut seen: HashSet<Tile> = HashSet::new();
         let mut total = 0i64;
         for e in lua_list(r.get("entities").unwrap_or(&Value::Null)) {
@@ -3929,6 +4048,7 @@ impl Supplier {
                 total += e.get("amount").filter(|v| truthy(v)).and_then(as_i64).unwrap_or(0);
             }
         }
+        self.ore_amount_cache.lock().unwrap().insert(key, total);
         Ok(total)
     }
 
@@ -3961,30 +4081,37 @@ impl Supplier {
     }
 
     fn main_network_id(&self) -> Option<i64> {
-        let view = self
-            .c
-            .bridge()
-            .call("pole_networks", json!({"surface": self.c.surface()}))
-            .ok()?;
-        let nets = view.get("networks").and_then(Value::as_array)?;
-        let bus = self.c.bus_poles(None);
-        if !bus.is_empty() {
-            for net in nets {
-                let Some(id) = net.get("id").and_then(as_i64) else { continue };
-                let Some(poles) = net.get("poles").and_then(Value::as_array) else { continue };
-                for p in poles {
-                    let (Some(px), Some(py)) = (p.get(0).and_then(as_f64), p.get(1).and_then(as_f64)) else { continue };
-                    let (tx, ty) = (px.floor() as i64, py.floor() as i64);
-                    if bus.iter().any(|t| (t.0 - tx).abs() <= 1 && (t.1 - ty).abs() <= 1) {
-                        return Some(id);
+        if let Some(hit) = *self.main_network_cache.lock().unwrap() {
+            return hit;
+        }
+        let result = (|| {
+            let view = self
+                .c
+                .bridge()
+                .call("pole_networks", json!({"surface": self.c.surface()}))
+                .ok()?;
+            let nets = view.get("networks").and_then(Value::as_array)?;
+            let bus = self.c.bus_poles(None);
+            if !bus.is_empty() {
+                for net in nets {
+                    let Some(id) = net.get("id").and_then(as_i64) else { continue };
+                    let Some(poles) = net.get("poles").and_then(Value::as_array) else { continue };
+                    for p in poles {
+                        let (Some(px), Some(py)) = (p.get(0).and_then(as_f64), p.get(1).and_then(as_f64)) else { continue };
+                        let (tx, ty) = (px.floor() as i64, py.floor() as i64);
+                        if bus.iter().any(|t| (t.0 - tx).abs() <= 1 && (t.1 - ty).abs() <= 1) {
+                            return Some(id);
+                        }
                     }
                 }
             }
-        }
-        nets.iter()
-            .filter_map(|n| Some((n.get("id")?.as_i64()?, n.get("poles")?.as_array()?.len())))
-            .max_by_key(|(_, count)| *count)
-            .map(|(id, _)| id)
+            nets.iter()
+                .filter_map(|n| Some((n.get("id")?.as_i64()?, n.get("poles")?.as_array()?.len())))
+                .max_by_key(|(_, count)| *count)
+                .map(|(id, _)| id)
+        })();
+        *self.main_network_cache.lock().unwrap() = Some(result);
+        result
     }
 
     /// Mine-line health rows: `(low, short_lived)`. `low` keeps the legacy rule
@@ -4004,7 +4131,15 @@ impl Supplier {
             for (item, drills) in per_drills {
                 let Some(feed) = rec.feeds.get(&item) else { continue };
                 let power_rows = self.drill_power_rows(&drills);
-                let main_net = if power_rows.is_some() { self.main_network_id() } else { None };
+                let needs_main_net = power_rows.as_ref().is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        !matches!(
+                            row.get("status").and_then(Value::as_str).unwrap_or("unknown"),
+                            "powered" | "burner" | "missing" | "foreign"
+                        )
+                    })
+                });
+                let main_net = if needs_main_net { self.main_network_id() } else { None };
                 let mut reserve_drills = Vec::new();
                 let mut missing_drills = 0i64;
                 let mut isolated_drills = 0i64;
@@ -4140,6 +4275,241 @@ impl Supplier {
     fn join_goals(&self, rec: &SupplyRec, item: &str) -> Vec<(Tile, i64)> {
         let taken: HashSet<Tile> = self.built_entities().iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
         join_goals_for_record(rec, item, &taken)
+    }
+
+    /// Plan a belt from a rail receiver output into an existing external-input
+    /// supply record's feed belt (the same join points a replacement mine uses).
+    /// When `sink` is given (scrap capacity expansion), a splitter is placed at
+    /// the receiver output: one lane joins the existing feed belt, the other
+    /// feeds the extra recycler sink module's external input port.
+    /// Does not mutate the ledger or build anything; the caller adds the returned
+    /// entities to its atomic build and calls `apply_rail_join` after success.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_rail_join(
+        &self,
+        rec_id: &str,
+        item: &str,
+        start: Tile,
+        start_d: i64,
+        belt: &str,
+        pole: &str,
+        anchors: &[Tile],
+        sink: Option<(Tile, i64, Tile, i64)>,
+    ) -> Result<Json> {
+        let data = self.c.data();
+        let Some(rec) = self.recs.get(rec_id) else {
+            return Err(supply_err(format!("找不到外部送料记录 {}", rec_id)));
+        };
+        let Some(_feed) = rec.feeds.get(item) else {
+            return Err(supply_err(format!("{} 没有 {} 送料腿", rec_id, item)));
+        };
+        let mut taken: TS = self.built_entities().iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+        taken.extend(self.c.bus_entities(None).iter().flat_map(|e| e.tiles().collect::<Vec<_>>()));
+        if let Some(tiles) = self.c.with_snap(|snap| {
+            snap.assets.assets.values().flat_map(|asset| asset.tiles()).collect::<Vec<_>>()
+        }) {
+            taken.extend(tiles);
+        }
+        taken.remove(&start);
+        if let Some((branch_start, _, _, _)) = sink {
+            taken.remove(&branch_start);
+        }
+        let path_a_start = start;
+        let path_a_dir = start_d;
+        let mut access: TS = self.c.district_port_access(start, Some(start_d)).unwrap_or_default();
+        if let Some((branch_start, branch_d, _, _)) = sink {
+            if let Some(a) = self.c.district_port_access(branch_start, Some(branch_d)) {
+                access.extend(a);
+            }
+        }
+        if let Some(a) = self.c.district_port_access(rec.target, Some(opposite(rec.d))) {
+            access.extend(a);
+        }
+        let access = (!access.is_empty()).then_some(access);
+        let taken_std: HashSet<Tile> = taken.iter().copied().collect();
+        let filter_goals = |raw: Vec<(Tile, i64)>| -> Result<Vec<(Tile, i64)>> {
+            if raw.is_empty() {
+                return Ok(raw);
+            }
+            let gx: Vec<i64> = raw.iter().map(|g| g.0 .0).collect();
+            let gy: Vec<i64> = raw.iter().map(|g| g.0 .1).collect();
+            let fb = self.forbidden_with_access(
+                (*gx.iter().min().unwrap(), *gy.iter().min().unwrap(), gx.iter().max().unwrap() + 1, gy.iter().max().unwrap() + 1),
+                true,
+                false,
+                true,
+                access.as_ref(),
+            )?;
+            Ok(raw.into_iter().filter(|g| !fb.contains(&g.0)).collect())
+        };
+        let goals_all = join_goals_for_record(rec, item, &taken_std);
+        let mut goals: Vec<(Tile, i64)> = filter_goals(goals_all.iter().copied().filter(|(t, _)| !taken.contains(t) || *t == path_a_start).collect())?;
+        let bypass = filter_goals(bypass_join_goals(rec, item, &taken_std))?
+            .into_iter()
+            .filter(|g| !goals.contains(g))
+            .collect::<Vec<_>>();
+        if goals.is_empty() && bypass.is_empty() {
+            return Err(supply_err(format!("{} 的 {} 送料腿旁边没有可并入的空格", rec_id, item)));
+        }
+        for g in bypass {
+            goals.push(g);
+        }
+        let mut pool = goals;
+        let mut errs: Vec<String> = Vec::new();
+        let mut chosen: Option<(Tile, i64, Vec<Entity>, String, Vec<Entity>, Vec<Tile>, Value)> = None;
+        let max_goals = 16.min(pool.len());
+        let route_path = |s: Tile, d: i64, goal: Tile, gdir: i64, avoid: &TS, tiers: &[String], tries: &mut Vec<String>| -> Option<(Vec<Entity>, String)> {
+            for tier in tiers {
+                match self.route_smart_with_access(tier, s, d, goal, gdir, &[], avoid, None, false, access.as_ref()) {
+                    Ok(path) => return Some((path, tier.clone())),
+                    Err(ex) if is_supply_err(&ex) => tries.push(trunc_chars(&ex.to_string(), 220)),
+                    Err(_) => {}
+                }
+            }
+            None
+        };
+        let tiers = self.route_belt_tiers(belt);
+        for _ in 0..max_goals {
+            let near = select_spaced_join_goals(&pool, path_a_start, 1, 0);
+            let Some((goal, gdir)) = near.first().copied() else { break; };
+            let idx = pool.iter().position(|g| *g == (goal, gdir)).unwrap_or(0);
+            pool.remove(idx);
+            let mut avoid_a = taken.clone();
+            if goal != path_a_start {
+                avoid_a.remove(&goal);
+            }
+            if let Some((branch_start, _, _, _)) = sink {
+                // Do not block the sink branch's start lane.
+                avoid_a.insert(branch_start);
+                avoid_a.insert((branch_start.0, branch_start.1 - 1));
+            }
+            let mut a_errs = Vec::new();
+            let a_res = route_path(path_a_start, path_a_dir, goal, gdir, &avoid_a, &tiers, &mut a_errs);
+            let Some((path_a, used_belt)) = a_res else {
+                errs.extend(a_errs);
+                continue;
+            };
+            let path_tiles: Vec<Tile> = path_a.iter().map(|e| e.tile()).collect();
+            let mut path_b: Vec<Entity> = Vec::new();
+            let mut path_b_tiles: Vec<Tile> = Vec::new();
+            let mut sink_goal_json = Value::Null;
+            if let Some((branch_start, branch_d, sink_at, sink_d)) = sink {
+                let mut avoid_b = taken.clone();
+                for t in &path_tiles {
+                    avoid_b.insert(*t);
+                }
+                avoid_b.remove(&branch_start);
+                let mut b_errs = Vec::new();
+                let b_res = route_path(branch_start, branch_d, sink_at, sink_d, &avoid_b, &tiers, &mut b_errs);
+                let Some((pb, used_b)) = b_res else {
+                    errs.extend(b_errs.into_iter().map(|e| format!("扩容支线：{e}")));
+                    continue;
+                };
+                path_b_tiles = pb.iter().map(|e| e.tile()).collect();
+                path_b = pb;
+                sink_goal_json = json!({
+                    "at": [sink_at.0, sink_at.1],
+                    "d": sink_d,
+                    "belt": used_b,
+                    "path_tiles": path_b_tiles,
+                });
+            }
+            chosen = Some((goal, gdir, path_a, used_belt, path_b, path_b_tiles, sink_goal_json));
+            break;
+        }
+        let Some((goal, gdir, path, used_belt, path_b, path_b_tiles, sink_goal_json)) = chosen else {
+            let why = if errs.is_empty() { "没有可行并入点".to_string() } else { errs.join("；") };
+            return Err(supply_err(format!("铁路接收口输出无法并入 {} 的外部送料带：{}", rec_id, why)));
+        };
+        let path_tiles: Vec<Tile> = path.iter().map(|e| e.tile()).collect();
+        let mut taken_after = taken.clone();
+        taken_after.extend(path_tiles.iter().copied());
+        taken_after.extend(path_b_tiles.iter().copied());
+        let mut anc: Vec<Tile> = anchors.to_vec();
+        anc.extend(
+            self.recs
+                .values()
+                .flat_map(|r| r.entities.iter())
+                .filter(|e| data.poles.contains_key(&e.name) && dist_i(e.tile(), start) <= 48.0)
+                .map(|e| e.tile()),
+        );
+        let extra_poles = if !anc.is_empty() && (path.len() > 1 || !anchors.is_empty()) {
+            self.poles_along_with_access(&path, &[], &anc, pole, &taken_after, 4, access.as_ref(), None)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut entities: Vec<Entity> = path.clone();
+        entities.extend(path_b.iter().cloned());
+        entities.extend(extra_poles.iter().cloned());
+        let feed_tiles: Vec<Tile> = path
+            .iter()
+            .filter(|e| is_belt(&e.name))
+            .map(|e| e.tile())
+            .collect();
+        Ok(json!({
+            "ok": true,
+            "rec": rec_id,
+            "item": item,
+            "goal": [goal.0, goal.1],
+            "goal_dir": gdir,
+            "start": [start.0, start.1],
+            "belt": used_belt,
+            "entities": entities,
+            "path_tiles": path_tiles,
+            "feed_tiles": feed_tiles,
+            "poles": extra_poles.len(),
+            "splitter": false,
+            "sink": sink_goal_json,
+            "sink_path_tiles": path_b_tiles,
+        }))
+    }
+
+    /// Ledger update after the join belt built: append the new belt/poles to the
+    /// existing external consumer record, extend its feed tiles, retire the old
+    /// belt mine entries as superseded, and record the rail receiver as source.
+    pub(crate) fn apply_rail_join(
+        &mut self,
+        rec_id: &str,
+        line: &str,
+        plan: &str,
+        receiver: &str,
+        rate: f64,
+        entities: &[Entity],
+        feed_tiles: &[Tile],
+    ) -> Result<()> {
+        let Some(rec) = self.recs.get_mut(rec_id) else {
+            return Err(supply_err(format!("找不到外部送料记录 {}", rec_id)));
+        };
+        let existing: HashSet<Tile> = rec.entities.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+        for e in entities {
+            if !e.tiles().into_iter().all(|t| existing.contains(&t)) {
+                rec.entities.push(e.clone());
+            }
+        }
+        if let Some(feed) = rec.feeds.get_mut("scrap") {
+            for t in feed_tiles {
+                if !feed.tiles.contains(t) {
+                    feed.tiles.push(*t);
+                }
+            }
+        }
+        Self::mark_rail_source(rec, line, plan, rate, receiver, rate);
+        self.save()
+    }
+
+    /// Plan and route a rail field mine's power/lightning later if needed; helper
+    /// for resolving the old consumer record of a district.
+    pub(crate) fn rail_consumer_recs(&self) -> Vec<String> {
+        self.recs
+            .iter()
+            .filter(|(_, rec)| {
+                rec.items.iter().any(|i| i == "scrap")
+                    && rec.feeds.get("scrap").is_some_and(|f| f.parent.is_none())
+                    && Self::rec_rail_line(rec).is_none()
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// sid 这条送料线的 item 矿挖空了：就近新开一处同种矿，送料带并进原来那条送料腿；
@@ -5068,9 +5438,9 @@ mod tests {
     fn ore_tile_lower_bound_prunes_impossible_windows_before_grid_scan() {
         let data = crate::rules::gamedata::bundled_space_age();
         assert_eq!(min_required_ore_tiles(15, "electric-mining-drill", true, &data), 135);
-        assert_eq!(min_required_ore_tiles(15, "electric-mining-drill", false, &data), 4);
+        assert_eq!(min_required_ore_tiles(15, "electric-mining-drill", false, &data), 15);
         assert_eq!(min_required_ore_tiles(4, BIG_DRILL, true, &data), 100);
-        assert_eq!(min_required_ore_tiles(10, BIG_DRILL, false, &data), 2);
+        assert_eq!(min_required_ore_tiles(10, BIG_DRILL, false, &data), 10);
     }
 
     #[test]
@@ -5585,6 +5955,7 @@ mod fulgora_scrap_lifetime_tests {
         clusters: Vec<Json>,
         research: Json,
         oil_columns: Option<(i64, i64)>,
+        barrier_columns: Option<(i64, i64)>,
         builds: Arc<AtomicUsize>,
         power_rows: Option<Vec<Json>>,
         pole_networks: Option<Json>,
@@ -5611,6 +5982,7 @@ mod fulgora_scrap_lifetime_tests {
                     }
                 }),
                 oil_columns: None,
+                barrier_columns: None,
                 builds: Arc::new(AtomicUsize::new(0)),
                 power_rows: None,
                 pole_networks: None,
@@ -5626,6 +5998,7 @@ mod fulgora_scrap_lifetime_tests {
                 clusters: vec![],
                 research: json!({}),
                 oil_columns: None,
+                barrier_columns: None,
                 builds: Arc::new(AtomicUsize::new(0)),
                 power_rows: None,
                 pole_networks: None,
@@ -5649,6 +6022,7 @@ mod fulgora_scrap_lifetime_tests {
                 clusters: self.clusters.clone(),
                 research: self.research.clone(),
                 oil_columns: self.oil_columns,
+                barrier_columns: self.barrier_columns,
                 builds: self.builds.clone(),
                 power_rows: self.power_rows.clone(),
                 pole_networks: self.pole_networks.clone(),
@@ -5671,6 +6045,7 @@ mod fulgora_scrap_lifetime_tests {
         clusters: Vec<Json>,
         research: Json,
         oil_columns: Option<(i64, i64)>,
+        barrier_columns: Option<(i64, i64)>,
         builds: Arc<AtomicUsize>,
         power_rows: Option<Vec<Json>>,
         pole_networks: Option<Json>,
@@ -5768,7 +6143,10 @@ mod fulgora_scrap_lifetime_tests {
                             let oil = self
                                 .oil_columns
                                 .is_some_and(|(a, b)| a <= x && x <= b);
-                            row.push(if blocked { 'X' } else if oil { 'O' } else { '.' });
+                            let barrier = self
+                                .barrier_columns
+                                .is_some_and(|(a, b)| a <= x && x <= b);
+                            row.push(if blocked { 'X' } else if barrier { 'L' } else if oil { 'O' } else { '.' });
                         }
                         rows.push(json!(row));
                     }
@@ -6324,6 +6702,14 @@ mod fulgora_scrap_lifetime_tests {
                 .is_ok(),
             "control route on dry land should succeed"
         );
+    }
+
+    #[test]
+    fn ore_tile_minimum_rejects_fields_too_thin_for_the_drills() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        assert_eq!(super::min_required_ore_tiles(3, BIG_DRILL, false, &data), 3);
+        assert_eq!(super::min_required_ore_tiles(6, "electric-mining-drill", false, &data), 6);
+        assert_eq!(super::min_required_ore_tiles(3, BIG_DRILL, true, &data), 3 * 25);
     }
 
     #[test]
@@ -7270,5 +7656,151 @@ mod fulgora_scrap_lifetime_tests {
         assert_eq!(repaired[0]["ok"], true, "{result}");
         assert_eq!(repaired[1]["id"], "iron-b", "{result}");
         assert_eq!(repaired[1]["ok"], false, "{result}");
+    }
+
+    #[test]
+    fn site_search_cache_key_includes_research_need_and_belt_pole_tier() {
+        let off = 2000i64;
+        let make_ctx = |research: Json| -> LogisticsContext {
+            let mut scans = ScrapScans::fulgora();
+            scans.research = research;
+            for y in 0..3 {
+                for x in 1..=15 {
+                    let amount = if (x, y) == (15, 2) { 1499 } else { 1516 };
+                    scans.ore.insert((off + x, off + y), amount);
+                }
+            }
+            for y in 0..3 {
+                for x in 120..129 {
+                    scans.ore.insert((off + x, off + y), 6_000);
+                }
+            }
+            scans.clusters = vec![
+                cluster("scrap", [off, off, off + 20, off + 10], 68_203, (off as f64 + 8.0, off as f64 + 2.0)),
+                cluster("scrap", [off + 115, off, off + 135, off + 10], 162_000, (off as f64 + 124.0, off as f64 + 2.0)),
+            ];
+            scans.context()
+        };
+        let spec = MineSpec {
+            resource: "scrap".into(),
+            drills: 2,
+            drill: "electric-mining-drill".into(),
+            belt: "transport-belt".into(),
+            pole: "small-electric-pole".into(),
+            target_rate: Some(1.4),
+        };
+        let near = (off, off);
+        let active_research = json!({
+            "research": "electromagnetics",
+            "progress": 0.0,
+            "unit_count": 790,
+            "packs": {"electromagnetic-science-pack": {"amount": 1}},
+            "production": {
+                "scrap": {"used": 29739.0},
+                "electromagnetic-science-pack": {"made": 170.6}
+            }
+        });
+        let with_research = Supplier::new(make_ctx(active_research)).unwrap();
+        let far = with_research.find_mine(&spec, near, &TS::default()).unwrap();
+        assert_eq!(info_i(&far.info, "reserve"), 162_000, "active research needs the rich field");
+
+        // Same near/rate but no remaining research scrap need: a different cache key must
+        // re-search instead of returning the cached far layout.
+        let no_research = Supplier::new(make_ctx(json!({}))).unwrap();
+        let near_mine = no_research.find_mine(&spec, near, &TS::default()).unwrap();
+        assert_eq!(
+            near_mine.info.get("cluster_box").and_then(|v| v.as_array())
+                .map(|v| v.iter().map(|x| x.as_i64().unwrap()).collect::<Vec<_>>()),
+            Some(vec![off, off, off + 20, off + 10]),
+            "research change must not reuse the cached far layout: {:?}",
+            near_mine.info
+        );
+        assert!(info_i(&near_mine.info, "reserve") < 162_000);
+
+        // Same inputs, different belt/pole tier: the layout is baked into belt/pole
+        // entities, so it must not reuse the cached transport-belt/small-pole layout.
+        let fast_spec = MineSpec {
+            belt: "fast-transport-belt".into(),
+            pole: "medium-electric-pole".into(),
+            ..spec
+        };
+        let fast_mine = no_research.find_mine(&fast_spec, near, &TS::default()).unwrap();
+        assert!(fast_mine.entities.iter().any(|e| e.name == "fast-transport-belt"));
+        assert!(!fast_mine.entities.iter().any(|e| e.name == "transport-belt"));
+        assert!(fast_mine.entities.iter().any(|e| e.name == "medium-electric-pole"));
+    }
+
+    #[test]
+    fn extend_unconnectable_mine_reports_same_answer_without_astar_waste() {
+        use crate::geometry::routers::belt_router::{astar_call_count, reset_astar_call_count};
+        let mut scans = ScrapScans::iron();
+        for y in 0..3 {
+            for x in 30..60 {
+                scans.ore.insert((x, y), 2_000);
+            }
+        }
+        scans.clusters = vec![cluster("iron-ore", [28, 0, 64, 10], 360_000, (45.0, 1.5))];
+        // Full-height two-tile lava barrier between the old feed and the field: span's
+        // undirected jump sees it as connected, but A* underground pairs cannot tunnel
+        // across lava and there is no way around inside any route box.
+        scans.barrier_columns = Some((10, 11));
+        let ctx = scans.context();
+        let mut supplier = Supplier::new(ctx).unwrap();
+        let mut old_belt = Entity::new("transport-belt", 0, 0, 1, 1, E);
+        old_belt.role = "mine".into();
+        let rec = SupplyRec {
+            id: "p2:s1-iron:in".into(),
+            items: vec!["iron-ore".into()],
+            target: (0, 0),
+            d: E,
+            entities: vec![old_belt],
+            job: Some(1),
+            mines: vec![json!({"item": "iron-ore", "drills": 5})],
+            feeds: IndexMap::from([("iron-ore".into(), Feed {
+                tiles: vec![(0, 0)],
+                cap: 8.0,
+                load: 8.0,
+                parent: None,
+                tappable: true,
+            })]),
+            fluid: None,
+        };
+        supplier.recs.insert(rec.id.clone(), rec);
+        reset_astar_call_count();
+        crate::core::timing::reset();
+        let t0 = Instant::now();
+        let out = supplier
+            .extend(
+                "p2:s1-iron:in",
+                "iron-ore",
+                &[],
+                "instant",
+                "transport-belt",
+                "small-electric-pole",
+                "electric-mining-drill",
+                None,
+                1,
+                1,
+                false,
+            )
+            .unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let calls = astar_call_count();
+        let timing = crate::core::timing::take();
+        assert_eq!(out["ok"], false, "{out}");
+        let reason = out["reason"].as_str().unwrap_or("");
+        assert!(reason.contains("接不回旧送料腿"), "{out}");
+        assert_eq!(calls, 0, "unreachable route must not run A*: {out}");
+        assert_eq!(timing["route_astar"]["n"].as_u64(), Some(0), "{timing}");
+        assert!(timing["route_reach"]["n"].as_u64().unwrap_or(0) < 24, "{timing}");
+        assert!(
+            reason.contains("(25, 0) -> (-1, 0) 在范围 (-65, -64, 89, 64) 内找不到路线（展开 38984 个状态）"),
+            "planned-route error text changed: {reason}"
+        );
+        assert!(
+            reason.contains("(25, 0) -> (0, 1) 在范围 (-64, -64, 89, 65) 内找不到路线（展开 39294 个状态）"),
+            "planned-route error text changed: {reason}"
+        );
+        println!("UNCONNECTABLE_ASTAR calls={calls} ms={ms:.1}");
     }
 }

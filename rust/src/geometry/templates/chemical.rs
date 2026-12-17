@@ -78,7 +78,7 @@ pub(super) fn build_with_options(
         return Err(Error::Value(format!("配方 {} 不符合紧凑化工模板", spec.recipe)));
     }
     if let Some(gate) = fluid_gate {
-        if gate.threshold <= 0 || !solid_out.is_empty() {
+        if gate.threshold <= 0 {
             return Err(Error::Value(format!("配方 {} 的流体储罐闸门参数无效", spec.recipe)));
         }
     }
@@ -93,16 +93,27 @@ pub(super) fn build_with_options(
         .ok_or_else(|| Error::Value(format!("配方 {} 缺少完整流体口几何", spec.recipe)))?;
     let mut gated_applied = false;
     for fb in boxes {
-        let (own, stub) = fb.points.first().copied()
-            .ok_or_else(|| Error::Value("化工流体口没有可用连接格".into()))?;
         let fluid = fb.fluid.ok_or_else(|| Error::Value("化工流体口没有指定流体".into()))?;
-        let outward = match (stub.0 - own.0, stub.1 - own.1) {
-            (0, 1) => S,
-            (0, -1) => N,
-            (1, 0) => E,
-            (-1, 0) => W,
-            _ => return Err(Error::Value("化工流体口方向不受支持".into())),
+        let outward = |p: &(crate::core::Tile, crate::core::Tile)| match (p.1.0 - p.0.0, p.1.1 - p.0.1) {
+            (0, 1) => Some(S),
+            (0, -1) => Some(N),
+            (1, 0) => Some(E),
+            (-1, 0) => Some(W),
+            _ => None,
         };
+        let gated_point = fluid_gate
+            .filter(|g| fb.kind == "in" && g.fluid == fluid)
+            .and_then(|_| {
+                fb.points
+                    .iter()
+                    .copied()
+                    .find(|p| outward(p) == Some(N) && p.1.0 == x + entity.w - 1)
+            });
+        let chosen = gated_point.or_else(|| fb.points.first().copied());
+        let (own, stub) = chosen
+            .ok_or_else(|| Error::Value("化工流体口没有可用连接格".into()))?;
+        let outward = outward(&(own, stub))
+            .ok_or_else(|| Error::Value("化工流体口方向不受支持".into()))?;
         let (dir, rates) = if fb.kind == "in" {
             (opposite(outward), &spec.inputs)
         } else {
@@ -154,10 +165,18 @@ pub(super) fn build_with_options(
         let arm_x = x + entity.w;
         lay.place(data, &spec.inserter, arm_x, y, W, "out")?;
         let belt_x = arm_x + 1;
-        let approach: Vec<_> = (0..=y).rev().map(|by| (belt_x, by)).collect();
-        lay.belt_line(data, &spec.belt, &approach, N, "out")?;
         let rate = *spec.outputs.get(&item.name).ok_or_else(|| Error::Value(format!("缺少 {} 的计划速率", item.name)))?;
-        lay.ports.push(Port::new("out", &format!("out:{}", item.name), vec![item.name.clone()], belt_x, 0, N, rate));
+        if fluid_gate.is_some() {
+            // The gated pump/tank branch sits east-north of the machine; route the solid
+            // output south so it does not cross the pump.
+            let approach: Vec<_> = (y..=y + 2).map(|by| (belt_x, by)).collect();
+            lay.belt_line(data, &spec.belt, &approach, S, "out")?;
+            lay.ports.push(Port::new("out", &format!("out:{}", item.name), vec![item.name.clone()], belt_x, y + 2, S, rate));
+        } else {
+            let approach: Vec<_> = (0..=y).rev().map(|by| (belt_x, by)).collect();
+            lay.belt_line(data, &spec.belt, &approach, N, "out")?;
+            lay.ports.push(Port::new("out", &format!("out:{}", item.name), vec![item.name.clone()], belt_x, 0, N, rate));
+        }
     }
     let pole_x = x + entity.w;
     lay.place(data, &spec.pole, pole_x, y + 1, N, "power")?;

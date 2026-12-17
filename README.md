@@ -6,7 +6,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[![CI](https://img.shields.io/github/actions/workflow/status/saudademjj/factorio-ai-commander-space-age/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=fff&labelColor=0F172A)](https://github.com/saudademjj/factorio-ai-commander-space-age/actions/workflows/ci.yml)
+[![main CI](https://img.shields.io/github/actions/workflow/status/saudademjj/factorio-ai-commander-space-age/ci.yml?branch=main&style=flat-square&label=main%20CI&logo=githubactions&logoColor=fff&labelColor=0F172A)](https://github.com/saudademjj/factorio-ai-commander-space-age/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/saudademjj/factorio-ai-commander-space-age?style=flat-square&color=D97706&labelColor=0F172A)](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)
 [![Factorio 2.1 + Space Age](https://img.shields.io/badge/Factorio-2.1%20%2B%20Space%20Age-D97706?style=flat-square&labelColor=0F172A)](https://factorio.com)
 [![Rust](https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=fff)](https://www.rust-lang.org)
@@ -23,6 +23,8 @@
 Type `@ai build 30/min red science` in game chat, or connect from Claude Code, Cursor, or any other MCP client. An in-game engineer works out the ratios, routes the belts, and places the machines without cheats. Everything ships as native Rust binaries (`fai`, `fai-mcp`, and a few helpers) plus the `factorio_ai_bridge` Lua mod, with no runtime to install.
 
 ## Space Age campaign · 2026-12-17
+
+> **You are viewing the experimental `dev/oil-supply` snapshot.** Test on a copy of your save. For the campaign build, use [`main`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/main).
 
 **The campaign has cleared 14 of 16 stages.** The run continued from an existing save with enemies disabled. It finished the Gleba expedition on `fixed-v113` and unlocked Aquilo. An operator issued freight and research orders during the run. The Aquilo expedition (stage 15) and the trip to the solar system edge (stage 16) remain unverified.
 

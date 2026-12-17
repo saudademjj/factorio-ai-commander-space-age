@@ -63,6 +63,51 @@ pub(crate) fn abandon(ctx: &LogisticsContext, id: &str) -> Result<Json> {
     Ok(json!({"plan":id,"status":"abandoned","ok":true}))
 }
 
+fn maybe_vulcanus_stone_lava_sink(
+    ctx: &LogisticsContext,
+    plan: &Plan,
+    step_index: usize,
+    surf: &str,
+    mode: &str,
+    stone_overflows: &mut Vec<Json>,
+) {
+    let step = &plan.steps[step_index];
+    if step.kind != "byproduct_buffer"
+        || step.status != "done"
+        || step.params.get("_overflow_lava") != Some(&json!(true))
+        || mode == "ghost"
+        || crate::rules::surface_ctx::canonical_planet(surf) != "vulcanus"
+    {
+        return;
+    }
+    let pctx = ctx.with_district(&plan.district_id);
+    if let Some(bus) = pctx.bus_state(None) {
+        match super::byproduct_sink::ensure_vulcanus_stone_lava_sink(
+            &pctx,
+            surf,
+            &plan.district_id,
+            &bus,
+            BuildMode::parse(mode).unwrap_or(BuildMode::Instant),
+        ) {
+            Ok((added, warns)) => {
+                if added > 0 || !warns.is_empty() {
+                    stone_overflows.push(json!({
+                        "district": plan.district_id,
+                        "module": step.module_id,
+                        "added": added,
+                        "warnings": warns,
+                    }));
+                }
+            }
+            Err(err) => stone_overflows.push(json!({
+                "district": plan.district_id,
+                "module": step.module_id,
+                "error": err.to_string(),
+            })),
+        }
+    }
+}
+
 pub(crate) fn run_locked(
     ctx: &LogisticsContext,
     mut current: PlanRecord,
@@ -174,6 +219,7 @@ pub(crate) fn run_locked(
             if let Some(in_progress) = progress {
                 return Ok(output(&plan, results, Some(in_progress)));
             }
+            maybe_vulcanus_stone_lava_sink(ctx, &plan, i, &surf, mode, &mut stone_overflows);
             continue;
         }
         if dispatched >= options.max_steps {
@@ -261,12 +307,39 @@ pub(crate) fn run_locked(
         }
         let step = plan.steps[i].clone();
         let label = format!("{}:{}", plan.id, step.id);
-        let outstanding = journal.pending()?;
+        let mut outstanding = journal.pending()?;
+        if outstanding.as_ref().is_some_and(|intent| {
+            intent.payload.is_none()
+                && intent.plan == plan.id
+                && intent.step == step.id
+                && intent.surface == surf
+                && intent.mode == mode
+        }) && step.kind == "rail_direct"
+        {
+            // Rail direct is resumable: its own journal and persisted RailLineRec
+            // reconcile partial game jobs; a pending step intent with no payload
+            // must not block the same plan forever after a controller restart.
+            journal.clear_after_reconciliation()?;
+            outstanding = None;
+        }
         let mut delta = WorldTransaction::new(&label);
+        let mut pending_proposal_job: Option<Json> = None;
+        if outstanding.as_ref().is_some_and(|intent| intent.payload.is_some()) {
+            match known_job_opt(ctx, &label)? {
+                Some(job) => pending_proposal_job = Some(job),
+                None => {
+                    // The journal has a pending proposal but no game job exists (crash
+                    // or RCON failure before build was accepted, or job GC). Clear the
+                    // stale intent so the current plan step can propose/rebuild.
+                    journal.clear_after_reconciliation()?;
+                    outstanding = None;
+                }
+            }
+        }
         let reply = if let Some(intent) = outstanding {
             if let Some(proposal) = intent.payload {
                 let proposal: placement::Proposal = serde_json::from_value(proposal)?;
-                let job = known_job(ctx, &label)?;
+                let job = pending_proposal_job.unwrap_or(known_job(ctx, &label)?);
                 plan.steps[i] = proposal.step;
                 delta = proposal.delta;
                 job
@@ -440,39 +513,7 @@ pub(crate) fn run_locked(
                 return Ok(output(&plan, results, Some(pending)));
             }
         }
-        if plan.steps[i].kind == "byproduct_buffer"
-            && plan.steps[i].status == "done"
-            && plan.steps[i].params.get("_overflow_lava") == Some(&json!(true))
-            && mode != "ghost"
-            && crate::rules::surface_ctx::canonical_planet(&surf) == "vulcanus"
-        {
-            let pctx = ctx.with_district(&plan.district_id);
-            if let Some(bus) = pctx.bus_state(None) {
-                match super::byproduct_sink::ensure_vulcanus_stone_lava_sink(
-                    &pctx,
-                    &surf,
-                    &plan.district_id,
-                    &bus,
-                    BuildMode::parse(mode).unwrap_or(BuildMode::Instant),
-                ) {
-                    Ok((added, warns)) => {
-                        if added > 0 || !warns.is_empty() {
-                            stone_overflows.push(json!({
-                                "district": plan.district_id,
-                                "module": plan.steps[i].module_id,
-                                "added": added,
-                                "warnings": warns,
-                            }));
-                        }
-                    }
-                    Err(err) => stone_overflows.push(json!({
-                        "district": plan.district_id,
-                        "module": plan.steps[i].module_id,
-                        "error": err.to_string(),
-                    })),
-                }
-            }
-        }
+        maybe_vulcanus_stone_lava_sink(ctx, &plan, i, &surf, mode, &mut stone_overflows);
         if matches!(step.kind.as_str(), "mining" | "fluid") {
             super::power::shield_fulgora_logistics(ctx, mode, true)?;
         }
@@ -717,16 +758,22 @@ fn clear(journal: &StepJournal) -> Result<()> {
     Ok(())
 }
 
-fn known_job(ctx: &LogisticsContext, label: &str) -> Result<Json> {
+fn known_job_opt(ctx: &LogisticsContext, label: &str) -> Result<Option<Json>> {
     let all = ctx.bridge().call("job_status", json!({}))?;
     let matches: Vec<_> = crate::core::utils::lua_list(&all)
         .iter()
         .filter(|job| job["label"] == label)
         .collect();
-    let [job] = matches.as_slice() else {
-        return Err(Error::Command(format!("施工 {label} 的游戏任务尚待核对")));
-    };
-    Ok(json!({"ok":true,"job":job["id"]}))
+    match matches.as_slice() {
+        [] => Ok(None),
+        [job] => Ok(Some(json!({"ok":true,"job":job["id"]}))),
+        _ => Err(Error::Command(format!("施工 {label} 的游戏任务尚待核对"))),
+    }
+}
+
+fn known_job(ctx: &LogisticsContext, label: &str) -> Result<Json> {
+    known_job_opt(ctx, label)?
+        .ok_or_else(|| Error::Command(format!("施工 {label} 的游戏任务尚待核对")))
 }
 
 fn settle(
@@ -2090,6 +2137,149 @@ mod tests {
         (ctx, store, dir)
     }
 
+    #[test]
+    fn submitted_byproduct_buffer_finishing_later_runs_vulcanus_lava_sink_hook() {
+        struct HookBridge;
+        impl Bridge for HookBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 1})),
+                    "set_config" => Ok(json!({"ok": true})),
+                    "get_config" => Ok(json!({
+                        "human_margin": 2,
+                        "build_mode": "instant",
+                        "build_mode_from_game": true,
+                        "free_materials": false,
+                        "auto_craft": false,
+                    })),
+                    "export_prototypes" => Ok(json!({})),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "generate_chunks" => Ok(json!({"ok": true, "requested": 0})),
+                    "pole_networks" => Ok(json!({"networks": []})),
+                    "resource_grid" => Ok(json!({"rows": []})),
+                    "resource_entities" => Ok(json!({"entities": []})),
+                    "job_status" => {
+                        let id = args["id"].as_i64().unwrap_or(25);
+                        Ok(json!({
+                            "id": id,
+                            "label": "p1:buf",
+                            "mode": "instant",
+                            "state": "done",
+                            "counts": {"ok": 0},
+                        }))
+                    }
+                    "scan_area" => {
+                        let a = args["area"].as_array().unwrap();
+                        let x0 = a[0][0].as_i64().unwrap();
+                        let y0 = a[0][1].as_i64().unwrap();
+                        let x1 = a[1][0].as_i64().unwrap();
+                        let y1 = a[1][1].as_i64().unwrap();
+                        let mut rows = Vec::with_capacity((y1 - y0).max(1) as usize);
+                        for _ in y0..y1 {
+                            rows.push(".".repeat((x1 - x0).max(0) as usize));
+                        }
+                        Ok(json!({"x0": x0, "y0": y0, "rows": rows}))
+                    }
+                    other => Err(Error::Command(format!("unexpected hook mock call: {other}"))),
+                }
+            }
+        }
+
+        use crate::core::Settings;
+        use crate::world::{journal::{Intent, StepJournal}, Plan, WorldStore, WorldTransaction};
+        use std::sync::{Arc, RwLock};
+
+        let raw: Json = serde_json::from_str(include_str!("../../tests/fixtures/vulcanus-stone-locked.json")).unwrap();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-plan-run-lava-hook-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "vulcanus");
+        let mut seed = WorldTransaction::new("seed-vulcanus-hook");
+        seed.district_data_updates.insert(
+            "bus-vulcanus-launch".into(),
+            raw["district_data"]["bus-vulcanus-launch"].clone(),
+        );
+        store.commit(&seed, Some("vulcanus")).unwrap();
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "vulcanus".into(),
+            state_file: dir.join("world_state.json"),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(HookBridge),
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store.clone()),
+            Some("bus-vulcanus-launch".into()),
+            None,
+        );
+        let mut plan = Plan::new("p1", "stone", 1.0);
+        plan.district_id = "bus-vulcanus-launch".into();
+        let mut step = PlanStep::new("buf", "byproduct_buffer", "stone buffer");
+        step.status = "submitted".into();
+        step.job = Some(25);
+        step.jobs = vec![25];
+        step.module_id = Some("p8:s33-stone-buffer".into());
+        step.params.insert("_overflow_lava".into(), json!(true));
+        plan.steps.push(step.clone());
+        store.save_plan(&plan, Some("vulcanus"), "running").unwrap();
+        let rec = store.plans(Some("vulcanus")).unwrap()["p1"].clone();
+        let journal = StepJournal::new(&store.path_for(Some("vulcanus")), "p1", "buf");
+        let proposal = placement::Proposal {
+            step,
+            delta: WorldTransaction::new("p1:buf"),
+            request: json!({
+                "surface": "vulcanus",
+                "mode": "instant",
+                "label": "p1:buf",
+                "entities": [],
+                "remove_ai": [],
+            }),
+        };
+        journal
+            .begin(&Intent {
+                plan: "p1".into(),
+                step: "buf".into(),
+                surface: "vulcanus".into(),
+                mode: "instant".into(),
+                payload: Some(serde_json::to_value(&proposal).unwrap()),
+            })
+            .unwrap();
+        let out = run_locked(
+            &ctx,
+            rec,
+            Options {
+                mode: Some(BuildMode::Instant),
+                max_steps: 1,
+                wait: false,
+                timeout: 10.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(out["left"], json!([]), "{out}");
+        let sinks = out["stone_lava_sinks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !sinks.is_empty(),
+            "a submitted byproduct_buffer finishing in a later call must still run the lava sink hook: {out}"
+        );
+        assert_eq!(sinks[0]["module"], "p8:s33-stone-buffer", "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn staged_chemical_fixture(
         gated: bool,
         job_id: i64,
@@ -3219,6 +3409,106 @@ mod tests {
             "goal with its prerequisite chain already at front must leave queue alone: {:?}",
             *bridge.calls.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn pending_proposal_without_game_job_clears_journal_and_completes_step() {
+        use crate::core::Settings;
+        use crate::logistics::LogisticsContext;
+        use crate::perception::PerceptionEngine;
+        use crate::rules::TechState;
+        use crate::world::{Plan, PlanRecord, WorldStore};
+        use std::sync::{Arc, RwLock};
+
+        struct NoJobBridge {
+            job_status_calls: AtomicUsize,
+        }
+        impl Bridge for NoJobBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "set_config" => Ok(json!({"ok": true})),
+                    "export_prototypes" => Ok(json!({})),
+                    "job_status" => {
+                        assert!(args.get("id").is_none(), "expected list query, got {args}");
+                        self.job_status_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!([]))
+                    }
+                    other => Err(Error::Command(format!("unexpected no-job mock call: {other}"))),
+                }
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fai-plan-no-job-journal-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "nauvis");
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            state_file: dir.join("world_state.json"),
+            ..Settings::default()
+        }));
+        let bridge = Arc::new(NoJobBridge { job_status_calls: AtomicUsize::new(0) });
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(TechState::default()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store.clone()),
+            Some("bus-main".into()),
+            None,
+        );
+        let mut plan = Plan::new("p-stale", "test", 1.0);
+        let mut step = PlanStep::new("research", "research", "research");
+        step.params.insert("techs".into(), json!([]));
+        plan.steps.push(step);
+        store.save_plan(&plan, Some("nauvis"), "running").unwrap();
+        let rec: PlanRecord = store
+            .plans(Some("nauvis"))
+            .unwrap()
+            .get("p-stale")
+            .cloned()
+            .unwrap();
+        let journal = StepJournal::new(&store.path_for(Some("nauvis")), "p-stale", "research");
+        journal
+            .begin(&Intent {
+                plan: "p-stale".into(),
+                step: "research".into(),
+                surface: "nauvis".into(),
+                mode: "ghost".into(),
+                payload: Some(json!({"stale": true})),
+            })
+            .unwrap();
+
+        let out = run_locked(
+            &ctx,
+            rec,
+            Options {
+                mode: Some(BuildMode::Ghost),
+                max_steps: 10,
+                wait: false,
+                timeout: 0.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(out["left"], json!([]), "{out}");
+        assert!(bridge.job_status_calls.load(Ordering::SeqCst) >= 1);
+        assert!(
+            journal.pending().unwrap().is_none(),
+            "stale pending proposal without game job must be cleared"
+        );
+        let saved = store.plans(Some("nauvis")).unwrap();
+        assert_eq!(saved["p-stale"].plan.steps[0].status, "done");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

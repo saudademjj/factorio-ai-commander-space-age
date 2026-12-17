@@ -849,7 +849,7 @@ pub(super) fn add_by_bus(ctx: &LogisticsContext, plan: &mut Plan, bus: &BusState
         .steps
         .iter()
         .filter(|step| bus_step(&step.kind))
-        .filter_map(|step| production::layout(&step.kind, &json!(step.params), &data).ok())
+        .filter_map(|step| production::layout_with_tech(&step.kind, &json!(step.params), &data, ctx.tech().as_ref()).ok())
         .map(|layout| layout.size().0 + bus.slot_gap)
         .sum();
     if width <= 0 {

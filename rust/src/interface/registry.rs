@@ -229,3 +229,41 @@ pub fn mcp_arg_model(name: &str, arguments: &Json) -> Result<Json, String> {
     let cleaned: Map = out.into_iter().filter(|(k, v)| !(v.is_null() && m.fields.iter().any(|f| &f.name == k && f.has_factory))).collect();
     Ok(Value::Object(cleaned))
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_variant_model_resolves_and_evolve_factory_variants_validate() {
+        let cat = super::catalog();
+        for (name, model) in &cat.models {
+            let Some(vd) = &model.variant else { continue };
+            for (variant, sub) in &vd.variants {
+                assert!(
+                    cat.models.contains_key(sub),
+                    "{name} variant {variant} references missing model {sub}"
+                );
+            }
+        }
+        for (action, spec) in [
+            ("add_gas_sink", "EvolveModuleRetrofitSpec"),
+            ("add_gas_lane", "EvolveAddGasLaneSpec"),
+            ("add_meters", "EvolveModuleRetrofitSpec"),
+            ("electrify_smelting", "EvolveModuleRetrofitSpec"),
+        ] {
+            let raw = serde_json::Map::new();
+            let ok = super::validate_variant_payload(
+                "evolve_factory",
+                &format!("action={action:?}"),
+                "spec",
+                spec,
+                &raw,
+            );
+            if let Err(err) = ok {
+                let msg = match err {
+                    super::ModelErr::Command(msg) | super::ModelErr::Value(msg) => msg,
+                };
+                panic!("evolve_factory(action={action:?}) rejected empty spec: {msg}");
+            }
+        }
+    }
+}

@@ -7,7 +7,7 @@ local util = require("modules.util")
 local S = {}
 
 local MAX_RADIUS = 512
-local MAX_RESOURCE_RADIUS = 768
+local MAX_RESOURCE_RADIUS = 4096
 local NATURAL_TYPES = { tree = true, plant = true, ["simple-entity"] = true }
 local NATURAL_OBSTACLES = { ["fulgoran-ruin-attractor"] = true }
 local TRANSIENT_TYPES = {
@@ -127,10 +127,47 @@ function S.resources(args)
   local radius = clamp_radius(args.radius, 128, MAX_RESOURCE_RADIUS)
   local cell = math.max(2, math.floor(tonumber(args.cell) or 8))
   local origin = args.origin and util.pos(args.origin) or center
-  local ents = surf.find_entities_filtered { area = util.area_around(center, radius), type = "resource", name = args.names }
-  if args.include_plants or args.plants then
-    local plants = surf.find_entities_filtered { area = util.area_around(center, radius), type = "plant", name = args.names }
-    for _, pe in pairs(plants) do ents[#ents + 1] = pe end
+  local ents = {}
+  -- 大半径扫描拆成若干 1024 格方块，避免单次超大区域查询；半径上限已提升到 4096。
+  local function scan_boxes(kind)
+    local x0, y0 = center.x - radius, center.y - radius
+    local x1, y1 = center.x + radius, center.y + radius
+    local step = 1024
+    local seen = {}
+    local x = x0
+    while x < x1 do
+      local nx = math.min(x + step, x1)
+      local y = y0
+      while y < y1 do
+        local ny = math.min(y + step, y1)
+        local found = surf.find_entities_filtered {
+          area = { left_top = { x = x, y = y }, right_bottom = { x = nx, y = ny } },
+          type = kind,
+          name = args.names,
+        }
+        for _, e in pairs(found) do
+          local key = e.name .. ":" .. e.position.x .. ":" .. e.position.y
+          if not seen[key] then
+            seen[key] = true
+            ents[#ents + 1] = e
+          end
+        end
+        y = ny
+      end
+      x = nx
+    end
+  end
+  if radius <= 512 then
+    ents = surf.find_entities_filtered { area = util.area_around(center, radius), type = "resource", name = args.names }
+    if args.include_plants or args.plants then
+      local plants = surf.find_entities_filtered { area = util.area_around(center, radius), type = "plant", name = args.names }
+      for _, pe in pairs(plants) do ents[#ents + 1] = pe end
+    end
+  else
+    scan_boxes("resource")
+    if args.include_plants or args.plants then
+      scan_boxes("plant")
+    end
   end
 
   -- name -> "cx:cy" -> { amount, n, sx, sy }
@@ -194,10 +231,18 @@ function S.resources(args)
       end
     end
   end
-  table.sort(clusters, function(a, b)
-    if a.dist ~= b.dist then return a.dist < b.dist end
-    return a.resource < b.resource
-  end)
+  if args.sort == "amount" then
+    table.sort(clusters, function(a, b)
+      if a.amount ~= b.amount then return a.amount > b.amount end
+      if a.dist ~= b.dist then return a.dist < b.dist end
+      return a.resource < b.resource
+    end)
+  else
+    table.sort(clusters, function(a, b)
+      if a.dist ~= b.dist then return a.dist < b.dist end
+      return a.resource < b.resource
+    end)
+  end
   local limit = tonumber(args.limit) or 24
   local out = {}
   for i = 1, math.min(limit, #clusters) do out[i] = clusters[i] end
