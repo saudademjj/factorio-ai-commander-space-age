@@ -1,5 +1,6 @@
 pub(crate) mod bootstrap;
 pub(crate) mod byproduct_sink;
+pub(crate) mod export_freshness;
 pub(crate) mod lab_spoilage_sink;
 pub(crate) mod bots;
 mod character;
@@ -12,6 +13,7 @@ pub(crate) mod electrify;
 pub(crate) mod evolution;
 pub(crate) mod fluid_step;
 pub(crate) mod gas_sink;
+pub(crate) mod oil_gas_sink;
 mod mall;
 mod meters;
 pub(crate) mod hooks;

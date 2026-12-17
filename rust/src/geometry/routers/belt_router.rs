@@ -14,10 +14,24 @@ use crate::geometry::templates::base::{
     add, add1, axis, inserter_tiles, is_belt, is_inserter, is_splitter, is_ug, make, opposite, underground_pairs_ents, Entity, Tile, DIRS4,
 };
 use crate::rules::gamedata::GameData;
+use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+
+thread_local! {
+    static ASTAR_CALLS: Cell<u64> = const { Cell::new(0) };
+}
+
+pub fn astar_call_count() -> u64 {
+    ASTAR_CALLS.with(Cell::get)
+}
+
+pub fn reset_astar_call_count() {
+    ASTAR_CALLS.with(|c| c.set(0));
+}
 
 pub const TURN_COST: f64 = 0.5;
 pub const UG_EXTRA: f64 = 0.5;
@@ -93,6 +107,13 @@ pub struct RouterStats {
     pub astar_s: f64,
     pub expanded: u64,
     pub precheck_result: Option<bool>,
+    pub reach_s: f64,
+    pub reach_calls: u64,
+    pub reach_cache_hits: u64,
+    pub count_s: f64,
+    pub count_calls: u64,
+    pub count_cache_hits: u64,
+    pub astar_calls: u64,
 }
 
 /// 额外封锁格的查询接口：HashSet / 稠密网格 / 组合都可以。
@@ -219,7 +240,43 @@ pub struct Router<'a> {
     ug_tiles: FxMap<(i64, i64), Vec<i64>>,
     span_idx: FxMap<(i64, i64), Vec<(i64, i64)>>,
     underground_barriers: FxSet<Tile>,
+    reach_cache: FxMap<(Tile, i64), Arc<Vec<u8>>>,
+    map_digest: Option<(u64, u64)>,
     pub stats: RouterStats,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ReachKey {
+    bounds: (i64, i64, i64, i64),
+    max_dist: i64,
+    allow_underground: bool,
+    goal: Tile,
+    goal_dir: i64,
+    digest: (u64, u64),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ForwardKey {
+    reach: ReachKey,
+    start: Tile,
+    d_in: i64,
+    max_expand: u64,
+}
+
+static SHARED_REACH_CACHE: OnceLock<Mutex<HashMap<ReachKey, Arc<Vec<u8>>>>> = OnceLock::new();
+static SHARED_COUNT_CACHE: OnceLock<Mutex<HashMap<ForwardKey, Option<u64>>>> = OnceLock::new();
+
+fn mix_pair(a: &mut FxHasher, b: &mut FxHasher, v: u64) {
+    a.write_u64(v);
+    b.write_u64(v);
+}
+
+fn hash_bytes_pair(a: &mut FxHasher, b: &mut FxHasher, bytes: &[u8]) {
+    for chunk in bytes.chunks(8) {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        mix_pair(a, b, u64::from_le_bytes(word));
+    }
 }
 
 impl<'a> Router<'a> {
@@ -308,7 +365,7 @@ impl<'a> Router<'a> {
         }
         let stats = RouterStats { build_s: t0.elapsed().as_secs_f64(), ..Default::default() };
         Ok(Router { data, belt: belt.into(), ug, allow_underground, max_dist, bounds, bw, bh, hard, inflow, ug_tiles, span_idx,
-            underground_barriers: FxSet::default(), stats })
+            underground_barriers: FxSet::default(), reach_cache: FxMap::default(), map_digest: None, stats })
     }
 
     #[inline(always)]
@@ -360,6 +417,348 @@ impl<'a> Router<'a> {
 
     pub(crate) fn set_underground_barriers(&mut self, terrain: FxSet<Tile>) {
         self.underground_barriers = terrain;
+        self.reach_cache.clear();
+        self.map_digest = None;
+    }
+
+    fn graph_digest(&mut self) -> (u64, u64) {
+        if let Some(d) = self.map_digest {
+            return d;
+        }
+        let mut a = FxHasher::default();
+        let mut b = FxHasher::default();
+        mix_pair(&mut a, &mut b, 0x9E37_79B9_7F4A_7C15);
+        for v in [
+            self.bounds.0 as u64, self.bounds.1 as u64, self.bounds.2 as u64, self.bounds.3 as u64,
+            self.bw as u64, self.bh as u64, self.max_dist as u64, self.allow_underground as u64,
+        ] {
+            mix_pair(&mut a, &mut b, v);
+        }
+        hash_bytes_pair(&mut a, &mut b, self.belt.as_bytes());
+        mix_pair(&mut a, &mut b, 0xFFFF_FFFF);
+        hash_bytes_pair(&mut a, &mut b, self.ug.as_bytes());
+        hash_bytes_pair(&mut a, &mut b, &self.hard);
+        hash_bytes_pair(&mut a, &mut b, &self.inflow);
+        let mut barriers: Vec<Tile> = self.underground_barriers.iter().copied().collect();
+        barriers.sort_unstable();
+        mix_pair(&mut a, &mut b, barriers.len() as u64);
+        for (x, y) in barriers {
+            mix_pair(&mut a, &mut b, x as u64);
+            mix_pair(&mut a, &mut b, y as u64);
+        }
+        let mut ug_keys: Vec<(i64, i64)> = self.ug_tiles.keys().copied().collect();
+        ug_keys.sort_unstable();
+        mix_pair(&mut a, &mut b, ug_keys.len() as u64);
+        for key in ug_keys {
+            mix_pair(&mut a, &mut b, key.0 as u64);
+            mix_pair(&mut a, &mut b, key.1 as u64);
+            let mut vals = self.ug_tiles[&key].clone();
+            vals.sort_unstable();
+            mix_pair(&mut a, &mut b, vals.len() as u64);
+            for v in vals {
+                mix_pair(&mut a, &mut b, v as u64);
+            }
+        }
+        let mut span_keys: Vec<(i64, i64)> = self.span_idx.keys().copied().collect();
+        span_keys.sort_unstable();
+        mix_pair(&mut a, &mut b, span_keys.len() as u64);
+        for key in span_keys {
+            mix_pair(&mut a, &mut b, key.0 as u64);
+            mix_pair(&mut a, &mut b, key.1 as u64);
+            let mut vals = self.span_idx[&key].clone();
+            vals.sort_unstable();
+            mix_pair(&mut a, &mut b, vals.len() as u64);
+            for (lo, hi) in vals {
+                mix_pair(&mut a, &mut b, lo as u64);
+                mix_pair(&mut a, &mut b, hi as u64);
+            }
+        }
+        let d = (a.finish(), b.finish());
+        self.map_digest = Some(d);
+        d
+    }
+
+    fn reach_key(&mut self, goal: Tile, goal_dir: i64) -> ReachKey {
+        let digest = self.graph_digest();
+        ReachKey {
+            bounds: self.bounds,
+            max_dist: self.max_dist,
+            allow_underground: self.allow_underground,
+            goal,
+            goal_dir,
+            digest,
+        }
+    }
+
+    fn dir_slot(d: i64) -> Option<usize> {
+        match d {
+            0 => Some(0),
+            4 => Some(1),
+            8 => Some(2),
+            12 => Some(3),
+            _ => None,
+        }
+    }
+
+    fn fill_free_idx(&self, i: usize) -> bool {
+        // Ignore inflow in the shared reachability fill: A* ignores inflow on
+        // the start tile, and allowing inflow tiles makes the fill a superset
+        // of any start's A* graph, so "unreachable" is always sound.
+        self.hard[i] == 0
+    }
+
+    /// Reverse flood fill over the same directed state graph as A*: a state bit
+    /// `(tile, direction)` is set when a belt route from that state can finish at
+    /// `goal` (with `goal_dir`). Underground hops, their tier span, barriers and
+    /// existing underground spans are respected. One fill answers every start in
+    /// this map window for this goal; `route` caches it for later calls on the
+    /// same Router.
+    fn compute_reverse_reachable(&self, goal: Tile, goal_dir: i64) -> Vec<u8> {
+        let n = self.bw * self.bh;
+        let mut reach = vec![0u8; n];
+        let Some(gi) = self.idx(goal) else { return reach; };
+        if !self.fill_free_idx(gi) {
+            return reach;
+        }
+        let mut queue: Vec<u32> = Vec::new();
+        let push = |reach: &mut [u8], queue: &mut Vec<u32>, i: usize, di: usize| {
+            let bit = 1u8 << di;
+            if reach[i] & bit == 0 {
+                reach[i] |= bit;
+                queue.push((i * 4 + di) as u32);
+            }
+        };
+        let opp_goal = opposite(goal_dir);
+        for di in 0..4 {
+            if DIRS4[di] != opp_goal {
+                push(&mut reach, &mut queue, gi, di);
+            }
+        }
+        if let Some(di_goal) = Self::dir_slot(goal_dir) {
+            for k in 2..=self.max_dist {
+                let pt = add(goal, opposite(goal_dir), k);
+                let Some(pi) = self.idx(pt) else { break; };
+                if self.fill_free_idx(pi) && self.ug_ok(pt, goal, goal_dir) {
+                    push(&mut reach, &mut queue, pi, di_goal);
+                }
+            }
+        }
+        let mut head = 0usize;
+        while head < queue.len() {
+            let code = queue[head];
+            head += 1;
+            let idx = (code / 4) as usize;
+            let di = (code % 4) as usize;
+            let d = DIRS4[di];
+            let t = (
+                self.bounds.0 + (idx % self.bw) as i64,
+                self.bounds.1 + (idx / self.bw) as i64,
+            );
+            // Belt predecessor state: enters `t` moving `d` from `t - d`.
+            let pt = add(t, opposite(d), 1);
+            if let Some(pi) = self.idx(pt) {
+                if pi != gi && self.fill_free_idx(pi) {
+                    let no = opposite(d);
+                    for pdi in 0..4 {
+                        if DIRS4[pdi] != no {
+                            push(&mut reach, &mut queue, pi, pdi);
+                        }
+                    }
+                }
+            }
+            // Underground predecessor state: travels straight `d`, exits at
+            // `ex = t - d`, landing on `t`.
+            let ex = add(t, opposite(d), 1);
+            if let Some(ei) = self.idx(ex) {
+                if self.fill_free_idx(ei) {
+                    for k in 2..=self.max_dist {
+                        let pt = add(t, opposite(d), k + 1);
+                        let Some(pi) = self.idx(pt) else { break; };
+                        if pi == gi || !self.fill_free_idx(pi) {
+                            continue;
+                        }
+                        if !(ex == goal && d == goal_dir) && self.ug_ok(pt, ex, d) {
+                            push(&mut reach, &mut queue, pi, di);
+                        }
+                    }
+                }
+            }
+        }
+        reach
+    }
+
+    fn reverse_reachable(&mut self, goal: Tile, goal_dir: i64) -> Arc<Vec<u8>> {
+        let key = (goal, goal_dir);
+        if let Some(v) = self.reach_cache.get(&key) {
+            self.stats.reach_cache_hits += 1;
+            return v.clone();
+        }
+        let shared_key = self.reach_key(goal, goal_dir);
+        if let Some(v) = SHARED_REACH_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&shared_key).cloned())
+        {
+            self.stats.reach_cache_hits += 1;
+            self.reach_cache.insert(key, v.clone());
+            return v;
+        }
+        let t0 = Instant::now();
+        let v = Arc::new(self.compute_reverse_reachable(goal, goal_dir));
+        self.stats.reach_s += t0.elapsed().as_secs_f64();
+        self.stats.reach_calls += 1;
+        if let Ok(mut cache) = SHARED_REACH_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+        {
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(shared_key, v.clone());
+        }
+        self.reach_cache.insert(key, v.clone());
+        v
+    }
+
+    fn state_reachable(&self, reach: &[u8], start: Tile, d_in: i64) -> Option<bool> {
+        let si = self.idx(start)?;
+        if self.hard[si] != 0 {
+            return None;
+        }
+        let di = Self::dir_slot(d_in)?;
+        Some(reach[si] & (1u8 << di) != 0)
+    }
+
+    fn forward_unreachable_expanded(
+        &mut self,
+        start: Tile,
+        d_in: i64,
+        goal: Tile,
+        goal_dir: i64,
+        max_expand: u64,
+    ) -> Option<u64> {
+        let shared_key = ForwardKey {
+            reach: self.reach_key(goal, goal_dir),
+            start,
+            d_in,
+            max_expand,
+        };
+        if let Some(v) = SHARED_COUNT_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&shared_key).copied())
+        {
+            self.stats.count_cache_hits += 1;
+            return v;
+        }
+        let t0 = Instant::now();
+        let v = self.compute_forward_unreachable_expanded(start, d_in, goal, goal_dir, max_expand);
+        self.stats.count_s += t0.elapsed().as_secs_f64();
+        self.stats.count_calls += 1;
+        if let Ok(mut cache) = SHARED_COUNT_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+        {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(shared_key, v);
+        }
+        v
+    }
+
+    /// Dense forward flood fill matching A*'s transition graph. Returns the exact
+    /// A* expanded-state count when no route can finish, or None when a route
+    /// exists (caller then runs A* unchanged to keep route choice identical).
+    fn compute_forward_unreachable_expanded(
+        &self,
+        start: Tile,
+        d_in: i64,
+        goal: Tile,
+        goal_dir: i64,
+        max_expand: u64,
+    ) -> Option<u64> {
+        let si = self.idx(start)?;
+        let di0 = Self::dir_slot(d_in)?;
+        if !self.free(start, start) {
+            return None;
+        }
+        let n = self.bw * self.bh;
+        let mut seen = vec![0u8; n];
+        let mut queue: Vec<u32> = Vec::new();
+        seen[si] |= 1u8 << di0;
+        queue.push((si * 4 + di0) as u32);
+        let mut head = 0usize;
+        let mut expanded = 0u64;
+        let opp_goal = opposite(goal_dir);
+        while head < queue.len() {
+            let code = queue[head];
+            head += 1;
+            expanded += 1;
+            if expanded > max_expand {
+                return Some(max_expand + 1);
+            }
+            let idx = (code / 4) as usize;
+            let di = (code % 4) as usize;
+            let d = DIRS4[di];
+            let t = (
+                self.bounds.0 + (idx % self.bw) as i64,
+                self.bounds.1 + (idx / self.bw) as i64,
+            );
+            if t == goal {
+                if d != opp_goal {
+                    return None;
+                }
+                continue;
+            }
+            for dout in DIRS4 {
+                if dout == opposite(d) {
+                    continue;
+                }
+                let nt = add1(t, dout);
+                if !self.free(nt, start) {
+                    continue;
+                }
+                let (Some(ni), Some(ndi)) = (self.idx(nt), Self::dir_slot(dout)) else { continue; };
+                let bit = 1u8 << ndi;
+                if seen[ni] & bit == 0 {
+                    seen[ni] |= bit;
+                    queue.push((ni * 4 + ndi) as u32);
+                }
+            }
+            for k in 2..=self.max_dist {
+                let ex = add(t, d, k);
+                if !self.inside(ex) {
+                    break;
+                }
+                if !self.free(ex, start) || !self.ug_ok(t, ex, d) {
+                    continue;
+                }
+                if ex == goal && d == goal_dir {
+                    return None;
+                }
+                let nt = add1(ex, d);
+                if !self.free(nt, start) {
+                    continue;
+                }
+                let Some(ni) = self.idx(nt) else { continue; };
+                let bit = 1u8 << di;
+                if seen[ni] & bit == 0 {
+                    seen[ni] |= bit;
+                    queue.push((ni * 4 + di) as u32);
+                }
+            }
+        }
+        Some(expanded)
+    }
+
+    fn unreachable_error(&self, start: Tile, goal: Tile, expanded: u64) -> String {
+        format!(
+            "({}, {}) -> ({}, {}) 在范围 {} 内找不到路线（展开 {} 个状态）",
+            start.0, start.1, goal.0, goal.1, self.fmt_bounds(), expanded
+        )
     }
 
     /// 宽松连通预检（区间并查集）。真实路线一定满足这个条件，所以不连通就一定找不到路线。
@@ -467,6 +866,18 @@ impl<'a> Router<'a> {
                 start.0, start.1, goal.0, goal.1, self.fmt_bounds()
             )));
         }
+        let reach = self.reverse_reachable(goal, goal_dir);
+        if self.state_reachable(&reach, start, d_in) == Some(false) {
+            let tc = Instant::now();
+            let expanded = self.forward_unreachable_expanded(start, d_in, goal, goal_dir, max_expand);
+            self.stats.count_s += tc.elapsed().as_secs_f64();
+            self.stats.count_calls += 1;
+            if let Some(n) = expanded {
+                return Err(RouteError::Route(self.unreachable_error(start, goal, n)));
+            }
+        }
+        ASTAR_CALLS.with(|c| c.set(c.get() + 1));
+        self.stats.astar_calls += 1;
         let queued = |st: State, g: f64, tie: u64| {
             let estimate = match &distances {
                 Some(costs) => costs[self.idx(st.0).expect("queued tile in bounds")] as f64,
@@ -708,5 +1119,164 @@ mod tests {
         let mut r = Router::new(&d, "transport-belt", &wall, (0, 0, 20, 10), &none, false).unwrap();
         let err = r.route((0, 5), E, (10, 5), S, DEFAULT_MAX_EXPAND).unwrap_err();
         assert!(err.to_string().contains("不连通"));
+    }
+
+    fn reference_expanded(
+        router: &Router,
+        start: Tile,
+        d_in: i64,
+        goal: Tile,
+        goal_dir: i64,
+        max_expand: u64,
+    ) -> Option<u64> {
+        use std::collections::{HashSet, VecDeque};
+        let mut seen: HashSet<(Tile, i64)> = HashSet::new();
+        let mut queue: VecDeque<(Tile, i64)> = VecDeque::new();
+        seen.insert((start, d_in));
+        queue.push_back((start, d_in));
+        let mut expanded = 0u64;
+        while let Some((t, d)) = queue.pop_front() {
+            expanded += 1;
+            if expanded > max_expand {
+                return Some(max_expand + 1);
+            }
+            if t == goal {
+                if d != opposite(goal_dir) {
+                    return None;
+                }
+                continue;
+            }
+            for dout in DIRS4 {
+                if dout == opposite(d) {
+                    continue;
+                }
+                let nt = add1(t, dout);
+                if !router.free(nt, start) {
+                    continue;
+                }
+                if seen.insert((nt, dout)) {
+                    queue.push_back((nt, dout));
+                }
+            }
+            for k in 2..=router.max_dist {
+                let ex = add(t, d, k);
+                if !router.inside(ex) {
+                    break;
+                }
+                if !router.free(ex, start) || !router.ug_ok(t, ex, d) {
+                    continue;
+                }
+                if ex == goal && d == goal_dir {
+                    return None;
+                }
+                let nt = add1(ex, d);
+                if !router.free(nt, start) {
+                    continue;
+                }
+                if seen.insert((nt, d)) {
+                    queue.push_back((nt, d));
+                }
+            }
+        }
+        Some(expanded)
+    }
+
+    #[test]
+    fn unreachable_route_keeps_exact_astar_error_and_respects_budget() {
+        let data = bundled();
+        let wall: FxSet<Tile> = (0..=40).flat_map(|y| [(10, y), (11, y)]).collect();
+        let mut router = Router::new(&data, "transport-belt", &[], (0, 0, 60, 40), &wall, true).unwrap();
+        router.set_underground_barriers(wall);
+        let want = reference_expanded(&router, (25, 20), E, (1, 20), E, DEFAULT_MAX_EXPAND).unwrap();
+        let err = router.route((25, 20), E, (1, 20), E, DEFAULT_MAX_EXPAND).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            format!(
+                "(25, 20) -> (1, 20) 在范围 (0, 0, 60, 40) 内找不到路线（展开 {} 个状态）",
+                want
+            )
+        );
+        let err = router.route((25, 20), E, (1, 20), E, 1000).unwrap_err().to_string();
+        assert!(err.ends_with("展开 1001 个状态）"), "{err}");
+    }
+
+    #[test]
+    fn routing_precheck_matches_reference_on_small_maps() {
+        let data = bundled();
+        let mut seed = 0x9e37_79b9u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as i64
+        };
+        for _case in 0..24 {
+            let (w, h) = (9i64, 7i64);
+            let mut blocked: FxSet<Tile> = FxSet::default();
+            let mut barriers: FxSet<Tile> = FxSet::default();
+            for y in 0..h {
+                for x in 0..w {
+                    if next() % 100 < 24 {
+                        blocked.insert((x, y));
+                    } else if next() % 100 < 8 {
+                        barriers.insert((x, y));
+                    }
+                }
+            }
+            let free_tiles: Vec<Tile> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y)))
+                .filter(|t| !blocked.contains(t) && !barriers.contains(t))
+                .collect();
+            if free_tiles.len() < 4 {
+                continue;
+            }
+            for &allow_underground in &[false, true] {
+                let mut router = Router::new(&data, "transport-belt", &[], (0, 0, w - 1, h - 1), &blocked, allow_underground).unwrap();
+                router.set_underground_barriers(barriers.clone());
+                let goal = free_tiles[(next() as usize) % free_tiles.len()];
+                let goal_dir = DIRS4[(next() as usize) % 4];
+                for &start in free_tiles.iter().take(12) {
+                    if start == goal {
+                        continue;
+                    }
+                    for &d_in in &DIRS4 {
+                        let connected = router.connected(start, goal);
+                        let reference = reference_expanded(&router, start, d_in, goal, goal_dir, DEFAULT_MAX_EXPAND);
+                        let got = router.route(start, d_in, goal, goal_dir, DEFAULT_MAX_EXPAND);
+                        if !connected {
+                            let msg = got.expect_err("span precheck rejects disconnected map").to_string();
+                            assert!(msg.contains("宽松检查"), "{msg}");
+                            continue;
+                        }
+                        match reference {
+                            None => {
+                                if let Err(RouteError::Route(msg)) = &got {
+                                    assert!(
+                                        !msg.contains("找不到路线（展开"),
+                                        "reachable state was rejected by precheck: {msg}"
+                                    );
+                                }
+                            }
+                            Some(expanded) => {
+                                let msg = got.expect_err("reference says unreachable").to_string();
+                                let want = format!(
+                                    "({}, {}) -> ({}, {}) 在范围 {} 内找不到路线（展开 {} 个状态）",
+                                    start.0, start.1, goal.0, goal.1, router.fmt_bounds(), expanded
+                                );
+                                assert_eq!(msg, want);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_reachability_fill_is_cached_for_other_starts_in_window() {
+        let data = bundled();
+        let none: FxSet<Tile> = FxSet::default();
+        let mut router = Router::new(&data, "transport-belt", &[], (10000, 10000, 10020, 10010), &none, true).unwrap();
+        assert!(router.route((10000, 10005), E, (10015, 10005), E, DEFAULT_MAX_EXPAND).is_ok());
+        assert!(router.route((10000, 10000), E, (10015, 10005), E, DEFAULT_MAX_EXPAND).is_ok());
+        assert_eq!(router.stats.reach_calls, 1);
+        assert_eq!(router.stats.reach_cache_hits, 1);
     }
 }

@@ -1566,6 +1566,18 @@ pub(crate) fn shield_tiles_lightning(
     mode: &str,
     avoid_future_bus: bool,
 ) -> Result<Json> {
+    shield_tiles_lightning_avoid(ctx, tiles, mode, avoid_future_bus, &[])
+}
+
+/// Like `shield_tiles_lightning`, but never places a rod on `avoid_tiles`
+/// (e.g. tiles reserved for a planned build job not created yet).
+pub(crate) fn shield_tiles_lightning_avoid(
+    ctx: &LogisticsContext,
+    tiles: &[Tile],
+    mode: &str,
+    avoid_future_bus: bool,
+    avoid_tiles: &[Tile],
+) -> Result<Json> {
     if mode == "ghost"
         || tiles.is_empty()
         || crate::rules::surface_ctx::canonical_planet(&ctx.surface()) != "fulgora"
@@ -1625,7 +1637,7 @@ pub(crate) fn shield_tiles_lightning(
         }
         false
     };
-    let mut taken: HashSet<Tile> = tiles.iter().copied().collect();
+    let mut taken: HashSet<Tile> = tiles.iter().copied().chain(avoid_tiles.iter().copied()).collect();
     let mut rods_built = 0usize;
     for _pass in 0..2 {
         let mut rods = existing_fulgora_rods(ctx)?;

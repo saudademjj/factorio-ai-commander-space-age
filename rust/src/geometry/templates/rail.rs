@@ -169,7 +169,11 @@ impl StationSpec {
             inserter: "fast-inserter".into(),
             pole: "small-electric-pole".into(),
             chest: "steel-chest".into(),
-            bar: 8,
+            // 24 slots per chest gives a 12-chest station enough buffer to
+            // keep feeding the receiver while the single train loads/travels;
+            // bar 8 (4800 scrap) drained before the train returned on the
+            // 708-tile Fulgora haul and capped delivery below the line rate.
+            bar: 24,
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -281,12 +285,22 @@ pub fn build_train_station(spec: &StationSpec, data: &GameData) -> Result<Layout
     } else {
         let (w0, w1) = (wagon_xs[0], wagon_xs[1]);
         if spec.mode == "unload" {
+            // Both wagon rows feed the same physical lane when their
+            // inserters drop from the north. Loop the second wagon's row
+            // around the west end and side-load it into the first row from
+            // the NORTH side, filling the opposite lane (a south side-load or
+            // same-side splitter left the station capped at 15/s).
             let mut pts: Vec<_> = ((9..=w0 + 5).rev()).map(|x| (x, 9, W)).collect();
             pts.extend(((w1 - 1 + 1..=w1 + 5).rev()).map(|x| (x, 9, W)));
             pts.push((w1 - 1, 9, S));
-            pts.extend(((9..=w1 - 1).rev()).map(|x| (x, 10, W)));
+            pts.extend(((6..=w1 - 1).rev()).map(|x| (x, 10, W)));
+            pts.push((5, 10, N));
+            pts.push((5, 9, N));
+            pts.push((5, 8, E));
+            pts.extend((6..=7).map(|x| (x, 8, E)));
+            pts.push((8, 8, S));
             chain(&pts, &mut ents)?;
-            ents.push(make(data, &splitter, 8, 9, W)?.role("balance"));
+            ents.push(make(data, &spec.belt, 8, 9, W)?.role("belt"));
             ents.push(make(data, &spec.belt, 7, 9, W)?.role("belt"));
             ports.push(port("out", W));
         } else {
@@ -451,3 +465,32 @@ pub fn build_fluid_station(spec: &FluidStationSpec, data: &GameData) -> Result<L
 }
 
 pub fn _unused(_: Value) {}
+
+#[cfg(test)]
+mod unload_lane_tests {
+    use super::*;
+
+    #[test]
+    fn two_wagon_unload_side_loads_wagon2_into_the_opposite_lane() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let spec = StationSpec::new("unload", "scrap", "T");
+        let lay = build_train_station(&spec, &data).unwrap();
+        assert!(lay.collisions().is_empty(), "{:?}", lay.collisions());
+        let first_row = lay.entities.iter().any(|e| {
+            e.name == spec.belt && e.x == 9 && e.y == 9 && e.d == W
+        });
+        // Wagon 1's six inserters drop from the north onto the row; wagon 2's
+        // routed row loops around and enters the output tile (8,9) from the
+        // north side, filling the lane opposite the chest inserters.
+        let opposite_side_load = lay.entities.iter().any(|e| {
+            e.name == spec.belt && e.x == 8 && e.y == 8 && e.d == S
+        });
+        let target = lay.entities.iter().any(|e| {
+            e.name == spec.belt && e.x == 8 && e.y == 9 && e.d == W
+        });
+        let merge_splitter = lay.entities.iter().any(|e| (e.name == "splitter" || e.name.ends_with("-splitter")) && e.x == 8 && e.y == 9);
+        assert!(first_row, "missing wagon-1 output row");
+        assert!(opposite_side_load && target, "missing wagon-2 north-side side load");
+        assert!(!merge_splitter, "splitter must not merge both wagon rows onto one lane");
+    }
+}

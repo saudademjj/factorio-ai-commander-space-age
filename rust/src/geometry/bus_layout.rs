@@ -552,6 +552,15 @@ impl BusManager {
                     .map(|r| (m.id.as_str(), r))
             })
             .collect();
+        let old_lane_taps: HashSet<&str> = st
+            .modules
+            .iter()
+            .chain(&st.detached)
+            .filter(|m| {
+                m.info.get("tap_priority").and_then(Json::as_str) == Some("old")
+            })
+            .map(|m| m.id.as_str())
+            .collect();
         let in_win = |col: i64| match col_win {
             Some((c0, c1)) => col + 2 >= c0 && col <= c1 + 2,
             None => true,
@@ -569,6 +578,9 @@ impl BusManager {
                     structure.entities[0].out_prio = Some("right".into());
                 } else if t.share_output {
                     structure.entities[0].out_prio = None;
+                }
+                if old_lane_taps.contains(t.module.as_str()) {
+                    structure.entities[0].out_prio = Some("left".into());
                 }
                 out.push(structure);
                 continue;
@@ -590,6 +602,9 @@ impl BusManager {
                 .is_some_and(|xs| xs.iter().any(|&ox| ox > t.x && ox < next_feed_x));
             if t.share_output || (has_bio_bus && has_segment_east_tap && !keep_prio) {
                 structure.entities[0].out_prio = None;
+            }
+            if old_lane_taps.contains(t.module.as_str()) {
+                structure.entities[0].out_prio = Some("left".into());
             }
             out.push(structure);
         }
@@ -850,7 +865,7 @@ impl BusManager {
             let start = lay.entities.len();
             lay.entities.extend(m.entities.iter().cloned());
             let end = lay.entities.len();
-            if m.kind == "gas_sink" {
+            if m.kind == "gas_sink" || m.kind == "gas_lane" {
                 gas_sink_spans.push((m.id.clone(), start..end));
             }
         }
@@ -1597,8 +1612,30 @@ impl BusManager {
     /// only this module fed goes too; its row stays free, and the next new lane (a rebuilt
     /// producer's) takes it back. Refused when another module still draws from such a
     /// lane, or feeds into a lane this module started.
+    fn gas_lane_child_error(st: &BusState, mid: &str) -> Option<String> {
+        st.detached
+            .iter()
+            .find(|m| {
+                m.info.get("parent_module").and_then(|v| v.as_str()) == Some(mid)
+                    || m.info
+                        .get("gas_lane_target")
+                        .and_then(|t| t.get("rocket_modules"))
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|rows| rows.iter().any(|r| r.as_str() == Some(mid)))
+            })
+            .map(|lane| {
+                format!(
+                    "产线 {mid} has a gas lane, remove it first（附属余气接料线 {}）",
+                    lane.id
+                )
+            })
+    }
+
     pub fn remove_module(&mut self, mid: &str) -> Result<RemoveResult> {
         let mut st = self.state.clone();
+        if let Some(error) = Self::gas_lane_child_error(&st, mid) {
+            return Err(bus_err(error));
+        }
         let Some(ri) = st.modules.iter().position(|m| m.id == mid) else {
             let ids: Vec<&str> = st.modules.iter().map(|m| m.id.as_str()).collect();
             return Err(bus_err(format!("总线上没有产线 {}（现有：{}）", mid, ids.join(", "))));
@@ -1670,6 +1707,9 @@ impl BusManager {
     /// a port of the same name and item on the new module.
     pub fn replace_module(&mut self, mid: &str, module: &Layout) -> Result<ReplaceResult> {
         let mut st = self.state.clone();
+        if let Some(error) = Self::gas_lane_child_error(&st, mid) {
+            return Err(bus_err(error));
+        }
         let Some(ri) = st.modules.iter().position(|m| m.id == mid) else {
             let detached = st.detached.iter().any(|m| m.id == mid);
             return Err(bus_err(if detached {
@@ -3072,6 +3112,57 @@ mod demolish_tests {
         let rep_other = bus.validate(&bus.state);
         assert!(!rep_other.ok(), "non-gas_sink isolated detached module must still fail");
         assert_eq!(rep_other.power.components, 2);
+    }
+
+    #[test]
+    fn detached_gas_lane_is_power_checked_and_protects_parent_module() {
+        let (mut bus, _, _) = two_smelters();
+        let parent = bus.state.modules[0].id.clone();
+        let plant = Entity::new("chemical-plant", 40, 120, 3, 3, N).role("gas-sink");
+        let pole = Entity::new("small-electric-pole", 43, 121, 1, 1, N).role("power");
+        let mut info = crate::core::Map::new();
+        info.insert("detached".into(), json!(true));
+        info.insert("parent_module".into(), json!(parent.clone()));
+        info.insert("gas_lane_target".into(), json!({"rocket_modules": [parent.clone()]}));
+        bus.state.detached.push(ModuleRec {
+            id: format!("{parent}:gas-lane"),
+            name: format!("gas-lane:{parent}"),
+            kind: "gas_lane".into(),
+            x: 40,
+            y: 120,
+            width: 4,
+            height: 3,
+            entities: vec![plant.clone(), pole.clone()],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info,
+        });
+        let rep = bus.validate(&bus.state);
+        assert!(rep.ok(), "healthy detached gas_lane should validate: {rep:?}");
+        assert_eq!(rep.power.components, 1);
+        let err = bus.remove_module(&parent).unwrap_err().to_string();
+        assert!(err.contains("has a gas lane, remove it first"), "{err}");
+        let layout = Layout::with_entities(vec![]);
+        let err = bus.replace_module(&parent, &layout).unwrap_err().to_string();
+        assert!(err.contains("has a gas lane, remove it first"), "{err}");
+        // The lane is still power-checked like any detached gas_sink.
+        bus.state.detached[0].entities = vec![plant];
+        let unp = bus.validate(&bus.state);
+        assert!(!unp.ok() && !unp.power.unpowered.is_empty(), "{unp:?}");
+        let far = Entity::new("small-electric-pole", 60, 121, 1, 1, N).role("power");
+        bus.state.detached[0].entities = vec![
+            Entity::new("chemical-plant", 40, 120, 3, 3, N).role("gas-sink"),
+            pole,
+            far,
+        ];
+        let split = bus.validate(&bus.state);
+        assert!(split.issues.iter().any(|i| i.kind == "gas_sink_power"), "{split:?}");
+        bus.state.detached.clear();
+        if let Err(err) = bus.remove_module(&parent) {
+            let err = err.to_string();
+            assert!(!err.contains("has a gas lane"), "{err}");
+        }
     }
 
     #[test]

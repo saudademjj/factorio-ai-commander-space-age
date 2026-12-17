@@ -33,6 +33,11 @@ pub(crate) struct SpacePower {
     pub acid_steam_engine: bool,
     #[serde(default)]
     pub acid_startup_solar: bool,
+    /// Explicit lightning attractor count. Fulgora storms deliver far less
+    /// average power per rod than its 1.5 MW peak rating, so large loads plan
+    /// a realistic spread of attractors instead of only `target_mw / peak`.
+    #[serde(default)]
+    pub attractors: Option<i64>,
 }
 
 fn yes() -> bool {
@@ -341,11 +346,16 @@ fn lightning(spec: &SpacePower, data: &GameData) -> Result<Layout> {
     } else {
         ("lightning-rod", 1.5)
     };
-    // Fulgora daytime gap without lightning is ~50s; 5 MJ/accumulator at 0.08 MW/acc
-    // provides 62.5s of full-load buffer (25% margin) while keeping dry-island footprint compact.
-    const MW_PER_ACC: f64 = 0.08;
+    // Fulgora can go ~140s between useful lightning recharge windows (day cycle is
+    // 180s); 5 MJ/accumulator at 0.04 MW/acc gives 125s of buffer, plus the template's
+    // unit margin and existing storage. The old 0.08 figure blacked out at night.
+    const MW_PER_ACC: f64 = 0.04;
     let accumulators = units(spec.target_mw / MW_PER_ACC, 4000)?.max(20);
-    let attractors = units(spec.target_mw / per_attractor, 150)?;
+    let attractors = match spec.attractors {
+        Some(n) if (1..=2000).contains(&n) => n,
+        Some(_) => return Err(Error::Command("避雷针数量超出范围".into())),
+        None => units(spec.target_mw / per_attractor, 150)?,
+    };
     let use_substation = spec.tiers.pole == SUBSTATION && data.poles.contains_key(SUBSTATION);
     let mut layout = Layout::default();
     let (cells, placed_attractors) = if use_substation {
@@ -401,7 +411,13 @@ fn lightning(spec: &SpacePower, data: &GameData) -> Result<Layout> {
             (0, 0), (2, 0), (4, 0), (0, 2), (4, 2), (0, 4), (2, 4), (4, 4),
         ];
         let cells = if rod_is_1x1 {
-            ((accumulators + 7) / 8).max(attractors)
+            // Each 6x6 cell has eight 2x2 ring slots (accumulator or rod) plus
+            // the free 1x1 center tile that only fits a rod.  Accumulators
+            // must fit in the rings alone; every remaining ring slot plus the
+            // center can hold a rod.
+            let ring_cells = (accumulators + 7) / 8;
+            let total_cells = (accumulators + attractors + 8) / 9;
+            ring_cells.max(total_cells).max(1)
         } else {
             // Cells with a 2x2 collector hold 7 accumulators; other cells hold 8.
             let extra_acc = (accumulators - attractors * 7).max(0);
@@ -410,37 +426,70 @@ fn lightning(spec: &SpacePower, data: &GameData) -> Result<Layout> {
         let cols = (cells as f64).sqrt().ceil() as i64;
         let mut acc_left = accumulators;
         let mut att_placed = 0;
-        for i in 0..cells {
-            let (x, y) = ((i % cols) * 6, (i / cols) * 6);
-            layout.place(data, pole, x + 2, y + 2, N, "power")?;
-            // Spread lightning attractors evenly across cells for wider protection.
-            let want_att = att_placed < attractors
-                && (i + 1) * attractors > att_placed * cells;
-            let mut skip_first = false;
-            if want_att {
-                if rod_is_1x1 {
+        if rod_is_1x1 {
+            // Place every accumulator in a ring slot first; fill all remaining
+            // ring slots and every 1x1 center with rods.  The cell count above
+            // guarantees rings hold all accumulators and rings+centers hold all
+            // rods, so the requested counts are placed exactly.
+            let mut pending = 0i64;
+            let total = accumulators + attractors;
+            for i in 0..cells {
+                let (x, y) = ((i % cols) * 6, (i / cols) * 6);
+                layout.place(data, pole, x + 2, y + 2, N, "power")?;
+                for &(sx, sy) in &ring {
+                    if pending >= total {
+                        break;
+                    }
+                    if acc_left > 0 {
+                        layout.place(data, ACC, x + sx, y + sy, N, "accumulator")?;
+                        acc_left -= 1;
+                    } else if att_placed < attractors {
+                        layout.place(data, attractor, x + sx, y + sy, N, "lightning")?;
+                        att_placed += 1;
+                    } else {
+                        break;
+                    }
+                    pending += 1;
+                }
+                // Center (3,3) only fits a 1x1 rod, never a 2x2 accumulator.
+                if pending < total && att_placed < attractors {
                     layout.place(data, attractor, x + 3, y + 3, N, "lightning")?;
-                } else {
+                    att_placed += 1;
+                    pending += 1;
+                }
+            }
+            debug_assert_eq!(acc_left, 0, "all requested accumulators must be placed");
+            debug_assert_eq!(att_placed, attractors, "all requested attractors must be placed");
+        } else {
+            for i in 0..cells {
+                let (x, y) = ((i % cols) * 6, (i / cols) * 6);
+                layout.place(data, pole, x + 2, y + 2, N, "power")?;
+                // Spread lightning attractors evenly across cells for wider protection.
+                let want_att = att_placed < attractors
+                    && (i + 1) * attractors > att_placed * cells;
+                let mut skip_first = false;
+                if want_att {
                     layout.place(data, attractor, x, y, N, "lightning")?;
                     skip_first = true;
+                    att_placed += 1;
                 }
-                att_placed += 1;
-            }
-            let iter = ring.iter().skip(usize::from(skip_first));
-            for &(sx, sy) in iter {
-                if acc_left <= 0 {
-                    break;
+                let iter = ring.iter().skip(usize::from(skip_first));
+                for &(sx, sy) in iter {
+                    if acc_left <= 0 {
+                        break;
+                    }
+                    layout.place(data, ACC, x + sx, y + sy, N, "accumulator")?;
+                    acc_left -= 1;
                 }
-                layout.place(data, ACC, x + sx, y + sy, N, "accumulator")?;
-                acc_left -= 1;
             }
         }
         ensure_connected_power(&mut layout, data, pole)?;
         (cells, att_placed)
     };
+    let placed_accumulators = layout.entities.iter().filter(|e| e.name == ACC).count() as i64;
     layout.info = json!({"kind":"fulgora_lightning_power","attractor":attractor,
-        "attractors":placed_attractors,"accumulators":accumulators,"cells":cells,
-        "max_mw":py_round((placed_attractors as f64*per_attractor).min(accumulators as f64*MW_PER_ACC),2)})
+        "attractors":placed_attractors,"accumulators":placed_accumulators,"requested_accumulators":accumulators,"cells":cells,
+        "max_mw":py_round((placed_attractors as f64*per_attractor).min(placed_accumulators as f64*MW_PER_ACC),2)})
     .as_object()
     .unwrap()
     .clone();
@@ -553,6 +602,7 @@ mod tests {
             long_inserter: None,
             acid_steam_engine: true,
             acid_startup_solar: true,
+            attractors: None,
         };
         let layout = build("vulcanus_acid_power", &spec, &data).unwrap();
         let counts = layout.count();
@@ -580,6 +630,7 @@ mod tests {
                 long_inserter: None,
                 acid_steam_engine: false,
                 acid_startup_solar: false,
+                attractors: None,
                 tiers: Tiers {
                     pole: "medium-electric-pole".into(),
                     ..Default::default()
@@ -621,6 +672,7 @@ mod tests {
                 long_inserter: None,
                 acid_steam_engine: false,
                 acid_startup_solar: false,
+                attractors: None,
                 tiers: Tiers {
                     pole: pole.into(),
                     ..Default::default()
@@ -638,8 +690,39 @@ mod tests {
             }
             assert!(layout.info["max_mw"].as_f64().unwrap() >= mw - 1e-6);
             let (w, h) = layout.size();
-            assert!(w <= 36 && h <= 36, "{pole} mw={mw} too large: {w}x{h}");
+            assert!(w <= 48 && h <= 48, "{pole} mw={mw} too large: {w}x{h}");
         }
+    }
+
+    #[test]
+    fn fulgora_sink_power_explicit_attractors_fit_night_storage_and_share_cells() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let spec = SpacePower {
+            target_mw: 3.27,
+            aquilo_heat: Some(false),
+            use_collector: false,
+            fuel_item: None,
+            long_inserter: None,
+            acid_steam_engine: false,
+            acid_startup_solar: false,
+            attractors: Some(66),
+            tiers: Tiers {
+                belt: "fast-transport-belt".into(),
+                inserter: "fast-inserter".into(),
+                pole: "small-electric-pole".into(),
+            },
+        };
+        let layout = build("fulgora_lightning_power", &spec, &data).unwrap();
+        assert!(layout.collisions().is_empty(), "{:?}", layout.collisions());
+        let power = check_power(&layout, &data, &[]);
+        assert_eq!(power.components, 1);
+        assert!(power.unpowered.is_empty(), "{:?}", power.unpowered);
+        let counts = layout.count();
+        assert_eq!(counts["lightning-rod"], 66);
+        assert_eq!(counts["accumulator"], 82);
+        assert!(layout.info["max_mw"].as_f64().unwrap() >= spec.target_mw);
+        let (w, h) = layout.size();
+        assert!(w <= 36 && h <= 36, "explicit-attractor layout too large: {w}x{h}");
     }
 
     #[test]
@@ -654,6 +737,7 @@ mod tests {
                 long_inserter: None,
                 acid_steam_engine: false,
                 acid_startup_solar: false,
+                attractors: None,
                 tiers: Tiers {
                     belt: "fast-transport-belt".into(),
                     inserter: "inserter".into(),
@@ -678,4 +762,34 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn fulgora_explicit_attractors_place_all_requested_accumulators() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let spec = SpacePower {
+            target_mw: 11.976,
+            aquilo_heat: Some(false),
+            use_collector: false,
+            fuel_item: None,
+            long_inserter: None,
+            acid_steam_engine: false,
+            acid_startup_solar: false,
+            attractors: Some(240),
+            tiers: Tiers {
+                belt: "fast-transport-belt".into(),
+                inserter: "fast-inserter".into(),
+                pole: "small-electric-pole".into(),
+            },
+        };
+        let layout = build("fulgora_lightning_power", &spec, &data).unwrap();
+        let counts = layout.count();
+        assert_eq!(counts["accumulator"], 300, "requested 300 accumulators must all be placed");
+        assert_eq!(counts["lightning-rod"], 240);
+        assert_eq!(layout.info["accumulators"], 300);
+        assert_eq!(layout.info["requested_accumulators"], 300);
+        assert!(layout.collisions().is_empty(), "{:?}", layout.collisions());
+        let power = check_power(&layout, &data, &[]);
+        assert_eq!(power.components, 1);
+        assert!(power.unpowered.is_empty(), "{:?}", power.unpowered);
+    }
+
 }

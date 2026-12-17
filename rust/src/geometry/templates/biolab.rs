@@ -40,10 +40,27 @@ fn purge() -> bool {
 }
 
 pub(crate) fn build(spec: &Biolabs, data: &GameData) -> Result<Layout> {
-    build_array(spec, data, LAB)
+    build_with_enabled(spec, data, &|_| true)
 }
 
-/// A lab chain's spoilage drain keeps its steel-chest buffer, but surplus spoilage must
+pub(crate) fn build_with_enabled(
+    spec: &Biolabs,
+    data: &GameData,
+    enabled: &dyn Fn(&str) -> bool,
+) -> Result<Layout> {
+    build_array(spec, data, LAB, enabled)
+}
+
+fn enabled_spoilage_chest(
+    data: &GameData,
+    enabled: &dyn Fn(&str) -> bool,
+) -> Option<&'static str> {
+    ["steel-chest", "iron-chest", "wooden-chest"]
+        .into_iter()
+        .find(|name| data.has_size(name) && enabled(name))
+}
+
+/// A lab chain's spoilage drain keeps its chest buffer, but surplus spoilage must
 /// never be capped by that finite chest. Add an inserter from the chest into an adjacent
 /// heating tower (3x3) so the chest burns empty continuously (including on Aquilo: the
 /// heating tower only needs pressure >= 10, and all planets meet that requirement).
@@ -53,8 +70,12 @@ fn add_spoilage_burner(
     chest_x: i64,
     chest_y: i64,
     inserter: &str,
+    enabled: &dyn Fn(&str) -> bool,
 ) -> Result<()> {
-    if !data.sizes.contains_key(HEATING_TOWER) {
+    if !data.has_size(HEATING_TOWER) || !enabled(HEATING_TOWER) {
+        lay.warnings.push(format!(
+            "未解锁 {HEATING_TOWER}，腐料排渣加热塔部件已省略（仅保留有限缓冲箱）"
+        ));
         return Ok(());
     }
     lay.place_with(data, inserter, chest_x + 1, chest_y, W, "spoilage", |e| {
@@ -65,7 +86,16 @@ fn add_spoilage_burner(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_standard(spec: Labs, data: &GameData) -> Result<Layout> {
+    build_standard_with_enabled(spec, data, &|_| true)
+}
+
+pub(crate) fn build_standard_with_enabled(
+    spec: Labs,
+    data: &GameData,
+    enabled: &dyn Fn(&str) -> bool,
+) -> Result<Layout> {
     build_dual_lane_standard(
         &Biolabs {
             labs: spec.labs,
@@ -77,6 +107,7 @@ pub(crate) fn build_standard(spec: Labs, data: &GameData) -> Result<Layout> {
             tiers: spec.tiers,
         },
         data,
+        enabled,
     )
 }
 
@@ -84,7 +115,7 @@ pub(crate) fn build_standard(spec: Labs, data: &GameData) -> Result<Layout> {
 /// - 最多 6 条双半带侧汇传送带（北侧 3 路 + 西侧最多 3 路 = 12 种科技包），输入口全按 3 格等距排布；
 /// - 含易腐 `agricultural-science-pack` 时固定走西侧最南一路（<=11 瓶时独享单带）并在带尾加装 `spoilage` 过滤排腐臂汇入排腐带，防止带尾腐烂卡死；
 /// - 实验室间用双快速串联臂 + 每台实验室自带 `spoilage` 过滤排腐。
-fn build_dual_lane_standard(spec: &Biolabs, data: &GameData) -> Result<Layout> {
+fn build_dual_lane_standard(spec: &Biolabs, data: &GameData, enabled: &dyn Fn(&str) -> bool) -> Result<Layout> {
     let (lab_width, lab_height) = data.size_of(STANDARD_LAB)?;
     let max_packs: usize = 12;
     if !(1..=32).contains(&spec.labs)
@@ -323,8 +354,15 @@ fn build_dual_lane_standard(spec: &Biolabs, data: &GameData) -> Result<Layout> {
             "spoilage",
         )?;
         lay.place(data, arm, end + 1, spoilage_row, W, "spoilage")?;
-        lay.place(data, "steel-chest", end + 2, spoilage_row, N, "spoilage")?;
-        add_spoilage_burner(&mut lay, data, end + 2, spoilage_row, arm)?;
+        if let Some(chest) = enabled_spoilage_chest(data, enabled) {
+            lay.place(data, chest, end + 2, spoilage_row, N, "spoilage")?;
+            add_spoilage_burner(&mut lay, data, end + 2, spoilage_row, arm, enabled)?;
+        } else {
+            lay.warnings.push(
+                "未解锁 steel-chest/iron-chest/wooden-chest 中任何箱子，腐料排渣缓冲箱与加热塔已省略"
+                    .into(),
+            );
+        }
     }
     for (x, y) in [
         (x0 - 1, y0 - 1),
@@ -356,7 +394,7 @@ fn build_dual_lane_standard(spec: &Biolabs, data: &GameData) -> Result<Layout> {
     Ok(lay)
 }
 
-fn build_array(spec: &Biolabs, data: &GameData, machine: &str) -> Result<Layout> {
+fn build_array(spec: &Biolabs, data: &GameData, machine: &str, enabled: &dyn Fn(&str) -> bool) -> Result<Layout> {
     let (lab_width, lab_height) = data.size_of(machine)?;
     let max_packs = (lab_width + lab_height + 2).min(12) as usize;
     let biological = machine == LAB;
@@ -500,8 +538,15 @@ fn build_array(spec: &Biolabs, data: &GameData, machine: &str) -> Result<Layout>
             "spoilage",
         )?;
         lay.place(data, arm, end + 1, spoilage_row, W, "spoilage")?;
-        lay.place(data, "steel-chest", end + 2, spoilage_row, N, "spoilage")?;
-        add_spoilage_burner(&mut lay, data, end + 2, spoilage_row, arm)?;
+        if let Some(chest) = enabled_spoilage_chest(data, enabled) {
+            lay.place(data, chest, end + 2, spoilage_row, N, "spoilage")?;
+            add_spoilage_burner(&mut lay, data, end + 2, spoilage_row, arm, enabled)?;
+        } else {
+            lay.warnings.push(
+                "未解锁 steel-chest/iron-chest/wooden-chest 中任何箱子，腐料排渣缓冲箱与加热塔已省略"
+                    .into(),
+            );
+        }
     }
     for (x, y) in [
         (x0 + 1, 0),
@@ -732,5 +777,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn spoilage_burner_and_chest_respect_tech_enablement() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let spec = Biolabs {
+            labs: 2,
+            packs: vec![
+                "automation-science-pack".into(),
+                "agricultural-science-pack".into(),
+            ],
+            rates: IndexMap::new(),
+            chain_inserter: fast(),
+            modules: vec![],
+            spoilage_purge: true,
+            tiers: Tiers::default(),
+        };
+        let no_tower = build_with_enabled(&spec, &data, &|name| name != HEATING_TOWER).unwrap();
+        assert!(!no_tower.entities.iter().any(|e| e.name == HEATING_TOWER));
+        assert!(no_tower.entities.iter().any(|e| e.name == "steel-chest"));
+        assert!(
+            no_tower.warnings.iter().any(|w| w.contains(HEATING_TOWER)),
+            "omitting the heating tower must warn: {:?}",
+            no_tower.warnings
+        );
+        let no_steel = build_with_enabled(&spec, &data, &|name| name != "steel-chest").unwrap();
+        assert!(!no_steel.entities.iter().any(|e| e.name == "steel-chest"));
+        assert!(no_steel
+            .entities
+            .iter()
+            .any(|e| e.name == "iron-chest" || e.name == "wooden-chest"));
+
+        let standard = build_standard_with_enabled(
+            Labs {
+                labs: 2,
+                packs: vec![
+                    "automation-science-pack".into(),
+                    "agricultural-science-pack".into(),
+                ],
+                rates: IndexMap::new(),
+                chain_inserter: fast(),
+                tiers: Tiers::default(),
+            },
+            &data,
+            &|name| name != HEATING_TOWER,
+        )
+        .unwrap();
+        assert!(!standard.entities.iter().any(|e| e.name == HEATING_TOWER));
+        assert!(standard.warnings.iter().any(|w| w.contains(HEATING_TOWER)));
     }
 }

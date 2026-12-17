@@ -167,10 +167,18 @@ fn record_blocked_entity_tiles(conflicts: &Json, data: &GameData, blocked: &mut 
         let Some((ax, ay)) = row["at"]["x"].as_f64().zip(row["at"]["y"].as_f64()) else {
             continue;
         };
-        let (w, h) = row["what"]
+        let (mut w, mut h) = row["what"]
             .as_str()
             .and_then(|name| data.size_of(name).ok())
             .unwrap_or((1, 1));
+        let dir = row["dir"]
+            .as_i64()
+            .or_else(|| row["direction"].as_i64())
+            .unwrap_or(0)
+            .rem_euclid(16);
+        if dir == E || dir == W {
+            std::mem::swap(&mut w, &mut h);
+        }
         if w <= 1 && h <= 1 {
             continue;
         }
@@ -622,7 +630,7 @@ pub(crate) fn propose(
         kind if super::power::is_generator_step(kind) || kind == "steam_source" =>
             place_power(ctx, plan, step, &mut next, label, mode, &mut delta)?,
         "head_smelting" => {
-            let mut lay=production::layout("smelting",&json!(step.params),&data)?;
+            let mut lay=production::layout_with_tech("smelting",&json!(step.params),&data, ctx.tech().as_ref())?;
             for port in &mut lay.ports { port.external=true; }
             let bus = mgr.as_mut().ok_or_else(|| Error::Command("车道头冶炼需要已有总线".into()))?;
             let near = (bus.state.x0 as f64-36.0,bus.state.geom().slot_y() as f64+12.0);
@@ -663,7 +671,7 @@ pub(crate) fn propose(
         "rock_unloader" => place_rock_unloader(ctx, step, &mut next, label, mode)?,
         "rail_tank" => {
             let bus = mgr.as_mut().ok_or_else(|| Error::Command("请先初始化总线".into()))?;
-            let layout = production::layout(&step.kind, &json!(step.params), &data)?;
+            let layout = production::layout_with_tech(&step.kind, &json!(step.params), &data, ctx.tech().as_ref())?;
             let (x, y) = (bus.state.x0, bus.state.b + 28);
             let grid = ctx.scan_grid(x - 48, y, x + 98, y + 50)?;
             let (_, banned) = ctx.zones()?;
@@ -743,7 +751,7 @@ pub(crate) fn propose(
                     return Err(Error::Command("此星球已有货运着陆台，未执行新着陆台施工".into()));
                 }
             }
-            let mut layout = production::layout(&step.kind, &json!(step.params), &data)?;
+            let mut layout = production::layout_with_tech(&step.kind, &json!(step.params), &data, ctx.tech().as_ref())?;
             translate_refs(&mut layout, plan, step);
             let supply = plan.steps.iter().find(|s| {
                 (s.kind == "mining" && s.params.get("for").and_then(Json::as_str) == Some(step.id.as_str()))
@@ -2184,7 +2192,7 @@ pub(crate) fn translate_refs(lay: &mut Layout, plan: &Plan, step: &PlanStep) {
             continue;
         };
         match field {
-            "lane_key" | "tap_keys" | "to_end" | "meter_rate" | "quota" | "no_meter" | "protect_quota_inputs" | "share_inputs" => {
+            "lane_key" | "tap_keys" | "to_end" | "meter_rate" | "quota" | "no_meter" | "protect_quota_inputs" | "share_inputs" | "tap_priority" => {
                 lay.info.insert(field.into(), value.clone());
             }
             "feed_to" | "tap_from" => {
@@ -2256,6 +2264,59 @@ pub(crate) fn collect_ports(
     step.params.insert("_anchors".into(), json!(anchors));
 }
 
+/// Land cells (4-connected) that can be reached from any existing district
+/// network pole without crossing oil ocean, water, lava, or ungenerated chunks.
+fn reachable_land(grid: &Grid, seeds: &[Tile]) -> Vec<bool> {
+    let passable = |c: u8| !matches!(c, b'~' | b'L' | b'O' | b'D' | b'I' | b'W' | b'X' | b'?');
+    let mut seen = vec![false; grid.w * grid.h];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for &(tx, ty) in seeds {
+        let ix = tx - grid.x0;
+        let iy = ty - grid.y0;
+        if ix < 0 || iy < 0 || ix as usize >= grid.w || iy as usize >= grid.h {
+            continue;
+        }
+        let (ix, iy) = (ix as usize, iy as usize);
+        let idx = iy * grid.w + ix;
+        if !seen[idx] && passable(grid.cells[idx]) {
+            seen[idx] = true;
+            stack.push((ix, iy));
+        }
+    }
+    while let Some((ix, iy)) = stack.pop() {
+        let mut visit = |nx: usize, ny: usize| {
+            let idx = ny * grid.w + nx;
+            if !seen[idx] && passable(grid.cells[idx]) {
+                seen[idx] = true;
+                stack.push((nx, ny));
+            }
+        };
+        if ix > 0 { visit(ix - 1, iy); }
+        if ix + 1 < grid.w { visit(ix + 1, iy); }
+        if iy > 0 { visit(ix, iy - 1); }
+        if iy + 1 < grid.h { visit(ix, iy + 1); }
+    }
+    seen
+}
+
+fn layout_poles_reachable(layout: &Layout, at: Tile, grid: &Grid, seen: &[bool], data: &GameData) -> bool {
+    let mut saw_pole = false;
+    for entity in layout.entities.iter().filter(|e| data.poles.contains_key(&e.name)) {
+        saw_pole = true;
+        for (tx, ty) in entity.tiles() {
+            let gx = at.0 + tx - grid.x0;
+            let gy = at.1 + ty - grid.y0;
+            if gx < 0 || gy < 0 || gx as usize >= grid.w || gy as usize >= grid.h {
+                return false;
+            }
+            if !seen[gy as usize * grid.w + gx as usize] {
+                return false;
+            }
+        }
+    }
+    saw_pole
+}
+
 fn place_power(
     ctx: &LogisticsContext,
     plan: &Plan,
@@ -2266,7 +2327,7 @@ fn place_power(
     delta: &mut WorldTransaction,
 ) -> Result<Diff> {
     let data = ctx.data();
-    let template = production::layout(&step.kind, &json!(step.params), &data)?;
+    let template = production::layout_with_tech(&step.kind, &json!(step.params), &data, ctx.tech().as_ref())?;
     let steam = step.kind == "power";
     let mut layouts = Vec::new();
     let orientations = if steam { 4 } else { 1 };
@@ -2299,6 +2360,17 @@ fn place_power(
         &[96, 176, 256]
     };
     let ocean_modes: &[bool] = if can_pave_ocean { &[false, true] } else { &[false] };
+    // Base power added for a bus expansion must land on a terrain component the
+    // existing district grid can reach: an ocean-separated island cannot be tied
+    // into the grid even though its generator fits there.
+    let require_land = step.params.get("_land_link") == Some(&json!(true));
+    let land_seeds: Option<Vec<Tile>> = require_land.then(|| {
+        let mut seeds = super::power::district_pole_anchors(ctx);
+        if seeds.is_empty() {
+            seeds.push((x, y));
+        }
+        seeds
+    });
     let mut best: Option<((bool, i64, usize), Layout)> = None;
     let mut checked = HashSet::new();
     for &allow_ocean in ocean_modes {
@@ -2309,6 +2381,7 @@ fn place_power(
                     *cell = b'M';
                 }
             }
+            let reachable = land_seeds.as_deref().map(|seeds| reachable_land(&grid, seeds));
             let edge = radius - 8;
             let mut shortlist = BinaryHeap::new();
             for (rotation, layout) in layouts.iter().enumerate() {
@@ -2330,7 +2403,9 @@ fn place_power(
                         {
                             continue;
                         }
-                        if power_fits_at(layout, at, &grid, &banned, can_overlay_ice) {
+                        if power_fits_at(layout, at, &grid, &banned, can_overlay_ice)
+                            && reachable.as_ref().is_none_or(|seen| layout_poles_reachable(layout, at, &grid, seen, &data))
+                        {
                             shortlist.push(candidate);
                             if shortlist.len() > 32 { shortlist.pop(); }
                         }
@@ -2439,7 +2514,7 @@ fn place_gleba_farm(
         ),
         _ => ("yumako-tree", &[]),
     };
-    let layout = production::layout(&step.kind, &json!(step.params), &data)?;
+    let layout = production::layout_with_tech(&step.kind, &json!(step.params), &data, ctx.tech().as_ref())?;
     let (w, h) = layout.size();
     let (bx, by) = ctx.bus_state(None).map(|bus| (bus.x0, bus.b)).unwrap_or_else(|| {
         let (x, y) = ctx.perception.agent_center(Some(&surface), (0.0, 0.0));
@@ -3834,7 +3909,7 @@ fn insert_aquilo_belt_thermal_gates(data: &GameData, belt: &str, path: Vec<Entit
 
 #[cfg(test)]
 mod wall_tests {
-    use super::{open_blocking_walls, Diff, MAX_OPENED_WALL_TILES};
+    use super::{open_blocking_walls, reachable_land, record_blocked_entity_tiles, Diff, Grid, MAX_OPENED_WALL_TILES};
     use serde_json::json;
 
     fn wall(x: f64, y: f64) -> serde_json::Value {
@@ -5015,5 +5090,61 @@ mod wall_tests {
             &mut lane_cliffs,
             &mut slot_cliffs,
         ));
+    }
+
+    #[test]
+    fn blocked_entity_tiles_respect_entity_rotation() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        // arithmetic-combinator is 1x2 unrotated; east-facing (dir 4) swaps to 2x1.
+        let conflicts = json!({
+            "conflicts": [{
+                "reason": "human_entity",
+                "what": "arithmetic-combinator",
+                "at": {"x": 10.5, "y": 4.5},
+                "dir": 4,
+            }]
+        });
+        let mut rotated = std::collections::HashSet::new();
+        assert!(record_blocked_entity_tiles(&conflicts, &data, &mut rotated));
+        assert_eq!(
+            rotated,
+            std::collections::HashSet::from([(9, 4), (10, 4)]),
+            "east-facing 2x1 entity must mark its horizontal footprint"
+        );
+        let legacy = json!({
+            "conflicts": [{
+                "reason": "ai_entity",
+                "what": "arithmetic-combinator",
+                "at": {"x": 10.5, "y": 4.5},
+            }]
+        });
+        let mut unrotated = std::collections::HashSet::new();
+        assert!(record_blocked_entity_tiles(&legacy, &data, &mut unrotated));
+        assert_eq!(
+            unrotated,
+            std::collections::HashSet::from([(10, 3), (10, 4)])
+        );
+    }
+
+    #[test]
+    fn land_link_reachability_rejects_ocean_separated_island() {
+        let mut grid = Grid::new(0, 0, 12, 4);
+        for cell in grid.cells.iter_mut() { *cell = b'.'; }
+        // Vertical oil-ocean channel at x=4 separates the two shores.
+        for y in 0..4 {
+            grid.cells[y * grid.w + 4] = b'O';
+        }
+        // An isolated island also sits beyond a second channel at x=8.
+        for y in 0..4 {
+            grid.cells[y * grid.w + 8] = b'O';
+        }
+        let seen = reachable_land(&grid, &[(1, 1)]);
+        assert!(seen[1 * grid.w + 1]);
+        assert!(!seen[1 * grid.w + 6]);
+        assert!(!seen[1 * grid.w + 10]);
+        let middle = reachable_land(&grid, &[(6, 1)]);
+        assert!(middle[1 * grid.w + 6]);
+        assert!(!middle[1 * grid.w + 1]);
+        assert!(!middle[1 * grid.w + 10]);
     }
 }

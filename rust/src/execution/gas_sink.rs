@@ -846,7 +846,7 @@ fn reconcile_pending_grid_link(
 /// Synchronously reconcile any pending `grid_link` intent BEFORE checking live
 /// `Powered` status, then plan/journal/build/wait/commit `grid_link` assets if
 /// anchors are still unpowered, and verify live `gen_ready > 0` connectivity.
-fn verify_and_link_power_sync(
+pub(crate) fn verify_and_link_power_sync(
     ctx: &LogisticsContext,
     plan_id: &str,
     anchors: &[Tile],
@@ -1017,6 +1017,95 @@ fn complete_plan_sync(
     Ok(out)
 }
 
+/// Verify authentic refinery petroleum-gas root pipes + adjacent refinery ownership and
+/// include verified same-segment pipes from the refinery's `chemical_manifold`.
+pub(crate) struct GasSources {
+    pub sources: Vec<Tile>,
+    pub segments: BTreeSet<u64>,
+}
+
+pub(crate) fn verify_gas_sources(
+    ctx: &LogisticsContext,
+    module: &ModuleRec,
+    district_id: &str,
+    plans: &IndexMap<String, PlanRecord>,
+) -> Result<Vec<Tile>> {
+    Ok(verify_gas_sources_with_segments(ctx, module, district_id, plans)?.sources)
+}
+
+pub(crate) fn verify_gas_sources_with_segments(
+    ctx: &LogisticsContext,
+    module: &ModuleRec,
+    district_id: &str,
+    plans: &IndexMap<String, PlanRecord>,
+) -> Result<GasSources> {
+    let surf = ctx.surface();
+    let (root_expectations, legacy_module_pipes, legacy_owner_job) =
+        collect_refinery_root_expectations(module, district_id, plans)?;
+    if root_expectations.is_empty() {
+        return Err(Error::Command(
+            "该炼油块没有可核对的已登记石油气管口".into(),
+        ));
+    }
+    let root_positions: Vec<Tile> = root_expectations.iter().map(|e| e.pipe).collect();
+    let available = ctx.bridge().call(
+        "fluid_segments",
+        json!({"surface": surf, "positions": root_positions}),
+    )?;
+    let (refinery_segments, mut source_set) =
+        verify_refinery_root_rows(available.list_of("rows"), &root_expectations);
+    if refinery_segments.is_empty() || source_set.is_empty() {
+        return Err(Error::Command(
+            "炼油块的石油气管口归属校验失败或已移除/替换".into(),
+        ));
+    }
+    // For legacy non-chemical_cell refineries that hold multiple internal gas pipes,
+    // allow additional internal module pipes on the verified refinery segment with matching build job.
+    if !legacy_module_pipes.is_empty() {
+        for (row, &tile) in available
+            .list_of("rows")
+            .iter()
+            .zip(&legacy_module_pipes)
+        {
+            if row["status"] == "ok"
+                && row["name"] == PIPE
+                && row["x"].as_i64() == Some(tile.0)
+                && row["y"].as_i64() == Some(tile.1)
+                && row["segment"]
+                    .as_u64()
+                    .is_some_and(|seg| refinery_segments.contains(&seg))
+                && matches_optional_build(row, legacy_owner_job, None, legacy_owner_job)
+            {
+                source_set.insert(tile);
+            }
+        }
+    }
+
+    // Include verified same-segment pipes from the refinery's `chemical_manifold`
+    // (requiring recorded manifold/root job + unit or original_build_job match,
+    // and stopping upstream of any eastbound relay pumps that split the fluid segment).
+    let extra_expectations: Vec<PipeExpectation> =
+        collect_manifold_gas_expectations(&module.id, district_id, plans)
+            .into_iter()
+            .filter(|e| !source_set.contains(&e.pipe))
+            .collect();
+    for chunk in extra_expectations.chunks(256) {
+        let positions: Vec<Tile> = chunk.iter().map(|e| e.pipe).collect();
+        let reply = ctx
+            .bridge()
+            .call("fluid_segments", json!({"surface": surf, "positions": positions}))?;
+        source_set.extend(verify_manifold_pipe_rows(
+            reply.list_of("rows"),
+            chunk,
+            &refinery_segments,
+        ));
+    }
+    Ok(GasSources {
+        sources: source_set.into_iter().collect(),
+        segments: refinery_segments.into_iter().collect(),
+    })
+}
+
 /// Synchronously plan and execute a pure-vanilla overflow gas-sink retrofit
 /// (`evolve_factory(action="add_gas_sink")`). Always runs blocking (`wait=true`)
 /// so `retrofit_additive`, `gas-sink-water`, synchronous `power::link_anchors`
@@ -1101,68 +1190,7 @@ pub(crate) fn run_locked(ctx: &LogisticsContext, spec: &Json, _wait: bool) -> Re
         return Ok(out);
     }
 
-    // Verify authentic refinery petroleum-gas root pipes + adjacent refinery ownership first.
-    let (root_expectations, legacy_module_pipes, legacy_owner_job) =
-        collect_refinery_root_expectations(module, &district_id, &plans)?;
-    if root_expectations.is_empty() {
-        return Err(Error::Command(
-            "该炼油块没有可核对的已登记石油气管口".into(),
-        ));
-    }
-    let root_positions: Vec<Tile> = root_expectations.iter().map(|e| e.pipe).collect();
-    let available = ctx.bridge().call(
-        "fluid_segments",
-        json!({"surface": surf, "positions": root_positions}),
-    )?;
-    let (refinery_segments, mut source_set) =
-        verify_refinery_root_rows(available.list_of("rows"), &root_expectations);
-    if refinery_segments.is_empty() || source_set.is_empty() {
-        return Err(Error::Command(
-            "炼油块的石油气管口归属校验失败或已移除/替换".into(),
-        ));
-    }
-    // For legacy non-chemical_cell refineries that hold multiple internal gas pipes,
-    // allow additional internal module pipes on the verified refinery segment with matching build job.
-    if !legacy_module_pipes.is_empty() {
-        for (row, &tile) in available
-            .list_of("rows")
-            .iter()
-            .zip(&legacy_module_pipes)
-        {
-            if row["status"] == "ok"
-                && row["name"] == PIPE
-                && row["x"].as_i64() == Some(tile.0)
-                && row["y"].as_i64() == Some(tile.1)
-                && row["segment"]
-                    .as_u64()
-                    .is_some_and(|seg| refinery_segments.contains(&seg))
-                && matches_optional_build(row, legacy_owner_job, None, legacy_owner_job)
-            {
-                source_set.insert(tile);
-            }
-        }
-    }
-
-    // Include verified same-segment pipes from the refinery's `chemical_manifold`
-    // (requiring recorded manifold/root job + unit or original_build_job match,
-    // and stopping upstream of any eastbound relay pumps that split the fluid segment).
-    let extra_expectations: Vec<PipeExpectation> =
-        collect_manifold_gas_expectations(&module.id, &district_id, &plans)
-            .into_iter()
-            .filter(|e| !source_set.contains(&e.pipe))
-            .collect();
-    for chunk in extra_expectations.chunks(256) {
-        let positions: Vec<Tile> = chunk.iter().map(|e| e.pipe).collect();
-        let reply = ctx
-            .bridge()
-            .call("fluid_segments", json!({"surface": surf, "positions": positions}))?;
-        source_set.extend(verify_manifold_pipe_rows(
-            reply.list_of("rows"),
-            chunk,
-            &refinery_segments,
-        ));
-    }
-    let sources: Vec<Tile> = source_set.into_iter().collect();
+    let sources = verify_gas_sources(ctx, module, &district_id, &plans)?;
 
     let pole = tech.best("pole", &data, None);
     let arm = tech.best("inserter", &data, None);

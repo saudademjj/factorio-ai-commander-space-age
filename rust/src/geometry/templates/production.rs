@@ -1,6 +1,6 @@
 use super::base::{Layout, Port, E, N, S, W};
 use crate::core::{Error, Json, Result};
-use crate::rules::GameData;
+use crate::rules::{GameData, TechState};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -591,8 +591,16 @@ pub struct Labs {
 }
 
 pub fn labs(spec: Labs, data: &GameData) -> Result<Layout> {
+    labs_with_enabled(spec, data, &|_| true)
+}
+
+pub(crate) fn labs_with_enabled(
+    spec: Labs,
+    data: &GameData,
+    enabled: &dyn Fn(&str) -> bool,
+) -> Result<Layout> {
     if spec.packs.len() > 6 || spec.packs.iter().any(|p| p == "agricultural-science-pack") {
-        return super::biolab::build_standard(spec, data);
+        return super::biolab::build_standard_with_enabled(spec, data, enabled);
     }
     if spec.labs < 1 {
         return Err(Error::Command("研究中心阵列需要 1–6 种科技包".into()));
@@ -890,6 +898,24 @@ mod space_template_tests {
 }
 
 pub fn layout(kind: &str, spec: &Json, data: &GameData) -> Result<Layout> {
+    layout_with_enabled(kind, spec, data, &|_| true)
+}
+
+pub fn layout_with_tech(
+    kind: &str,
+    spec: &Json,
+    data: &GameData,
+    tech: &TechState,
+) -> Result<Layout> {
+    layout_with_enabled(kind, spec, data, &|name| tech.entity_enabled(name, data))
+}
+
+fn layout_with_enabled(
+    kind: &str,
+    spec: &Json,
+    data: &GameData,
+    enabled: &dyn Fn(&str) -> bool,
+) -> Result<Layout> {
     match kind {
         "smelting" | "steel" => {
             let aquilo_heat = spec.get("aquilo_heat") == Some(&json!(true));
@@ -925,9 +951,9 @@ pub fn layout(kind: &str, spec: &Json, data: &GameData) -> Result<Layout> {
         "export_depot" => super::platform::build_export_depot(&serde_json::from_value(spec.clone())?, data),
         "landing" => super::landing::build_landing(&serde_json::from_value(spec.clone())?, data),
         "module" => chain(serde_json::from_value(spec.clone())?, data),
-        "lab_chain" => labs(serde_json::from_value(spec.clone())?, data),
-        "sa_biolab" => super::biolab::build(&serde_json::from_value(spec.clone())?, data),
-        "sa_scrap_recycler" => super::planetary::recycler(&serde_json::from_value(spec.clone())?, data),
+        "lab_chain" => labs_with_enabled(serde_json::from_value(spec.clone())?, data, enabled),
+        "sa_biolab" => super::biolab::build_with_enabled(&serde_json::from_value(spec.clone())?, data, enabled),
+        "sa_scrap_recycler" => super::planetary::recycler_with_enabled(&serde_json::from_value(spec.clone())?, data, enabled),
         "sa_ag_farm" => super::planetary::farm(&serde_json::from_value(spec.clone())?, data),
         "sa_bacteria_ore" => super::planetary::bacteria_ore(&serde_json::from_value(spec.clone())?, data),
         "sa_captive_spawner" => super::planetary::captive(&serde_json::from_value(spec.clone())?, data),
@@ -1011,6 +1037,28 @@ fn rail_receiver(kind: &str, spec: &RailReceiver, data: &GameData) -> Result<Lay
             layout.place(data, &spec.pole, 3, chests - 2, N, "power")?;
         }
         layout.ports.push(Port::new("in", "in", item(), 0, 0, S, spec.rate));
+    } else if spec.item == "scrap" {
+        layout.name = format!("raw:{}", spec.item);
+        // Scrap receivers split their output inside the module and expose every
+        // port on the south (module-row) side: rail scrap enters the `in` belt,
+        // loops into a south-facing splitter, and the two south outputs join the
+        // existing recycler feed belt and the extra scrap recycler sink.
+        layout.belt_line(data, &spec.belt, &[(0, 3), (0, 2)], N, "feed")?;
+        layout.place(data, &spec.belt, 0, 1, E, "feed")?;
+        layout.place(data, &spec.belt, 1, 1, S, "feed")?;
+        let splitter = data.splitter_for(&spec.belt)?;
+        layout.place(data, &splitter, 1, 2, S, "feed")?;
+        layout.place(data, &spec.belt, 1, 3, S, "feed")?;
+        layout.place(data, &spec.belt, 2, 3, S, "feed")?;
+        layout.place(data, &spec.pole, 3, 1, N, "power")?;
+        layout.ports.push(Port::new("in", "in", item(), 0, 3, N, spec.rate).external());
+        layout.ports.push(Port::new("out", "out", item(), 1, 3, S, spec.rate).external());
+        layout.ports.push(Port::new("out", "out_sink", item(), 2, 3, S, spec.rate).external());
+        let capacity = data.belts[&spec.belt].items_per_s;
+        if spec.rate > capacity + 1e-9 {
+            layout.warnings.push(format!("{} 需要 {}/s，超过一条 {}（{capacity}/s）",
+                spec.item, spec.rate, spec.belt));
+        }
     } else {
         layout.name = format!("raw:{}", spec.item);
         layout.belt_line(data, &spec.belt, &[(0, 3), (0, 2), (0, 1), (0, 0)], N, "feed")?;
@@ -1049,6 +1097,32 @@ mod shared_inlet_tests {
 
     fn inlets(lay: &Layout) -> Vec<&Port> {
         lay.ports.iter().filter(|p| p.kind == "in").collect()
+    }
+
+    #[test]
+    fn scrap_rail_receiver_splits_to_existing_feed_and_sink_ports() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let spec = super::RailReceiver {
+            item: "scrap".into(),
+            rate: 30.0,
+            belt: "fast-transport-belt".into(),
+            pole: "medium-electric-pole".into(),
+            inserter: None,
+            chest: None,
+            chests: None,
+        };
+        let lay = super::rail_receiver("rail_inlet", &spec, &data).unwrap();
+        let names: Vec<_> = lay.ports.iter().filter(|p| p.kind == "out").map(|p| p.name.as_str()).collect();
+        assert!(names.contains(&"out") && names.contains(&"out_sink"), "ports={:?}", names);
+        assert!(lay.entities.iter().any(|e| e.name == "fast-splitter" && e.role == "feed"));
+        let mut ext = indexmap::IndexMap::new();
+        ext.insert("in".to_string(), vec!["scrap".to_string()]);
+        let flow = crate::geometry::templates::base::simulate_flow(&lay, &data, Some(&ext));
+        assert!(flow.issues.is_empty(), "flow issues: {:?}", flow.issues);
+        for port in ["out", "out_sink"] {
+            let got = flow.port_items.get(port).cloned().unwrap_or_default();
+            assert!(got.iter().any(|x| x == "scrap"), "receiver port {port} not fed: {:?}", flow.port_items);
+        }
     }
 
     #[test]

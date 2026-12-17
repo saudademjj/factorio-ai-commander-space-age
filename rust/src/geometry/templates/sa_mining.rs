@@ -54,6 +54,9 @@ pub fn big_drill_rate(resource: &str, data: &GameData) -> f64 {
 }
 
 pub fn big_drills_for(resource: &str, rate: f64, data: &GameData) -> i64 {
+    // Scrap fields on Fulgora need 15 % extra nominal drill capacity so a
+    // briefly idle drill, train cycle or belt hiccup does not cut delivered flow.
+    let rate = if resource == "scrap" { rate.max(0.0) * 1.15 } else { rate };
     1.max((rate / big_drill_rate(resource, data) - 1e-9).ceil() as i64)
 }
 
@@ -76,15 +79,26 @@ pub fn build_big_mine(spec: &BigMineSpec, data: &GameData) -> Result<Layout> {
     let mut lay = Layout { name: format!("big_mine:{}", spec.resource), ..Default::default() };
     let pitch = 6;
     let pole_y = if spec.aquilo_heat && req_fluid.is_some() { 6 } else { 1 };
+    // A sideways drill drop feeds only one belt lane (15/s on a fast belt).
+    // Above three big drills, alternate them on both sides of the collector
+    // belt so one side fills each lane (north half + south half = 30/s).
+    let two_sided = spec.drills > 3 && req_fluid.is_none() && !spec.aquilo_heat;
     for i in 0..spec.drills {
         let x = 1 + pitch * i;
         let rf = req_fluid.clone();
         let mods = if spec.modules.is_empty() { None } else { Some(spec.modules.clone()) };
-        lay.place_with(data, &spec.drill, x, 0, S, "drill", |e| {
+        let below = two_sided && i % 2 == 1;
+        let (dy, dir) = if below { (BELT_ROW + 1, N) } else { (0, S) };
+        lay.place_with(data, &spec.drill, x, dy, dir, "drill", |e| {
             e.fluid_in = rf;
             e.modules = mods;
         })?;
-        lay.place(data, &spec.pole, x + 5, pole_y, N, "power")?;
+        lay.place(data, &spec.pole, x + 5, if below { dy + 1 } else { pole_y }, N, "power")?;
+        if two_sided {
+            // Keep a pole beside every drill on the opposite row as well, so
+            // both rows share one connected medium-pole chain.
+            lay.place(data, &spec.pole, x + 5, if below { pole_y } else { BELT_ROW + 2 }, N, "power")?;
+        }
         if let Some(f) = &req_fluid {
             if i + 1 < spec.drills {
                 lay.place(data, PIPE, x + 5, 3, 0, &fluid_role(f))?;
@@ -93,6 +107,9 @@ pub fn build_big_mine(spec: &BigMineSpec, data: &GameData) -> Result<Layout> {
     }
     // 西侧补一根电线杆确保第一台大型采矿机完整覆盖
     lay.place(data, &spec.pole, 0, pole_y, N, "power")?;
+    if two_sided {
+        lay.place(data, &spec.pole, 0, BELT_ROW + 2, N, "power")?;
+    }
     let east = 1 + pitch * (spec.drills - 1) + 2;
     let tiles: Vec<Tile> = (0..=east).rev().map(|x| (x, BELT_ROW)).collect();
     lay.belt_line(data, &spec.belt, &tiles, W, "mine")?;
@@ -120,4 +137,27 @@ pub fn build_big_mine(spec: &BigMineSpec, data: &GameData) -> Result<Layout> {
         lay.info.insert(k.clone(), v.clone());
     }
     Ok(lay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn six_scrap_big_drills_alternate_both_sides_of_the_collector_lane() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut spec = BigMineSpec::new("scrap");
+        spec.drills = 6;
+        spec.req_fluid = None;
+        let lay = build_big_mine(&spec, &data).unwrap();
+        let drills: Vec<&Entity> = lay.entities.iter().filter(|e| e.role == "drill").collect();
+        assert_eq!(drills.len(), 6);
+        let north = drills.iter().filter(|e| e.y == 0 && e.d == S).count();
+        let south = drills.iter().filter(|e| e.y == BELT_ROW + 1 && e.d == N).count();
+        assert_eq!((north, south), (3, 3), "odd drills must feed the opposite belt side");
+        assert!(lay.size().1 >= BELT_ROW + 6, "second drill row needs its footprint");
+        let out = lay.ports.iter().find(|p| p.kind == "out").unwrap();
+        assert_eq!((out.y, out.d), (BELT_ROW, W));
+        assert!(lay.entities.iter().any(|e| e.name == spec.pole && e.y == BELT_ROW + 2));
+    }
 }

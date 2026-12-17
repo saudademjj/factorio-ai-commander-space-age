@@ -202,6 +202,9 @@ pub struct Entity {
     pub trains_limit: Option<i64>,
     #[serde(default)]
     pub auto_launch: bool,
+    /// Reconfigure an existing AI-built entity in place (currently inserters) instead of creating it.
+    #[serde(default)]
+    pub reconfigure: bool,
     #[serde(default)]
     pub spoil_priority: Option<String>,
     #[serde(default)]
@@ -365,6 +368,9 @@ impl Entity {
         }
         if self.auto_launch {
             s.insert("al".into(), json!(true));
+        }
+        if self.reconfigure {
+            s.insert("rc".into(), json!(true));
         }
         if let Some(sp) = &self.spoil_priority {
             s.insert("sp".into(), json!(sp));

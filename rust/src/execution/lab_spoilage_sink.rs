@@ -1,4 +1,4 @@
-//! Unlimited spoilage drain repair for existing `lab_chain` modules.
+//! Unlimited spoilage drain repair for existing `lab_chain` and `sa_biolab` modules.
 //!
 //! The lab-chain template initially ended its spoilage drain belt in a single steel chest.
 //! That chest has a finite capacity (48 stacks; 9,600 spoilage), so when it fills the drain
@@ -208,15 +208,18 @@ pub(crate) fn repair_spoilage_drains(
     for e in &bus.poles {
         occupied_bus_tiles.extend(e.tiles());
     }
-    let pole_name = if data.poles.contains_key("medium-electric-pole")
-        && ctx.tech().entity_enabled("medium-electric-pole", &data)
-    {
-        "medium-electric-pole".to_string()
-    } else if data.poles.contains_key(&bus.pole) {
-        bus.pole.clone()
-    } else {
-        "small-electric-pole".to_string()
-    };
+    let tech = ctx.tech();
+    let pole_name = ["medium-electric-pole", bus.pole.as_str(), "small-electric-pole"]
+        .into_iter()
+        .find(|name| data.poles.contains_key(*name) && tech.entity_enabled(name, &data))
+        .map(str::to_owned)
+        .or_else(|| {
+            data.poles
+                .keys()
+                .find(|name| tech.entity_enabled(name, &data))
+                .cloned()
+        })
+        .unwrap_or_else(|| "small-electric-pole".to_string());
     let pole_proto = data.poles.get(&pole_name).cloned();
     let inserter_name = if data.inserters.contains_key("fast-inserter")
         && ctx.tech().entity_enabled("fast-inserter", &data)
@@ -235,7 +238,7 @@ pub(crate) fn repair_spoilage_drains(
         .modules
         .iter()
         .chain(&bus.detached)
-        .filter(|m| m.kind == "lab_chain")
+        .filter(|m| matches!(m.kind.as_str(), "lab_chain" | "sa_biolab"))
     {
         let chests: Vec<Tile> = m
             .entities
@@ -264,6 +267,20 @@ pub(crate) fn repair_spoilage_drains(
                 "already_burned": done,
             }));
             if done {
+                continue;
+            }
+            if !data.has_size(HEATING_TOWER) || !tech.entity_enabled(HEATING_TOWER, &data) {
+                let reason = format!("{HEATING_TOWER}_not_unlocked");
+                warnings.push(format!(
+                    "{src} 模块 {} 腐料排渣补装受阻：{HEATING_TOWER} 未解锁（{reason}）",
+                    m.id
+                ));
+                blocked.push(json!({
+                    "module": m.id,
+                    "district": did,
+                    "chest": [chest.0, chest.1],
+                    "reason": reason,
+                }));
                 continue;
             }
             if recorded.as_ref().is_none_or(|r| r.status == "abandoned") {
@@ -820,6 +837,21 @@ mod tests {
     }
 
     fn fixture_context(bridge: Arc<LabSpoilageBridge>) -> (LogisticsContext, std::path::PathBuf) {
+        fixture_context_with(bridge, FIXTURE)
+    }
+
+    fn fixture_context_with(
+        bridge: Arc<LabSpoilageBridge>,
+        fixture: &str,
+    ) -> (LogisticsContext, std::path::PathBuf) {
+        fixture_context_with_tech(bridge, fixture, TechState::everything())
+    }
+
+    fn fixture_context_with_tech(
+        bridge: Arc<LabSpoilageBridge>,
+        fixture: &str,
+        tech: TechState,
+    ) -> (LogisticsContext, std::path::PathBuf) {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -829,7 +861,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(dir.join("worlds")).unwrap();
-        std::fs::write(dir.join("worlds").join("nauvis.world.json"), FIXTURE).unwrap();
+        std::fs::write(dir.join("worlds").join("nauvis.world.json"), fixture).unwrap();
         let store = WorldStore::new(&dir, "nauvis");
         let settings = Arc::new(RwLock::new(Settings {
             surface: "nauvis".into(),
@@ -840,7 +872,7 @@ mod tests {
             settings.clone(),
             bridge,
             Some(crate::rules::gamedata::bundled_space_age()),
-            Some(TechState::everything()),
+            Some(tech),
         ));
         let ctx = LogisticsContext::new(
             settings,
@@ -850,6 +882,46 @@ mod tests {
             None,
         );
         (ctx, dir)
+    }
+
+    #[test]
+    fn legacy_sa_biolab_module_also_gets_spoilage_burner() {
+        let fixture: Json = serde_json::from_str(FIXTURE).unwrap();
+        let mut converted = fixture.clone();
+        let mut found = false;
+        for m in converted["district_data"]["bus-nauvis-orbit"]["bus_state"]["modules"]
+            .as_array_mut()
+            .unwrap()
+        {
+            if m["kind"] == "lab_chain" {
+                m["kind"] = json!("sa_biolab");
+                found = true;
+            }
+        }
+        assert!(found, "fixture must contain a lab_chain module to convert");
+        let raw = serde_json::to_string(&converted).unwrap();
+        let existing = fixture_existing();
+        let bridge = Arc::new(LabSpoilageBridge {
+            terrain: TerrainMode::Free,
+            probe_mode: ProbeMode::Normal,
+            existing,
+            built: Mutex::new(Vec::new()),
+            jobs: Mutex::new(Vec::new()),
+        });
+        let (ctx, dir) = fixture_context_with(bridge.clone(), &raw);
+        let report = super::repair_spoilage_drains(&ctx, "instant").unwrap();
+        assert_eq!(
+            report["repaired"].as_array().map(|a| a.len()),
+            Some(1),
+            "legacy sa_biolab drain must be repaired: {report}"
+        );
+        assert_eq!(report["repaired"][0]["module"], "p20:s12-labs");
+        assert_eq!(report["drains"][0]["module"], "p20:s12-labs");
+        assert_eq!(bridge.built.lock().unwrap().len(), 1);
+        assert!(bridge.built.lock().unwrap()[0]
+            .iter()
+            .any(|e| e["n"] == "heating-tower"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1113,4 +1185,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
+
+    #[test]
+    fn locked_heating_tower_leaves_legacy_drain_unbuilt_with_warning() {
+        let existing = fixture_existing();
+        let bridge = Arc::new(LabSpoilageBridge {
+            terrain: TerrainMode::Free,
+            probe_mode: ProbeMode::Normal,
+            existing,
+            built: Mutex::new(Vec::new()),
+            jobs: Mutex::new(Vec::new()),
+        });
+        let tech = TechState::from_export(
+            &json!({}),
+            &json!({
+                "steel-chest": {"e": true},
+                "fast-inserter": {"e": true},
+                "medium-electric-pole": {"e": true},
+                "small-electric-pole": {"e": true},
+                "heating-tower": {"e": false},
+            }),
+        );
+        let (ctx, dir) = fixture_context_with_tech(bridge.clone(), FIXTURE, tech);
+        let report = super::repair_spoilage_drains(&ctx, "instant").unwrap();
+        assert_eq!(report["repaired"], json!([]), "{report}");
+        assert_eq!(
+            report["blocked"][0]["reason"],
+            "heating-tower_not_unlocked",
+            "{report}"
+        );
+        assert!(
+            report["warnings"][0].as_str().unwrap().contains("heating-tower"),
+            "{report}"
+        );
+        assert_eq!(bridge.built.lock().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

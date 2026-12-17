@@ -3495,7 +3495,10 @@ pub fn build_export_depot(spec: &ExportDepotSpec, data: &GameData) -> Result<Lay
             lay.belt_line(data, &spec.belt, &top_purge, E, "spoilage")?;
             lay.belt_line(data, &spec.belt, &[(bleed_x, 1), (bleed_x, 2)], S, "spoilage")?;
             lay.place(data, "steel-chest", x, 5, N, "spoilage")?;
-            lay.place(data, &spec.inserter, x + 1, 5, E, "spoilage")?;
+            lay.place_with(data, &spec.inserter, x + 1, 5, E, "spoilage", |e| {
+                e.spoil_priority = Some("spoiled-first".into());
+                e.filters = Some(vec![item.clone(), super::landing::SPOILAGE.to_string()]);
+            })?;
             let collect: Vec<(i64, i64)> = ((x + 2)..=bleed_x).rev().map(|bx| (bx, 5)).collect();
             lay.belt_line(data, &spec.belt, &collect, W, "spoilage")?;
             lay.belt_line(data, &spec.belt, &[(bleed_x, 3), (bleed_x, 4)], S, "spoilage")?;
@@ -3554,7 +3557,10 @@ pub fn build_export_depot(spec: &ExportDepotSpec, data: &GameData) -> Result<Lay
                 lay.belt_line(data, &spec.belt, &[(x + 2, 1), (x + 2, 2)], S, "spoilage")?;
                 lay.belt_line(data, &spec.belt, &[(x + 2, 3), (x + 2, 4)], S, "spoilage")?;
                 lay.place(data, &spec.belt, x + 2, 5, W, "spoilage")?;
-                lay.place(data, &spec.inserter, x + 1, 5, E, "spoilage")?;
+                lay.place_with(data, &spec.inserter, x + 1, 5, E, "spoilage", |e| {
+                    e.spoil_priority = Some("spoiled-first".into());
+                    e.filters = Some(vec![item.clone(), super::landing::SPOILAGE.to_string()]);
+                })?;
                 if data.sizes.contains_key(super::sa_machines::HEATING_TOWER) {
                     lay.place_with(data, &spec.inserter, x, 6, N, "spoilage", |e| {
                         e.filter = Some(super::landing::SPOILAGE.into());
@@ -4443,5 +4449,72 @@ mod ground_supply_tests {
         assert!(aquilo.collisions().is_empty());
         assert!(aquilo.entities.iter().any(|e| e.name == "heat-pipe"));
         assert!(super::super::base::check_power(&aquilo, &data, &[]).ok());
+    }
+
+    #[test]
+    fn export_depot_sink_arms_accept_item_and_spoilage_while_cascade_stays_protected() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let sink_arm_ok = |lay: &super::super::base::Layout| {
+            lay.entities.iter().any(|e| {
+                e.name == "inserter"
+                    && e.x == 1
+                    && e.y == 5
+                    && e.d == E
+                    && e.spoil_priority.as_deref() == Some("spoiled-first")
+                    && e.filters.as_ref().is_some_and(|fs| {
+                        fs.iter().any(|f| f == "agricultural-science-pack")
+                            && fs.iter().any(|f| f == "spoilage")
+                    })
+            })
+        };
+        for limit in [500i64, 1000i64] {
+            let lay = build_export_depot(
+                &ExportDepotSpec {
+                    items: vec!["agricultural-science-pack".into()],
+                    limits: IndexMap::from([("agricultural-science-pack".into(), limit)]),
+                    ..Default::default()
+                },
+                &data,
+            )
+            .unwrap();
+            assert!(
+                sink_arm_ok(&lay),
+                "limit {limit}: (1,5) sink arm must be spoiled-first and accept item+spoilage"
+            );
+            // The provider->sink drain arm at (0,4) must keep its spoilage-only filter.
+            assert!(lay.entities.iter().any(|e| {
+                e.name == "inserter"
+                    && e.x == 0
+                    && e.y == 4
+                    && e.filter.as_deref() == Some("spoilage")
+                    && e.spoil_priority.as_deref() == Some("spoiled-first")
+            }));
+        }
+        let cascade = build_export_depot(
+            &ExportDepotSpec {
+                items: vec!["agricultural-science-pack".into()],
+                limits: IndexMap::from([("agricultural-science-pack".into(), 1000)]),
+                ..Default::default()
+            },
+            &data,
+        )
+        .unwrap();
+        let arms: Vec<_> = cascade
+            .entities
+            .iter()
+            .filter(|e| {
+                e.name == "inserter"
+                    && e.y == 3
+                    && e.d == W
+                    && e.circuit.as_ref().and_then(|c| c.get("constant")) == Some(&json!(170))
+            })
+            .collect();
+        assert_eq!(arms.len(), 6, "six-stage FIFO cascade arms");
+        assert!(arms.iter().all(|e| {
+            e.filter.as_deref() == Some("agricultural-science-pack")
+                && e.spoil_priority.as_deref() == Some("spoiled-first")
+                && e.circuit.as_ref().and_then(|c| c.get("comparator")) == Some(&json!(">"))
+                && e.filters.is_none()
+        }));
     }
 }

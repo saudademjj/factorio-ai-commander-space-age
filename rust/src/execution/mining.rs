@@ -1,12 +1,13 @@
 use crate::core::{Error, Json, Result, Tile};
 use crate::geometry::{bus_layout::BusManager, templates::base::add1};
 use crate::logistics::{
-    base::dist_i,
+    base::{dist_i, read_store_blob},
     mining::{is_supply_err, Supplier, SupplyOpts, SupplyRec},
+    rail_direct::missing_rail_techs,
     LogisticsContext,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 fn belt_and_anchors(ctx: &LogisticsContext) -> Result<(String, Vec<Tile>)> {
@@ -609,6 +610,494 @@ fn elapsed_ms(start: Instant) -> f64 {
     (start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0
 }
 
+fn rail_lines(ctx: &LogisticsContext, district: &str) -> Vec<(String, Json)> {
+    let raw = read_store_blob(
+        ctx.store.as_ref(),
+        &ctx.surface(),
+        &format!("_logistics_rail_direct:{}", district),
+    );
+    raw.into_iter().collect()
+}
+
+fn rail_mine_ids(ctx: &LogisticsContext, district: &str) -> HashSet<String> {
+    rail_lines(ctx, district)
+        .into_iter()
+        .filter_map(|(_, v)| v.get("mine_sid").and_then(|s| s.as_str()).map(str::to_owned))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn line_phase_submitted(line: &Json) -> bool {
+    match line.get("rust_progress").and_then(|p| p.get("phase")).and_then(|v| v.as_str()) {
+        Some(phase) => phase == "submitted",
+        None => line.get("mine_sid").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
+            && !line.get("train_pos").unwrap_or(&Json::Null).is_null(),
+    }
+}
+
+/// Inspect submitted rail-line layouts and rebuild any missing rail/station/
+/// power/shield entities through the normal builder, then refresh lightning
+/// shielding over every recorded line tile (including oil-span elevated tiles,
+/// which are counted rather than silently dropped).
+fn repair_rail_lines(
+    ctx: &LogisticsContext,
+    district: &str,
+    mode: &str,
+) -> Result<Vec<Json>> {
+    let raw = read_store_blob(
+        ctx.store.as_ref(),
+        &ctx.surface(),
+        &format!("_logistics_rail_direct:{}", district),
+    );
+    let mut lines_out = raw.clone();
+    let mut lines_changed = false;
+    let mut out = Vec::new();
+    for (sid, line) in raw {
+        let Some(entities) = line
+            .get("entities")
+            .and_then(|v| serde_json::from_value::<Vec<crate::geometry::templates::base::Entity>>(v.clone()).ok())
+        else {
+            continue;
+        };
+        if entities.is_empty() {
+            continue;
+        }
+        let specs = ctx.to_specs(&entities);
+        let total = specs.len();
+        let check = ctx.bridge().call(
+            "check_placement",
+            json!({"entities": specs, "mode": mode, "surface": ctx.surface()}),
+        )?;
+        let exists = check
+            .get("preflight")
+            .and_then(|p| p.get("exists"))
+            .and_then(Json::as_i64)
+            .unwrap_or(0) as usize;
+        let mut row = json!({"id": sid, "total": total, "exists": exists});
+        if exists < total {
+            let reply = ctx.bridge().call(
+                "build",
+                json!({
+                    "entities": specs,
+                    "mode": mode,
+                    "label": format!("rail-repair:{}", sid),
+                    "atomic": true,
+                    "surface": ctx.surface(),
+                }),
+            )?;
+            let accepted = reply.get("accepted") == Some(&json!(true));
+            row["repaired"] = json!(accepted);
+            row["job"] = reply.get("job").cloned().unwrap_or(Json::Null);
+            if !accepted {
+                row["ok"] = json!(false);
+                row["reason"] = reply.get("reason").cloned().unwrap_or(Json::Null);
+            } else {
+                row["ok"] = json!(true);
+            }
+        } else {
+            row["repaired"] = json!(false);
+            row["ok"] = json!(true);
+        }
+        let mut tiles: Vec<Tile> = entities.iter().flat_map(|e| e.tiles()).collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        match super::power::shield_tiles_lightning(ctx, &tiles, mode, true) {
+            Ok(report) => row["shield"] = report,
+            Err(ex) => row["shield"] = json!({"ok": false, "error": ex.to_string()}),
+        }
+        out.push(row);
+        let Some(mine_sid) = line.get("mine_sid").and_then(Json::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let sup_raw = read_store_blob(
+            ctx.store.as_ref(),
+            &ctx.surface(),
+            &format!("_logistics_supply:{}", district),
+        );
+        let Some(mine_ents) = sup_raw
+            .get(mine_sid)
+            .and_then(|m| m.get("entities"))
+            .and_then(|v| serde_json::from_value::<Vec<crate::geometry::templates::base::Entity>>(v.clone()).ok())
+        else {
+            continue;
+        };
+        if mine_ents.is_empty() {
+            continue;
+        }
+        let mine_specs = ctx.to_specs(&mine_ents);
+        let mine_total = mine_specs.len();
+        let mine_check = ctx.bridge().call(
+            "check_placement",
+            json!({"entities": mine_specs, "mode": mode, "surface": ctx.surface()}),
+        )?;
+        let mine_exists = mine_check
+            .get("preflight")
+            .and_then(|p| p.get("exists"))
+            .and_then(Json::as_i64)
+            .unwrap_or(0) as usize;
+        let mut mrow = json!({"id": mine_sid, "kind": "rail_mine", "total": mine_total, "exists": mine_exists});
+        if mine_exists < mine_total {
+            let reply = ctx.bridge().call(
+                "build",
+                json!({
+                    "entities": mine_specs,
+                    "mode": mode,
+                    "label": format!("rail-mine-repair:{}", sid),
+                    "atomic": true,
+                    "surface": ctx.surface(),
+                }),
+            )?;
+            let accepted = reply.get("accepted") == Some(&json!(true));
+            mrow["repaired"] = json!(accepted);
+            mrow["job"] = reply.get("job").cloned().unwrap_or(Json::Null);
+            if !accepted {
+                mrow["ok"] = json!(false);
+                mrow["reason"] = reply.get("reason").cloned().unwrap_or(Json::Null);
+            } else {
+                mrow["ok"] = json!(true);
+            }
+        } else {
+            mrow["repaired"] = json!(false);
+            mrow["ok"] = json!(true);
+        }
+        let mut mtiles: Vec<Tile> = mine_ents.iter().flat_map(|e| e.tiles()).collect();
+        mtiles.sort_unstable();
+        mtiles.dedup();
+        match super::power::shield_tiles_lightning(ctx, &mtiles, mode, true) {
+            Ok(report) => mrow["shield"] = report,
+            Err(ex) => mrow["shield"] = json!({"ok": false, "error": ex.to_string()}),
+        }
+        if let Ok(mine_rec) = serde_json::from_value::<SupplyRec>(
+            sup_raw.get(mine_sid).cloned().unwrap_or(Json::Null),
+        ) {
+            let readings = drill_readings(ctx, &mine_rec).unwrap_or_default();
+            let pstate = power_state(&readings);
+            mrow["power_state"] = json!(pstate);
+            if pstate == "needs_power" && mode != "ghost" {
+                let data = ctx.data();
+                let load_at: (i64, i64) = line
+                    .get("load_at")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or((0, 0));
+                let mut station_poles: Vec<Tile> = line
+                    .get("resume")
+                    .and_then(|r| r.get("l_poles"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                if station_poles.is_empty() {
+                    station_poles = entities
+                        .iter()
+                        .filter(|e| data.poles.contains_key(&e.name) && dist_i(e.tile(), load_at) <= 32.0)
+                        .map(|e| e.tile())
+                        .collect();
+                }
+                let pad = 64i64;
+                let asset_tiles: HashSet<Tile> = ctx
+                    .store
+                    .as_ref()
+                    .and_then(|st| st.with_snapshot(Some(&ctx.surface()), |snap| {
+                        snap.assets.assets.values().flat_map(|a| a.tiles()).collect::<HashSet<_>>()
+                    }).ok())
+                    .unwrap_or_default();
+                let mut blocked: HashSet<Tile> = asset_tiles;
+                blocked.extend(entities.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()));
+                blocked.extend(mine_ents.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()));
+                if let Ok(g) = ctx.scan_grid(load_at.0 - pad, load_at.1 - pad, load_at.0 + pad, load_at.1 + pad) {
+                    blocked.extend(g.blocked_tiles(0, None));
+                }
+                let pole = if data.poles.contains_key("medium-electric-pole") {
+                    "medium-electric-pole".to_string()
+                } else {
+                    entities
+                        .iter()
+                        .find(|e| data.poles.contains_key(&e.name))
+                        .map(|e| e.name.clone())
+                        .unwrap_or_else(|| "small-electric-pole".to_string())
+                };
+                let mut is_blocked = |t: Tile| blocked.contains(&t);
+                let added = crate::logistics::rail_direct::add_fulgora_outpost_power(
+                    &station_poles,
+                    &entities,
+                    &pole,
+                    &data,
+                    &mut is_blocked,
+                    8,
+                );
+                if !added.is_empty() {
+                    let added_accs = added.iter().filter(|e| e.name == "accumulator").count();
+                    let added_rods = added.iter().filter(|e| e.name == "lightning-rod").count();
+                    let reply = ctx.bridge().call(
+                        "build",
+                        json!({
+                            "entities": ctx.to_specs(&added),
+                            "mode": mode,
+                            "label": format!("rail-power-repair:{}", sid),
+                            "atomic": true,
+                            "surface": ctx.surface(),
+                        }),
+                    )?;
+                    let accepted = reply.get("accepted") == Some(&json!(true));
+                    mrow["power_repair"] = json!({
+                        "ok": accepted,
+                        "accumulators_added": added_accs,
+                        "rods_added": added_rods,
+                        "job": reply.get("job").cloned().unwrap_or(Json::Null),
+                        "reason": reply.get("reason").cloned().unwrap_or(Json::Null),
+                    });
+                    if accepted {
+                        let mut new_ents = entities.clone();
+                        new_ents.extend(added);
+                        let mut updated = line.clone();
+                        if let Some(obj) = updated.as_object_mut() {
+                            if let Ok(v) = serde_json::to_value(&new_ents) {
+                                obj.insert("entities".into(), v);
+                            }
+                        }
+                        lines_out.insert(sid.clone(), updated);
+                        lines_changed = true;
+                        let after = drill_readings(ctx, &mine_rec).unwrap_or_default();
+                        mrow["power_state_after"] = json!(power_state(&after));
+                    }
+                }
+            }
+        }
+        out.push(mrow);
+    }
+    if lines_changed {
+        crate::logistics::base::write_store_blob(
+            ctx.store.as_ref(),
+            &ctx.surface(),
+            &format!("_logistics_rail_direct:{}", district),
+            Json::Object(lines_out),
+            "repair_rail_power",
+        )?;
+    }
+    Ok(out)
+}
+
+/// Structured scrap-rail trigger for one district: when connected scrap mines'
+/// reserve is below the remaining need (or their actual rate is below demand),
+/// report either missing rail technologies (`needs_research`) or that a direct
+/// rail line can be planned (`ready`). Rail-backed mines are never belt-extended.
+/// Once a healthy rail line covers the consumer demand, the old depleted belt
+/// legs stay retired and the district reports nothing, so a second controller
+/// pass cannot create another line.
+fn district_scrap_rail(
+    ctx: &LogisticsContext,
+    district: &str,
+    supplier: &Supplier,
+    rail_ids: &HashSet<String>,
+    lines: &[(String, Json)],
+) -> Option<Json> {
+    let mut reserve_total = 0.0f64;
+    let mut needed_rate = 0.0f64;
+    let mut current_rate = 0.0f64;
+    let mut has_scrap = false;
+    let mut has_rail = false;
+    let mut rail_lines = 0usize;
+    let mut depleted = false;
+    let mut rail_building = false;
+    let mut legacy_consumers = 0usize;
+    let mut rail_consumers = 0usize;
+    let mut uncovered = false;
+    let mut standalone_mines: Vec<&crate::logistics::mining::SupplyRec> = Vec::new();
+    let mut any_consumer = false;
+    let mut line_notes: Vec<String> = Vec::new();
+    let remaining_need = supplier
+        .research_scrap_need()
+        .filter(|need| *need > 0.0)
+        .unwrap_or(0.0);
+    for rec in supplier.recs.values() {
+        if !rec.items.iter().any(|i| i == "scrap") {
+            continue;
+        }
+        let Some(feed) = rec.feeds.get("scrap") else { continue };
+        if feed.parent.is_some() {
+            continue;
+        }
+        // Remote field-mine records created by rail_direct are line sources, not
+        // district consumers; their reserve/rate are evaluated through the line.
+        if Supplier::rec_rail_line(rec).is_some() {
+            has_rail = true;
+            standalone_mines.push(rec);
+            continue;
+        }
+        any_consumer = true;
+        has_scrap = true;
+        let load = feed.load.max(0.0);
+        needed_rate += load;
+        if let Some(src) = Supplier::rec_rail_source(rec) {
+            rail_consumers += 1;
+            has_rail = true;
+            let line_id = src.get("line").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let line = lines.iter().find(|(id, _)| *id == line_id).map(|(_, v)| v);
+            let mine_rec = line
+                .and_then(|l| l.get("mine_sid").and_then(|v| v.as_str()))
+                .and_then(|sid| supplier.recs.get(sid));
+            let drills: Vec<_> = mine_rec
+                .map(|r| {
+                    Supplier::legs(r)
+                        .into_iter()
+                        .filter(|(item, _)| item == "scrap")
+                        .flat_map(|(_, drills)| drills)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let reserve = supplier.ore_amount(&drills, "scrap").unwrap_or(0) as f64;
+            let line_rate = mine_rec
+                .and_then(|r| r.feeds.get("scrap"))
+                .map(|f| if f.cap > 0.0 { f.load.min(f.cap) } else { f.load })
+                .unwrap_or(0.0)
+                .max(0.0);
+            let submitted = line.is_some_and(line_phase_submitted);
+            reserve_total += reserve;
+            current_rate += if reserve > 0.0 { line_rate } else { 0.0 };
+            let covers_rate = line_rate + 1e-6 >= load;
+            if submitted && reserve > 0.0 && covers_rate {
+                // Healthy line covers the district's demand: old depleted belt
+                // legs stay retired and no second line is planned while the
+                // field still has ore and the delivered rate covers the load.
+            } else {
+                uncovered = true;
+                if !submitted {
+                    rail_building = true;
+                    line_notes.push(format!("line {} not submitted yet", line_id));
+                } else if reserve <= 0.0 {
+                    line_notes.push(format!("line {} reserve exhausted", line_id));
+                } else if !covers_rate {
+                    line_notes.push(format!("line {} rate {:.2} < {:.2}", line_id, line_rate, load));
+                }
+            }
+            if !line_id.is_empty() && lines.iter().any(|(id, _)| *id == line_id) {
+                rail_lines += 1;
+            }
+        } else {
+            legacy_consumers += 1;
+            // A consumer record that still carries a pre-rail belt mine is
+            // counted until a rail source supersedes it.
+            let rate = if feed.cap > 0.0 { load.min(feed.cap) } else { load };
+            let drills: Vec<_> = Supplier::legs(rec)
+                .into_iter()
+                .filter(|(item, _)| item == "scrap")
+                .flat_map(|(_, drills)| drills)
+                .collect();
+            let reserve = supplier.ore_amount(&drills, "scrap").unwrap_or(0) as f64;
+            reserve_total += reserve;
+            if reserve > 0.0 {
+                current_rate += rate;
+            }
+            if reserve <= 0.0 && load > 0.0 {
+                depleted = true;
+            }
+        }
+    }
+    if !any_consumer && !standalone_mines.is_empty() {
+        // A rail line built without a pre-existing consumer record (e.g. a
+        // standalone rail order in a district) is evaluated through its own
+        // field mine so an exhausted field still triggers replacement.
+        for rec in standalone_mines {
+            let Some(feed) = rec.feeds.get("scrap") else { continue };
+            has_scrap = true;
+            let load = feed.load.max(0.0);
+            needed_rate += load;
+            let line_id = Supplier::rec_rail_line(rec).unwrap_or("");
+            let line = lines.iter().find(|(id, _)| id == line_id).map(|(_, v)| v);
+            let submitted = line.is_some_and(line_phase_submitted);
+            let drills: Vec<_> = Supplier::legs(rec)
+                .into_iter()
+                .filter(|(item, _)| item == "scrap")
+                .flat_map(|(_, drills)| drills)
+                .collect();
+            let reserve = supplier.ore_amount(&drills, "scrap").unwrap_or(0) as f64;
+            let line_rate = if feed.cap > 0.0 { load.min(feed.cap) } else { load };
+            reserve_total += reserve;
+            if reserve > 0.0 {
+                current_rate += line_rate;
+            } else {
+                depleted = true;
+            }
+            let covers_rate = line_rate + 1e-6 >= load;
+            if !(submitted && reserve > 0.0 && covers_rate) {
+                uncovered = true;
+            }
+        }
+    }
+    if !has_scrap || needed_rate <= 0.0 {
+        return None;
+    }
+    let remaining_need = remaining_need.max(needed_rate * crate::logistics::mining::MINE_LIFE_H * 3600.0);
+    // A healthy rail line covers the district demand for as long as its field
+    // has ore and its belt capacity covers the load; only legacy belt consumers
+    // or a short/empty line ask for planning.
+    let shortage = uncovered
+        || depleted
+        || (legacy_consumers > 0
+            && (reserve_total + 1e-6 < remaining_need || current_rate + 1e-6 < needed_rate));
+    if !shortage {
+        return None;
+    }
+    let tech = ctx.tech();
+    let data = ctx.data();
+    let missing = missing_rail_techs(&tech, &data, "scrap", "auto", &ctx.surface());
+    let (state, needs_research, reason) = if !missing.is_empty() {
+        (
+            "needs_research",
+            missing.clone(),
+            format!(
+                "scrap reserve {:.0} < remaining need {:.0}; rail needs research: {}",
+                reserve_total,
+                remaining_need,
+                missing.join(", ")
+            ),
+        )
+    } else {
+        let detail = if line_notes.is_empty() {
+            format!(
+                "scrap reserve {:.0} < remaining need {:.0} or rate {:.2} < {:.2}",
+                reserve_total, remaining_need, current_rate, needed_rate
+            )
+        } else {
+            format!("{}; scrap reserve {:.0} remaining need {:.0}", line_notes[0], reserve_total, remaining_need)
+        };
+        ("ready", Vec::new(), detail)
+    };
+    let module_cap = ctx
+        .with_district(district)
+        .bus_state(None)
+        .map(|bus| {
+            bus.modules
+                .iter()
+                .filter(|m| {
+                    m.kind == "sa_scrap_recycler"
+                        && m.info.get("input").and_then(|v| v.as_str()) == Some("scrap")
+                })
+                .filter_map(|m| m.info.get("recyclers").and_then(|v| v.as_i64()))
+                .sum::<i64>() as f64
+                * 2.5
+        })
+        .unwrap_or(0.0);
+    let capacity = if module_cap > 0.0 { module_cap } else { needed_rate };
+    Some(json!({
+        "resource": "scrap",
+        "district": district,
+        "state": state,
+        "rail_possible": true,
+        "needs_research": needs_research,
+        "reason": reason,
+        "reserve": reserve_total.round(),
+        "remaining_need": remaining_need.ceil(),
+        "rate": (current_rate * 10000.0).round() / 10000.0,
+        "needed_rate": (needed_rate * 10000.0).round() / 10000.0,
+        "capacity": (capacity * 10000.0).round() / 10000.0,
+        "has_rail": has_rail,
+        "rail_lines": rail_lines,
+        "rail_building": rail_building,
+        "rail_consumers": rail_consumers,
+        "legacy_consumers": legacy_consumers,
+        "depleted": depleted,
+    }))
+}
+
 pub(crate) fn check(ctx: &LogisticsContext, repair: bool, mode: Option<&str>) -> Result<Json> {
     check_scoped(ctx, repair, mode, false)
 }
@@ -631,7 +1120,11 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
     let mut lightning_shields: Vec<Json> = Vec::new();
     let mut power_repairs: Vec<Json> = Vec::new();
     let mut byproduct_repairs: Vec<Json> = Vec::new();
+    let mut export_freshness_repairs: Vec<Json> = Vec::new();
+    let mut export_freshness_ms = 0.0f64;
     let mut power_link_failed: HashSet<String> = HashSet::new();
+    let mut rail_backed: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut scrap_rail: Vec<Json> = Vec::new();
     let mut inspect_ms = 0.0f64;
     let mut shield_existing_ms = 0.0f64;
     let mut power_repair_ms = 0.0f64;
@@ -717,6 +1210,31 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
                 }
                 byproduct_repairs.push(report);
             }
+            if repair
+                && mode != "ghost"
+                && crate::rules::surface_ctx::canonical_planet(&scoped.surface()) == "gleba"
+            {
+                let t = Instant::now();
+                let report = match super::export_freshness::repair_district(&scoped, did, mode) {
+                    Ok(report) => report,
+                    Err(ex) => json!({
+                        "ok": false,
+                        "surface": scoped.surface(),
+                        "district": did,
+                        "modules": [],
+                        "repaired": [],
+                        "already_fresh": [],
+                        "blocked": [],
+                        "warnings": [],
+                        "error": ex.to_string(),
+                    }),
+                };
+                export_freshness_ms += elapsed_ms(t);
+                if report["repaired"].as_array().is_some_and(|rows| !rows.is_empty()) {
+                    clear_supplier_caches(&suppliers);
+                }
+                export_freshness_repairs.push(report);
+            }
             damage.extend(tag_district(district_damage, did));
             inspected_districts.push(did.clone());
         } else {
@@ -728,6 +1246,19 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
         life_reports_ms += elapsed_ms(t);
         low.extend(tag_district(lows, did));
         short_lived.extend(tag_district(shorts, did));
+        let lines = rail_lines(ctx, did);
+        let mut rail_ids = rail_mine_ids(ctx, did);
+        for (id, rec) in &supplier.recs {
+            if Supplier::rec_rail_line(rec).is_some() {
+                rail_ids.insert(id.clone());
+            }
+        }
+        if let Some(row) = district_scrap_rail(ctx, did, supplier, &rail_ids, &lines) {
+            scrap_rail.push(row);
+        }
+        if !rail_ids.is_empty() {
+            rail_backed.insert(did.clone(), rail_ids);
+        }
     }
     let sites = mine_inventory(ctx)?;
     let mut result = json!({
@@ -739,6 +1270,7 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
         "checked_districts": districts,
         "inspected_districts": inspected_districts,
         "uninspected_districts": uninspected_districts,
+        "scrap_rail": scrap_rail,
     });
     if !power_repairs.is_empty() {
         result["power_repair"] = power_repairs.last().unwrap()["result"].clone();
@@ -746,6 +1278,10 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
     }
     if !byproduct_repairs.is_empty() {
         result["byproduct_repairs"] = json!(byproduct_repairs);
+    }
+    if !export_freshness_repairs.is_empty() {
+        result["export_freshness_repairs"] = json!(export_freshness_repairs);
+        result["export_freshness_ms"] = json!(export_freshness_ms);
     }
     if !repair {
         if let Some(rows) = result["short_lived"].as_array_mut() {
@@ -775,6 +1311,10 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
             let item = row["item"].as_str().unwrap().to_owned();
             let did = row["district"].as_str().unwrap_or(&active).to_owned();
             if !seen.insert((did.clone(), id.clone(), item.clone())) {
+                continue;
+            }
+            if item == "scrap" && rail_backed.get(&did).is_some_and(|ids| ids.contains(&id)) {
+                mark_short_skipped(&mut result, &id, &item, &did, "rail_backed_mine", None);
                 continue;
             }
             if !all && did != active {
@@ -825,6 +1365,10 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
             }
             if item != "scrap" {
                 mark_short_skipped(&mut result, &id, &item, &did, "not_scrap", None);
+                continue;
+            }
+            if rail_backed.get(&did).is_some_and(|ids| ids.contains(&id)) {
+                mark_short_skipped(&mut result, &id, &item, &did, "rail_backed_mine", None);
                 continue;
             }
             if !all && did != active {
@@ -891,6 +1435,8 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
         result["lightning_shield"] = json!(lightning_shields);
     }
     let mut recycler_repairs: Vec<Json> = Vec::new();
+    let mut rail_repairs: Vec<Json> = Vec::new();
+    let mut rail_repair_ms = 0.0f64;
     let mut recycler_repair_ms = 0.0f64;
     if repair && mode != "ghost"
         && crate::rules::surface_ctx::canonical_planet(&ctx.surface()) == "fulgora"
@@ -910,6 +1456,24 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
     if !recycler_repairs.is_empty() {
         result["recycler_repairs"] = json!(recycler_repairs);
     }
+    if repair && mode != "ghost" && crate::rules::surface_ctx::canonical_planet(&ctx.surface()) == "fulgora" {
+        let t = Instant::now();
+        let districts_rr = supply_districts(ctx).unwrap_or_default();
+        let active = ctx.active_district_id();
+        let mut dids: Vec<String> = districts_rr;
+        if !dids.iter().any(|d| d == &active) { dids.push(active); }
+        for did in dids {
+            let scoped = ctx.with_district(&did);
+            match repair_rail_lines(&scoped, &did, mode) {
+                Ok(rows) => rail_repairs.extend(tag_district(rows, &did)),
+                Err(ex) => rail_repairs.push(json!({"district": did, "ok": false, "error": ex.to_string()})),
+            }
+        }
+        rail_repair_ms = elapsed_ms(t);
+    }
+    if !rail_repairs.is_empty() {
+        result["rail_repairs"] = json!(rail_repairs);
+    }
     let total_ms = elapsed_ms(t_check);
     result["timing"] = json!({
         "check_ms": total_ms,
@@ -919,6 +1483,7 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
         "life_reports_ms": life_reports_ms,
         "repair_ms": repair_ms,
         "recycler_repair_ms": recycler_repair_ms,
+        "rail_repair_ms": rail_repair_ms,
     });
     crate::log_info!(
         "fai.mining",
@@ -1045,6 +1610,7 @@ mod tests {
                     "job_status" => Ok(json!([{"id": 42, "label": "active", "state": "running"}])),
                     "resource_grid" => Ok(json!({"rows": []})),
                     "resource_entities" => Ok(json!({"entities": []})),
+                    "research_supply" => Ok(json!({})),
                     other => Err(Error::Command(format!("unexpected check_mines mock call: {other}"))),
                 }
             }
@@ -1212,9 +1778,9 @@ mod tests {
         };
 
         let (one, one_calls) = run_check(1, false, false);
-        assert_eq!(one_calls.len(), 5, "1 district default calls: {one_calls:?}");
+        assert_eq!(one_calls.len(), 6, "1 district default calls: {one_calls:?}");
         let (six, six_calls) = run_check(6, false, false);
-        assert_eq!(six_calls.len(), 20, "6 districts default calls: {six_calls:?}");
+        assert_eq!(six_calls.len(), 26, "6 districts default calls: {six_calls:?}");
         assert_eq!(six["inspected_districts"], json!(["bus-active"]));
         assert_eq!(six["uninspected_districts"].as_array().unwrap().len(), 5);
         assert_eq!(
@@ -1223,7 +1789,7 @@ mod tests {
             "only the active district gets full damage inspection: {six_calls:?}"
         );
         let (_six_all, six_all_calls) = run_check(6, true, false);
-        assert_eq!(six_all_calls.len(), 30, "6 districts all=true calls: {six_all_calls:?}");
+        assert_eq!(six_all_calls.len(), 36, "6 districts all=true calls: {six_all_calls:?}");
         assert_eq!(
             six_all_calls.iter().filter(|c| c.as_str() == "job_status").count(),
             6
@@ -1238,6 +1804,148 @@ mod tests {
             "repair=true default must not start repairs outside the active district: {repair_calls:?}"
         );
         assert_eq!(one["checked_districts"], json!(["bus-active"]));
+    }
+
+    #[test]
+    fn healthy_rail_line_reports_no_scrap_rail_row_across_fifty_passes() {
+        use crate::core::{Bridge, Error, Json, Result, Settings};
+        use crate::geometry::templates::base::Entity;
+        use crate::logistics::base::LogisticsContext;
+        use crate::logistics::mining::{Feed, SupplyRec};
+        use crate::world::{WorldStore, WorldTransaction};
+        use indexmap::IndexMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, RwLock};
+
+        struct RailHealthyBridge {
+            builds: Arc<AtomicUsize>,
+        }
+        impl Bridge for RailHealthyBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 1})),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "job_status" => Ok(json!([{"id": 42, "label": "active", "state": "running"}])),
+                    "mine_power_status" => {
+                        let n = args["drills"].as_array().map_or(0, |a| a.len());
+                        Ok(json!({
+                            "surface": "fulgora",
+                            "rows": (0..n).map(|_| json!({"status": "powered"})).collect::<Vec<_>>(),
+                        }))
+                    }
+                    "resource_grid" => {
+                        let area = args["area"].as_array().unwrap();
+                        let x0 = area[0][0].as_i64().unwrap();
+                        let y0 = area[0][1].as_i64().unwrap();
+                        let x1 = area[1][0].as_i64().unwrap();
+                        let y1 = area[1][1].as_i64().unwrap();
+                        let rows: Vec<Json> = (y0..y1)
+                            .map(|_| json!("O".repeat((x1 - x0) as usize)))
+                            .collect();
+                        Ok(json!({"x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows}))
+                    }
+                    "resource_entities" => Ok(json!({
+                        "entities": [{
+                            "name": "scrap", "x": 11.5, "y": 11.5, "amount": 120000,
+                        }]
+                    })),
+                    "research_supply" => Ok(json!({
+                        "research": "electromagnetics",
+                        "progress": 0.0,
+                        "unit_count": 790,
+                        "packs": {"electromagnetic-science-pack": {"amount": 1}},
+                        "production": {
+                            "scrap": {"used": 29739.0},
+                            "electromagnetic-science-pack": {"made": 170.6}
+                        }
+                    })),
+                    "build" => {
+                        self.builds.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"accepted": true, "job": 99}))
+                    }
+                    other => Err(Error::Command(format!("unexpected rail healthy mock call: {other}"))),
+                }
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-rail-healthy-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "fulgora");
+        let mut drill = Entity::new("big-mining-drill", 10, 10, 5, 5, 0);
+        drill.role = "drill".into();
+        let mine = SupplyRec {
+            id: "p4:rail:mine".into(),
+            items: vec!["scrap".into()],
+            target: (100, 100),
+            d: 0,
+            entities: vec![drill],
+            job: Some(42),
+            mines: vec![json!({"item": "scrap", "drills": 1, "rail_line": "p4:rail"})],
+            feeds: IndexMap::from([("scrap".into(), Feed {
+                tiles: vec![(20, 0)], cap: 15.0, load: 15.0, parent: None, tappable: false,
+            })]),
+            fluid: None,
+        };
+        let consumer = SupplyRec {
+            id: "p3:s1-recycle:in".into(),
+            items: vec!["scrap".into()],
+            target: (0, 0),
+            d: 0,
+            entities: vec![],
+            job: Some(42),
+            mines: vec![
+                json!({"item": "scrap", "drills": 3, "superseded": true, "superseded_by": "p4:rail"}),
+                json!({"item": "scrap", "source": "rail", "line": "p4:rail", "plan": "p4",
+                       "receiver": "", "rate": 15.0, "superseded": false}),
+            ],
+            feeds: IndexMap::from([("scrap".into(), Feed {
+                tiles: vec![(0, 0)], cap: 15.0, load: 7.142857, parent: None, tappable: false,
+            })]),
+            fluid: None,
+        };
+        let line = json!({
+            "id": "p4:rail", "item": "scrap", "mine_sid": "p4:rail:mine",
+            "rust_progress": {"phase": "submitted", "job_infra": 1, "job_mine": 2, "job_train": 3},
+            "entities": [], "load_at": [100, 100], "unload_at": [200, 200],
+        });
+        let mut tx = WorldTransaction::new("seed-healthy-rail");
+        tx.district_data_updates.insert(
+            "_logistics_supply:bus-fulgora".into(),
+            json!({
+                "p3:s1-recycle:in": serde_json::to_value(&consumer).unwrap(),
+                "p4:rail:mine": serde_json::to_value(&mine).unwrap(),
+            }),
+        );
+        tx.district_data_updates.insert(
+            "_logistics_rail_direct:bus-fulgora".into(),
+            json!({"p4:rail": line}),
+        );
+        store.commit(&tx, Some("fulgora")).unwrap();
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "fulgora".into(),
+            ..Settings::default()
+        }));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let perception = Arc::new(crate::perception::PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(RailHealthyBridge { builds: builds.clone() }),
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(crate::rules::TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), Some("bus-fulgora".into()), None);
+        for pass in 0..50 {
+            let result = super::check(&ctx, false, Some("instant")).unwrap();
+            assert!(
+                result["scrap_rail"].as_array().is_some_and(|rows| rows.is_empty()),
+                "pass {pass}: healthy rail line must not request another line: {result}"
+            );
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 0, "no builder call while the line is healthy");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

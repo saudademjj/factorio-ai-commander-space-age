@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const ACTIONS: &[&str] = &[
     "upgrade_research", "plan_upgrade", "upgrade_factory", "plan_modules", "fill_modules",
-    "plan_beacons", "add_beacons", "add_gas_sink", "add_meters", "electrify_smelting",
+    "plan_beacons", "add_beacons", "add_gas_sink", "add_gas_lane", "add_meters", "electrify_smelting",
 ];
 
 pub(crate) fn run(ctx: &LogisticsContext, action: &str, spec: &Json, wait: bool) -> Result<Json> {
@@ -33,6 +33,9 @@ pub(crate) fn run(ctx: &LogisticsContext, action: &str, spec: &Json, wait: bool)
     }
     if action == "add_gas_sink" {
         return super::gas_sink::run_locked(ctx,spec,wait);
+    }
+    if action == "add_gas_lane" {
+        return super::oil_gas_sink::run_locked(ctx,spec,wait);
     }
     if action == "electrify_smelting" {
         return super::electrify::run_locked(ctx, spec, wait);

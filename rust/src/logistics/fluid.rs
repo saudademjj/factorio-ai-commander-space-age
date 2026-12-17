@@ -423,15 +423,15 @@ impl<'a> FluidSupplier<'a> {
     }
 
     fn route(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>) -> Result<Vec<Entity>> {
-        self.route_oriented(fluid, start, goals, world, planned, avoid, first, false)
+        self.route_oriented(fluid, start, goals, world, planned, avoid, first, false, None)
     }
 
     fn route_branch(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS) -> Result<Vec<Entity>> {
-        self.route_oriented(fluid, start, goals, world, planned, avoid, Some(FIRST_CRUDE), true)
+        self.route_oriented(fluid, start, goals, world, planned, avoid, Some(FIRST_CRUDE), true, None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn route_oriented(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>, branch_from_source: bool) -> Result<Vec<Entity>> {
+    fn route_oriented(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>, branch_from_source: bool, extra_access: Option<&TS>) -> Result<Vec<Entity>> {
         let pts: Vec<Tile> = std::iter::once(start).chain(goals.iter().copied()).collect();
         let occ: HashSet<Tile> = world.iter().chain(planned.iter()).filter(|e| is_sa_fluid_entity(&e.name)).flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
         let back: Vec<i64> = [N, E, S, W].into_iter().filter(|d| occ.contains(&add(start, opposite(*d), 1))).collect();
@@ -450,6 +450,9 @@ impl<'a> FluidSupplier<'a> {
         let mut combined_access = self.module_port_exit_access(&ends, fluid);
         if let Some((_, ref sock_access)) = socket {
             combined_access.extend(sock_access.iter().copied());
+        }
+        if let Some(extra) = extra_access {
+            combined_access.extend(extra.iter().copied());
         }
         let access_ref = (!combined_access.is_empty()).then_some(&combined_access);
         let data = self.data();
@@ -1039,6 +1042,20 @@ impl<'a> FluidSupplier<'a> {
 
     pub fn route_leg(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>) -> Result<Vec<Entity>> {
         self.route(fluid, start, goals, world, planned, avoid, first)
+    }
+
+    pub fn route_leg_with_access(
+        &self,
+        fluid: &str,
+        start: Tile,
+        goals: &HashSet<Tile>,
+        world: &[Entity],
+        planned: &[Entity],
+        avoid: &TS,
+        first: Option<i64>,
+        access: Option<&TS>,
+    ) -> Result<Vec<Entity>> {
+        self.route_oriented(fluid, start, goals, world, planned, avoid, first, false, access)
     }
 
     // ---- 主流程 ----

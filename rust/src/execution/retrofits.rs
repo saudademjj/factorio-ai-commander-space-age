@@ -357,11 +357,11 @@ pub(super) fn placement(
         .state
         .module_mut(id)
         .ok_or_else(|| Error::Command(format!("找不到产线 {id}")))?;
-    if retrofit_kind == "gas-sink" {
-        // Do not mark terminal `retrofit:gas-sink` until both water connection
-        // and verified power linking succeed; keep a non-terminal pending marker.
+    if matches!(retrofit_kind.as_str(), "gas-sink" | "gas-lane") {
+        // Do not mark the terminal retrofit until connection and verified power
+        // linking succeed; keep a non-terminal pending marker.
         module.info.insert(
-            "retrofit:gas-sink:pending".into(),
+            format!("retrofit:{retrofit_kind}:pending"),
             json!(entities.len()),
         );
         let mut x0 = i64::MAX;
@@ -377,12 +377,19 @@ pub(super) fn placement(
         let mut info = crate::core::Map::new();
         info.insert("detached".into(), json!(true));
         info.insert("parent_module".into(), json!(id));
-        let detached_id = format!("{id}:gas-sink");
+        info.insert(
+            format!("retrofit:{retrofit_kind}:pending"),
+            json!(entities.len()),
+        );
+        if let Some(target) = step.params.get("_gas_lane") {
+            info.insert("gas_lane_target".into(), target.clone());
+        }
+        let detached_id = format!("{id}:{retrofit_kind}");
         bus.state.detached.retain(|m| m.id != detached_id);
         bus.state.detached.push(crate::geometry::bus_layout::ModuleRec {
             id: detached_id,
-            name: format!("gas-sink:{id}"),
-            kind: "gas_sink".into(),
+            name: format!("{retrofit_kind}:{id}"),
+            kind: retrofit_kind.replace('-', "_"),
             x: x0,
             y: y0,
             width: (x1 - x0).max(1),
