@@ -90,6 +90,7 @@ impl Tasks {
             let id = parsed.get("task_id").as_str().unwrap_or("");
             match parsed.get("action").as_str() {
                 Some("tasks") => return Ok(self.list()),
+                Some("resume_refill") => return refill::resume(&self.runtime.logistics, id),
                 Some("cancel_task") if id.starts_with("refill:") => return refill::cancel(&self.runtime.logistics, id),
                 Some("cancel_task") => return self.cancel(id),
                 Some("prioritize_task") => return self.prioritize(id),

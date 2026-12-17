@@ -534,7 +534,7 @@ pub(crate) fn retire(
         .ok_or_else(|| Error::Command("小产线资产已变化，请核对再拆".into()))?;
     let label = format!("retire:{id}");
     let jobs = ctx.bridge().call("job_status", json!({}))?;
-    let cur = refill::disable_locked(ctx, cur)?;
+    // 游戏写锁覆盖整个拆除。只有成功提交 _retired 才永久停补。
     // The builder searches the original AI-only boxes again, skipping empty ones.
     let job = match pending_retirement(crate::core::utils::lua_list(&jobs), &label)
     {
@@ -560,7 +560,7 @@ pub(crate) fn retire(
     tx.remove_assets = assets;
     let mut p = cur.plan.clone();
     p.steps[0].params.insert("_retired".into(), json!(true));
-    crate::world::WorldStore::stage_plan_update(&mut tx, &cur, &p);
+    crate::world::WorldStore::stage_plan_update(&mut tx, cur, &p);
     store.commit_tx(&tx, Some(&surf))?;
     Ok(json!({"retired":true,"id":id,"job":job}))
 }

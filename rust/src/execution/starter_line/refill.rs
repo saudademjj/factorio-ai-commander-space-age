@@ -30,18 +30,39 @@ pub(crate) fn status(ctx: &LogisticsContext) -> Json {
         "next_check_s":state.next.map(|at|at.saturating_duration_since(Instant::now()).as_secs())})
 }
 
-pub(super) fn disable_locked(ctx: &LogisticsContext, record: &PlanRecord) -> Result<PlanRecord> {
-    if !enabled(record) {
-        return Ok(record.clone());
+fn preference(record: &PlanRecord, stop: bool) -> Result<PlanRecord> {
+    if !active(record) {
+        return Err(Error::Command("没有这条运行中的小产线".into()));
     }
     let mut new = record.clone();
-    new.plan.steps[0].params.insert(STOP.into(), json!(true));
-    let mut tx = crate::world::WorldTransaction::new(format!("stop_refill:{}", record.plan_id));
-    tx.expected_plans
-        .insert(record.plan_id.clone(), Some(record.clone()));
-    tx.upsert_plans.push(new.clone());
-    district::store(ctx)?.commit_tx(&tx, Some(&ctx.surface()))?;
+    if stop {
+        new.plan.steps[0].params.insert(STOP.into(), json!(true));
+    } else {
+        new.plan.steps[0].params.shift_remove(STOP);
+    }
     Ok(new)
+}
+
+fn set_preference(ctx: &LogisticsContext, task: &str, stop: bool) -> Result<()> {
+    let id = task.strip_prefix("refill:").filter(|id| !id.is_empty())
+        .ok_or_else(|| Error::Command("补料任务号无效".into()))?;
+    let store = district::store(ctx)?;
+    let _guard = store.lock_game_mutation(Some(&ctx.surface()))?;
+    let p = super::super::plan_run::record(ctx, id)?;
+    let new = preference(&p, stop)?;
+    let mut tx = crate::world::WorldTransaction::new(format!("refill:{id}"));
+    tx.expected_plans.insert(id.into(), Some(p));
+    tx.upsert_plans.push(new);
+    store.commit_tx(&tx, Some(&ctx.surface()))?;
+    if !stop {
+        *ctx.refill.lock().unwrap() = Default::default();
+    }
+    Ok(())
+}
+
+pub(crate) fn resume(ctx: &LogisticsContext, task: &str) -> Result<Json> {
+    set_preference(ctx, task, false)?;
+    Ok(json!({"resumed":task}))
 }
 
 pub(crate) fn cancel(ctx: &LogisticsContext, task: &str) -> Result<Json> {
@@ -56,13 +77,12 @@ pub(crate) fn cancel(ctx: &LogisticsContext, task: &str) -> Result<Json> {
             }
         }
     }
-    let _guard = district::store(ctx)?.lock_game_mutation(Some(&ctx.surface()))?;
-    let p = super::super::plan_run::record(ctx, id)?;
-    if !active(&p) {
-        return Err(Error::Command("没有这条运行中的小产线".into()));
-    }
-    disable_locked(ctx, &p)?;
-    Ok(json!({"cancelled":task,"next":"自动补料已停，可手动重跑原计划补料"}))
+    set_preference(ctx, task, true)?;
+    Ok(json!({"cancelled":task,"next":"可用 world_events 的 resume_refill 和原任务号重新开启"}))
+}
+
+fn dispatch_allowed(plan: &Plan, jobs: &Json) -> bool {
+    pending_retirement(crate::core::utils::lua_list(jobs), &format!("retire:{}", plan.id)).is_none()
 }
 
 fn early(report: &Json) -> bool {
@@ -116,7 +136,8 @@ pub(crate) fn tick(ctx: &LogisticsContext, locked: bool) {
     }
     let result = (|| -> Result<()> {
         ctx.bridge().begin_request();
-        if !early(&stock(ctx, &plan)?) {
+        // 调用超时后游戏端可能仍在拆除。
+        if !early(&stock(ctx, &plan)?) || !dispatch_allowed(&plan, &ctx.bridge().call("job_status", json!({}))?) {
             return Ok(());
         }
         let worker = Character::new(ctx, ctx.settings().agent_id, 90.);
@@ -193,7 +214,15 @@ mod tests {
         p.status = "abandoned".into();
         assert!(!enabled(&p));
         p.status = "done".into();
-        p.plan.steps[0].params.insert(STOP.into(), json!(true));
-        assert!(!enabled(&p));
+        let stopped = preference(&p, true).unwrap();
+        assert!(!enabled(&stopped));
+        for state in ["failed", "cancelled", "running"] {
+            let jobs = json!([{"label":"retire:p1","state":state,"id":5}]);
+            assert_eq!(enabled(&p) && dispatch_allowed(&p.plan, &jobs), state != "running");
+            assert!(!(enabled(&stopped) && dispatch_allowed(&stopped.plan, &jobs)));
+        }
+        assert!(enabled(&preference(&stopped, false).unwrap()));
+        p.plan.steps[0].params.insert("_retired".into(), json!(true));
+        assert!(preference(&p, false).is_err());
     }
 }

@@ -1454,6 +1454,7 @@ fn satisfy_research_trigger(rt: &Runtime, args: &Parsed) -> Result<Json> {
 fn world_events(rt: &Runtime, a: &Parsed) -> Result<Json> {
     match a.get("action").as_str().unwrap() {
         "summary" => return Ok(rt.watcher.summary()),
+        "resume_refill" => return crate::execution::starter_line::refill::resume(&rt.logistics, a.get("task_id").as_str().unwrap_or("")),
         "cancel_task" if a.get("task_id").as_str().is_some_and(|t| t.starts_with("refill:")) => {
             return crate::execution::starter_line::refill::cancel(&rt.logistics, a.get("task_id").as_str().unwrap())
         }

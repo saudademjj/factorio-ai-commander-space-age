@@ -534,6 +534,7 @@
        "summary",
        "tasks",
        "cancel_task",
+       "resume_refill",
        "prioritize_task"
       ]
      },

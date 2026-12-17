@@ -194,6 +194,7 @@
        "summary",
        "tasks",
        "cancel_task",
+       "resume_refill",
        "prioritize_task"
       ],
       "type": "string"
@@ -216,7 +217,7 @@
        }
       ],
       "default": null,
-      "description": "cancel_task / prioritize_task 的后台任务号（如 t3，或 refill:p1 取消小产线自动补料，取消后可手动补料）"
+      "description": "cancel_task / prioritize_task 的后台任务号（如 t3，或 refill:p1 取消小产线自动补料，resume_refill 用原补料任务号重新开启）"
      }
     },
     "type": "object"
