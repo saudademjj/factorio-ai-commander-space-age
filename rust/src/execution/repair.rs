@@ -616,7 +616,7 @@ impl<'a> RecordedLayout<'a> {
 pub(super) fn power_layouts(ctx: &LogisticsContext) -> Result<Vec<(String, Layout)>> {
     let snapshot = ctx.snapshot().ok_or_else(|| Error::Command("需要世界账本".into()))?;
     let data = ctx.data();
-    let mut layouts = Vec::new();
+    let mut layouts: Vec<(String, Layout)> = Vec::new();
     if let Some(bootstrap) = snapshot.district_data.get("bootstrap") {
         for name in ["steam", "coal-belt", "wire-bus"] {
             if let Some(raw) = bootstrap["layouts"].get(name) {
@@ -633,14 +633,31 @@ pub(super) fn power_layouts(ctx: &LogisticsContext) -> Result<Vec<(String, Layou
             layouts.push((format!("{}:{}", record.plan_id, step.id), layout));
         }
     }
+    follow_ledger_belts(&mut layouts, &snapshot);
     Ok(layouts)
+}
+
+/// A plan keeps the belts it was built with; the ledger has the ones upgraded since.
+fn follow_ledger_belts(layouts: &mut [(String, Layout)], snapshot: &WorldSnapshot) {
+    let part = |name: &str| [is_belt(name), is_ug(name), is_splitter(name)].iter().position(|&kind| kind);
+    let belts: HashMap<_, _> = snapshot.assets.assets.values()
+        .filter(|a| a.owner == "ai" && part(&a.name).is_some())
+        .map(|a| ((a.x, a.y), a.name.as_str())).collect();
+    for entity in layouts.iter_mut().flat_map(|(_, layout)| &mut layout.entities) {
+        let Some(kind) = part(&entity.name) else { continue };
+        if let Some(name) = belts.get(&entity.tile()).filter(|name| part(name) == Some(kind)) {
+            entity.name = name.to_string();
+        }
+    }
 }
 
 pub(super) fn fluid_layouts(ctx: &LogisticsContext, district: &str) -> Result<Vec<(String, Vec<Entity>)>> {
     let supply = crate::logistics::mining::Supplier::new(ctx.with_district(district))?;
     let mut out: Vec<_> = supply.recs.values().filter(|record| record.fluid.is_some())
         .map(|record| (record.id.clone(), record.entities.clone())).collect();
-    let (stages, owned_poles) = ctx.with_snap(|snap| {
+    let (stages, owned_poles, standing) = ctx.with_snap(|snap| {
+        let standing: HashSet<_> = snap.asset_ledger().standing_pipes().into_iter()
+            .map(|(tile, module)| (tile, module.to_string())).collect();
         let owned_poles = snap.assets.assets.values().filter(|asset| {
             asset.owner == "ai" && asset.district_id == district && asset.name == "small-electric-pole"
         }).fold(HashMap::<String, Vec<Entity>>::new(), |mut groups, asset| {
@@ -654,10 +671,11 @@ pub(super) fn fluid_layouts(ctx: &LogisticsContext, district: &str) -> Result<Ve
                 .filter_map(move |step| Some((format!("{}:{}", record.plan_id, step.id),
                     step.params.get("_chemical_topology")?.clone()))))
             .collect::<Vec<_>>();
-        (stages, owned_poles)
+        (stages, owned_poles, standing)
     }).unwrap_or_default();
     for (label, stage) in stages {
         let mut entities: Vec<Entity> = serde_json::from_value(stage["added"].clone())?;
+        entities.retain(|pipe| standing.contains(&(pipe.tile(), label.clone())));
         if let Some(power) = stage.get("power_extension") {
             entities.extend(serde_json::from_value::<Vec<Entity>>(power.clone())?);
         }
@@ -682,6 +700,21 @@ mod tests {
     use crate::geometry::bus_layout::{Lane, TapRec};
     use crate::world::{AssetRecord, CorridorLease, DistrictLease, ExternalPort};
     use indexmap::IndexMap;
+
+    #[test]
+    fn power_station_layouts_follow_belts_upgraded_since_they_were_planned() {
+        let mut snap = WorldSnapshot::default();
+        for (name, x, owner) in [("fast-transport-belt", 0, "ai"), ("fast-underground-belt", 1, "ai"), ("fast-transport-belt", 2, "player")] {
+            let row: AssetRecord = serde_json::from_value(json!({"asset_id":format!("b{x}"),"name":name,"x":x,"y":287,"owner":owner})).unwrap();
+            snap.assets.assets.insert(row.asset_id.clone(), row);
+        }
+        let entities = ["transport-belt", "transport-belt", "transport-belt", "transport-belt"].iter().enumerate()
+            .map(|(x, name)| Entity::new(name, x as i64, 287, 1, 1, E)).collect();
+        let mut layouts = vec![("p9:s1-power".to_string(), Layout { entities, ..Default::default() })];
+        follow_ledger_belts(&mut layouts, &snap);
+        let names: Vec<_> = layouts[0].1.entities.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["fast-transport-belt", "transport-belt", "transport-belt", "transport-belt"]);
+    }
 
     #[test]
     fn lane_follow_up_converts_errors_into_structured_rows() {

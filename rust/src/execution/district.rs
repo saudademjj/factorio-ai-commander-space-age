@@ -102,21 +102,23 @@ fn initial_bus_bounds(surface: &str, (x, y): Tile) -> BoxI {
     BoxI::new(left, y - 36, left + initial_bus_width(surface), y + 60)
 }
 
-/// Occupancy that blocks an eastward lease extension. Managed belts and the
-/// district's own managed pipes stay subject to tile-by-tile placement checks.
+/// Occupancy that blocks an eastward lease extension. Managed belts and pipes,
+/// another district's included, stay subject to tile-by-tile placement checks.
 fn east_obstacles(snapshot: &crate::world::WorldSnapshot, id: &str) -> Vec<BoxI> {
     let traversable = snapshot.spatial.districts.get(id).is_some_and(|lease| lease.allow_internal_traversal);
     let passable_corridors = snapshot.spatial.corridors.values()
-        .filter(|corridor| is_managed_belt(corridor) || (traversable && is_managed_pipe(corridor, id)))
+        .filter(|corridor| is_managed_belt(corridor) || (traversable && is_managed_pipe(corridor)))
         .map(|corridor| corridor.corridor_id.clone())
         .collect::<Vec<_>>();
     snapshot.spatial_registry().query_obstacles(None, &[id.to_string()], &passable_corridors, true, true)
 }
 
-pub(super) fn is_managed_pipe(corridor: &CorridorLease, district: &str) -> bool {
+/// A pipeline this program laid for any of its districts. The bus bridges it and
+/// modules go around it, whichever district it feeds.
+pub(super) fn is_managed_pipe(corridor: &CorridorLease) -> bool {
     corridor.kind == "pipe_trunk"
         && corridor.corridor_id.starts_with("cor:pipe:")
-        && corridor.metadata.get("district_id").and_then(Json::as_str) == Some(district)
+        && corridor.metadata.get("district_id").is_some_and(Json::is_string)
         && corridor.metadata.get("connector_id").and_then(Json::as_str) == Some(corridor.corridor_id.as_str())
 }
 
@@ -160,6 +162,24 @@ pub(crate) fn room_east(
     Ok(Ok(()))
 }
 
+/// Whether the lease can reach where modules `widths` wide end with nothing in their
+/// way. Placement needs at least that much, so `Err` means they cannot all be built,
+/// while `room_east` may also turn down a plan that a longer detour would have saved.
+pub(crate) fn lease_east(
+    ctx: &LogisticsContext, id: &str, bus: &BusState, widths: &[i64],
+) -> Result<std::result::Result<(), String>> {
+    let default = initial_bus_bounds(&ctx.surface(), (bus.x0, bus.b));
+    let right = projected_end(bus, widths);
+    store(ctx)?.with_snapshot(Some(&ctx.surface()), |snapshot| {
+        let bounds = snapshot.spatial.districts.get(id).map_or(default, |d| d.bounds);
+        if right <= bounds.x1 {
+            return Ok(());
+        }
+        grow_east(bounds, right, &east_obstacles(snapshot, id)).map(drop)
+            .map_err(|why| format!("要往东扩到 x={right}，{why}"))
+    })
+}
+
 /// The bus's east end once modules `widths` wide are added in order, each in the
 /// first gap between existing modules that holds it and otherwise past the end,
 /// the way placement fills `free_slots` before `next_slot_x`.
@@ -196,6 +216,9 @@ fn projected_end_around(bus: &BusState, widths: &[i64], standing: &[(i64, i64)])
 /// district counts as full.
 pub(super) const MAX_DETOUR: i64 = 64;
 
+/// Widest pipe run the bus lanes jump with the shortest underground belt.
+const BRIDGED_PIPE_WIDTH: i64 = 4;
+
 /// Where the bus ends once modules `widths` wide go east of its last module around
 /// what already stands there, or why that would take more than `MAX_DETOUR` tiles.
 fn fit_east(
@@ -231,8 +254,8 @@ struct Standing {
 /// What stands from x0 to x1 where the bus would grow: on the module rows `depth`
 /// deep anything a module cannot overlap (a crossing belt included), and on the
 /// rows of the trunk and two new lanes anything the trunk cannot bridge, which ends
-/// the bus there. Poles (placement moves them) and up to `MAX_OPENED_WALLS` wall
-/// tiles (placement opens them) do not count.
+/// the bus there. Poles (placement moves them), up to `MAX_OPENED_WALLS` wall tiles
+/// (placement opens them) and managed pipes the lanes can jump do not count.
 fn standing(snap: &crate::world::WorldSnapshot, bus: &BusState, x0: i64, x1: i64, depth: i64) -> Standing {
     let geom = bus.geom();
     let slot = geom.slot_y();
@@ -240,6 +263,12 @@ fn standing(snap: &crate::world::WorldSnapshot, bus: &BusState, x0: i64, x1: i64
     let trunk = BoxI::new(x0, geom.north_edge(bus.rows() + 2) - 1, x1, slot);
     let belt = |name: &str| ["transport-belt", "underground-belt", "splitter", "loader"].iter().any(|b| name.contains(b));
     let wall = |name: &str| matches!(name, "stone-wall" | "gate");
+    let jumped: Vec<BoxI> = snap.spatial.corridors.values()
+        .filter(|corridor| is_managed_pipe(corridor))
+        .flat_map(|corridor| corridor.boxes.iter().copied())
+        .filter(|b| b.width() <= BRIDGED_PIPE_WIDTH && b.overlaps(&trunk))
+        .collect();
+    let bridged = |name: &str, at: BoxI| name.starts_with("pipe") && jumped.iter().any(|b| b.overlaps(&at));
     let inside: Vec<_> = snap.assets.assets.values()
         .filter(|a| !a.name.ends_with("electric-pole") && a.name != "substation")
         .filter_map(|a| {
@@ -247,7 +276,7 @@ fn standing(snap: &crate::world::WorldSnapshot, bus: &BusState, x0: i64, x1: i64
             if at.overlaps(&rows) {
                 Some((a, false))
             } else {
-                (at.overlaps(&trunk) && !belt(&a.name)).then_some((a, true))
+                (at.overlaps(&trunk) && !belt(&a.name) && !bridged(&a.name, at)).then_some((a, true))
             }
         })
         .collect();
@@ -732,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn extending_a_bus_can_enclose_its_managed_pipe_and_respects_other_pipe_leases() {
+    fn extending_a_bus_can_enclose_managed_pipes_of_any_district_but_no_other_pipe_lease() {
         let mut snapshot = crate::world::WorldSnapshot::default();
         let id = "bus-orbit";
         let bounds = BoxI::new(0, 0, 240, 96);
@@ -748,7 +777,33 @@ mod tests {
         });
         assert_eq!(grow_east(bounds, 270, &east_obstacles(&snapshot, id)), Ok(BoxI::new(0, 0, 278, 96)));
         snapshot.spatial.corridors.get_mut(pipe).unwrap().metadata.insert("district_id".into(), json!("bus-oil"));
+        assert_eq!(grow_east(bounds, 270, &east_obstacles(&snapshot, id)), Ok(BoxI::new(0, 0, 278, 96)));
+        snapshot.spatial.corridors.get_mut(pipe).unwrap().metadata.shift_remove("connector_id");
         assert!(grow_east(bounds, 270, &east_obstacles(&snapshot, id)).is_err());
+    }
+
+    #[test]
+    fn a_narrow_managed_pipe_across_the_trunk_does_not_end_the_bus() {
+        let bus = BusState::new(0, 0);
+        let slot = bus.geom().slot_y();
+        let mut snap = crate::world::WorldSnapshot::default();
+        // A crude line of another district dives under the trunk at x=20 and the module rows.
+        for (i, y) in [slot - 3, slot - 2, slot + 1].into_iter().enumerate() {
+            let row: crate::world::AssetRecord = serde_json::from_value(
+                json!({"asset_id": format!("oil{i}"), "name": "pipe-to-ground", "x": 20, "y": y})).unwrap();
+            snap.assets.assets.insert(row.asset_id.clone(), row);
+        }
+        assert!(fit_east(&snap, &bus, &[10, 10], 12, &[]).is_err());
+        let pipe = "cor:pipe:p8:s2-chemical:in:crude-oil";
+        snap.spatial.corridors.insert(pipe.into(), crate::world::CorridorLease {
+            corridor_id: pipe.into(), kind: "pipe_trunk".into(),
+            boxes: vec![BoxI::new(20, slot - 3, 21, slot - 1), BoxI::new(20, slot + 1, 21, slot + 2)],
+            metadata: map(json!({"connector_id":pipe,"district_id":"bus-oil"})),
+        });
+        // The first module ends before the line, the second goes just past it.
+        assert_eq!(fit_east(&snap, &bus, &[10, 10], 12, &[]), Ok(21 + bus.slot_gap + 10));
+        snap.spatial.corridors.get_mut(pipe).unwrap().boxes = vec![BoxI::new(16, slot - 3, 21, slot - 1)];
+        assert!(fit_east(&snap, &bus, &[10, 10], 12, &[]).is_err());
     }
 
     #[test]

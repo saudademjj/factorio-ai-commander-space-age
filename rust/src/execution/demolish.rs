@@ -3,10 +3,10 @@
 //! The module comes off the district's bus state (record, taps, feeds, routes), and the
 //! entity difference between the old and new bus layout is sent to the game as one build
 //! job: `remove_ai` boxes for what goes away (the Mod only ever removes AI-built entities)
-//! plus any bus belts that a removed tap or feed had replaced. The ledger is updated once
-//! the game accepts the job.
+//! plus any bus belts that a removed tap or feed had replaced, and the manifold pipes that
+//! led only to the module. The ledger is updated once the game accepts the job.
 
-use super::{district, placement};
+use super::{chemical_manifold, district, placement};
 use crate::core::{Error, Json, Result};
 use crate::geometry::{
     bus_layout::{BusManager, Diff},
@@ -76,10 +76,11 @@ pub(crate) fn placement(
         });
     }
     let mut bus = BusManager::new(state, ctx.data());
-    let removed = bus
+    let mut diff = bus
         .remove_module(mid)
-        .map_err(|e| Error::Command(e.to_string()))?;
-    let diff = &removed.diff;
+        .map_err(|e| Error::Command(e.to_string()))?
+        .diff;
+    diff.remove.extend(store.with_snapshot(Some(&surface), |snap| chemical_manifold::dead_ends(snap, &ctx.data(), mid))?);
     let mut delta = WorldTransaction::new(label);
     district::bus_delta(ctx, &bus, district::lease_in(ctx, &did, &bus, None)?, &mut delta)?;
     let tiles: Vec<_> = diff.remove.iter().flat_map(Entity::tiles).collect();
@@ -90,7 +91,7 @@ pub(crate) fn placement(
     delta.remove_assets = gone;
     delta.upsert_assets =
         entities_to_asset_records(&entlikes(&diff.add), "ai", &did, label, label, false);
-    let request = placement::request(ctx, diff, &surface, label, mode);
+    let request = placement::request(ctx, &diff, &surface, label, mode);
     Ok(placement::Proposal {
         step: step.clone(),
         delta,
@@ -114,7 +115,8 @@ pub(crate) fn module(
         .ok_or_else(|| Error::Command(format!("工业区 {did} 没有总线产线")))?;
     let mut bus = BusManager::new(state, ctx.data());
     let removed = bus.remove_module(module_id).map_err(|e| Error::Command(e.to_string()))?;
-    let diff = &removed.diff;
+    let mut diff = removed.diff;
+    diff.remove.extend(store.with_snapshot(Some(&surface), |snap| chemical_manifold::dead_ends(snap, &ctx.data(), module_id))?);
     let lanes = |lanes: &[crate::geometry::bus_layout::Lane]| -> Vec<Json> {
         lanes.iter().map(|l| json!({"lane":l.index,"item":l.item})).collect()
     };
@@ -143,7 +145,7 @@ pub(crate) fn module(
     delta.remove_assets = gone;
     delta.upsert_assets = entities_to_asset_records(&entlikes(&diff.add), "ai", &did, &label, &label, false);
     if !diff.remove.is_empty() || !diff.add.is_empty() {
-        let request = placement::request(ctx, diff, &surface, &label, &mode);
+        let request = placement::request(ctx, &diff, &surface, &label, &mode);
         let reply = ctx.bridge().call("build", request)?;
         if reply["accepted"] != true {
             return Err(Error::Command(format!(

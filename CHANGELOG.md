@@ -27,6 +27,14 @@ All notable changes to this project are documented here. The format follows
 - While cliff explosives are locked, columns with cliffs count as taken when checking bus room.
 - The research lab guard lets a plan through, with a warning, when an untapped science-pack lane already has enough spare for the new labs.
 
+### Fixed
+
+- Planning room checks no longer treat a pipeline that the program laid for another district as a wall: bus lanes jump it and modules go around it.
+- `space_ops` `plan_platform` stops before building anything when the silo's district cannot grow far enough for the supply lines, and names the next step.
+- Silo logistic coverage goes by the silo's center, as the game does. A finished depot link that stops short of the silo is now continued instead of being reported as done.
+- Demolishing a chemical cell also clears the manifold pipes that led only to it. A fluid port is no longer placed against a pipe that already stands there.
+- `evolve_factory` belt upgrades include belts that only the ledger records, such as the coal feeds of power stations. Repair accepts the upgraded tier.
+
 ## [0.2.1] - 2026-12-06
 
 - Add Linux x64 (`linux-x64.tar.gz`) and macOS arm64 (`macos-arm64.tar.gz`) prebuilt CLI and MCP packages to GitHub Releases alongside Windows x64 and the standalone mod zip.
