@@ -2,6 +2,19 @@ use super::{registry, tools};
 use crate::core::{load_settings, Error, Json};
 use crate::execution::Runtime;
 use serde::Deserialize;
+use std::sync::Arc;
+use super::tasks::Tasks;
+
+struct Session {
+    runtime: Arc<Runtime>,
+    _worker: Tasks,
+}
+impl Session {
+    fn new() -> crate::core::Result<Self> {
+        let runtime = Arc::new(Runtime::new(load_settings(None,None)?));
+        Ok(Self { _worker: Tasks::start(runtime.clone()), runtime })
+    }
+}
 use serde_json::json;
 use std::io::{self, BufRead, Write};
 
@@ -43,6 +56,9 @@ pub fn serve(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
                     rpc_error(&request["id"], -32600, "Invalid Request")
                 } else if let Some(id) = request.get("id") {
                     let params = &request["params"];
+                    if method == Some("initialize") && runtime.is_none() {
+                        runtime = Session::new().ok();
+                    }
                     let result = match method.unwrap() {
                         "initialize" => Ok(json!({
                             "protocolVersion":"2025-06-18", "capabilities":{"tools":{"listChanged":false}},
@@ -75,7 +91,7 @@ fn rpc_error(id: &Json, code: i32, message: &str) -> Json {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn call(rt: &mut Option<Runtime>, params: &Json) -> Result<Json, (i32, &'static str)> {
+fn call(rt: &mut Option<Session>, params: &Json) -> Result<Json, (i32, &'static str)> {
     let name = params["name"].as_str().ok_or((-32602, "Missing tool name"))?;
     let empty = json!({});
     let args = params.get("arguments").unwrap_or(&empty);
@@ -101,9 +117,9 @@ fn call(rt: &mut Option<Runtime>, params: &Json) -> Result<Json, (i32, &'static 
             let parsed = registry::parse_tool_args(name, &args).map_err(Error::Command)?;
             let runtime = match rt {
                 Some(rt) => rt,
-                None => rt.insert(Runtime::new(load_settings(None, None)?)),
+                None => rt.insert(Session::new()?),
             };
-            super::tools::invoke(runtime, name, &args, &parsed, handler)
+            super::tools::invoke(&runtime.runtime, name, &args, &parsed, handler)
         })();
         if measure {
             let total = started.elapsed().as_secs_f64();

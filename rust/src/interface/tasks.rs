@@ -1,4 +1,5 @@
 use super::{registry, tools};
+use crate::execution::starter_line::refill;
 use crate::core::{
     taskctl::{self, Control},
     Error, Json, Result,
@@ -89,6 +90,7 @@ impl Tasks {
             let id = parsed.get("task_id").as_str().unwrap_or("");
             match parsed.get("action").as_str() {
                 Some("tasks") => return Ok(self.list()),
+                Some("cancel_task") if id.starts_with("refill:") => return refill::cancel(&self.runtime.logistics, id),
                 Some("cancel_task") => return self.cancel(id),
                 Some("prioritize_task") => return self.prioritize(id),
                 _ => {}
@@ -181,12 +183,12 @@ impl Tasks {
 
     pub fn busy(&self) -> bool {
         let state = self.state.0.lock().unwrap();
-        state.running.is_some() || !state.queued.is_empty() || !state.waiting.is_empty()
+        refill::busy(&self.runtime.logistics) || state.running.is_some() || !state.queued.is_empty() || !state.waiting.is_empty()
     }
 
     fn list(&self) -> Json {
         let state = self.state.0.lock().unwrap();
-        json!({"running":state.running.as_ref().map(|(task, _)| task.brief("running")),
+        json!({"refill":refill::status(&self.runtime.logistics),"running":state.running.as_ref().map(|(task, _)| task.brief("running")),
             "queued":state.queued.iter().map(|t| t.brief("queued")).collect::<Vec<_>>(),
             "waiting":state.waiting.iter().map(|t| t.brief("waiting")).collect::<Vec<_>>(),
             "recent":state.recent})
@@ -361,7 +363,11 @@ fn work(state: &State, rt: &Runtime) {
         }
         let spare = needs_parallel && parallel_probe.is_some_and(|(_, yes)| yes);
         let Some(mut task) = q.next_task(spare) else {
+            let idle = !q.has_focused_construction();
             drop(changed.wait_timeout(q, Duration::from_millis(500)).unwrap());
+            if idle && !mutex.lock().unwrap().stop {
+                refill::tick(&rt.logistics, false);
+            }
             continue;
         };
         task.started.get_or_insert_with(Instant::now);

@@ -36,11 +36,19 @@ pub(super) struct Character<'a> {
     pub ctx: &'a LogisticsContext,
     id: String,
     until: Instant,
+    resupplying_job: bool,
 }
 
 impl<'a> Character<'a> {
     pub fn new(ctx: &'a LogisticsContext, id: String, timeout: f64) -> Self {
-        Self { ctx, id, until: Instant::now() + Duration::from_secs_f64(timeout) }
+        Self { ctx, id, resupplying_job: false, until: Instant::now() + Duration::from_secs_f64(timeout) }
+    }
+
+    // Only job restocking runs this checkpoint under the construction lease.
+    pub(super) fn service_starter(&self) {
+        if self.resupplying_job && self.id == self.ctx.settings().agent_id {
+            super::starter_line::refill::tick(self.ctx, true);
+        }
     }
 
     pub fn remaining(&self) -> f64 {
@@ -177,6 +185,7 @@ impl<'a> Character<'a> {
         let mut order: Vec<_> = want.keys().collect();
         order.sort_by_cached_key(|name| std::cmp::Reverse(depth(&data, &tech, name, 0)));
         'materials: loop {
+            self.service_starter();
             self.check_time()?;
             let mut current = self.command("inventory", json!({}))?;
             let inv = stock(&current["items"]);
@@ -251,6 +260,7 @@ impl<'a> Character<'a> {
         for (item, &target) in targets {
             let need = Stock::from([(item.clone(), target)]);
             while self.inventory()?.get(item).copied().unwrap_or_default() < target {
+                self.service_starter();
                 if item == "coal" { self.coal(village, target)?; break; }
                 if item == "stone" {
                     if let Some(site) = read_point(&village["stone_center"]) {
@@ -363,7 +373,8 @@ fn ingredients(data: &GameData, tech: &TechState, name: &str, qty: i64, stock: &
 pub(super) fn resume(ctx: &LogisticsContext, job: Json, timeout: f64, wait: bool) -> Result<Json> {
     let id = job["id"].as_i64().expect("Factorio job ID");
     let agent = job["agent"].as_str().unwrap_or("main").to_owned();
-    let worker = Character::new(ctx, agent, timeout);
+    let mut worker = Character::new(ctx, agent, timeout);
+    worker.resupplying_job = true;
     let settle = |job: Json| {
         if wait && matches!(job["state"].as_str(), Some("running" | "queued")) {
             ctx.wait_job(id, worker.remaining())

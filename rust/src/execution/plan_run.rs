@@ -189,6 +189,9 @@ pub(crate) fn run_locked(
             results.push(json!({"step":step.id,"status":"waiting","needs":step.needs}));
             continue;
         }
+        if plan.product != super::starter_line::START && mode == "character" {
+            super::starter_line::refill::tick(ctx, true);
+        }
         let need: Vec<_> = step
             .research
             .iter()

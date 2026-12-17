@@ -1,4 +1,5 @@
 //! 矿边红瓶。独立计划不向总线承诺任何余量。
+pub(crate) mod refill;
 use super::{
     bootstrap,
     character::{self, Character, Stock},
@@ -281,7 +282,7 @@ pub(super) fn plan(
     p.steps[0].power_kw = kw;
     let step = &mut p.steps[0];
     step.params.insert("_skip_follow_up".into(), json!(true));
-    p.warnings.push(format!("每分钟 30 瓶，{labs} 台实验室。查看 dashboard.starter，库存低时对本计划重跑 execute_plan。正式总线实验室收到红瓶后可用 retire_starter=true 交接"));
+    p.warnings.push(format!("每分钟 30 瓶，{labs} 台实验室。后台代理或 MCP 在线时自动补料，详情见 dashboard.starter。正式总线实验室收到红瓶后可用 retire_starter=true 交接"));
     let mut out = planning::persist(ctx, p)?;
     out["form"] = json!("compact");
     out["reason"] = json!(why);
@@ -338,7 +339,11 @@ pub(crate) fn dashboard(ctx: &LogisticsContext) -> Result<Option<Json>> {
     let active = ctx
         .with_snap(|s| s.plans.values().find(|p| active(p)).map(|p| p.plan.clone()))
         .flatten();
-    active.map(|p| stock(ctx, &p)).transpose()
+    active.map(|p| {
+        let mut result = stock(ctx, &p)?;
+        result["automatic"] = refill::status(ctx);
+        Ok(result)
+    }).transpose()
 }
 
 pub(super) fn supply(ctx: &LogisticsContext, p: &Plan, timeout: f64) -> Result<Json> {
@@ -363,7 +368,7 @@ pub(super) fn supply(ctx: &LogisticsContext, p: &Plan, timeout: f64) -> Result<J
         let n = live(ctx, e, "fuel", "coal")?;
         if n < 20 {
             fuel.push(e);
-            need += 40 - n;
+            need += 50 - n;
         }
     }
     if need > 0 {
@@ -374,7 +379,7 @@ pub(super) fn supply(ctx: &LogisticsContext, p: &Plan, timeout: f64) -> Result<J
                 0.4,
                 &[FURNACE],
                 "fuel",
-                &Stock::from([("coal".into(), 40)]),
+                &Stock::from([("coal".into(), 50)]),
                 true,
             )?;
         }
@@ -383,6 +388,7 @@ pub(super) fn supply(ctx: &LogisticsContext, p: &Plan, timeout: f64) -> Result<J
         let n = live(ctx, sink, "chest", CU)?;
         if n < 350 {
             worker.check_time()?;
+            let batch = (1600 - n).min(800);
             let sources = es.iter().filter(|e| e.role == "source");
             let before = worker.inventory()?.get(CU).copied().unwrap_or_default();
             for e in sources {
@@ -391,7 +397,7 @@ pub(super) fn supply(ctx: &LogisticsContext, p: &Plan, timeout: f64) -> Result<J
                     0.4,
                     &[CHEST],
                     "chest",
-                    &Stock::from([(CU.into(), before + 400)]),
+                    &Stock::from([(CU.into(), before + batch)]),
                 )?;
             }
             // Top up the first trip from the registered burner smelters while the new furnaces warm up.
@@ -402,7 +408,7 @@ pub(super) fn supply(ctx: &LogisticsContext, p: &Plan, timeout: f64) -> Result<J
                         8.,
                         &[FURNACE],
                         "output",
-                        &Stock::from([(CU.into(), before + 400)]),
+                        &Stock::from([(CU.into(), before + batch)]),
                     )?;
                 }
             }
@@ -464,12 +470,17 @@ pub(super) fn research(
             crate::world::PlanStep::new("queue-research", "research", "复用矿边红瓶实验室");
         step.params.insert("techs".into(), json!([tech]));
         p.steps.push(step);
-        p.warnings.push(format!("低库存时重跑小产线计划 {} 补料", starter.plan_id));
+        p.warnings.push(format!("保持代理或 MCP 在线给小产线 {} 自动补料", starter.plan_id));
         let mut out = planning::persist(ctx, p)?;
         out["starter"] = json!(starter.plan_id);
         return Ok(Some(out));
     }
     Err(Error::Command(format!("矿边红瓶 {} 只供本地实验室。请先用 form=bus、labs=4 建正式红瓶并确认新实验室收到红瓶，再对小产线执行 retire_starter=true，之后继续科研",starter.plan_id)))
+}
+
+fn pending_retirement<'a>(jobs: &'a [Json], label: &str) -> Option<&'a Json> {
+    jobs.iter().rev().find(|j| j["label"] == label &&
+        matches!(j["state"].as_str(), Some("running" | "queued")))
 }
 
 pub(crate) fn retire(
@@ -523,9 +534,9 @@ pub(crate) fn retire(
         .ok_or_else(|| Error::Command("小产线资产已变化，请核对再拆".into()))?;
     let label = format!("retire:{id}");
     let jobs = ctx.bridge().call("job_status", json!({}))?;
-    let job = match crate::core::utils::lua_list(&jobs)
-        .iter()
-        .find(|j| j["label"] == label)
+    let cur = refill::disable_locked(ctx, cur)?;
+    // The builder searches the original AI-only boxes again, skipping empty ones.
+    let job = match pending_retirement(crate::core::utils::lua_list(&jobs), &label)
     {
         Some(j) => j["id"].as_i64(),
         None => {
@@ -549,7 +560,7 @@ pub(crate) fn retire(
     tx.remove_assets = assets;
     let mut p = cur.plan.clone();
     p.steps[0].params.insert("_retired".into(), json!(true));
-    crate::world::WorldStore::stage_plan_update(&mut tx, cur, &p);
+    crate::world::WorldStore::stage_plan_update(&mut tx, &cur, &p);
     store.commit_tx(&tx, Some(&surf))?;
     Ok(json!({"retired":true,"id":id,"job":job}))
 }
@@ -557,6 +568,14 @@ pub(crate) fn retire(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_only_resumes_a_live_retirement() {
+        let mut jobs: Vec<_> = ["failed","cancelled","done","blocked"].map(|s| json!({"label":"retire:p1","state":s})).into();
+        assert!(pending_retirement(&jobs,"retire:p1").is_none());
+        jobs.push(json!({"label":"retire:p1","state":"running","id":21}));
+        assert_eq!(pending_retirement(&jobs,"retire:p1").unwrap()["id"],21);
+        assert!(pending_retirement(&jobs,"retire:p2").is_none());
+    }
     #[test]
     fn stock_warning_has_a_replay_target() {
         assert_eq!(supply_report("p7", None, 9)["low"], false);
