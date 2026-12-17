@@ -1308,11 +1308,18 @@ fn plan_locked(
         let layout = spec["layout"].as_str().unwrap_or("basic");
         let horizon = spec["horizon_s"].as_f64().unwrap_or(3600.0);
         let robots = spec["robots"].as_i64().unwrap_or(10);
-        Some(if platform_starter {
+        let mut supply = if platform_starter {
             prepare_starter_ground_supply(layout, horizon, robots, &planet)?
         } else {
             prepare_ground_supply(layout, horizon, robots, &planet, &data)?
-        })
+        };
+        if let Some(n) = spec["local_silos"].as_i64() {
+            if n < 1 {
+                return Err(Error::Value("local_silos 必须 >= 1".into()));
+            }
+            supply.local_silos = n.min(8);
+        }
+        Some(supply)
     } else {
         None
     };
@@ -1484,6 +1491,7 @@ fn plan_locked(
     let mut research_packs: Option<HashSet<String>> = None;
     let mut pack_rates = None;
     let mut platform_imported: Vec<String> = Vec::new();
+    let mut aquilo_stage_fuel = false;
     let existing_unfed_ht = if planet == "aquilo" && power == "heating_tower" {
         find_unfed_aquilo_heating_tower(&existing, &did)
     } else {
@@ -1672,7 +1680,10 @@ fn plan_locked(
         };
         let aquilo_needs_fuel = existing_unfed_ht.is_some()
             && compiler.available.get("solid-fuel").copied().unwrap_or(0.0) < 2.0
-            && product == "cryogenic-science-pack";
+            && matches!(
+                product.as_str(),
+                "lithium-plate" | "cryogenic-plant" | "cryogenic-science-pack"
+            );
         let aquilo_heating_power = crate::rules::surface_ctx::canonical_planet(&surf) == "aquilo"
             && power == "heating_tower"
             && (aquilo_no_power || aquilo_needs_fuel);
@@ -1686,6 +1697,97 @@ fn plan_locked(
                 demands.entry("water".into()).and_modify(|r| *r += 22.0).or_insert(22.0);
             }
             compiler.production_rates(&product, rate, true, Some(&demands))?;
+        } else if planet == "aquilo"
+            && goal == "production"
+            && power == "heating_tower"
+            && existing_unfed_ht.is_none()
+            && product == "cryogenic-science-pack"
+            && compiler.tech.recipe_enabled("cryogenic-plant")
+            && compiler.data.recipes.contains_key("solid-fuel-from-ammonia")
+        {
+            let existing_supply = aquilo_existing_sf_capacity(&compiler.data, &existing);
+            let preview = new_plan(&owner, &product, rate, &existing);
+            let mut probe = Compiler {
+                data: compiler.data.clone(),
+                tech: compiler.tech.clone(),
+                bus: compiler.bus.clone(),
+                plan: preview,
+                tier: compiler.tier.clone(),
+                available: local_available.clone(),
+                mine: compiler.mine,
+                modules: compiler.modules.clone(),
+                meters: compiler.meters,
+                beacons: compiler.beacons,
+                assembler: compiler.assembler.clone(),
+                furnace: compiler.furnace.clone(),
+                surface: compiler.surface.clone(),
+                recipe_overrides: compiler.recipe_overrides.clone(),
+                exclude_recipes: compiler.exclude_recipes.clone(),
+                instant_research: compiler.instant_research,
+                has_landing_pad: compiler.has_landing_pad,
+            };
+            probe.production(&product, rate, true)?;
+            let has_sf_step = probe.plan.steps.iter().any(|s| {
+                s.params.get("recipe").and_then(Json::as_str) == Some("solid-fuel-from-ammonia")
+            });
+            let extra_fuel = if has_sf_step && existing_supply > 0.5 {
+                // Staged heating fuel sizing: stage-1 p2 plants bootstrap the core; once
+                // cryogenic plants are available, size a second warm-core solid-fuel module
+                // from the expected planet heating load (existing world + planned modules +
+                // fluid/heat/bus expansion reserve + heat-exchanger power draw), with a 30%
+                // margin and a 5% stored-heat warm-up allowance.
+                const AQUILO_PLANNED_FLUID_HEAT_FACTOR: f64 = 6.0;
+                const AQUILO_HEAT_MARGIN: f64 = 1.30;
+                const AQUILO_HEAT_WARMUP: f64 = 1.05;
+                let existing_world_kw = aquilo_world_heating_kw(ctx, &compiler.data);
+                let planned_bom_kw: f64 = probe
+                    .plan
+                    .steps
+                    .iter()
+                    .map(|st| {
+                        st.bom
+                            .iter()
+                            .map(|(name, n)| {
+                                crate::geometry::templates::sa_machines::entity_heating_kw(
+                                    name,
+                                    &compiler.data,
+                                ) * *n as f64
+                            })
+                            .sum::<f64>()
+                    })
+                    .sum();
+                let exchanger_kw = aquilo_world_exchanger_heat_kw(ctx);
+                let estimated_kw = existing_world_kw
+                    + planned_bom_kw * AQUILO_PLANNED_FLUID_HEAT_FACTOR
+                    + exchanger_kw;
+                let estimated_sf =
+                    estimated_kw / 30_000.0 * AQUILO_HEAT_MARGIN * AQUILO_HEAT_WARMUP;
+                // One cryogenic plant with solid-fuel-from-ammonia runs ~4.0 solid fuel/s
+                // (0.5 s recipe at speed 2), yielding ~120 MW of heating-tower heat. Demand
+                // 3.95/s (nominal planning margin keeps this on ONE cryogenic plant; the
+                // machine itself runs full 4/s once warm) so p4 snowballs past the freeze
+                // threshold instead of stalling at a sub-demand 2.21/s rate.
+                let required_sf = estimated_sf.max(existing_supply + 3.95);
+                (required_sf - existing_supply).max(0.0)
+            } else {
+                0.0
+            };
+            if extra_fuel > 0.05 {
+                let mut demands = IndexMap::new();
+                demands.insert(product.clone(), rate);
+                demands.insert("solid-fuel".into(), extra_fuel);
+                compiler.production_rates(&product, rate, true, Some(&demands))?;
+                if let Some(step) = compiler.plan.steps.iter_mut().find(|s| {
+                    s.params.get("recipe").and_then(Json::as_str)
+                        == Some("solid-fuel-from-ammonia")
+                }) {
+                    step.params.insert("_aquilo_extra_fuel".into(), json!(true));
+                    step.params.insert("_to_end".into(), json!(true));
+                    aquilo_stage_fuel = true;
+                }
+            } else {
+                compiler.production(&product, rate, true)?;
+            }
         } else {
             compiler.production(&product, rate, true)?;
         }
@@ -1816,8 +1918,50 @@ fn plan_locked(
                 // Target heating_tower_power is already completed in ht_plan_id; only wait on export_id.
                 link.needs.retain(|dep| dep == &export_id);
                 compiler.plan.steps.push(link);
+                // Also wire this plan's melted water producer directly into the pre-built
+                // heating_tower_power's external `"water"` inlet so steam turbines sustain
+                // permanent 10+ MW output after the initial black-start ice buffer drains.
+                let water_source = compiler.plan.steps.iter().find_map(|s| {
+                    if !matches!(s.kind.as_str(), "sa_chem_fluid" | "sa_cryo" | "chemical_cell") {
+                        return None;
+                    }
+                    let lay = production::layout(&s.kind, &json!(s.params), &compiler.data).ok()?;
+                    let port = lay.ports.iter().find(|p| {
+                        p.kind == "out"
+                            && p.external
+                            && p.items.as_slice() == ["water"]
+                            && p.rate > 0.0
+                    })?;
+                    Some((s.id.clone(), port.name.clone(), port.rate))
+                });
+                if let Some((water_step_id, water_port_name, water_port_rate)) = water_source {
+                    let take = 20.62_f64.min(water_port_rate);
+                    let mut wstep = PlanStep::new(
+                        &format!("{ht_step_id}-water-line"),
+                        "fluid",
+                        "接入既有加热塔发电水路",
+                    );
+                    wstep.needs.push(water_step_id.clone());
+                    wstep.params.insert("for".into(), json!(ht_step_id));
+                    wstep.params.insert("_for_plan".into(), json!(ht_plan_id));
+                    wstep.params.insert("ports".into(), json!(["water"]));
+                    wstep.params.insert(
+                        "from".into(),
+                        json!([{
+                            "step": water_step_id,
+                            "port": water_port_name,
+                            "rate": water_port_rate,
+                            "take": take,
+                        }]),
+                    );
+                    wstep.rate = take;
+                    compiler.plan.steps.push(wstep);
+                }
             }
         }
+    }
+    if matches!(goal, "production" | "research") {
+        compiler.append_aquilo_ice_void(&product)?;
     }
     if !macro_goal {
         super::fluid_step::append_surface_feeds(&mut compiler.plan,&surf,&compiler.data,compiler.mine)?;
@@ -1836,6 +1980,9 @@ fn plan_locked(
             if let Some(bus) = &compiler.bus {
                 super::terrain::add_by_bus(&owner, &mut compiler.plan, bus, instant_research)?;
             }
+        }
+        if aquilo_stage_fuel {
+            reorder_aquilo_fuel_warmup(&mut compiler.plan);
         }
     }
     let required: Vec<_> = compiler
@@ -1944,6 +2091,216 @@ pub(super) fn new_plan(
     let mut plan = Plan::new(&format!("p{}", max + 1), product, rate);
     plan.district_id = ctx.active_district_id();
     plan
+}
+
+fn aquilo_world_heating_kw(ctx: &LogisticsContext, data: &GameData) -> f64 {
+    ctx.with_snap(|snap| {
+        snap.assets
+            .assets
+            .values()
+            .filter(|a| a.owner == "ai")
+            .map(|a| crate::geometry::templates::sa_machines::entity_heating_kw(&a.name, data))
+            .sum()
+    })
+    .unwrap_or(0.0)
+}
+
+fn aquilo_world_exchanger_heat_kw(ctx: &LogisticsContext) -> f64 {
+    ctx.with_snap(|snap| {
+        snap.assets
+            .assets
+            .values()
+            .filter(|a| a.owner == "ai" && a.name == "heat-exchanger")
+            .count() as f64
+            * 10_000.0
+    })
+    .unwrap_or(0.0)
+}
+
+fn aquilo_existing_sf_capacity(
+    data: &GameData,
+    existing: &IndexMap<String, crate::world::PlanRecord>,
+) -> f64 {
+    let Some(recipe) = data.recipes.get("solid-fuel-from-ammonia") else {
+        return 0.0;
+    };
+    let time = recipe.time.max(1e-6);
+    let mut total = 0.0;
+    for rec in existing.values() {
+        for step in &rec.plan.steps {
+            let is_sf = step.params.get("recipe").and_then(Json::as_str)
+                == Some("solid-fuel-from-ammonia")
+                || (step.outputs.contains_key("solid-fuel")
+                    && matches!(step.kind.as_str(), "chemical_cell" | "sa_cryo"));
+            if !is_sf {
+                continue;
+            }
+            for machine in ["chemical-plant", "cryogenic-plant"] {
+                if let Some(n) = step.bom.get(machine).copied().filter(|n| *n > 0) {
+                    let speed = data.machine_of(machine).map(|m| m.speed).unwrap_or(1.0);
+                    total += n as f64 * speed / time;
+                }
+            }
+        }
+    }
+    total
+}
+
+fn reorder_aquilo_fuel_warmup(plan: &mut Plan) {
+    let Some(sf_idx) = plan
+        .steps
+        .iter()
+        .position(|s| s.params.get("_aquilo_extra_fuel") == Some(&json!(true)))
+    else {
+        return;
+    };
+    let Some(heat_idx) = plan
+        .steps
+        .iter()
+        .position(|s| s.kind == "fluid" && s.params.get("aquilo_heat") == Some(&json!(true)))
+    else {
+        return;
+    };
+    let sf_id = plan.steps[sf_idx].id.clone();
+    let heat_step = plan.steps[heat_idx].clone();
+    let steps = std::mem::take(&mut plan.steps);
+    let prefix_len = steps
+        .iter()
+        .position(|s| step_takes_bus_slot(s) || s.kind == "fluid")
+        .unwrap_or(0);
+    let prep_ids: HashSet<String> = steps[..prefix_len].iter().map(|s| s.id.clone()).collect();
+    let mut early: Vec<String> = vec![sf_id.clone()];
+    if let Some(ice_void) = steps.iter().find(|s| {
+        s.kind == "byproduct_buffer"
+            && s.params.get("item").and_then(Json::as_str) == Some("ice")
+    }) {
+        early.push(ice_void.id.clone());
+    }
+    let mut qi = 0usize;
+    while qi < early.len() {
+        let id = early[qi].clone();
+        qi += 1;
+        let Some(st) = steps.iter().find(|s| s.id == id) else { continue };
+        for dep in &st.needs {
+            if prep_ids.contains(dep) {
+                continue;
+            }
+            if let Some(ds) = steps.iter().find(|s| &s.id == dep) {
+                if step_takes_bus_slot(ds) && !early.contains(dep) {
+                    early.push(dep.clone());
+                }
+            }
+        }
+    }
+    let mut early_fluids: Vec<String> = Vec::new();
+    loop {
+        let mut changed = false;
+        for st in &steps {
+            if st.kind != "fluid"
+                || st.params.get("aquilo_heat") == Some(&json!(true))
+                || early_fluids.contains(&st.id)
+            {
+                continue;
+            }
+            let for_early = st
+                .params
+                .get("for")
+                .and_then(Json::as_str)
+                .is_some_and(|f| early.iter().any(|id| id == f));
+            if for_early {
+                early_fluids.push(st.id.clone());
+                changed = true;
+            }
+        }
+        for fid in early_fluids.clone() {
+            let Some(fs) = steps.iter().find(|s| s.id == fid) else { continue };
+            for dep in &fs.needs {
+                if prep_ids.contains(dep) {
+                    continue;
+                }
+                if let Some(ds) = steps.iter().find(|s| &s.id == dep) {
+                    if step_takes_bus_slot(ds) && !early.contains(dep) {
+                        early.push(dep.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut remaining: Vec<PlanStep> = Vec::new();
+    let mut early_modules: Vec<PlanStep> = Vec::new();
+    let mut early_fluid_steps: Vec<PlanStep> = Vec::new();
+    let mut prefix: Vec<PlanStep> = Vec::new();
+    for (idx, mut st) in steps.into_iter().enumerate() {
+        if idx < prefix_len {
+            prefix.push(st);
+        } else if st.id == heat_step.id {
+            // handled below
+        } else if early.contains(&st.id) {
+            if st.id == sf_id {
+                st.needs.retain(|d| prep_ids.contains(d));
+                early_modules.insert(0, st);
+            } else {
+                st.needs.retain(|d| prep_ids.contains(d) || early.contains(d));
+                early_modules.push(st);
+            }
+        } else if early_fluids.contains(&st.id) {
+            early_fluid_steps.push(st);
+        } else {
+            remaining.push(st);
+        }
+    }
+    let mut new_steps = Vec::new();
+    let mut prior_ids = Vec::new();
+    for st in prefix {
+        prior_ids.push(st.id.clone());
+        new_steps.push(st);
+    }
+    let mut early_ids = Vec::new();
+    for st in early_modules {
+        early_ids.push(st.id.clone());
+        prior_ids.push(st.id.clone());
+        new_steps.push(st);
+    }
+    for st in early_fluid_steps {
+        early_ids.push(st.id.clone());
+        prior_ids.push(st.id.clone());
+        new_steps.push(st);
+    }
+    let mut early_heat = PlanStep::new(
+        &format!("{}-warmup", heat_step.id),
+        "fluid",
+        "预热固体燃料模块供热管网",
+    );
+    early_heat.params.insert("aquilo_heat".into(), json!(true));
+    early_heat.params.insert("_heat_only".into(), json!(true));
+    early_heat.needs = early_ids;
+    prior_ids.push(early_heat.id.clone());
+    new_steps.push(early_heat);
+    let mut rest_modules: Vec<PlanStep> = Vec::new();
+    let mut rest_fluids: Vec<PlanStep> = Vec::new();
+    let mut rest_other: Vec<PlanStep> = Vec::new();
+    for st in remaining {
+        if st.kind == "fluid" {
+            rest_fluids.push(st);
+        } else if step_takes_bus_slot(&st) {
+            rest_modules.push(st);
+        } else {
+            rest_other.push(st);
+        }
+    }
+    for st in rest_modules.into_iter().chain(rest_other).chain(rest_fluids) {
+        prior_ids.push(st.id.clone());
+        new_steps.push(st);
+    }
+    let mut final_heat = heat_step;
+    final_heat.needs = prior_ids.clone();
+    final_heat.needs.retain(|id| id != &final_heat.id && new_steps.iter().any(|s| &s.id == id));
+    new_steps.push(final_heat);
+    plan.steps = new_steps;
 }
 
 pub(super) fn persist(ctx: &LogisticsContext, plan: Plan) -> Result<Json> {
@@ -2811,6 +3168,20 @@ impl Compiler {
                 .cloned()
                 .collect());
         }
+        // On Gleba, jelly (4 min) and yumako-mash (3 min) spoil in transit. A new
+        // module appended after a long, low-flow real-save bus can only reach stale
+        // spoilage at the tail of those lanes (Stage14 save: jelly lane tail at
+        // x400..495 held only spoilage, mash tail was empty, so new biochambers sat
+        // on `item_ingredient_shortage`). Produce both fresh from the raw fruit lanes
+        // in the same plan so the new modules get short, freshly fed lanes instead of
+        // relying on theoretical spare capacity of the old processed lanes.
+        if planet == "gleba" && self.mine && self.bus.is_some() {
+            for item in ["jelly", "yumako-mash"] {
+                if product != item {
+                    self.available.shift_remove(item);
+                }
+            }
+        }
         req.inputs = self
             .available
             .iter()
@@ -2877,6 +3248,29 @@ impl Compiler {
                 .collect();
             if self.mine && !bacteria_ores.is_empty() {
                 self.gleba_bacteria_ores(&bacteria_ores)?;
+            }
+            // Biochambers burn 0.25 nutrients/s each in their `in_nutrients` fuel port;
+            // that fuel demand is not a recipe ingredient in the solver, and the bus
+            // spare in `available` is computed before these new fuel ports are added.
+            // On the real Stage14 save, 1.217/s spare minus 0.75/s new fuel left only
+            // 0.467/s at the far-east taps and all three new biochambers stalled on
+            // `no_fuel`. Keep one full fuel draw as lane headroom after the new ports
+            // and produce the shortfall upstream; add one producer biochamber's own
+            // 0.25/s fuel draw because the added nutrient production step consumes it.
+            if self.mine && product != "nutrients" {
+                let fuel_need: f64 = solved
+                    .steps
+                    .iter()
+                    .filter(|s| s.machine == "biochamber")
+                    .map(|s| s.machines.max(1) as f64 * 0.25)
+                    .sum();
+                let spare = self.available.get("nutrients").copied().unwrap_or(0.0);
+                let residual = (spare - fuel_need).max(0.0);
+                let already = self.plan.steps.iter().any(|st| st.outputs.contains_key("nutrients"));
+                if fuel_need > residual + 1e-6 && !already {
+                    self.production("nutrients", fuel_need - residual + 0.25, false)?;
+                    self.available.insert("nutrients".into(), 0.0);
+                }
             }
         }
         let local_resources = self.data.raw_resources_for_surface(&self.surface);
@@ -3033,7 +3427,7 @@ impl Compiler {
         &self,
         platform: &PlatformSupply,
         local_items: usize,
-    ) -> Option<(IndexMap<String, f64>, IndexMap<String, f64>)> {
+    ) -> Option<(IndexMap<String, f64>, IndexMap<String, f64>, i64)> {
         if platform.bill.is_empty()
             || platform.rockets < 10
             || !self.tech.recipe_enabled("rocket-part")
@@ -3063,10 +3457,12 @@ impl Compiler {
             return None;
         }
         let planet = crate::rules::surface_ctx::canonical_planet(&self.surface);
+        let silo_count = platform.local_silos.max(1);
         let mut rates = IndexMap::new();
         let mut extra_bus_rates = IndexMap::new();
         let mut min_rate = f64::INFINITY;
         const LOCAL_SILO_MIN_SPARE: f64 = 0.25;
+        let total_min_spare = LOCAL_SILO_MIN_SPARE * silo_count as f64;
         for ing in &recipe.ingredients {
             let mut lane_supply: f64 = bus
                 .lanes
@@ -3087,16 +3483,16 @@ impl Compiler {
                 })
                 .map(|l| (l.supply - l.demand).max(0.0))
                 .sum();
-            // When placing a local rocket silo far downstream of older Nauvis silos, legacy lanes
+            // When placing local rocket silos far downstream of older Nauvis silos, legacy lanes
             // for rocket-part ingredients are often fully subscribed or trimmed behind upstream
-            // plumbing. Top up any undersupplied ingredient locally so the new silo taps fresh,
-            // adjacent lanes instead of starving on a shared side lane.
+            // plumbing. Top up any undersupplied ingredient locally so the new silos tap fresh,
+            // adjacent lanes instead of starving on shared side lanes.
             if planet == "nauvis"
-                && reachable_spare < LOCAL_SILO_MIN_SPARE
+                && reachable_spare < total_min_spare
                 && self.tech.recipe_enabled(&ing.name)
             {
-                extra_bus_rates.insert(ing.name.clone(), LOCAL_SILO_MIN_SPARE);
-                lane_supply += LOCAL_SILO_MIN_SPARE;
+                extra_bus_rates.insert(ing.name.clone(), total_min_spare);
+                lane_supply += total_min_spare;
             }
             min_rate = min_rate.min(lane_supply / ing.amount.max(1e-6));
             rates.insert(ing.name.clone(), ing.amount);
@@ -3108,7 +3504,7 @@ impl Compiler {
         for amount in rates.values_mut() {
             *amount *= per_silo;
         }
-        Some((rates, extra_bus_rates))
+        Some((rates, extra_bus_rates, silo_count))
     }
 
     fn append_local_platform_silos(
@@ -3116,6 +3512,7 @@ impl Compiler {
         depot_id: &str,
         rates: IndexMap<String, f64>,
         silo_tap_keys: &IndexMap<String, String>,
+        silo_count: i64,
     ) -> Result<()> {
         let mut items: Vec<_> = rates.keys().cloned().collect();
         items.sort();
@@ -3151,29 +3548,31 @@ impl Compiler {
             params["_tap_keys"] = json!(active_tap_keys);
             params["_protect_quota_inputs"] = json!(true);
         }
-        let lay = production::layout("silo", &params, &self.data)?;
-        let mut step = PlanStep::new(
-            &format!("s{}-silo", self.plan.steps.len() + 1),
-            "silo",
-            &format!("本地火箭发射井（rocket-part {per_silo:.3}/s）"),
-        );
-        step.params = super::district::map(params);
-        step.rate = per_silo;
-        step.inputs = rates;
-        step.power_kw = 3990.0;
-        let mut needs = vec![depot_id.to_string()];
-        for s in &self.plan.steps {
-            let keyed = s
-                .params
-                .get("_lane_key")
-                .and_then(Json::as_str)
-                .is_some_and(|k| active_tap_keys.values().any(|v| v == k));
-            if (keyed || s.outputs.contains_key("rocket-fuel")) && !needs.contains(&s.id) {
-                needs.push(s.id.clone());
+        for _ in 0..silo_count.max(1) {
+            let lay = production::layout("silo", &params, &self.data)?;
+            let mut step = PlanStep::new(
+                &format!("s{}-silo", self.plan.steps.len() + 1),
+                "silo",
+                &format!("本地火箭发射井（rocket-part {per_silo:.3}/s）"),
+            );
+            step.params = super::district::map(params.clone());
+            step.rate = per_silo;
+            step.inputs = rates.clone();
+            step.power_kw = 3990.0;
+            let mut needs = vec![depot_id.to_string()];
+            for s in &self.plan.steps {
+                let keyed = s
+                    .params
+                    .get("_lane_key")
+                    .and_then(Json::as_str)
+                    .is_some_and(|k| active_tap_keys.values().any(|v| v == k));
+                if (keyed || s.outputs.contains_key("rocket-fuel")) && !needs.contains(&s.id) {
+                    needs.push(s.id.clone());
+                }
             }
+            step.needs = needs;
+            self.add(step, lay, &[recipe.to_string()]);
         }
-        step.needs = needs;
-        self.add(step, lay, &[recipe.to_string()]);
         Ok(())
     }
 
@@ -3262,7 +3661,7 @@ impl Compiler {
         let local_silo = self.local_platform_silo_inputs(platform, local_depot.items.len());
         let extra_bus_rates = local_silo
             .as_ref()
-            .map(|(_, extra)| extra.clone())
+            .map(|(_, extra, _)| extra.clone())
             .unwrap_or_default();
         if !local_depot.items.is_empty() {
             let recurring_stores: HashSet<String> = platform.hub_stores.keys().cloned().collect();
@@ -3273,7 +3672,7 @@ impl Compiler {
                 "platform",
                 "太空平台补给站",
             )?;
-            if let Some((rates, _)) = local_silo {
+            if let Some((rates, _, silo_count)) = local_silo {
                 if let Some(depot_id) = self
                     .plan
                     .steps
@@ -3282,7 +3681,7 @@ impl Compiler {
                     .find(|s| s.kind == "depot")
                     .map(|s| s.id.clone())
                 {
-                    self.append_local_platform_silos(&depot_id, rates, &silo_tap_keys)?;
+                    self.append_local_platform_silos(&depot_id, rates, &silo_tap_keys, silo_count)?;
                 }
             }
         }
@@ -3598,21 +3997,103 @@ impl Compiler {
         Ok(())
     }
 
+    fn append_aquilo_ice_void(&mut self, product: &str) -> Result<()> {
+        if crate::rules::surface_ctx::canonical_planet(&self.surface) != "aquilo"
+            || product == "ice"
+        {
+            return Ok(());
+        }
+        let ice_out: f64 = self
+            .plan
+            .steps
+            .iter()
+            .filter_map(|s| s.outputs.get("ice").copied())
+            .sum();
+        if ice_out <= 1e-6 {
+            return Ok(());
+        }
+        let use_recycler = self.data.sizes.contains_key("recycler")
+            && self.tech.entity_enabled("recycler", &self.data);
+        let chest = if self.data.sizes.contains_key("steel-chest")
+            && self.tech.entity_enabled("steel-chest", &self.data)
+        {
+            "steel-chest"
+        } else {
+            "iron-chest"
+        };
+        // Keep nominal bus demand tiny (0.05/s) so downstream Aquilo plans (e.g.
+        // cryogenic-science-pack) still see the full ice bus surplus while the physical
+        // nose-to-nose recycler pair voids up to 12+ ice/s whenever water/ice-melting backs up.
+        let nominal_rate = 0.05;
+        let params = if use_recycler {
+            json!({
+                "item": "ice",
+                "rate": nominal_rate,
+                "belt": self.tier.belt,
+                "pole": self.tier.pole,
+                "inserter": self.tier.inserter,
+                "recycler_void": true,
+                "aquilo_heat": true,
+            })
+        } else {
+            json!({
+                "item": "ice",
+                "rate": nominal_rate,
+                "belt": self.tier.belt,
+                "pole": self.tier.pole,
+                "inserter": self.tier.inserter,
+                "chest": chest,
+                "chests": 12,
+                "aquilo_heat": true,
+            })
+        };
+        let id = format!("s{}-ice-void", self.plan.steps.len() + 1);
+        let mut step = PlanStep::new(&id, "byproduct_buffer", "回收消化氨水分离过剩冰块防堵燃料链");
+        step.params = district::map(params.clone());
+        step.params.insert("_no_meter".into(), json!(true));
+        step.params.insert("_share_inputs".into(), json!(true));
+        step.inputs.insert("ice".into(), nominal_rate);
+        step.rate = nominal_rate;
+        step.needs = self
+            .plan
+            .steps
+            .iter()
+            .filter(|s| s.outputs.contains_key("ice"))
+            .map(|s| s.id.clone())
+            .collect();
+        // Append after fuel-export and fuel-line so the ice void sits cleanly at the east
+        // end of the plan without deflecting the heating-tower solid-fuel belt south away
+        // from bus chemical plants and ammonia manifolds.
+        let lay = production::layout("byproduct_buffer", &params, &self.data)?;
+        self.add(step, lay, &[]);
+        Ok(())
+    }
+
     fn raw_lane(&mut self, item: &str, rate: f64) -> Result<()> {
         let planet = crate::rules::surface_ctx::canonical_planet(&self.surface);
         let is_aquilo = planet == "aquilo";
+        let pad_import = is_aquilo && self.has_landing_pad && AQUILO_IMPORTED_SOLIDS.contains(&item);
+        // An Aquilo landing-pad unloader feeds a full belt, not just the first plan's small
+        // consumer rate; register reusable lane capacity so later plans share the existing
+        // unloader lane instead of building a second unloader for an already-drained pad.
+        let lane_rate = if pad_import {
+            let cap = self.data.belts.get(&self.tier.belt).map_or(15.0, |b| b.items_per_s);
+            rate.max(cap.min(6.0))
+        } else {
+            rate
+        };
         let vulcanus_rock_tungsten = planet == "vulcanus"
             && item == "tungsten-ore"
             && !self.instant_research
             && !self.tech.entity_enabled("big-mining-drill", &self.data);
-        let params = json!({"item":item,"rate":rate,"belt":self.tier.belt,"pole":self.tier.pole,"aquilo_heat":is_aquilo});
+        let params = json!({"item":item,"rate":lane_rate,"belt":self.tier.belt,"pole":self.tier.pole,"aquilo_heat":is_aquilo});
         let raw_id = format!("s{}-raw", self.plan.steps.len() + 1);
         let mut step = PlanStep::new(&raw_id, "raw_lane", "固体原料入口");
         step.params = district::map(params.clone());
         if vulcanus_rock_tungsten {
             step.params.insert("_rock_harvest".into(), json!(true));
         }
-        step.outputs.insert(item.into(), rate);
+        step.outputs.insert(item.into(), lane_rate);
         self.add(step, production::layout("raw_lane", &params, &self.data)?, &[]);
         if vulcanus_rock_tungsten {
             let unload_id = format!("{raw_id}-rock-unload");
@@ -4073,6 +4554,9 @@ impl Compiler {
                 spec.beacons = self.beacons;
                 spec.beacon_modules = s.beacon_modules.clone();
                 let planet = crate::rules::surface_ctx::canonical_planet(&self.surface);
+                spec.output_cap = planet == "gleba"
+                    && kind == "sa_biochamber"
+                    && self.bus.is_some();
                 if kind == "sa_biochamber" && item == "nutrients" && count == 1 && i == 0 && planet == "gleba" && self.mine {
                     spec.loop_return = true;
                 }
@@ -4081,7 +4565,9 @@ impl Compiler {
                     let farm_count = self.plan.steps.iter().filter(|st| {
                         st.kind == "sa_ag_farm" && st.params.get("crop").and_then(Json::as_str) == Some(crop_for_seed)
                     }).count() as i64;
-                    if self.mine && i >= farm_count {
+                    if farm_count == 0 && self.bus.is_some() {
+                        spec.no_seed_return = false;
+                    } else if self.mine && i >= farm_count {
                         spec.no_seed_return = true;
                     } else if self.mine
                         && matches!(s.recipe.as_str(), "yumako-processing" | "jellynut-processing")
@@ -5323,6 +5809,93 @@ mod rocket_silo_planning_tests {
     }
 
     #[test]
+    fn local_silos_two_plans_second_silo_and_doubles_dedicated_rocket_part_feed() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut supply = prepare_ground_supply("aquilo_cruiser", 1800.0, 20, "nauvis", &data).unwrap();
+        supply.local_silos = 2;
+        let mut bus = BusState::new(0, 0);
+        bus.end_x = 3280;
+        for (index, item, supply_rate) in [
+            (8, "rocket-fuel", 0.15),
+            (10, "low-density-structure", 0.30),
+            (12, "processing-unit", 0.20),
+        ] {
+            bus.lanes.push(crate::geometry::bus_layout::Lane {
+                index,
+                item: item.into(),
+                fc: 150,
+                from_west: false,
+                supply: supply_rate,
+                demand: supply_rate,
+                key: None,
+                to_end: false,
+                quota: false,
+            });
+        }
+        bus.modules.push(crate::geometry::bus_layout::ModuleRec {
+            id: "p18:s87-silo".into(),
+            name: "silo".into(),
+            kind: "silo".into(),
+            x: 3267,
+            y: 0,
+            width: 13,
+            height: 12,
+            entities: vec![crate::geometry::templates::base::Entity::new("rocket-silo", 3269, 2, 9, 9, 0)],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        });
+        let mut compiler = Compiler {
+            data: data.clone(),
+            tech: Arc::new(TechState::everything()),
+            bus: Some(bus),
+            plan: Plan::new("p22", "platform:aquilo_cruiser", 0.0),
+            tier: Tiers {
+                inserter: "fast-inserter".into(),
+                ..Tiers::default()
+            },
+            available: IndexMap::from([("carbon-fiber".into(), 1.0)]),
+            mine: true,
+            modules: "none".into(),
+            meters: true,
+            beacons: false,
+            assembler: "assembling-machine-2".into(),
+            furnace: "electric-furnace".into(),
+            surface: "nauvis".into(),
+            recipe_overrides: IndexMap::new(),
+            exclude_recipes: Vec::new(),
+            instant_research: false,
+            has_landing_pad: true,
+        };
+        compiler.platform_depot(&supply, false).unwrap();
+        let silos: Vec<&PlanStep> = compiler.plan.steps.iter().filter(|s| s.kind == "silo").collect();
+        assert_eq!(silos.len(), 2, "local_silos=2 must append a second local silo");
+        for silo in &silos {
+            assert!(silo.rate >= 0.25 - 1e-6, "each local silo should run >=0.25/s (got {})", silo.rate);
+            for item in ["rocket-fuel", "low-density-structure", "processing-unit"] {
+                assert!((silo.inputs.get(item).copied().unwrap_or(0.0) - 0.25).abs() < 1e-6);
+            }
+        }
+        for item in ["rocket-fuel", "low-density-structure", "processing-unit"] {
+            let key = format!("p22:silo:{item}");
+            let keyed_supply: f64 = compiler
+                .plan
+                .steps
+                .iter()
+                .filter(|s| s.params.get("_lane_key").and_then(Json::as_str) == Some(key.as_str()))
+                .filter_map(|s| s.outputs.get(item).copied())
+                .sum();
+            assert!(
+                keyed_supply >= 0.5 - 1e-6,
+                "two silos need >=0.5/s keyed {item} supply, got {keyed_supply}"
+            );
+        }
+        crate::execution::chemical_network::check_platform_networks(&compiler.plan, &data)
+            .expect("two local silos must still close all chemical networks");
+    }
+
+    #[test]
     fn oil_cracking_gate_activates_only_when_fluid_has_competing_consumers() {
         let data = crate::rules::gamedata::bundled_space_age();
         // 1) Pure plastic-bar (no lubricant, no solid-fuel-from-light-oil): neither cracker is gated.
@@ -6306,11 +6879,59 @@ mod research_bottleneck_guard_tests {
             if has_pad {
                 assert_eq!(unloaders, raw_items);
                 assert_eq!(links, 3);
+                for st in compiler.plan.steps.iter().filter(|s| s.kind == "raw_lane") {
+                    for (&_, &out_rate) in &st.outputs {
+                        assert!(
+                            out_rate >= 6.0,
+                            "Aquilo pad_unloader raw_lane should register reusable capacity >= 6/s (got {out_rate})"
+                        );
+                    }
+                }
             } else {
                 assert!(unloaders.is_empty());
                 assert_eq!(links, 0);
             }
         }
+        // 3) Reusing an existing Aquilo pad_unloader lane skips duplicate raw_lane + pad_unloader.
+        let mut reuse_compiler = Compiler {
+            data: data.clone(),
+            tech: Arc::new(TechState::everything()),
+            bus: None,
+            plan: Plan::new("p5", "rocket-part", 0.1),
+            tier: Tiers {
+                belt: "transport-belt".into(),
+                inserter: "fast-inserter".into(),
+                pole: "small-electric-pole".into(),
+            },
+            available: IndexMap::from([("processing-unit".into(), 5.6)]),
+            mine: true,
+            modules: "none".into(),
+            meters: true,
+            beacons: false,
+            assembler: "assembling-machine-3".into(),
+            furnace: "electric-furnace".into(),
+            surface: "aquilo".into(),
+            recipe_overrides: IndexMap::new(),
+            exclude_recipes: Vec::new(),
+            instant_research: false,
+            has_landing_pad: true,
+        };
+        reuse_compiler.production("rocket-part", 0.1, true).unwrap();
+        let reuse_unloaders: HashSet<String> = reuse_compiler
+            .plan
+            .steps
+            .iter()
+            .filter(|s| s.kind == "pad_unloader")
+            .filter_map(|s| s.item.clone())
+            .collect();
+        assert_eq!(
+            reuse_unloaders,
+            HashSet::from([
+                "low-density-structure".to_string(),
+                "rocket-fuel".to_string(),
+            ]),
+            "reused processing-unit lane must not emit a duplicate pad_unloader"
+        );
     }
 
     #[test]
@@ -6621,6 +7242,66 @@ mod research_bottleneck_guard_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn aquilo_ice_void_appended_after_ice_melting_and_preserves_ice_surplus() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let tech = Arc::new(TechState::everything());
+        let mut aq = Compiler {
+            data: data.clone(),
+            tech,
+            bus: None,
+            plan: Plan::new("p-aq-ice", "lithium-plate", 0.5),
+            tier: Tiers {
+                belt: "transport-belt".into(),
+                inserter: "fast-inserter".into(),
+                pole: "medium-electric-pole".into(),
+            },
+            available: IndexMap::new(),
+            mine: true,
+            modules: "none".into(),
+            meters: false,
+            beacons: false,
+            assembler: "assembling-machine-3".into(),
+            furnace: "electric-furnace".into(),
+            surface: "aquilo".into(),
+            recipe_overrides: IndexMap::new(),
+            exclude_recipes: Vec::new(),
+            instant_research: false,
+            has_landing_pad: true,
+        };
+        let mut demands = IndexMap::new();
+        demands.insert("lithium-plate".into(), 0.5);
+        demands.insert("solid-fuel".into(), 3.20);
+        demands.insert("water".into(), 22.0);
+        aq.production_rates("lithium-plate", 0.5, true, Some(&demands)).unwrap();
+        aq.finish_chemistry("lithium-plate").unwrap();
+        aq.append_aquilo_ice_void("lithium-plate").unwrap();
+        let void_idxs: Vec<usize> = aq
+            .plan
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == "byproduct_buffer" && s.params.get("item") == Some(&json!("ice")))
+            .map(|(idx, _)| idx)
+            .collect();
+        assert!(!void_idxs.is_empty(), "aquilo lithium-plate plan must emit ice byproduct_buffer void");
+        let void_step = &aq.plan.steps[void_idxs[0]];
+        assert_eq!(void_step.params.get("recycler_void"), Some(&json!(true)));
+        assert_eq!(void_step.params.get("aquilo_heat"), Some(&json!(true)));
+        assert_eq!(void_step.params.get("_share_inputs"), Some(&json!(true)));
+        assert!(void_step.inputs["ice"] <= 0.1, "nominal ice demand must keep surplus available for cryogenic-science-pack");
+        let last_ice_idx = aq
+            .plan
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(idx, s)| !void_idxs.contains(idx) && (s.outputs.contains_key("ice") || s.inputs.contains_key("ice")))
+            .map(|(idx, _)| idx)
+            .max()
+            .expect("ice producer/consumer must precede ice void");
+        assert!(void_idxs.iter().all(|idx| *idx > last_ice_idx), "ice void must sit after ice-melting");
     }
 
     #[test]

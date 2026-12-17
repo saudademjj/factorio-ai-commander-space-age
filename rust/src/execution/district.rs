@@ -135,7 +135,12 @@ pub(crate) fn room_east(
     let default = initial_bus_bounds(&ctx.surface(), (bus.x0, bus.b));
     let start = projected_end(bus, &[]);
     let clean = projected_end(bus, widths);
-    let wet = super::terrain::wet_slot_spans(ctx, bus, start, clean + MAX_DETOUR + 1, depth)?;
+    let cliff_scan = if ctx.tech().recipe_enabled("cliff-explosives") {
+        MAX_DETOUR
+    } else {
+        MAX_CLIFF_DETOUR
+    };
+    let wet = super::terrain::wet_slot_spans(ctx, bus, start, clean + cliff_scan + 1, depth)?;
     let fitted = store(ctx)?.with_snapshot(Some(&ctx.surface()), |snapshot| {
         let right = fit_east(snapshot, bus, widths, depth, &wet)? + 2;
         let bounds = snapshot.spatial.districts.get(id).map_or(default, |d| d.bounds);
@@ -195,6 +200,12 @@ fn projected_end_around(bus: &BusState, widths: &[i64], standing: &[(i64, i64)])
 /// Most new modules may be pushed east around what stands in their way before the
 /// district counts as full.
 pub(super) const MAX_DETOUR: i64 = 64;
+/// A locked cliff line can force a new module band to slide farther east
+/// before it clears the cliffs (real Gleba save: cliffs scattered from x=450
+/// to ~x=598). Cliffs cannot be filled or cleared while cliff-explosives is
+/// locked, so allow a wider east detour only for pure cliff runs; water/lava
+/// and other unfillable terrain keep the normal `MAX_DETOUR` limit.
+pub(super) const MAX_CLIFF_DETOUR: i64 = 256;
 
 /// Where the bus ends once modules `widths` wide go east of its last module around
 /// what already stands there, or why that would take more than `MAX_DETOUR` tiles.
@@ -206,12 +217,14 @@ fn fit_east(
     let mut found = standing(snap, bus, start, clean + MAX_DETOUR + 1, depth);
     found.spans.extend(wet.iter().map(|patch| patch.columns));
     let right = projected_end_around(bus, widths, &found.spans);
-    if right - clean <= MAX_DETOUR {
+    let cliff_only = !wet.is_empty() && wet.iter().all(|span| span.reason.contains("悬崖"));
+    let limit = if cliff_only { MAX_CLIFF_DETOUR } else { MAX_DETOUR };
+    if right - clean <= limit {
         return Ok(right);
     }
     if let Some(patch) = wet.iter().find(|patch| patch.columns.0 < right) {
         return Err(format!(
-            "{}，{} 个新模块要绕到 x={right}，超过 {MAX_DETOUR} 格绕行上限",
+            "{}，{} 个新模块要绕到 x={right}，超过 {limit} 格绕行上限",
             patch.reason, widths.len()
         ));
     }
@@ -239,6 +252,7 @@ fn standing(snap: &crate::world::WorldSnapshot, bus: &BusState, x0: i64, x1: i64
     let rows = BoxI::new(x0, slot, x1, slot + depth.max(1));
     let trunk = BoxI::new(x0, geom.north_edge(bus.rows() + 2) - 1, x1, slot);
     let belt = |name: &str| ["transport-belt", "underground-belt", "splitter", "loader"].iter().any(|b| name.contains(b));
+    let heat = |name: &str| bus.aquilo_heat && name == "heat-pipe";
     let wall = |name: &str| matches!(name, "stone-wall" | "gate");
     let inside: Vec<_> = snap.assets.assets.values()
         .filter(|a| !a.name.ends_with("electric-pole") && a.name != "substation")
@@ -247,7 +261,7 @@ fn standing(snap: &crate::world::WorldSnapshot, bus: &BusState, x0: i64, x1: i64
             if at.overlaps(&rows) {
                 Some((a, false))
             } else {
-                (at.overlaps(&trunk) && !belt(&a.name)).then_some((a, true))
+                (at.overlaps(&trunk) && !belt(&a.name) && !heat(&a.name)).then_some((a, true))
             }
         })
         .collect();
@@ -326,16 +340,25 @@ pub(crate) fn init(
     }
     let data = ctx.data();
     let tech = ctx.tech();
+    let planet = canonical_planet(&surface);
+    let is_aquilo = planet == "aquilo";
+    // On Aquilo every bus lane runs well below 15/s, yellow underground-belts lose 50 kW
+    // vs 150 kW for express-underground-belts (cutting planet-wide thermal drain roughly in half),
+    // and yellow solid-fuel bus lanes let zero-power burner-inserters grab moving fuel reliably.
     let belt = belt
         .map(str::to_owned)
-        .unwrap_or_else(|| tech.best("belt", &data, None));
+        .unwrap_or_else(|| {
+            if is_aquilo && data.belts.contains_key("transport-belt") {
+                "transport-belt".into()
+            } else {
+                tech.best("belt", &data, None)
+            }
+        });
     let (x, y) = match origin {
         Some(origin) => origin,
         None => auto_origin(ctx, store, &surface, &id)?,
     };
-    let planet = canonical_planet(&surface);
     let slot_gap = if matches!(planet.as_str(), "fulgora" | "vulcanus") { 2 } else { 4 };
-    let is_aquilo = planet == "aquilo";
     let mut bm = BusManager::create(
         x,
         y,
@@ -1005,5 +1028,52 @@ mod tests {
             "bus-main must stay near starter power instead of jumping 380 tiles away: got {picked:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aquilo_standing_exempts_trunk_heat_pipes_so_subsequent_plans_grow_east() {
+        let mut bus = BusState::new(-14, 0);
+        bus.corridor = 8;
+        bus.aquilo_heat = true;
+        bus.end_x = 92;
+        bus.modules.push(crate::geometry::bus_layout::ModuleRec {
+            id: "p2:s11".into(),
+            name: "s11".into(),
+            kind: "chemical_cell".into(),
+            x: 85,
+            y: 8,
+            width: 6,
+            height: 12,
+            entities: vec![],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        });
+        let mut snap = crate::world::WorldSnapshot::default();
+        // Trunk heat-pipes at x=96, y=-13..7 from prior plan's aquilo_heat step.
+        for y in [-13, -7, -1, 0, 7] {
+            let id = format!("hp:96:{y}");
+            snap.assets.assets.insert(
+                id.clone(),
+                crate::world::AssetRecord {
+                    asset_id: id,
+                    name: "heat-pipe".into(),
+                    x: 96,
+                    y,
+                    w: 1,
+                    h: 1,
+                    owner: "ai".into(),
+                    district_id: "bus-aquilo-cryogenics".into(),
+                    module_id: "aquilo_heat:p2:s22-aquilo-heat".into(),
+                    tier: "heat-pipe".into(),
+                    modules: vec![],
+                    meter_config: None,
+                    tap_authorized: false,
+                },
+            );
+        }
+        let fit = fit_east(&snap, &bus, &[10, 10, 10, 10], 16, &[]);
+        assert!(fit.is_ok(), "Aquilo trunk heat-pipes must not block eastward bus growth: {fit:?}");
     }
 }

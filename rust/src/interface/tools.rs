@@ -105,6 +105,17 @@ fn is_craft_warming_up(status: &Json) -> bool {
         return false;
     }
     let machines = &status["machines"];
+    let is_aquilo = status["surface"]
+        .as_str()
+        .is_some_and(|s| crate::rules::surface_ctx::canonical_planet(s) == "aquilo");
+    if is_aquilo
+        && (machines["frozen"].as_u64().unwrap_or(0) > 0
+            || machines["unpowered"].as_u64().unwrap_or(0) > 0)
+    {
+        // On Aquilo, freshly built `heating_tower_power` takes ~30s to warm from 15°C to 500°C
+        // before 10 MW steam turbines spin up, and heated machines thaw as heat-pipes pass 30°C.
+        return true;
+    }
     machines["missing_ingredients"].as_u64().unwrap_or(0) > 0
         && machines["unpowered"].as_u64().unwrap_or(0) == 0
         && machines["frozen"].as_u64().unwrap_or(0) == 0
@@ -1282,8 +1293,28 @@ fn run_satisfy_research_trigger_inner(
         }
     };
 
+    let aquilo_has_ai_furnace = crate::rules::surface_ctx::canonical_planet(&poll_surface) == "aquilo"
+        && ctx
+            .with_snap(|snap| {
+                snap.assets
+                    .assets
+                    .values()
+                    .any(|a| a.owner == "ai" && a.name == "electric-furnace")
+            })
+            .unwrap_or(false);
+    let aquilo_furnace_warming_up = |st: &Json| -> bool {
+        // On Aquilo, a freshly placed frozen electric-furnace reports recipe == nil
+        // (machines.total == 0 -> "production_required") until it thaws for its first tick.
+        aquilo_has_ai_furnace
+            && st["state"].as_str() == Some("production_required")
+            && st["trigger_type"].as_str() == Some("craft-item")
+            && st["item"].as_str() == Some("lithium-plate")
+            && !poll_interval.is_zero()
+    };
+
     while (is_awaiting_trigger_state(status["state"].as_str())
         || is_craft_warming_up(&status)
+        || aquilo_furnace_warming_up(&status)
         || drain_warming_up(&status, drain_started, drain_warmup_polls)
         || rock_harvest_warming_up(&status, rock_harvest_started, rock_harvest_warmup_polls)
         || gleba_bootstrap_warming_up(&status, gleba_bootstrap_started, gleba_bootstrap_polls))
@@ -2916,5 +2947,38 @@ mod research_trigger_tests {
             c != "build" && c != "check_placement" && c != "agent_command" && c != "pole_networks"
         }));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aquilo_frozen_craft_stalled_warms_up_while_other_surfaces_fail_fast() {
+        assert!(is_craft_warming_up(&json!({
+            "state": "craft_stalled",
+            "surface": "aquilo",
+            "machines": {"frozen": 1, "unpowered": 0, "missing_ingredients": 0}
+        })));
+        assert!(is_craft_warming_up(&json!({
+            "state": "craft_stalled",
+            "surface": "aquilo",
+            "machines": {"frozen": 0, "unpowered": 1, "missing_ingredients": 0}
+        })));
+        assert!(!is_craft_warming_up(&json!({
+            "state": "craft_stalled",
+            "surface": "nauvis",
+            "machines": {"frozen": 0, "unpowered": 1, "missing_ingredients": 0}
+        })));
+        assert!(!is_craft_warming_up(&json!({
+            "state": "craft_stalled",
+            "surface": "nauvis",
+            "machines": {"frozen": 1, "unpowered": 0, "missing_ingredients": 0}
+        })));
+    }
+
+    #[test]
+    fn nauvis_frozen_craft_stalled_with_missing_ingredients_fails_fast() {
+        assert!(!is_craft_warming_up(&json!({
+            "state": "craft_stalled",
+            "surface": "nauvis",
+            "machines": {"frozen": 1, "unpowered": 0, "missing_ingredients": 1}
+        })));
     }
 }

@@ -137,12 +137,24 @@ pub(super) fn build_with_options(
     if fluid_gate.is_some() && !gated_applied {
         return Err(Error::Value(format!("配方 {} 没有匹配的流体输入口用于储罐闸门", spec.recipe)));
     }
+    let ug = if aquilo_heat { Some(data.underground_for(&spec.belt)?) } else { None };
     for (slot, item) in solid_in.iter().enumerate() {
         let slot = slot as i64;
         let belt_x = (x - 2) - 2 * slot;
         let row = y + slot;
-        let approach: Vec<_> = (0..row).map(|by| (belt_x, by)).collect();
-        lay.belt_line(data, &spec.belt, &approach, S, "in")?;
+        if let Some(ug_name) = ug.as_deref().filter(|_| row >= 5) {
+            // Keep row y=2 open across vertical belt runs on Aquilo so `add_heat_pipes`
+            // bridges northern fluid-pipe heat pipes inside y >= 0 instead of spilling to
+            // y < 0 (which shifts bus ports off y=0 after `normalize()`).
+            lay.place(data, &spec.belt, belt_x, 0, S, "in")?;
+            lay.place_with(data, ug_name, belt_x, 1, S, "in", |e| e.ug = Some("input".into()))?;
+            lay.place_with(data, ug_name, belt_x, 3, S, "in", |e| e.ug = Some("output".into()))?;
+            let tail: Vec<_> = (4..row).map(|by| (belt_x, by)).collect();
+            lay.belt_line(data, &spec.belt, &tail, S, "in")?;
+        } else {
+            let approach: Vec<_> = (0..row).map(|by| (belt_x, by)).collect();
+            lay.belt_line(data, &spec.belt, &approach, S, "in")?;
+        }
         let end: Vec<_> = (belt_x..x-1).map(|bx| (bx, row)).collect();
         // Both terminals face the machine, not the other ingredient's belt.
         lay.belt_line(data, &spec.belt, &end, E, "in")?;
@@ -154,8 +166,16 @@ pub(super) fn build_with_options(
         let arm_x = x + entity.w;
         lay.place(data, &spec.inserter, arm_x, y, W, "out")?;
         let belt_x = arm_x + 1;
-        let approach: Vec<_> = (0..=y).rev().map(|by| (belt_x, by)).collect();
-        lay.belt_line(data, &spec.belt, &approach, N, "out")?;
+        if let Some(ug_name) = ug.as_deref().filter(|_| y >= 5) {
+            let tail: Vec<_> = (4..=y).rev().map(|by| (belt_x, by)).collect();
+            lay.belt_line(data, &spec.belt, &tail, N, "out")?;
+            lay.place_with(data, ug_name, belt_x, 3, N, "out", |e| e.ug = Some("input".into()))?;
+            lay.place_with(data, ug_name, belt_x, 1, N, "out", |e| e.ug = Some("output".into()))?;
+            lay.place(data, &spec.belt, belt_x, 0, N, "out")?;
+        } else {
+            let approach: Vec<_> = (0..=y).rev().map(|by| (belt_x, by)).collect();
+            lay.belt_line(data, &spec.belt, &approach, N, "out")?;
+        }
         let rate = *spec.outputs.get(&item.name).ok_or_else(|| Error::Value(format!("缺少 {} 的计划速率", item.name)))?;
         lay.ports.push(Port::new("out", &format!("out:{}", item.name), vec![item.name.clone()], belt_x, 0, N, rate));
     }
@@ -235,26 +255,34 @@ mod tests {
     #[test]
     fn aquilo_heated_chemical_cells_cover_all_freezing_entities_without_blocking_ports() {
         let data = crate::rules::gamedata::bundled_space_age();
-        for (recipe, machine) in [
-            ("advanced-oil-processing", "oil-refinery"),
-            ("heavy-oil-cracking", "chemical-plant"),
-            ("light-oil-cracking", "chemical-plant"),
-            ("solid-fuel-from-ammonia", "chemical-plant"),
-            ("plastic-bar", "chemical-plant"),
+        for (recipe, machine, pole) in [
+            ("advanced-oil-processing", "oil-refinery", "medium-electric-pole"),
+            ("heavy-oil-cracking", "chemical-plant", "medium-electric-pole"),
+            ("light-oil-cracking", "chemical-plant", "medium-electric-pole"),
+            ("solid-fuel-from-ammonia", "chemical-plant", "medium-electric-pole"),
+            ("ammoniacal-solution-separation", "chemical-plant", "small-electric-pole"),
+            ("lithium", "chemical-plant", "small-electric-pole"),
+            ("plastic-bar", "chemical-plant", "small-electric-pole"),
         ] {
             let Some(r) = data.recipes.get(recipe) else { continue };
             let spec = ChemicalCell {
                 recipe: recipe.into(), machine: machine.into(),
                 inputs: r.ingredients.iter().map(|a| (a.name.clone(), a.amount)).collect(),
                 outputs: r.products.iter().map(|a| (a.name.clone(), a.amount)).collect(),
-                belt: "fast-transport-belt".into(), inserter: "fast-inserter".into(),
-                pole: "medium-electric-pole".into(), modules: vec![],
+                belt: "express-transport-belt".into(), inserter: "fast-inserter".into(),
+                pole: pole.into(), modules: vec![],
             };
             let lay = build_heated(&spec, &data).unwrap_or_else(|e| panic!("heated {recipe}: {e}"));
             assert!(lay.collisions().is_empty(), "{recipe}: {:?}", lay.collisions());
             assert!(check_power(&lay, &data, &[]).ok(), "{recipe}");
             assert!(check_sa_fluids(&lay.entities, &data, true).issues.is_empty(), "{recipe}");
             assert!(lay.ports.iter().all(|p| !lay.occupied(p.outside())), "{recipe}");
+            let (_, min_y, _, _) = lay.bbox();
+            assert!(
+                lay.ports.iter().filter(|p| !p.external).all(|p| p.y == min_y),
+                "{recipe}: bus port shifted off north edge min_y={min_y}: {:?}",
+                lay.ports
+            );
             assert_eq!(lay.info["unheated"], serde_json::json!(0), "{recipe}");
             assert_eq!(lay.info["heat_components"], serde_json::json!(1), "{recipe}");
             assert!(lay.info["heat_pipes"].as_u64().unwrap_or(0) > 0, "{recipe}");

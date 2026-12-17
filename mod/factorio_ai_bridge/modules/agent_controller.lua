@@ -11,6 +11,9 @@ local A = {}
 
 local NATURAL_TYPES = { "tree", "plant", "simple-entity" }
 local CONTAINER_TYPES = { "container", "logistic-container", "infinity-container" }
+-- 纯原型派生缓存：键为 entity_type，再按 until_item 缓存可挖出该物品的原型名列表。
+-- 只在首次查询时读取 prototypes.entity 一次；所有客户端原型一致，不保存游戏实体/任务状态。
+local MINEABLE_NAMES_CACHE = {}
 
 function A.init()
   storage.agents = storage.agents or {}
@@ -1117,13 +1120,56 @@ local function ent_pos_key(e)
   return tostring(e.unit_number or (util.round(e.position.x, 1) .. ":" .. util.round(e.position.y, 1)))
 end
 
-local function entity_yields_item(e, item)
-  local mp = e.prototype.mineable_properties
-  if not (mp and mp.products) then return false end
-  for _, pr in ipairs(mp.products) do
-    if pr.name == item then return true end
+local function mineable_names_for(etype, item)
+  local by_item = MINEABLE_NAMES_CACHE[etype]
+  if not by_item then
+    by_item = {}
+    MINEABLE_NAMES_CACHE[etype] = by_item
   end
-  return false
+  local key = item or ""
+  local names = by_item[key]
+  if names then return names end
+  names = {}
+  for _, name in ipairs(util.sorted_keys(prototypes.entity)) do
+    local proto = prototypes.entity[name]
+    if proto and proto.type == etype then
+      local mp = proto.mineable_properties
+      if mp and mp.minable then
+        local ok = not item
+        if item then
+          for _, pr in ipairs(mp.products or {}) do
+            if pr.name == item then
+              ok = true
+              break
+            end
+          end
+        end
+        if ok then names[#names + 1] = name end
+      end
+    end
+  end
+  by_item[key] = names
+  return names
+end
+
+-- 以 origin 为圆心从小到大扩半径搜索；只把真正落在当前半径内的实体交给回调筛选。
+-- 第一个出现合格目标的环里的最近者，就是整个 max_radius 内的最近者。
+local function find_in_growing_radius(surface, origin, max_radius, filter, accept)
+  local r = math.min(16, max_radius)
+  while true do
+    filter.position = origin
+    filter.radius = r
+    local found = surface.find_entities_filtered(filter)
+    local r2 = r * r
+    local cands = {}
+    for _, e in pairs(found or {}) do
+      if util.dist2(e.position, origin) <= r2 and accept(e) then
+        cands[#cands + 1] = e
+      end
+    end
+    if #cands > 0 or r >= max_radius then return cands end
+    r = math.min(max_radius, r * 2)
+  end
 end
 
 function steps.mine(a, t)
@@ -1136,25 +1182,29 @@ function steps.mine(a, t)
   t.skip_units = t.skip_units or {}
   if not (t.target and t.target.valid) then
     local center = t.position and util.pos(t.position) or c.position
-    local filter = { position = center, radius = t.radius or 12 }
-    if t.resource then filter.name = t.resource else filter.type = t.entity_type or "resource" end
-    local found = c.surface.find_entities_filtered(filter)
+    local names
+    if t.resource then
+      names = { t.resource }
+    else
+      names = mineable_names_for(t.entity_type or "resource", t.until_item)
+    end
     local cands = {}
-    for _, e in pairs(found) do
-      local ok_mine = t.resource ~= nil or (e.prototype.mineable_properties and e.prototype.mineable_properties.minable)
-      if ok_mine and t.resource == nil and t.until_item then
-        ok_mine = entity_yields_item(e, t.until_item)
-      end
-      for _, area in ipairs(t.exclude_areas or {}) do
-        local p = e.position
-        if p.x >= area[1] and p.y >= area[2] and p.x <= area[3] and p.y <= area[4] then
-          ok_mine = false
-          break
+    if #names > 0 then
+      local filter = { name = names }
+      if not t.resource then filter.type = t.entity_type or "resource" end
+      local domain_r = t.radius or 12
+      local domain_r2 = domain_r * domain_r
+      local max_r = util.dist(c.position, center) + domain_r
+      cands = find_in_growing_radius(c.surface, c.position, max_r, filter, function(e)
+        if util.dist2(e.position, center) > domain_r2 then return false end
+        for _, area in ipairs(t.exclude_areas or {}) do
+          local p = e.position
+          if p.x >= area[1] and p.y >= area[2] and p.x <= area[3] and p.y <= area[4] then
+            return false
+          end
         end
-      end
-      if ok_mine and not t.skip_units[ent_pos_key(e)] then
-        cands[#cands + 1] = e
-      end
+        return not t.skip_units[ent_pos_key(e)]
+      end)
     end
     if #cands == 0 then return (t.count and t.left < t.count) and "done" or "failed", "no_target" end
     t.target = c.surface.get_closest(c.position, cands)
@@ -1273,13 +1323,39 @@ function steps.harvest_egg_raft(a, t)
   return "running"
 end
 
+local function natural_mineable_names()
+  local names = {}
+  for _, etype in ipairs(NATURAL_TYPES) do
+    for _, name in ipairs(mineable_names_for(etype, nil)) do
+      names[#names + 1] = name
+    end
+  end
+  return names
+end
+
 function steps.clear_area(a, t)
   local c = a.entity
   if not (t.target and t.target.valid) then
-    local found = c.surface.find_entities_filtered { area = util.area(t.area), type = NATURAL_TYPES }
+    local area = util.area(t.area)
+    local names = natural_mineable_names()
     local list = {}
-    for _, e in pairs(found) do
-      if e.prototype.mineable_properties.minable then list[#list + 1] = e end
+    if #names > 0 then
+      local lt, rb = area.left_top, area.right_bottom
+      local max_r = 0
+      for _, x in ipairs({ lt.x, rb.x }) do
+        for _, y in ipairs({ lt.y, rb.y }) do
+          local d2 = (x - c.position.x) ^ 2 + (y - c.position.y) ^ 2
+          if d2 > max_r then max_r = d2 end
+        end
+      end
+      max_r = math.sqrt(max_r)
+      if max_r > 0 then
+        list = find_in_growing_radius(c.surface, c.position, max_r,
+          { type = NATURAL_TYPES, name = names }, function(e)
+            local p = e.position
+            return p.x >= lt.x and p.y >= lt.y and p.x <= rb.x and p.y <= rb.y
+          end)
+      end
     end
     if #list == 0 then return "done" end
     t.target = c.surface.get_closest(c.position, list)
@@ -1535,18 +1611,21 @@ function steps.put(a, t)
       end
     else
       local center = t.position and util.pos(t.position) or c.position
-      local flt = { position = center, radius = t.radius or 32, force = c.force }
+      local flt = { force = c.force }
       if t.entity_name then flt.name = t.entity_name end
       if t.entity_type then flt.type = t.entity_type end
       local nset = name_set(t.entity_names)
-      for _, e in pairs(c.surface.find_entities_filtered(flt)) do
-        local k = ent_pos_key(e)
-        if e ~= c and e.type ~= "character" and e.type ~= "entity-ghost" and not t.done_keys[k]
-            and (not nset or nset[e.name]) and (not t.ai_only or B.is_ai_built(e)) then
-          local d = util.dist2(e.position, c.position)
-          if not best_d or d < best_d then best, best_d, t.cur_key = e, d, k end
-        end
-      end
+      local domain_r = t.radius or 32
+      local domain_r2 = domain_r * domain_r
+      local max_r = util.dist(c.position, center) + domain_r
+      best = c.surface.get_closest(c.position, find_in_growing_radius(
+        c.surface, c.position, max_r, flt, function(e)
+          if util.dist2(e.position, center) > domain_r2 then return false end
+          local k = ent_pos_key(e)
+          return e ~= c and e.type ~= "character" and e.type ~= "entity-ghost" and not t.done_keys[k]
+            and (not nset or nset[e.name]) and (not t.ai_only or B.is_ai_built(e))
+        end))
+      if best then t.cur_key = ent_pos_key(best) end
     end
     if not best then return "done" end
     t.target = best
@@ -1595,37 +1674,39 @@ function steps.collect(a, t)
   if not (t.target and t.target.valid) then
     t.target = nil
     local center = t.position and util.pos(t.position) or c.position
-    local flt = { position = center, radius = t.radius or 32, force = c.force }
+    local flt = { force = c.force }
     if t.entity_name then flt.name = t.entity_name
     elseif t.entity_types then flt.type = t.entity_types
     elseif not t.entity_names then flt.type = COLLECT_TYPES end
     local nset = name_set(t.entity_names)
-    local best, best_d, best_k = nil, nil, nil
-    for _, e in pairs(c.surface.find_entities_filtered(flt)) do
-      local k = ent_pos_key(e)
-      if e ~= c and not t.done_keys[k] and (not nset or nset[e.name]) and (not t.ai_only or B.is_ai_built(e)) then
-        local inv = collect_inventory(e, slot)
-        if inv and #inv > 0 then
-          local avail = 0
-          local total_in_slot = inv.get_item_count()
-          if total_in_slot > keep_min then
-            local cmap = util.contents_to_map(inv.get_contents())
-            for item_name, cnt in pairs(cmap) do
-              if need_of(item_name) > 0 then
-                avail = avail + math.min(cnt, total_in_slot - keep_min)
+    local domain_r = t.radius or 32
+    local domain_r2 = domain_r * domain_r
+    local max_r = util.dist(c.position, center) + domain_r
+    local best = c.surface.get_closest(c.position, find_in_growing_radius(
+      c.surface, c.position, max_r, flt, function(e)
+        if util.dist2(e.position, center) > domain_r2 then return false end
+        local k = ent_pos_key(e)
+        if e ~= c and not t.done_keys[k] and (not nset or nset[e.name]) and (not t.ai_only or B.is_ai_built(e)) then
+          local inv = collect_inventory(e, slot)
+          if inv and #inv > 0 then
+            local avail = 0
+            local total_in_slot = inv.get_item_count()
+            if total_in_slot > keep_min then
+              local cmap = util.contents_to_map(inv.get_contents())
+              for item_name, cnt in pairs(cmap) do
+                if need_of(item_name) > 0 then
+                  avail = avail + math.min(cnt, total_in_slot - keep_min)
+                end
               end
             end
-          end
-          if avail > 0 then
-            local d = util.dist2(e.position, c.position)
-            if not best_d or d < best_d then best, best_d, best_k = e, d, k end
+            if avail > 0 then return true end
           end
         end
-      end
-    end
+        return false
+      end))
     if not best then return "done" end
     t.target = best
-    t.cur_key = best_k
+    t.cur_key = ent_pos_key(best)
     t.walking = nil
   end
   a.state = "SUPPLYING"
@@ -1764,17 +1845,21 @@ function steps.refuel(a, t)
   local nset = name_set(t.entity_names)
   if not (t.target and t.target.valid) then
     local center = t.position and util.pos(t.position) or a.home
-    local best, best_d = nil, nil
-    for _, e in pairs(c.surface.find_entities_filtered { position = center, radius = t.radius or 32, force = c.force }) do
-      if e.type ~= "character" and e.burner and (not nset or nset[e.name])
-          and (not t.ai_only or B.is_ai_built(e)) and not (e.unit_number and t.skip_units[e.unit_number]) then
-        local inv = e.get_fuel_inventory()
-        if inv and #inv > 0 and inv.get_item_count() < minc and inv.can_insert({ name = probe_fuel, count = 1 }) then
-          local d = util.dist2(e.position, c.position)
-          if not best_d or d < best_d then best, best_d = e, d end
+    local domain_r = t.radius or 32
+    local domain_r2 = domain_r * domain_r
+    local max_r = util.dist(c.position, center) + domain_r
+    local best = c.surface.get_closest(c.position, find_in_growing_radius(
+      c.surface, c.position, max_r, { force = c.force }, function(e)
+        if util.dist2(e.position, center) > domain_r2 then return false end
+        if e.type ~= "character" and e.burner and (not nset or nset[e.name])
+            and (not t.ai_only or B.is_ai_built(e)) and not (e.unit_number and t.skip_units[e.unit_number]) then
+          local inv = e.get_fuel_inventory()
+          if inv and #inv > 0 and inv.get_item_count() < minc and inv.can_insert({ name = probe_fuel, count = 1 }) then
+            return true
+          end
         end
-      end
-    end
+        return false
+      end))
     if not best then return "done" end
     t.target = best
     t.walking = nil
@@ -1858,13 +1943,14 @@ function steps.repair(a, t)
       end
     else
       local center = t.position and util.pos(t.position) or c.position
-      local best, best_d = nil, nil
-      for _, e in pairs(c.surface.find_entities_filtered { position = center, radius = t.radius or 24, force = c.force }) do
-        if e ~= c and e.is_entity_with_health and e.health and e.health < e.max_health then
-          local d = util.dist2(e.position, c.position)
-          if not best_d or d < best_d then best, best_d = e, d end
-        end
-      end
+      local domain_r = t.radius or 24
+      local domain_r2 = domain_r * domain_r
+      local max_r = util.dist(c.position, center) + domain_r
+      local best = c.surface.get_closest(c.position, find_in_growing_radius(
+        c.surface, c.position, max_r, { force = c.force }, function(e)
+          return util.dist2(e.position, center) <= domain_r2
+            and e ~= c and e.is_entity_with_health and e.health and e.health < e.max_health
+        end))
       if not best then return "done" end
       t.target = best
       t.walking = nil

@@ -236,8 +236,9 @@ fn heating_towers(spec: &SpacePower, data: &GameData) -> Result<Layout> {
         let fuel_arm = if aquilo { "burner-inserter" } else { inserter.as_str() };
         layout.place_with(data, fuel_arm, x + 1, 16, S, "fuel", |ent| {
             if aquilo {
-                // Thermostat gate: stop burning fuel once the steam power loop exceeds 540°C.
-                ent.gate = Some((x + 1, 14, "signal-T".into(), 540));
+                // Thermostat gate: hold a 650°C thermal flywheel (150°C above the 500°C
+                // steam-turbine cutoff) while filling the downstream reserve chest early.
+                ent.gate = Some((x + 1, 14, "signal-T".into(), 650));
             }
         })?;
         prev_tower = x;
@@ -255,6 +256,31 @@ fn heating_towers(spec: &SpacePower, data: &GameData) -> Result<Layout> {
     let fuel_value = data.fuel_values.get(fuel).copied().unwrap_or(100_000_000.0);
     let fuel_rate = py_round(base_towers as f64 * 16_000_000.0 / fuel_value, 4);
     inlet(&mut layout, "fuel", fuel, (0, 17), E, fuel_rate);
+    let mut belt_end = (prev_tower + 2).max(5);
+    if aquilo {
+        // Downstream solid-fuel reserve buffer (400 SF = 12 GJ) at the east tail of the fuel
+        // belt: banks only surplus fuel that passes all power towers and feeds the eastmost
+        // tower whenever `T < 620°C` so upstream fuel-line surges never black out Aquilo.
+        let rx = prev_tower + 3;
+        let reserve_ok = [(rx, 15), (rx + 1, 15), (rx + 1, 16), (rx, 17), (rx + 1, 17)]
+            .into_iter()
+            .all(|p| !layout.occupied(p));
+        if reserve_ok {
+            layout.place(data, belt, rx, 17, E, "power-reserve")?;
+            layout.place(data, belt, rx + 1, 17, E, "power-reserve")?;
+            layout.place_with(data, "burner-inserter", rx + 1, 16, S, "power-reserve", |ent| {
+                ent.circuit = Some(crate::world::store::map_from(json!({"stack_size": 1})));
+            })?;
+            layout.place_with(data, "wooden-chest", rx + 1, 15, N, "power-reserve", |ent| {
+                ent.bar = Some(8);
+            })?;
+            layout.place_with(data, "burner-inserter", rx, 15, E, "power-reserve", |ent| {
+                ent.gate = Some((prev_tower + 1, 14, "signal-T".into(), 620));
+                ent.circuit = Some(crate::world::store::map_from(json!({"stack_size": 1})));
+            })?;
+            belt_end = (rx + 1).max(5);
+        }
+    }
     for (i, x) in gaps.iter().copied().enumerate() {
         if aquilo && i != 0 && i + 1 != gaps.len() {
             layout.place(data, pole, x - 1, -1, N, "power")?;
@@ -286,10 +312,24 @@ fn heating_towers(spec: &SpacePower, data: &GameData) -> Result<Layout> {
                 layout.place(data, HEAT_PIPE, hx, 12, N, "heat")?;
             }
         }
-        // Starter fuel buffer chest feeding onto the fuel belt so initial drop-pod fuel
-        // cleanly warms the isolated power loop straight past 500°C.
-        layout.place(data, "wooden-chest", 1, 19, N, "fuel-buffer")?;
-        layout.place(data, "burner-inserter", 1, 18, S, "fuel-buffer")?;
+        // Starter fuel buffer chest north of the fuel belt so the south edge (y=18..19) stays
+        // clear for an unbroken 540°C heat-pipe escorting the incoming fuel belt all the way to
+        // the west fuel inlet (0, 17).
+        layout.place(data, "wooden-chest", 1, 15, N, "fuel-buffer")?;
+        layout.place(data, "burner-inserter", 1, 16, N, "fuel-buffer")?;
+        for hy in 13..=16 {
+            if !layout.occupied((0, hy)) {
+                layout.place(data, HEAT_PIPE, 0, hy, N, "heat")?;
+            }
+        }
+        if !layout.occupied((-1, 16)) {
+            layout.place(data, HEAT_PIPE, -1, 16, N, "heat")?;
+        }
+        for hx in 0..=belt_end {
+            if !layout.occupied((hx, 18)) {
+                layout.place(data, HEAT_PIPE, hx, 18, N, "heat")?;
+            }
+        }
         if !layout.occupied((2, 20)) {
             layout.place(data, pole, 2, 20, N, "power")?;
         }
@@ -676,6 +716,24 @@ mod tests {
                 }),
                 "mw={mw} missing built-in starter ice-melting chemical-plant"
             );
+            assert!(
+                layout.entities.iter().any(|e| e.name == "wooden-chest" && e.x == 1 && e.y == 15),
+                "mw={mw} fuel-buffer chest must sit north of the fuel belt so y=19 stays clear"
+            );
+            assert!(
+                layout.entities.iter().any(|e| e.name == "burner-inserter" && e.x == 1 && e.y == 16 && e.d == N),
+                "mw={mw} fuel-buffer burner-inserter must pick N from (1,15) and drop S onto (1,17)"
+            );
+            assert!(
+                layout.entities.iter().any(|e| e.name == "wooden-chest" && e.role == "power-reserve"),
+                "mw={mw} missing downstream solid-fuel power-reserve chest"
+            );
+            for hp in [(-1, 16), (0, 16), (0, 18), (1, 18)] {
+                assert!(
+                    layout.entities.iter().any(|e| e.name == HEAT_PIPE && (e.x, e.y) == hp),
+                    "mw={mw} missing 540°C fuel-inlet heat-pipe at {hp:?}"
+                );
+            }
         }
     }
 }

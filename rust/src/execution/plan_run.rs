@@ -63,6 +63,178 @@ pub(crate) fn abandon(ctx: &LogisticsContext, id: &str) -> Result<Json> {
     Ok(json!({"plan":id,"status":"abandoned","ok":true}))
 }
 
+/// `Bridge::raw`'s default implementation returns this exact error for mock/offline
+/// test bridges that do not support console commands. Real bridges report a different
+/// RCON/transport error which must never be treated as a gate pass.
+fn raw_command_unsupported(err: &Error) -> bool {
+    matches!(err, Error::Rcon(msg) if msg == "此桥接不支持原始控制台命令")
+}
+
+fn parse_aquilo_heat_sample(out: &str) -> Option<BTreeMap<String, f64>> {
+    out.lines().rev().find_map(|line| {
+        let rest = line.trim().strip_prefix("FAIP4 ")?;
+        let mut map = BTreeMap::new();
+        for tok in rest.split_whitespace() {
+            if let Some((k, v)) = tok.split_once('=') {
+                if let Ok(f) = v.parse::<f64>() {
+                    map.insert(k.to_string(), f);
+                }
+            }
+        }
+        Some(map)
+    })
+}
+
+/// Resolve the live Aquilo cryogenic-science-pack production modules from plan records
+/// and their built assets. Plan ids are discovered from products (never a fixed "p4"
+/// prefix), abandoned plans are ignored so stale assets cannot stand in for the live
+/// cryo plan, and missing plans/modules/towers are a hard error instead of a pass.
+fn aquilo_cryo_heat_targets(
+    ctx: &LogisticsContext,
+    plan: &Plan,
+) -> Result<(Vec<(i64, i64, i64, i64)>, Vec<(i64, i64)>)> {
+    let surface = ctx.surface();
+    district::store(ctx)?.with_snapshot(Some(&surface), |snap| -> Result<_> {
+        let cryo_ids: Vec<&str> = snap
+            .plans
+            .values()
+            .filter(|rec| {
+                rec.status != "abandoned"
+                    && rec.plan.product == "cryogenic-science-pack"
+                    && rec.plan.district_id == plan.district_id
+            })
+            .map(|rec| rec.plan_id.as_str())
+            .collect();
+        if cryo_ids.is_empty() {
+            return Err(Error::Command(format!(
+                "Aquilo 热网检查失败：工业区 {} 没有未废弃的 cryogenic-science-pack 生产计划",
+                plan.district_id
+            )));
+        }
+        let regular_module_belongs = |mid: &str| {
+            cryo_ids.iter().any(|pid| {
+                mid.strip_prefix(pid)
+                    .is_some_and(|rest| rest.starts_with(':'))
+            })
+        };
+        let module_belongs = |mid: &str| {
+            regular_module_belongs(mid)
+                || mid
+                    .strip_prefix("aquilo_heat:")
+                    .is_some_and(|stripped| regular_module_belongs(stripped))
+        };
+        let mut bb: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
+        let mut towers: Vec<(i64, i64)> = Vec::new();
+        for a in snap.assets.assets.values() {
+            if a.owner != "ai" {
+                continue;
+            }
+            let mid = a.module_id.as_str();
+            if a.name == "heating-tower" && module_belongs(mid) {
+                towers.push((a.x, a.y));
+            }
+            if regular_module_belongs(mid) {
+                let r = bb.entry(mid.to_string()).or_insert((a.x, a.y, a.x, a.y));
+                r.0 = r.0.min(a.x);
+                r.1 = r.1.min(a.y);
+                r.2 = r.2.max(a.x + a.w);
+                r.3 = r.3.max(a.y + a.h);
+            }
+        }
+        let boxes: Vec<(i64, i64, i64, i64)> = bb.values().copied().collect();
+        towers.sort_unstable();
+        towers.dedup();
+        if towers.is_empty() || boxes.is_empty() {
+            return Err(Error::Command(format!(
+                "Aquilo 热网检查失败：cryogenic-science-pack 计划 {} 尚未施工供热塔或生产模块（heating-tower={}，模块框={}）",
+                cryo_ids.join("/"),
+                towers.len(),
+                boxes.len()
+            )));
+        }
+        Ok((boxes, towers))
+    })?
+}
+
+/// Block the late Aquilo p5 build (rocket-silo/rocket-part) until the cryogenic-science-pack
+/// production heat network is genuinely hot (>100 C average on its module heat-pipes) AND its
+/// heating towers are actually receiving/keeping solid fuel from their spur belts (not
+/// only leftover starter chest rocket-fuel). Polls live game state with a bounded time
+/// limit and fails clearly on timeout so a cold or missing cryo network cannot silently host p5.
+fn wait_for_aquilo_heat_network(
+    ctx: &LogisticsContext,
+    plan: &Plan,
+    target_c: f64,
+    max_wait_s: f64,
+) -> Result<()> {
+    let (boxes, towers) = aquilo_cryo_heat_targets(ctx, plan)?;
+    let boxes_lua = boxes
+        .iter()
+        .map(|(x0, y0, x1, y1)| format!("{{{x0},{y0},{x1},{y1}}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let towers_lua = towers
+        .iter()
+        .map(|(x, y)| format!("{{{x},{y}}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let cmd = format!(
+        r#"/silent-command local s=game.surfaces["aquilo"]; local boxes={{{boxes_lua}}}; local towers={{{towers_lua}}}; local seen={{}}; local n,sum=0,0; for _,b in ipairs(boxes) do for _,e in ipairs(s.find_entities_filtered{{area={{{{b[1],b[2]}},{{b[3],b[4]}}}}, name="heat-pipe"}}) do local key=math.floor(e.position.x)..","..math.floor(e.position.y); if not seen[key] then seen[key]=true; local ok,t=pcall(function() return e.temperature end); if ok and type(t)=="number" then n=n+1; sum=sum+t end end end end; local tc,hot,work,solid,sarm,tmin,tmax=0,0,0,0,0,9999,0; for _,tw in ipairs(towers) do local t=s.find_entity("heating-tower",{{tw[1]+1.5,tw[2]+1.5}}); if t then tc=tc+1; local ok,tp=pcall(function() return t.temperature end); local T=ok and tp or 0; if T>=100 then hot=hot+1 end; if T<tmin then tmin=T end; if T>tmax then tmax=T end; if t.status==defines.entity_status.working then work=work+1 end; local isn=0; pcall(function() local inv=t.get_inventory(defines.inventory.fuel); if inv then for i=1,#inv do local st=inv[i]; if st and st.valid_for_read and st.name=="solid-fuel" then isn=isn+(st.count or 1) end end end end); if isn>0 then solid=solid+1 end; local arn=0; for _,i in ipairs(s.find_entities_filtered{{area={{{{tw[1]-1,tw[2]-1}},{{tw[1]+4,tw[2]+4}}}}, name="burner-inserter"}}) do pcall(function() local inv=i.get_inventory(defines.inventory.fuel); if inv then for j=1,#inv do local st=inv[j]; if st and st.valid_for_read and st.name=="solid-fuel" then arn=arn+1 end end end end) end; if arn>0 then sarm=sarm+1 end end end; rcon.print(string.format("FAIP4 avg=%.2f n=%d tc=%d hot=%d work=%d solid=%d sarm=%d tmin=%.1f tmax=%.1f",sum/math.max(n,1),n,tc,hot,work,solid,sarm,tmin,tmax))"#
+    );
+    let start = std::time::Instant::now();
+    let mut last = String::from("no sample");
+    let mut last_rcon_err: Option<String> = None;
+    let mut error_streak: u32 = 0;
+    loop {
+        let pause = match ctx.bridge().raw(&cmd) {
+            Ok(out) => {
+                error_streak = 0;
+                last_rcon_err = None;
+                if let Some(m) = parse_aquilo_heat_sample(&out) {
+                    last = m
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v:.1}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let avg = *m.get("avg").unwrap_or(&0.0);
+                    let solid = *m.get("solid").unwrap_or(&0.0) + *m.get("sarm").unwrap_or(&0.0);
+                    if avg >= target_c && solid > 0.0 {
+                        return Ok(());
+                    }
+                } else {
+                    last = "FAIP4 回包无法解析".into();
+                }
+                std::time::Duration::from_secs(2)
+            }
+            Err(err) if raw_command_unsupported(&err) => {
+                // Mock/offline test bridges do not implement raw RCON; do not deadlock tests.
+                return Ok(());
+            }
+            Err(err) => {
+                error_streak = error_streak.saturating_add(1);
+                last_rcon_err = Some(err.to_string());
+                std::time::Duration::from_secs(1u64 << error_streak.min(4))
+            }
+        };
+        let elapsed = start.elapsed().as_secs_f64();
+        if elapsed >= max_wait_s {
+            let detail = last_rcon_err
+                .as_deref()
+                .map(|err| format!("；最后 RCON 错误：{err}"))
+                .unwrap_or_default();
+            return Err(Error::Command(format!(
+                "Aquilo cryogenic-science-pack 热网未在 {:.0}s 内达到 {:.0}°C 或加热塔尚未由固体燃料支线供料（最后状态：{}）{detail}",
+                max_wait_s, target_c, last
+            )));
+        }
+        let remaining = (max_wait_s - elapsed).max(0.0);
+        let wait = pause.as_secs_f64().min(remaining);
+        if wait > 0.0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(wait));
+        }
+    }
+}
+
 pub(crate) fn run_locked(
     ctx: &LogisticsContext,
     mut current: PlanRecord,
@@ -77,6 +249,9 @@ pub(crate) fn run_locked(
     let ledger = store.path_for(Some(&surf));
     let replay_existing = current.status == "done";
     let mut plan = current.plan.clone();
+    if surf == "aquilo" && plan.product == "rocket-part" && !replay_existing {
+        wait_for_aquilo_heat_network(ctx, &plan, 100.0, 600.0)?;
+    }
     let mode = options
         .mode
         .unwrap_or_else(|| ctx.perception.build_policy().0)
@@ -606,11 +781,6 @@ pub(crate) fn run_locked(
                     }
                 }
                 super::power::shield_fulgora_logistics(ctx, mode, false)?;
-                if crate::rules::surface_ctx::canonical_planet(&surf) == "aquilo" {
-                    if let Some(ht) = plan.steps.iter().find(|s| s.kind == "heating_tower_power" && s.status == "done") {
-                        result["aquilo_kickstart"] = super::power::kickstart(ctx, ht, mode)?;
-                    }
-                }
             } else {
                 // A finished production plan whose poles form an island would otherwise sit
                 // unpowered, and the next request tends to build a whole new power plant.
@@ -635,10 +805,43 @@ pub(crate) fn run_locked(
                 }
             }
             if crate::rules::surface_ctx::canonical_planet(&surf) == "aquilo" {
-                if !plan.steps.iter().any(|s| s.kind == "heating_tower_power" && s.status == "done") {
-                    result["aquilo_boosters"] = super::power::fuel_aquilo_boosters(ctx, &plan.district_id)?;
+                let local_ht = plan
+                    .steps
+                    .iter()
+                    .find(|s| s.kind == "heating_tower_power" && s.status == "done")
+                    .cloned();
+                let has_aquilo_heat = plan.steps.iter().any(|s| {
+                    s.kind == "fluid"
+                        && s.status == "done"
+                        && s.params.get("aquilo_heat") == Some(&json!(true))
+                });
+                if let Some(ht) = local_ht {
+                    result["aquilo_kickstart"] =
+                        super::power::kickstart_heating_tower_for_plan(ctx, &ht, true, Some(&plan.id))?;
+                } else if has_aquilo_heat {
+                    let prev_ht = super::district::store(ctx)
+                        .ok()
+                        .and_then(|st| st.plans(Some(&surf)).ok())
+                        .and_then(|plans| {
+                            plans
+                                .values()
+                                .filter(|rec| {
+                                    rec.plan.district_id == plan.district_id
+                                        && rec.status != "abandoned"
+                                })
+                                .flat_map(|rec| rec.plan.steps.iter())
+                                .find(|s| s.kind == "heating_tower_power" && s.status == "done")
+                                .cloned()
+                        });
+                    if let Some(ht) = prev_ht {
+                        result["aquilo_kickstart"] =
+                            super::power::kickstart_heating_tower_for_plan(ctx, &ht, false, Some(&plan.id))?;
+                    }
                 }
-                if plan.product == "cryogenic-science-pack" {
+                if matches!(
+                    plan.product.as_str(),
+                    "lithium-plate" | "cryogenic-plant" | "cryogenic-science-pack"
+                ) {
                     result["aquilo_lithium"] = super::power::deliver_aquilo_starter_lithium(ctx, &plan)?;
                 }
             }
@@ -2863,6 +3066,199 @@ mod tests {
         let calls = bridge.seen_best_effort.lock().unwrap();
         assert!(!calls.is_empty());
         assert!(calls.iter().all(|(_, be)| *be), "all batch set_research calls must set best_effort=true: {calls:?}");
+    }
+
+    const AQUILO_GATE_TEST_DISTRICT: &str = "bus-aquilo-cryogenics";
+
+    struct AquiloGateRawBridge {
+        raw: Box<dyn Fn(usize) -> Result<String> + Send + Sync>,
+        raw_calls: AtomicUsize,
+    }
+
+    impl Bridge for AquiloGateRawBridge {
+        fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+            Err(Error::Command(format!("unexpected gate mock call: {cmd}")))
+        }
+        fn raw(&self, _command: &str) -> Result<String> {
+            let n = self.raw_calls.fetch_add(1, Ordering::SeqCst);
+            (self.raw)(n)
+        }
+    }
+
+    struct AquiloGateNoRawBridge;
+
+    impl Bridge for AquiloGateNoRawBridge {
+        fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+            Err(Error::Command(format!("unexpected gate mock call: {cmd}")))
+        }
+    }
+
+    fn aquilo_gate_test_plan(id: &str, product: &str, district: &str) -> Plan {
+        let mut plan = Plan::new(id, product, 1.0);
+        plan.district_id = district.into();
+        plan
+    }
+
+    fn push_aquilo_gate_plan(tx: &mut WorldTransaction, id: &str, product: &str, status: &str) {
+        let plan = aquilo_gate_test_plan(id, product, AQUILO_GATE_TEST_DISTRICT);
+        tx.upsert_plans.push(PlanRecord {
+            plan_id: id.into(),
+            product: product.into(),
+            rate: plan.rate,
+            status: status.into(),
+            plan,
+            pending_hooks: vec![],
+        });
+    }
+
+    fn push_aquilo_gate_asset(
+        tx: &mut WorldTransaction,
+        name: &str,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        module_id: &str,
+    ) {
+        tx.upsert_assets.push(crate::world::AssetRecord {
+            asset_id: format!("ai:{name}:{x}:{y}"),
+            name: name.into(),
+            x,
+            y,
+            w,
+            h,
+            owner: "ai".into(),
+            district_id: AQUILO_GATE_TEST_DISTRICT.into(),
+            module_id: module_id.into(),
+            tier: name.into(),
+            modules: vec![],
+            meter_config: None,
+            tap_authorized: false,
+        });
+    }
+
+    fn seed_live_aquilo_cryo_assets(store: &WorldStore) {
+        let mut tx = WorldTransaction::new("seed-aquilo-cryo");
+        push_aquilo_gate_plan(&mut tx, "p9", "cryogenic-science-pack", "done");
+        push_aquilo_gate_asset(&mut tx, "assembling-machine-3", 10, 30, 3, 3, "p9:s1-build");
+        push_aquilo_gate_asset(&mut tx, "heating-tower", 20, 30, 3, 3, "p9:s2-power");
+        push_aquilo_gate_asset(&mut tx, "heating-tower", 30, 30, 3, 3, "aquilo_heat:p9:s3-warmup");
+        store.commit(&tx, Some("aquilo")).unwrap();
+    }
+
+    #[test]
+    fn aquilo_heat_gate_derives_renamed_cryo_plan_and_ignores_stale_plans() {
+        let bridge = Arc::new(AquiloGateRawBridge {
+            raw: Box::new(|_| {
+                Ok("FAIP4 avg=110.00 n=4 tc=2 hot=2 work=2 solid=2 sarm=1 tmin=105.0 tmax=115.0".into())
+            }),
+            raw_calls: AtomicUsize::new(0),
+        });
+        let (ctx, store, dir) = test_ctx(bridge.clone());
+        let mut tx = WorldTransaction::new("seed-aquilo-cryo-renamed");
+        // Old abandoned cryo plan p4 still has stale towers/modules in the asset ledger.
+        push_aquilo_gate_plan(&mut tx, "p4", "cryogenic-science-pack", "abandoned");
+        push_aquilo_gate_asset(&mut tx, "heating-tower", 100, 100, 3, 3, "p4:s2-power");
+        push_aquilo_gate_asset(&mut tx, "assembling-machine-3", 100, 110, 3, 3, "p4:s1-build");
+        push_aquilo_gate_asset(&mut tx, "heating-tower", 120, 100, 3, 3, "aquilo_heat:p4:s3-heat");
+        // Another non-cryo Aquilo plan whose id happens to be p5.
+        push_aquilo_gate_plan(&mut tx, "p5", "lithium-plate", "done");
+        push_aquilo_gate_asset(&mut tx, "heating-tower", 300, 100, 3, 3, "aquilo_heat:p5:s3-heat");
+        // Renamed/reordered live cryogenic-science-pack plan.
+        push_aquilo_gate_plan(&mut tx, "p9", "cryogenic-science-pack", "done");
+        push_aquilo_gate_asset(&mut tx, "assembling-machine-3", 10, 30, 3, 3, "p9:s1-build");
+        push_aquilo_gate_asset(&mut tx, "heating-tower", 20, 30, 3, 3, "p9:s2-power");
+        push_aquilo_gate_asset(&mut tx, "heating-tower", 30, 30, 3, 3, "aquilo_heat:p9:s3-heat");
+        store.commit(&tx, Some("aquilo")).unwrap();
+        let aquilo = ctx.with_surface_and_district("aquilo", AQUILO_GATE_TEST_DISTRICT);
+        let rocket = aquilo_gate_test_plan("p12", "rocket-part", AQUILO_GATE_TEST_DISTRICT);
+        let (boxes, towers) = aquilo_cryo_heat_targets(&aquilo, &rocket).unwrap();
+        assert_eq!(
+            towers,
+            vec![(20, 30), (30, 30)],
+            "gate must use the renamed live cryo plan towers only"
+        );
+        assert_eq!(boxes, vec![(10, 30, 13, 33), (20, 30, 23, 33)]);
+        wait_for_aquilo_heat_network(&aquilo, &rocket, 100.0, 0.0).unwrap();
+        assert_eq!(bridge.raw_calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aquilo_heat_gate_errors_when_cryo_modules_or_towers_are_missing() {
+        let (ctx, store, dir) = test_ctx(Arc::new(AquiloGateNoRawBridge));
+        let mut tx = WorldTransaction::new("seed-abandoned-only");
+        push_aquilo_gate_plan(&mut tx, "p4", "cryogenic-science-pack", "abandoned");
+        push_aquilo_gate_asset(&mut tx, "heating-tower", 100, 100, 3, 3, "p4:s2-power");
+        push_aquilo_gate_asset(&mut tx, "assembling-machine-3", 100, 110, 3, 3, "p4:s1-build");
+        store.commit(&tx, Some("aquilo")).unwrap();
+        let aquilo = ctx.with_surface_and_district("aquilo", AQUILO_GATE_TEST_DISTRICT);
+        let rocket = aquilo_gate_test_plan("p5", "rocket-part", AQUILO_GATE_TEST_DISTRICT);
+        let err = wait_for_aquilo_heat_network(&aquilo, &rocket, 100.0, 0.0).unwrap_err();
+        assert!(err.to_string().contains("cryogenic-science-pack"), "unexpected: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (ctx, store, dir) = test_ctx(Arc::new(AquiloGateNoRawBridge));
+        let mut tx = WorldTransaction::new("seed-no-cryo-assets");
+        push_aquilo_gate_plan(&mut tx, "p9", "cryogenic-science-pack", "done");
+        store.commit(&tx, Some("aquilo")).unwrap();
+        let aquilo = ctx.with_surface_and_district("aquilo", AQUILO_GATE_TEST_DISTRICT);
+        let err = aquilo_cryo_heat_targets(&aquilo, &rocket).unwrap_err();
+        assert!(err.to_string().contains("尚未施工供热塔或生产模块"), "unexpected: {err}");
+        // A built production module without any matching heating-tower must also fail.
+        let mut tx = WorldTransaction::new("seed-no-cryo-towers");
+        push_aquilo_gate_asset(&mut tx, "assembling-machine-3", 10, 30, 3, 3, "p9:s1-build");
+        store.commit(&tx, Some("aquilo")).unwrap();
+        let err = wait_for_aquilo_heat_network(&aquilo, &rocket, 100.0, 0.0).unwrap_err();
+        assert!(err.to_string().contains("尚未施工供热塔或生产模块"), "unexpected: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aquilo_heat_gate_retries_transient_rcon_errors_and_fails_on_timeout() {
+        let persistent = Arc::new(AquiloGateRawBridge {
+            raw: Box::new(|_| Err(Error::Rcon("transient rcon timeout".into()))),
+            raw_calls: AtomicUsize::new(0),
+        });
+        let (ctx, store, dir) = test_ctx(persistent.clone());
+        seed_live_aquilo_cryo_assets(&store);
+        let aquilo = ctx.with_surface_and_district("aquilo", AQUILO_GATE_TEST_DISTRICT);
+        let rocket = aquilo_gate_test_plan("p12", "rocket-part", AQUILO_GATE_TEST_DISTRICT);
+        let err = wait_for_aquilo_heat_network(&aquilo, &rocket, 100.0, 0.0).unwrap_err();
+        assert_eq!(persistent.raw_calls.load(Ordering::SeqCst), 1);
+        let msg = err.to_string();
+        assert!(msg.contains("transient rcon timeout"), "must surface last RCON error: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let recovering = Arc::new(AquiloGateRawBridge {
+            raw: Box::new(|call| {
+                if call == 0 {
+                    Err(Error::Rcon("transient rcon timeout".into()))
+                } else {
+                    Ok("FAIP4 avg=110.00 n=4 tc=2 hot=2 work=2 solid=2 sarm=1 tmin=105.0 tmax=115.0".into())
+                }
+            }),
+            raw_calls: AtomicUsize::new(0),
+        });
+        let (ctx, store, dir) = test_ctx(recovering.clone());
+        seed_live_aquilo_cryo_assets(&store);
+        let aquilo = ctx.with_surface_and_district("aquilo", AQUILO_GATE_TEST_DISTRICT);
+        wait_for_aquilo_heat_network(&aquilo, &rocket, 100.0, 0.2).unwrap();
+        assert!(
+            recovering.raw_calls.load(Ordering::SeqCst) >= 2,
+            "transient RCON error must be retried before accepting a sample"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aquilo_heat_gate_keeps_only_unsupported_mock_raw_bypass() {
+        let (ctx, store, dir) = test_ctx(Arc::new(AquiloGateNoRawBridge));
+        seed_live_aquilo_cryo_assets(&store);
+        let aquilo = ctx.with_surface_and_district("aquilo", AQUILO_GATE_TEST_DISTRICT);
+        let rocket = aquilo_gate_test_plan("p12", "rocket-part", AQUILO_GATE_TEST_DISTRICT);
+        wait_for_aquilo_heat_network(&aquilo, &rocket, 100.0, 0.0).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -182,6 +182,8 @@ pub struct Entity {
     pub margin: Option<f64>,
     #[serde(default)]
     pub gate: Option<(i64, i64, String, i64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_cmp: Option<String>,
     #[serde(default)]
     pub modules: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,7 +333,11 @@ impl Entity {
             s.insert("m".into(), json!(m));
         }
         if let Some((gx, gy, item, n)) = &self.gate {
-            s.insert("g".into(), json!([*gx as f64 + 0.5, *gy as f64 + 0.5, item, n]));
+            let mut g = vec![json!(*gx as f64 + 0.5), json!(*gy as f64 + 0.5), json!(item), json!(n)];
+            if let Some(cmp) = self.gate_cmp.as_ref().filter(|c| !c.is_empty()) {
+                g.push(json!(cmp));
+            }
+            s.insert("g".into(), Value::Array(g));
         }
         if let Some(mo) = self.modules.as_ref().filter(|m| !m.is_empty()) {
             s.insert("mo".into(), json!(mo));

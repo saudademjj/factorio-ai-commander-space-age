@@ -18,8 +18,10 @@ use crate::rules::gamedata::GameData;
 use crate::rules::surface_ctx::{canonical_planet, planet_profile};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const CRUDE: &str = "crude-oil";
 pub const WATER: &str = "water";
@@ -29,6 +31,16 @@ pub const PUMP_WATER: f64 = 1200.0;
 pub const MARGIN: f64 = 1.2;
 pub const ROUTE_PAD: [i64; 3] = [24, 64, 160];
 pub const ROUTE_BUDGET: [u64; 3] = [400_000, 800_000, 1_000_000];
+/// Long pipelines use a two-level router instead of a single huge A* window:
+/// a 16x16 coarse grid (blocked share from the same occupancy data) finds the
+/// regional route, then 150-250 tile legs are solved inside a +/-24 tile corridor.
+pub const LONG_ROUTE_MIN: i64 = 240;
+pub const LONG_PIPE_CELL: i64 = 16;
+pub const LONG_PIPE_CORRIDOR: i64 = 24;
+pub const LONG_PIPE_LEG_TARGET: f64 = 180.0;
+pub const LONG_PIPE_LEG_MAX: f64 = 250.0;
+pub const LONG_PIPE_LEG_BUDGET: u64 = 150_000;
+pub const PIPE_PLAN_TIME_LIMIT_S: u64 = 60;
 pub const OIL_RING: f64 = 768.0;
 pub const MAX_NATURAL_TEE_DIST: f64 = 480.0;
 pub const MAX_FALLBACK_TEE_DIST: f64 = 768.0;
@@ -40,6 +52,10 @@ pub const FIRST_CRUDE: i64 = 160;
 pub const FIRST_WATER: i64 = 200;
 pub const FIRST_TEE: i64 = 60;
 pub const TEE_FIRSTS: [Option<i64>; 3] = [None, Some(FIRST_TEE), Some(12)];
+/// Aquilo keeps the wider tee pump-threshold ladder (extra pump thresholds at
+/// 4 and 2 tiles) so its dense heat/cryo layouts plan the same pipe tees;
+/// every other planet uses the 3-entry `TEE_FIRSTS` baseline above.
+pub const AQUILO_TEE_FIRSTS: [Option<i64>; 5] = [None, Some(FIRST_TEE), Some(12), Some(4), Some(2)];
 pub const TEE_GOALS: usize = 600;
 pub const WATER_TRIES: usize = 4;
 pub const CAP_SLACK: f64 = 1e-3;
@@ -64,6 +80,378 @@ fn tile_repr(t: Tile) -> String {
     format!("({}, {})", t.0, t.1)
 }
 
+/// Coarse 16x16/8x8 route over the same terrain+occupancy openness used by the
+/// fine pipe router. Each cell's cost grows sharply as its blocked share rises,
+/// so regional routes prefer open corridors and skirt lakes/cliff walls.
+fn coarse_long_path<F: Fn(Tile) -> bool>(
+    open: &F,
+    bounds: (i64, i64, i64, i64),
+    start: Tile,
+    goal: Tile,
+    cell: i64,
+) -> std::result::Result<Vec<Tile>, String> {
+    let (x0, y0, x1, y1) = bounds;
+    if x1 < x0 || y1 < y0 || cell <= 0 {
+        return Err("无效范围".into());
+    }
+    let nx = ((x1 - x0) / cell + 1) as usize;
+    let ny = ((y1 - y0) / cell + 1) as usize;
+    let mut counts = vec![0u32; nx * ny];
+    for y in y0..=y1 {
+        let cy = ((y - y0) / cell) as usize;
+        for x in x0..=x1 {
+            if open((x, y)) {
+                let cx = ((x - x0) / cell) as usize;
+                counts[cy * nx + cx] += 1;
+            }
+        }
+    }
+    let idx = |t: Tile| -> usize {
+        let cx = ((t.0 - x0) / cell).clamp(0, nx as i64 - 1) as usize;
+        let cy = ((t.1 - y0) / cell).clamp(0, ny as i64 - 1) as usize;
+        cy * nx + cx
+    };
+    let si = idx(start);
+    let gi = idx(goal);
+    if counts[si] == 0 {
+        return Err(format!("起点粗格 {} 无空闲格", tile_repr(start)));
+    }
+    if counts[gi] == 0 {
+        return Err(format!("终点粗格 {} 无空闲格", tile_repr(goal)));
+    }
+    let area = (cell * cell) as f64;
+    let mut dist = vec![u64::MAX; nx * ny];
+    let mut parent = vec![usize::MAX; nx * ny];
+    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+    dist[si] = 0;
+    heap.push(Reverse((0, si)));
+    while let Some(Reverse((d, i))) = heap.pop() {
+        if d != dist[i] {
+            continue;
+        }
+        if i == gi {
+            break;
+        }
+        let cx = i % nx;
+        let cy = i / nx;
+        for (dx, dy) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+            let nxi = cx as i64 + dx;
+            let nyi = cy as i64 + dy;
+            if nxi < 0 || nyi < 0 || nxi >= nx as i64 || nyi >= ny as i64 {
+                continue;
+            }
+            let ni = nyi as usize * nx + nxi as usize;
+            if counts[ni] == 0 {
+                continue;
+            }
+            let share = (counts[ni] as f64 / area).clamp(0.0, 1.0);
+            let step = 1000u64 + (((1.0 - share).powi(2)) * 24_000.0) as u64;
+            let nd = d.saturating_add(step);
+            if nd < dist[ni] {
+                dist[ni] = nd;
+                parent[ni] = i;
+                heap.push(Reverse((nd, ni)));
+            }
+        }
+    }
+    if dist[gi] == u64::MAX {
+        return Err(format!("粗网格 {cell}x{cell} 在 {} 格内找不到连续空闲路径", nx * ny));
+    }
+    let mut cells = Vec::new();
+    let mut cur = gi;
+    loop {
+        cells.push(cur);
+        if cur == si {
+            break;
+        }
+        cur = parent[cur];
+        if cur == usize::MAX || cells.len() > nx * ny {
+            return Err("粗网格父链断裂".into());
+        }
+    }
+    cells.reverse();
+    let mut pts = Vec::with_capacity(cells.len());
+    for (k, ci) in cells.iter().copied().enumerate() {
+        if k == 0 {
+            pts.push(start);
+            continue;
+        }
+        if k + 1 == cells.len() {
+            pts.push(goal);
+            continue;
+        }
+        let cx = ci % nx;
+        let cy = ci / nx;
+        let bx0 = x0 + cx as i64 * cell;
+        let by0 = y0 + cy as i64 * cell;
+        let bx1 = (bx0 + cell - 1).min(x1);
+        let by1 = (by0 + cell - 1).min(y1);
+        let center = ((bx0 + bx1) as f64 / 2.0, (by0 + by1) as f64 / 2.0);
+        let mut best: Option<((f64, Tile), Tile)> = None;
+        for y in by0..=by1 {
+            for x in bx0..=bx1 {
+                let t = (x, y);
+                if open(t) {
+                    let d = (x as f64 - center.0).powi(2) + (y as f64 - center.1).powi(2);
+                    let key = (d, t);
+                    if best.as_ref().is_none_or(|(bk, _)| key < *bk) {
+                        best = Some((key, t));
+                    }
+                }
+            }
+        }
+        let t = best.map(|(_, t)| t).ok_or_else(|| format!("粗格 {cx},{cy} 无可用格"))?;
+        if pts.last().is_none_or(|p| *p != t) {
+            pts.push(t);
+        }
+    }
+    Ok(pts)
+}
+
+fn leg_polyline_len(pts: &[Tile]) -> f64 {
+    pts.windows(2)
+        .map(|w| {
+            let dx = (w[1].0 - w[0].0) as f64;
+            let dy = (w[1].1 - w[0].1) as f64;
+            dx.hypot(dy)
+        })
+        .sum()
+}
+
+fn split_long_legs(pts: &[Tile]) -> Vec<Vec<Tile>> {
+    if pts.len() <= 1 {
+        return vec![pts.to_vec()];
+    }
+    let mut legs: Vec<Vec<Tile>> = Vec::new();
+    let mut cur = vec![pts[0]];
+    let mut cur_len = 0.0;
+    let mut i = 1usize;
+    while i < pts.len() {
+        let last = *cur.last().unwrap();
+        let d = ((pts[i].0 - last.0) as f64).hypot((pts[i].1 - last.1) as f64);
+        if cur.len() > 1 && (cur_len >= LONG_PIPE_LEG_TARGET || cur_len + d > LONG_PIPE_LEG_MAX) {
+            let joint = last;
+            legs.push(std::mem::take(&mut cur));
+            cur = vec![joint];
+            cur_len = 0.0;
+            continue;
+        }
+        cur.push(pts[i]);
+        cur_len += d;
+        i += 1;
+        if i == pts.len() {
+            legs.push(cur);
+            break;
+        }
+    }
+    if legs.len() >= 2 {
+        let last_len = leg_polyline_len(legs.last().unwrap());
+        let prev_len = leg_polyline_len(&legs[legs.len() - 2]);
+        if last_len < 150.0 && prev_len + last_len <= LONG_PIPE_LEG_MAX {
+            let tail = legs.pop().unwrap();
+            legs.last_mut().unwrap().extend(tail.into_iter().skip(1));
+        }
+    }
+    legs
+}
+
+/// Two-level long pipeline router: coarse path on the occupancy grid, then the
+/// fine A* solver only inside a +/-24 tile corridor around each 150-250 tile leg.
+/// Pumps are always spaced <=200 tiles (<=300 extent limit) and the whole line
+/// shares one 60 s deadline with explicit reasons on failure.
+#[allow(clippy::too_many_arguments)]
+fn route_long_pipe(
+    base: &mut PipeRouter,
+    start: Tile,
+    goals: &HashSet<Tile>,
+    first: Option<i64>,
+    deadline: Instant,
+    fluid: &str,
+    corridor: i64,
+    start_d: Option<i64>,
+    isolated_socket: bool,
+) -> Result<Vec<Entity>> {
+    let full_bounds = base.bounds;
+    let timed_out = |stage: &str, used: f64| {
+        supply_err(format!(
+            "{fluid} 长管线 {} 搜索超过 {}s 时限（{stage}，已用 {:.1}s）",
+            tile_repr(start),
+            PIPE_PLAN_TIME_LIMIT_S,
+            used
+        ))
+    };
+    let t0 = Instant::now();
+    if t0 >= deadline {
+        return Err(timed_out("起点", 0.0));
+    }
+    let goal = *goals
+        .iter()
+        .min_by(|a, b| {
+            dist_i(**a, start)
+                .partial_cmp(&dist_i(**b, start))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| (**a).cmp(b))
+        })
+        .ok_or_else(|| supply_err(format!("{fluid} 长管线 {} 没有终点", tile_repr(start))))?;
+    if !base.ok(start) {
+        return Err(supply_err(format!(
+            "{fluid} 长管线起点 {} 不可用（blocked={} near_foreign={}）",
+            tile_repr(start),
+            base.blocked.contains(&start),
+            base.near_foreign.contains(&start)
+        )));
+    }
+    if !base.ok(goal) {
+        return Err(supply_err(format!(
+            "{fluid} 长管线终点 {} 不可用（blocked={} near_foreign={}）",
+            tile_repr(goal),
+            base.blocked.contains(&goal),
+            base.near_foreign.contains(&goal)
+        )));
+    }
+    let mut pts_opt: Option<Vec<Tile>> = None;
+    let mut coarse_err = String::new();
+    for &cell in &[LONG_PIPE_CELL, 8i64] {
+        if Instant::now() >= deadline {
+            return Err(timed_out("粗网格寻路", t0.elapsed().as_secs_f64()));
+        }
+        let res = {
+            let open = |t: Tile| base.ok(t);
+            coarse_long_path(&open, full_bounds, start, goal, cell)
+        };
+        match res {
+            Ok(pts) => {
+                pts_opt = Some(pts);
+                break;
+            }
+            Err(e) => coarse_err = format!("{cell}x{cell}: {e}"),
+        }
+    }
+    let pts = pts_opt.ok_or_else(|| {
+        supply_err(format!(
+            "{fluid} 长管线 {}→{} 粗网格寻路失败（{coarse_err}，已用 {:.1}s）",
+            tile_repr(start),
+            tile_repr(goal),
+            t0.elapsed().as_secs_f64()
+        ))
+    })?;
+    let legs = split_long_legs(&pts);
+    let total_legs = legs.len();
+    let mut combined: Vec<Entity> = Vec::new();
+    for (li, leg) in legs.iter().enumerate() {
+        if Instant::now() >= deadline {
+            return Err(timed_out(&format!("第 {}/{} 段前", li + 1, total_legs), t0.elapsed().as_secs_f64()));
+        }
+        let a = leg[0];
+        let b = *leg.last().unwrap();
+        base.set_window(full_bounds, None);
+        if !base.ok(a) || !base.ok(b) {
+            return Err(supply_err(format!(
+                "{fluid} 长管线第 {}/{} 段端点 {}→{} 不可用（blocked={}/{} near_foreign={}/{}）",
+                li + 1,
+                total_legs,
+                tile_repr(a),
+                tile_repr(b),
+                base.blocked.contains(&a),
+                base.blocked.contains(&b),
+                base.near_foreign.contains(&a),
+                base.near_foreign.contains(&b)
+            )));
+        }
+        let (mut lx0, mut ly0, mut lx1, mut ly1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        for p in leg {
+            lx0 = lx0.min(p.0);
+            ly0 = ly0.min(p.1);
+            lx1 = lx1.max(p.0);
+            ly1 = ly1.max(p.1);
+        }
+        lx0 = (lx0 - corridor).max(full_bounds.0);
+        ly0 = (ly0 - corridor).max(full_bounds.1);
+        lx1 = (lx1 + corridor).min(full_bounds.2);
+        ly1 = (ly1 + corridor).min(full_bounds.3);
+        let mut allowed = FxSet::default();
+        for p in leg {
+            for dx in -corridor..=corridor {
+                for dy in -corridor..=corridor {
+                    let t = (p.0 + dx, p.1 + dy);
+                    if t.0 >= lx0 && t.0 <= lx1 && t.1 >= ly0 && t.1 <= ly1 {
+                        allowed.insert(t);
+                    }
+                }
+            }
+        }
+        base.set_window((lx0, ly0, lx1, ly1), Some(allowed));
+        let goals_leg: HashSet<Tile> = std::iter::once(b).collect();
+        let sd = if li == 0 { start_d } else { None };
+        let iso = li == 0 && isolated_socket;
+        // Keep later legs from reusing tiles already occupied by earlier legs
+        // when neighboring corridors overlap near switchbacks.
+        let mut added_block = Vec::new();
+        for e in &combined {
+            let t = e.tile();
+            if t != a && base.blocked.insert(t) {
+                added_block.push(t);
+            }
+        }
+        let routed = base.route_with_socket(a, &goals_leg, LONG_PIPE_LEG_BUDGET, sd, iso);
+        for t in added_block {
+            base.blocked.remove(&t);
+        }
+        let leg_path = match routed {
+            Ok(p) => p,
+            Err(e) => {
+                return Err(supply_err(format!(
+                    "{fluid} 长管线第 {}/{} 段 {}→{} 在 ±{} 格走廊内寻路失败（{:.1}s）：{}",
+                    li + 1,
+                    total_legs,
+                    tile_repr(a),
+                    tile_repr(b),
+                    corridor,
+                    t0.elapsed().as_secs_f64(),
+                    e
+                )));
+            }
+        };
+        if Instant::now() >= deadline {
+            return Err(timed_out(&format!("第 {}/{} 段后", li + 1, total_legs), t0.elapsed().as_secs_f64()));
+        }
+        if li == 0 {
+            combined = leg_path;
+        } else {
+            let mut it = leg_path.into_iter();
+            if let Some(first_ent) = it.next() {
+                let dup = combined
+                    .last()
+                    .is_some_and(|prev| prev.tile() == first_ent.tile() && prev.name == PIPE && first_ent.name == PIPE);
+                if !dup {
+                    combined.push(first_ent);
+                }
+            }
+            combined.extend(it);
+        }
+    }
+    base.set_window(full_bounds, None);
+    let issues = FluidSupplier::self_issues(&combined);
+    if !issues.is_empty() {
+        return Err(supply_err(format!(
+            "{fluid} 长管线 {}→{} 拼接后流体检查不过：{:?}",
+            tile_repr(start),
+            tile_repr(goal),
+            issues.into_iter().take(3).collect::<Vec<_>>()
+        )));
+    }
+    let pump_first = first.or(Some(FIRST_TEE));
+    base.with_pumps(&combined, pump_first, PUMP_SPAN).map_err(|e| {
+        supply_err(format!(
+            "{fluid} 长管线 {}→{}（{} 段，{} 格）插泵失败：{e}",
+            tile_repr(start),
+            tile_repr(goal),
+            total_legs,
+            leg_polyline_len(&pts).round()
+        ))
+    })
+}
+
 fn tiles_of(ents: &[Entity]) -> TS {
     ents.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect()
 }
@@ -83,11 +471,12 @@ pub struct PlanInfo {
 pub struct FluidSupplier<'a> {
     pub c: LogisticsContext,
     pub sup: &'a mut Supplier,
+    deadline: Option<Instant>,
 }
 
 impl<'a> FluidSupplier<'a> {
     pub fn new(c: LogisticsContext, sup: &'a mut Supplier) -> Self {
-        FluidSupplier { c, sup }
+        FluidSupplier { c, sup, deadline: None }
     }
 
     fn data(&self) -> Arc<GameData> {
@@ -281,19 +670,23 @@ impl<'a> FluidSupplier<'a> {
         }
         let only_ground = conflicts.iter().all(|row| {
             matches!(row["reason"].as_str(), Some("meltable" | "water"))
-                && row["name"].as_str() != Some("offshore-pump")
+                && (allow_ocean || row["name"].as_str() != Some("offshore-pump"))
         });
         if !only_ground {
             return Ok(false);
         }
         let mut intake: HashSet<Tile> = HashSet::new();
         for e in planned.iter().filter(|e| e.name == "offshore-pump") {
-            intake.insert(e.tile());
-            intake.extend(offshore_intake_tiles(e.tile(), e.d));
+            if !allow_ocean {
+                intake.insert(e.tile());
+                intake.extend(offshore_intake_tiles(e.tile(), e.d));
+            } else {
+                intake.extend(Self::aquilo_offshore_intake_tiles(e.tile(), e.d));
+            }
         }
         let cells: Vec<Tile> = planned
             .iter()
-            .filter(|e| e.name != "offshore-pump")
+            .filter(|e| allow_ocean || e.name != "offshore-pump")
             .flat_map(Entity::tiles)
             .filter(|t| !intake.contains(t))
             .collect();
@@ -332,32 +725,82 @@ impl<'a> FluidSupplier<'a> {
             }
             tiles.insert(tile, ground_ch);
         }
-        if tiles.is_empty() || tiles.len() as i64 > FILL_MAX {
+        let surface = self.c.surface();
+        let max_pave = if canonical_planet(&surface) == "aquilo" { FILL_MAX * 6 } else { FILL_MAX };
+        if tiles.is_empty() || tiles.len() as i64 > max_pave {
             return Ok(false);
         }
-        let surface = self.c.surface();
-        let plan = planet_terrain_plan(&surface, &tiles, &[], CONCRETE_ITEM, false)?;
         let tech = self.c.tech();
-        if plan["bom"].as_object().is_none_or(|bom| bom.keys().any(|item| !tech.recipe_enabled(item))) {
-            return Ok(false);
+        let mut batches: Vec<BTreeMap<Tile, char>> = Vec::new();
+        let mut cur = BTreeMap::new();
+        for (&tile, &ch) in &tiles {
+            cur.insert(tile, ch);
+            if cur.len() >= FILL_MAX as usize {
+                batches.push(std::mem::take(&mut cur));
+            }
+        }
+        if !cur.is_empty() {
+            batches.push(cur);
+        }
+        let mut plans = Vec::with_capacity(batches.len());
+        for batch in &batches {
+            let plan = planet_terrain_plan(&surface, batch, &[], CONCRETE_ITEM, false)?;
+            if plan["bom"].as_object().is_none_or(|bom| bom.keys().any(|item| !tech.recipe_enabled(item))) {
+                return Ok(false);
+            }
+            plans.push(plan);
         }
         let agent = self.c.settings().agent_id;
         let mut filled = false;
-        for stage in lua_list(&plan["stages"]) {
-            let mut payload = stage.clone();
-            payload["mode"] = json!("instant");
-            payload["surface"] = json!(surface);
-            payload["agent"] = json!(agent);
-            payload["request_id"] = json!(format!("{label}:aquilo-ground"));
-            let res = self.c.bridge().call("terraform", payload)?;
-            if ["tiles", "overlay_done"]
-                .iter()
-                .any(|k| res[*k].as_u64().is_some_and(|n| n > 0))
-            {
-                filled = true;
+        for (bidx, plan) in plans.iter().enumerate() {
+            for stage in lua_list(&plan["stages"]) {
+                let mut payload = stage.clone();
+                payload["mode"] = json!("instant");
+                payload["surface"] = json!(surface);
+                payload["agent"] = json!(agent);
+                let req_id = if plans.len() > 1 {
+                    format!("{label}:aquilo-ground:{bidx}")
+                } else {
+                    format!("{label}:aquilo-ground")
+                };
+                payload["request_id"] = json!(req_id);
+                let res = self.c.bridge().call("terraform", payload)?;
+                if ["tiles", "overlay_done"]
+                    .iter()
+                    .any(|k| res[*k].as_u64().is_some_and(|n| n > 0))
+                {
+                    filled = true;
+                }
             }
         }
         Ok(filled)
+    }
+
+    /// On Aquilo, keep routed pipes out of the 1-tile halo around `solar-panel` arrays
+    /// and `cargo-landing-pad` footprints so pipes never squeeze into unheatable 1-tile
+    /// cracks (e.g. between two solar-panel rows or pinned against the landing pad).
+    fn add_aquilo_pipe_halo_keepout(
+        boxes: &[(i64, i64, i64, i64)],
+        bx: (i64, i64, i64, i64),
+        ends: &HashSet<Tile>,
+        access: Option<&TS>,
+        blocked: &mut TS,
+    ) {
+        let (x0, y0, x1, y1) = bx;
+        for &(ex, ey, ew, eh) in boxes {
+            let hx0 = (ex - 1).max(x0);
+            let hy0 = (ey - 1).max(y0);
+            let hx1 = (ex + ew + 1).min(x1);
+            let hy1 = (ey + eh + 1).min(y1);
+            for y in hy0..hy1 {
+                for x in hx0..hx1 {
+                    let t = (x, y);
+                    if !ends.contains(&t) && access.is_none_or(|a| !a.contains(&t)) {
+                        blocked.insert(t);
+                    }
+                }
+            }
+        }
     }
 
     fn router<'d>(&self, data: &'d GameData, fluid: &str, bx: (i64, i64, i64, i64), world: &[Entity], planned: &[Entity], avoid: &TS, ends: &HashSet<Tile>, access: Option<&TS>, allow_ocean: bool) -> Result<PipeRouter<'d>> {
@@ -368,18 +811,56 @@ impl<'a> FluidSupplier<'a> {
         blocked.extend(avoid.iter().copied());
         let all: Vec<Entity> = world.iter().chain(planned.iter()).cloned().collect();
         let mut known: TS = tiles_of(&all);
-        if let Some(non_fluid) = self.c.with_snap(|snap| {
-            snap.assets.assets.values()
+        let is_aquilo = canonical_planet(&self.c.surface()) == "aquilo";
+        let mut aquilo_halo_boxes: Vec<(i64, i64, i64, i64)> = Vec::new();
+        // Reserve a wide landing-pad perimeter only for late cryogenic-era pipelines;
+        // early p2/p3 fluid layouts keep their proven tight pad approach.
+        let wide_pad_halo = self.c.tech().recipe_enabled("cryogenic-science-pack");
+        if is_aquilo {
+            const AQUILO_PAD_FLUID_MARGIN: i64 = 7;
+            for e in &all {
+                if e.name == "cargo-landing-pad" {
+                    let m = if wide_pad_halo { AQUILO_PAD_FLUID_MARGIN } else { 0 };
+                    aquilo_halo_boxes.push((e.x - m, e.y - m, e.w + 2 * m, e.h + 2 * m));
+                } else if e.name == "solar-panel" {
+                    aquilo_halo_boxes.push((e.x, e.y, e.w, e.h));
+                }
+            }
+        }
+        if let Some((non_fluid, snap_halos)) = self.c.with_snap(|snap| {
+            let nf: Vec<Tile> = snap.assets.assets.values()
                 .filter(|a| !is_sa_fluid_entity(&a.name))
                 .flat_map(|a| (a.x..a.x + a.w).flat_map(move |ax| (a.y..a.y + a.h).map(move |ay| (ax, ay))))
-                .collect::<Vec<_>>()
+                .collect();
+            let sh: Vec<(i64, i64, i64, i64)> = if is_aquilo {
+                const AQUILO_PAD_FLUID_MARGIN: i64 = 7;
+                snap.assets.assets.values()
+                    .filter_map(|a| {
+                        if a.name == "cargo-landing-pad" {
+                            let m = if wide_pad_halo { AQUILO_PAD_FLUID_MARGIN } else { 0 };
+                            Some((a.x - m, a.y - m, a.w + 2 * m, a.h + 2 * m))
+                        } else if a.name == "solar-panel" {
+                            Some((a.x, a.y, a.w, a.h))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (nf, sh)
         }) {
             known.extend(non_fluid);
+            aquilo_halo_boxes.extend(snap_halos);
         }
         blocked.extend(known.iter().copied());
+        if is_aquilo && !aquilo_halo_boxes.is_empty() {
+            Self::add_aquilo_pipe_halo_keepout(&aquilo_halo_boxes, bx, ends, access, &mut blocked);
+        }
         if allow_ocean {
             for e in all.iter().filter(|e| e.name == "offshore-pump") {
-                blocked.extend(offshore_intake_tiles(e.tile(), e.d));
+                blocked.extend(Self::offshore_intake_tiles_for_planet(e.tile(), e.d, is_aquilo));
             }
         }
         for (bx0, by0, bx1, by1) in self.module_boxes() {
@@ -413,16 +894,37 @@ impl<'a> FluidSupplier<'a> {
         }
         let allp: Vec<Entity> = all.iter().filter(|e| e.name == PTG).cloned().collect();
         let ptg_tiles: HashMap<Tile, i64> = allp.iter().map(|e| (e.tile(), if e.d == 4 || e.d == 12 { 0 } else { 1 })).collect();
-        let near: FxSet<Tile> = neighbours(&foreign).into_iter().chain(underground_faces).collect();
+        let mut near: FxSet<Tile> = neighbours(&foreign).into_iter().chain(underground_faces).collect();
+        if is_aquilo && matches!(fluid, "fluorine" | "fluoroketone-hot" | "fluoroketone-cold") {
+            // Guard diagonal corners of foreign surface pipes when routing late-stage Aquilo
+            // cryo fluids (`fluorine`/`fluoroketone-*`) so crossing pipes cannot pinch an
+            // earlier ammonia/oil pipe's corner into an unheatable 1-tile pocket.
+            for &(fx, fy) in &foreign {
+                for (dx, dy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                    let t = (fx + dx, fy + dy);
+                    if !ends.contains(&t) && access.is_none_or(|a| !a.contains(&t)) {
+                        near.insert(t);
+                    }
+                }
+            }
+        }
         let mut router = PipeRouter::new(data, fluid, (x0, y0, x1 - 1, y1 - 1), blocked, near, &ptg_spans(&allp), ptg_tiles);
         router.set_underground_barriers(g.underground_barriers());
         if canonical_planet(&self.c.surface()) == "aquilo" {
             router.set_prefer_surface(true);
+            router.set_surface_heat_cost(false);
         }
         Ok(router)
     }
 
     fn route(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>) -> Result<Vec<Entity>> {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(supply_err(format!(
+                "{fluid} 管线 {} 超过 {}s 规划时限",
+                tile_repr(start),
+                PIPE_PLAN_TIME_LIMIT_S
+            )));
+        }
         let pts: Vec<Tile> = std::iter::once(start).chain(goals.iter().copied()).collect();
         let occ: HashSet<Tile> = world.iter().chain(planned.iter()).filter(|e| is_sa_fluid_entity(&e.name)).flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
         let back: Vec<i64> = [N, E, S, W].into_iter().filter(|d| occ.contains(&add(start, opposite(*d), 1))).collect();
@@ -449,6 +951,53 @@ impl<'a> FluidSupplier<'a> {
         } else {
             &[false]
         };
+        let long_dist = goals.iter().map(|g| dist_i(*g, start)).fold(0.0f64, f64::max);
+        if !goals.is_empty() && long_dist > LONG_ROUTE_MIN as f64 {
+            let line_deadline = self
+                .deadline
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(PIPE_PLAN_TIME_LIMIT_S));
+            let long_t0 = Instant::now();
+            let pad = (long_dist / 4.0).round() as i64;
+            let pad = pad.clamp(96, 400);
+            let full = (mnx - pad, mny - pad, mxx + pad + 1, mxy + pad + 1);
+            let mut last_long_err = String::new();
+            for &allow_ocean in ocean_modes {
+                if Instant::now() >= line_deadline {
+                    break;
+                }
+                let mut base = self.router(&data, fluid, full, world, planned, avoid, &ends, access_ref, allow_ocean)?;
+                match route_long_pipe(
+                    &mut base,
+                    start,
+                    goals,
+                    first,
+                    line_deadline,
+                    fluid,
+                    LONG_PIPE_CORRIDOR,
+                    start_d,
+                    socket.is_some(),
+                ) {
+                    Ok(path) => return Ok(path),
+                    Err(e) if is_supply_err(&e) => last_long_err = e.to_string(),
+                    Err(e) => return Err(e),
+                }
+            }
+            if last_long_err.is_empty() {
+                last_long_err = format!(
+                    "长管线 {}→{:?} 超过 {}s 规划时限（已用 {:.1}s）",
+                    tile_repr(start),
+                    goals.iter().next().copied().map(tile_repr),
+                    PIPE_PLAN_TIME_LIMIT_S,
+                    long_t0.elapsed().as_secs_f64()
+                );
+            }
+            return Err(supply_err(format!(
+                "{} 长管线 {} 分级寻路失败：{}",
+                fluid,
+                tile_repr(start),
+                last_long_err.chars().take(320).collect::<String>()
+            )));
+        }
         for &allow_ocean in ocean_modes {
             for &(bx, budget) in &bb {
                 let mut extra = TS::default();
@@ -457,7 +1006,20 @@ impl<'a> FluidSupplier<'a> {
                     av.extend(extra.iter().copied());
                     let _tg = crate::core::timing::stage("pipe_route");
                     let mut router = self.router(&data, fluid, bx, world, planned, &av, &ends, access_ref, allow_ocean)?;
-                    let path = match router.route_with_socket(start, goals, budget, start_d, socket.is_some()) {
+                    let mut routed = router.route_with_socket(start, goals, budget, start_d, socket.is_some());
+                    if let Err(e) = &routed {
+                        if is_pipe_err(e)
+                            && self.c.tech().recipe_enabled("cryogenic-science-pack")
+                            && canonical_planet(&self.c.surface()) == "aquilo"
+                        {
+                            // If the strict 150 kW PTG-cost search exhausts its state budget
+                            // around dense late-stage obstacles, fall back to legacy surface
+                            // routing so construction still completes.
+                            router.set_surface_heat_cost(false);
+                            routed = router.route_with_socket(start, goals, budget, start_d, socket.is_some());
+                        }
+                    }
+                    let path = match routed {
                         Ok(p) => p,
                         Err(e) if is_pipe_err(&e) => {
                             err = e.to_string();
@@ -780,6 +1342,8 @@ impl<'a> FluidSupplier<'a> {
             return Err(supply_err(format!("{} 格内没有能放抽油机的 {} 井（禁区外）", OIL_RING as i64 + 512, resource)));
         }
         let tf = (target.0 as f64, target.1 as f64);
+        let is_aquilo = canonical_planet(&self.c.surface()) == "aquilo";
+        let module_boxes = if is_aquilo { self.module_boxes() } else { Vec::new() };
         let max_d = ws.iter().map(|w| dist_f((w.0 as f64, w.1 as f64), tf)).fold(f64::NEG_INFINITY, f64::max);
         let (clear, nests, demo) = self.hazard_info(target, 256f64.max(max_d));
         let mut safe: Vec<(i64, i64, f64)> = Vec::new();
@@ -825,7 +1389,12 @@ impl<'a> FluidSupplier<'a> {
                     for d in [0, 4, 8, 12] {
                         let (ox, oy) = rot((1, -2), d);
                         let o = (cx + ox, cy + oy);
-                        if bad.contains(&o) || taken.contains(&o) || outs.contains(&o) || foot.contains(&o) {
+                        if bad.contains(&o)
+                            || taken.contains(&o)
+                            || outs.contains(&o)
+                            || foot.contains(&o)
+                            || Self::pumpjack_outlet_in_modules(o, &module_boxes, is_aquilo)
+                        {
                             continue;
                         }
                         let score = dist_i(o, target);
@@ -874,6 +1443,146 @@ impl<'a> FluidSupplier<'a> {
         };
         let near: Vec<Json> = shores.iter().filter(|sh| !self.across_bus(target, pos(sh))).cloned().collect();
         Ok((shores, near))
+    }
+
+    /// Baseline single-row offshore intake on every non-Aquilo surface;
+    /// Aquilo protects its two-row ocean pump footprint with
+    /// `aquilo_offshore_intake_tiles`.
+    fn offshore_intake_tiles_for_planet(t: Tile, d: i64, is_aquilo: bool) -> Vec<Tile> {
+        if is_aquilo {
+            Self::aquilo_offshore_intake_tiles(t, d).to_vec()
+        } else {
+            offshore_intake_tiles(t, d).to_vec()
+        }
+    }
+
+    /// Protect offshore pump intake tiles while routing/pole-placement on Aquilo.
+    /// Non-Aquilo surfaces keep the baseline `avoid` set unchanged.
+    fn pump_avoid_tiles(avoid: &TS, pump: &Entity, allow_ocean: bool, is_aquilo: bool) -> TS {
+        let mut out = avoid.clone();
+        if is_aquilo {
+            if allow_ocean {
+                out.extend(Self::aquilo_offshore_intake_tiles(pump.tile(), pump.d));
+            } else {
+                out.extend(offshore_intake_tiles(pump.tile(), pump.d));
+            }
+        }
+        out
+    }
+
+    /// Bus module padded-box exclusion for pumpjack outlets is an Aquilo-only rule.
+    fn pumpjack_outlet_in_modules(o: Tile, module_boxes: &[(i64, i64, i64, i64)], is_aquilo: bool) -> bool {
+        is_aquilo
+            && module_boxes
+                .iter()
+                .any(|b| b.0 <= o.0 && o.0 < b.2 && b.1 <= o.1 && o.1 < b.3)
+    }
+
+    /// Factorio 2.1 `offshore-pump` tile_buildability_rules require water_tile over
+    /// `[-1..+1] x [1..2]` in front of the pump center (`front+1` and `front+2`), not
+    /// just the first row (`front+1`). Protecting all 6 tiles ensures Aquilo ocean piers
+    /// never pave over the second intake row when routing pipes or poles.
+    fn aquilo_offshore_intake_tiles(t: Tile, d: i64) -> [Tile; 6] {
+        let f1 = add(t, d, 1);
+        let f2 = add(t, d, 2);
+        let side = if d == N || d == S { E } else { S };
+        let oside = opposite(side);
+        [
+            f1,
+            add(f1, side, 1),
+            add(f1, oside, 1),
+            f2,
+            add(f2, side, 1),
+            add(f2, oside, 1),
+        ]
+    }
+
+    fn aquilo_ocean_pump_candidates(
+        data: &GameData,
+        g: &Grid,
+        target: Tile,
+        fluid: &str,
+        forb: &TS,
+        no_ai: &[Box4],
+        mod_boxes: &[(i64, i64, i64, i64)],
+    ) -> Result<Vec<(Entity, Tile)>> {
+        let in_mod = |t: Tile| {
+            mod_boxes
+                .iter()
+                .any(|b| b.0 <= t.0 && t.0 < b.2 && b.1 <= t.1 && t.1 < b.3)
+        };
+        let buildable = |t: Tile| {
+            (g.at(t) == b'I' || is_free_ch(g.at(t)) || g.at(t) == b'M')
+                && !forb.contains(&t)
+                && !is_tile_in_boxes(t, no_ai)
+                && !in_mod(t)
+        };
+        let mut sites: Vec<((i64, i64, f64), Entity, Tile)> = Vec::new();
+        for dy in -30..=30 {
+            for dx in -30..=30 {
+                let p = (target.0 + dx, target.1 + dy);
+                if !buildable(p) {
+                    continue;
+                }
+                for d in [S, N, E, W] {
+                    let o = add(p, opposite(d), 1);
+                    if !buildable(o) || dist_i(o, target) < 2.0 {
+                        continue;
+                    }
+                    let intake_ok = Self::aquilo_offshore_intake_tiles(p, d).into_iter().all(|it| {
+                        g.at(it) == b'I'
+                            && !forb.contains(&it)
+                            && !is_tile_in_boxes(it, no_ai)
+                            && !in_mod(it)
+                    });
+                    if intake_ok {
+                        let away_rank = if dist_i(o, target) < dist_i(p, target) { 0 } else { 1 };
+                        let aligned_rank = if ((d == N || d == S) && (o.0 - target.0).abs() <= 2)
+                            || ((d == E || d == W) && (o.1 - target.1).abs() <= 2)
+                        {
+                            0
+                        } else {
+                            1
+                        };
+                        sites.push((
+                            (away_rank, aligned_rank, dist_i(o, target)),
+                            make(data, "offshore-pump", p.0, p.1, d)?.role(&fluid_role(fluid)),
+                            o,
+                        ));
+                    }
+                }
+            }
+        }
+        sites.sort_by(|a, b| {
+            a.0 .0
+                .cmp(&b.0 .0)
+                .then_with(|| a.0 .1.cmp(&b.0 .1))
+                .then_with(|| a.0 .2.total_cmp(&b.0 .2))
+        });
+        let mut out = Vec::new();
+        let mut used: Vec<Tile> = Vec::new();
+        for (_, e, o) in sites {
+            if used.iter().any(|u| dist_i(o, *u) < 6.0) {
+                continue;
+            }
+            used.push(o);
+            out.push((e, o));
+            if out.len() >= WATER_TRIES {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn aquilo_ocean_pump_sites(&self, target: Tile, fluid: &str, no_ai: &[Box4]) -> Result<Vec<(Entity, Tile)>> {
+        if !self.aquilo_overlay_flags().1 || fluid != "ammoniacal-solution" {
+            return Ok(Vec::new());
+        }
+        let bx = (target.0 - 32, target.1 - 32, target.0 + 33, target.1 + 33);
+        let g = self.c.scan_grid(bx.0, bx.1, bx.2, bx.3)?;
+        let forb = self.sup.forbidden_tiles(bx, true, false, true)?;
+        let mod_boxes = self.module_boxes();
+        Self::aquilo_ocean_pump_candidates(&self.data(), &g, target, fluid, &forb, no_ai, &mod_boxes)
     }
 
     pub fn pump_sites(&self, target: Tile, fluid: &str) -> Result<Vec<(Entity, Tile)>> {
@@ -960,6 +1669,12 @@ impl<'a> FluidSupplier<'a> {
             let safe_near = scan_group(&near_safe, Some(true))?;
             if !safe_near.is_empty() {
                 return Ok(safe_near);
+            }
+            if radius == 64 {
+                let ocean_sites = self.aquilo_ocean_pump_sites(target, fluid, &no_ai)?;
+                if !ocean_sites.is_empty() {
+                    return Ok(ocean_sites);
+                }
             }
             if !shores.is_empty() {
                 last_shores = shores;
@@ -1073,6 +1788,16 @@ impl<'a> FluidSupplier<'a> {
         out
     }
 
+    /// Tee pump-threshold ladder: Aquilo uses the wider ladder, all other
+    /// surfaces keep the baseline `TEE_FIRSTS`.
+    fn tee_firsts(&self) -> &'static [Option<i64>] {
+        if canonical_planet(&self.c.surface()) == "aquilo" {
+            &AQUILO_TEE_FIRSTS
+        } else {
+            &TEE_FIRSTS
+        }
+    }
+
     fn try_tee_net(
         &self,
         root: &SupplyRec,
@@ -1113,7 +1838,8 @@ impl<'a> FluidSupplier<'a> {
                 return Ok(None);
             }
         }
-        for first in TEE_FIRSTS {
+        let is_aquilo = canonical_planet(&self.c.surface()) == "aquilo";
+        for first in self.tee_firsts().iter().copied() {
             let goals = self.tee_goals(root, target, &extra);
             if goals.is_empty() {
                 continue;
@@ -1121,7 +1847,12 @@ impl<'a> FluidSupplier<'a> {
             // An existing fluid segment can take a passive branch when
             // the resulting extent fits. Avoid creating an unnecessary
             // electric pump in a dense or reserved part of the bus.
-            let cand = match self.route_leg(fluid, target, &goals, world, &extra, avoid, first) {
+            let route_first = if is_aquilo && fluid == CRUDE && first.is_none() {
+                Some(FIRST_TEE)
+            } else {
+                first
+            };
+            let cand = match self.route_leg(fluid, target, &goals, world, &extra, avoid, route_first) {
                 Ok(c) => c,
                 Err(ex) if is_supply_err(&ex) => {
                     errs.push(ex.to_string());
@@ -1250,7 +1981,12 @@ impl<'a> FluidSupplier<'a> {
                     let pipe_tiles: HashSet<Tile> = planned.iter().filter(|e| e.name == PIPE).map(|e| e.tile()).collect();
                     let all_t: HashSet<Tile> = planned.iter().map(|e| e.tile()).collect();
                     let goals: HashSet<Tile> = neighbours(&pipe_tiles).into_iter().filter(|t| !all_t.contains(t)).collect();
-                    let br = self.route(fluid, *o, &goals, world, &planned, avoid, None)?;
+                    let branch_first = if canonical_planet(&self.c.surface()) == "aquilo" {
+                        Some(FIRST_CRUDE)
+                    } else {
+                        None
+                    };
+                    let br = self.route(fluid, *o, &goals, world, &planned, avoid, branch_first)?;
                     planned.extend(br.iter().cloned());
                     branches.push(br);
                 }
@@ -1284,11 +2020,26 @@ impl<'a> FluidSupplier<'a> {
                         None
                     }
                 };
-                let keepout = if self.aquilo_overlay_flags().0 {
+                let mut keepout = if self.aquilo_overlay_flags().0 {
                     aquilo_pole_keepout(&all)
                 } else {
                     TS::default()
                 };
+                if self.aquilo_overlay_flags().0 {
+                    if let Some(ht_ports) = self.c.with_snap(|snap| {
+                        snap.assets
+                            .assets
+                            .values()
+                            .filter(|a| a.name == "heating-tower" && a.w == 3 && a.h == 3)
+                            .flat_map(|a| {
+                                let (cx, cy) = (a.x + 1, a.y + 1);
+                                [(cx, cy - 2), (cx + 2, cy), (cx, cy + 2), (cx - 2, cy)]
+                            })
+                            .collect::<Vec<_>>()
+                    }) {
+                        keepout.extend(ht_ports);
+                    }
+                }
                 let mut pole_taken = taken.clone();
                 pole_taken.extend(keepout.iter().copied());
                 let mut poles = match self.sup.poles_along_on_fill(&densify(&rev), &[pj_poles[0].tile()], anchors, pole, &pole_taken, pole_fill.as_ref()) {
@@ -1334,13 +2085,16 @@ impl<'a> FluidSupplier<'a> {
         }
         if self.is_offshore_fluid(fluid) {
             let mut last = String::new();
+            let allow_ocean = self.aquilo_overlay_flags().1;
+            let is_aquilo = canonical_planet(&self.c.surface()) == "aquilo";
             match self.pump_sites(target, fluid) {
                 Ok(sites) => {
                     for (pump, o) in sites {
                         let goals: HashSet<Tile> = [o].into_iter().collect();
+                        let pump_avoid = Self::pump_avoid_tiles(avoid, &pump, allow_ocean, is_aquilo);
                         for first in [None, Some(FIRST_WATER)] {
                             let res: Result<(Vec<Entity>, Vec<Entity>)> = (|| {
-                                let path = self.route_leg(fluid, target, &goals, world, std::slice::from_ref(&pump), avoid, first)?;
+                                let path = self.route_leg(fluid, target, &goals, world, std::slice::from_ref(&pump), &pump_avoid, first)?;
                                 let mut combined = vec![pump.clone()];
                                 combined.extend(path.iter().cloned());
                                 if let Some(issue) = self.extent_issues(world, &combined).into_iter().next() {
@@ -1348,7 +2102,7 @@ impl<'a> FluidSupplier<'a> {
                                 }
                                 let mut taken = tiles_of(world);
                                 taken.extend(tiles_of(&combined));
-                                let pp = self.pump_poles(&path, anchors, pole, &mut taken, avoid)?;
+                                let pp = self.pump_poles(&path, anchors, pole, &mut taken, &pump_avoid)?;
                                 Ok((path, pp))
                             })();
                             match res {
@@ -1399,7 +2153,12 @@ impl<'a> FluidSupplier<'a> {
         for (pj, o, _) in &chosen {
             planned.push(pj.clone());
             let goals = self.tee_goals(root, *o, &planned);
-            let br = self.route(fluid, *o, &goals, world, &planned, avoid, None)?;
+            let branch_first = if canonical_planet(&self.c.surface()) == "aquilo" {
+                Some(FIRST_CRUDE)
+            } else {
+                None
+            };
+            let br = self.route(fluid, *o, &goals, world, &planned, avoid, branch_first)?;
             planned.extend(br.iter().cloned());
             branches.push(br);
         }
@@ -1425,11 +2184,26 @@ impl<'a> FluidSupplier<'a> {
             } else {
                 None
             };
-            let keepout = if self.aquilo_overlay_flags().0 {
+            let mut keepout = if self.aquilo_overlay_flags().0 {
                 aquilo_pole_keepout(&all)
             } else {
                 TS::default()
             };
+            if self.aquilo_overlay_flags().0 {
+                if let Some(ht_ports) = self.c.with_snap(|snap| {
+                    snap.assets
+                        .assets
+                        .values()
+                        .filter(|a| a.name == "heating-tower" && a.w == 3 && a.h == 3)
+                        .flat_map(|a| {
+                            let (cx, cy) = (a.x + 1, a.y + 1);
+                            [(cx, cy - 2), (cx + 2, cy), (cx, cy + 2), (cx - 2, cy)]
+                        })
+                        .collect::<Vec<_>>()
+                }) {
+                    keepout.extend(ht_ports);
+                }
+            }
             let mut pole_taken = taken.clone();
             pole_taken.extend(keepout.iter().copied());
             let ps = match self.sup.poles_along_on_fill(&densify(br), &[spot], &near, pole, &pole_taken, pole_fill.as_ref()) {
@@ -1601,6 +2375,7 @@ impl<'a> FluidSupplier<'a> {
         if let Some(record) = self.sup.recs.get(sid) {
             return Ok(json!({"ok": true, "id": sid, "job":record.job, "skipped": "已建过"}));
         }
+        self.deadline = Some(Instant::now() + Duration::from_secs(PIPE_PLAN_TIME_LIMIT_S));
         let mut avoid = TS::default();
         let mut last = String::new();
         for attempt in 0..attempts {
@@ -1899,12 +2674,19 @@ pub type FluidLogistics<'a> = FluidSupplier<'a>;
 /// never seal off a surface pipe from heat-pipe reachability.
 fn aquilo_pole_keepout(entities: &[Entity]) -> TS {
     let mut pipes: HashSet<Tile> = HashSet::new();
+    let mut keepout = TS::default();
     for e in entities {
         if matches!(e.name.as_str(), PIPE | PTG) {
             pipes.insert(e.tile());
+        } else if e.name == "heating-tower" && e.w == 3 && e.h == 3 {
+            // Keep the 4 edge-center heat-pipe ports around every heating-tower pole-free
+            // so pipeline power poles never seal off a tower's thermal exits on Aquilo.
+            let (cx, cy) = (e.x + 1, e.y + 1);
+            for pt in [(cx, cy - 2), (cx + 2, cy), (cx, cy + 2), (cx - 2, cy)] {
+                keepout.insert(pt);
+            }
         }
     }
-    let mut keepout = TS::default();
     for &(px, py) in &pipes {
         for dx in -1..=1 {
             for dy in -1..=1 {
@@ -2115,12 +2897,15 @@ mod tests {
             }
             ents.push(make(&data, PIPE, x, 30, N).unwrap());
         }
+        ents.push(make(&data, "heating-tower", 0, 21, N).unwrap());
         let keepout = aquilo_pole_keepout(&ents);
         assert!(keepout.contains(&(48, 28)), "x=48 thermal gate tile must stay pole-free");
         assert!(keepout.contains(&(48, 27)), "north approach to x=48 gate must stay pole-free");
         assert!(keepout.contains(&(48, 29)), "south approach to x=48 gate must stay pole-free");
         assert!(keepout.contains(&(53, 29)), "1-tile corridor between parallel pipes must stay pole-free");
         assert!(!keepout.contains(&(53, 31)), "open outer side away from gates stays available for poles");
+        assert!(keepout.contains(&(1, 20)), "heating-tower north heat-pipe port must stay pole-free");
+        assert!(keepout.contains(&(3, 22)), "heating-tower east heat-pipe port must stay pole-free");
     }
 
     #[test]
@@ -2203,5 +2988,230 @@ mod tests {
         assert_eq!(groups[1].len(), 2);
         assert_eq!(groups[0][0].0, 3503);
         assert_eq!(groups[1][0].0, 4250);
+    }
+
+    #[test]
+    fn aquilo_ocean_pump_candidates_places_pier_on_ammoniacal_ocean_preserving_intake() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut g = Grid::new(150, 15, 190, 45);
+        g.cells.fill(b'I');
+        for y in 15..=25 {
+            for x in 155..=175 {
+                let idx = ((y - g.y0) as usize) * g.w + (x - g.x0) as usize;
+                g.cells[idx] = b'A';
+            }
+        }
+        let target = (167, 24);
+        let mod_boxes = vec![(155, 15, 176, 26)];
+        let forb: TS = [(167, 24), (167, 25)].into_iter().collect();
+        let sites = FluidSupplier::aquilo_ocean_pump_candidates(
+            &data,
+            &g,
+            target,
+            "ammoniacal-solution",
+            &forb,
+            &[],
+            &mod_boxes,
+        )
+        .unwrap();
+        assert!(!sites.is_empty(), "should find ocean pier pump site south of Aquilo module");
+        let (pump, outlet) = &sites[0];
+        assert_eq!(pump.name, "offshore-pump");
+        assert!(outlet.1 >= 26, "outlet must clear module box: {outlet:?}");
+        for it in FluidSupplier::aquilo_offshore_intake_tiles(pump.tile(), pump.d) {
+            assert_eq!(g.at(it), b'I', "intake tile {it:?} must stay ammoniacal-ocean");
+        }
+        assert!(
+            dist_i(*outlet, target) < dist_i(pump.tile(), target),
+            "ocean pier should orient pump away from target: outlet={outlet:?}, pump={:?}",
+            pump.tile()
+        );
+    }
+
+    #[test]
+    fn aquilo_pipe_halo_keepout_blocks_solar_crack_and_pad_edge_preserving_endpoints() {
+        // Two 3x3 solar panels at y=29..32 and y=33..36 leave an unheatable 1-tile crack at y=32.
+        let boxes = vec![(-44, 29, 3, 3), (-44, 33, 3, 3), (-6, 24, 8, 8)];
+        let ends = HashSet::from([(-42, 32)]);
+        let mut blocked = TS::default();
+        FluidSupplier::add_aquilo_pipe_halo_keepout(&boxes, (-50, 20, 10, 40), &ends, None, &mut blocked);
+        assert!(blocked.contains(&(-43, 32)), "1-tile crack between solar rows must be blocked");
+        assert!(blocked.contains(&(-4, 32)), "1-tile landing-pad apron must be blocked");
+        assert!(!blocked.contains(&(-42, 32)), "explicit route endpoint must stay exempt");
+        assert!(!blocked.contains(&(-43, 37)), "tiles outside halo must stay open");
+    }
+
+    #[test]
+    fn tee_firsts_and_crude_branches_match_baseline_without_pump_expansion() {
+        // Baseline tee attempts: passive branch, FIRST_TEE pump threshold, then 12.
+        assert_eq!(TEE_FIRSTS, [None, Some(FIRST_TEE), Some(12)]);
+        assert_eq!(AQUILO_TEE_FIRSTS, [None, Some(FIRST_TEE), Some(12), Some(4), Some(2)]);
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut path = Vec::new();
+        for x in 0..180 {
+            path.push(make(&data, PIPE, x, 5, N).unwrap());
+        }
+        let router = PipeRouter::new(
+            &data,
+            CRUDE,
+            (0, 0, 190, 12),
+            TS::default(),
+            TS::default(),
+            &[],
+            HashMap::new(),
+        );
+        // Baseline passive branch route (`first = None`) must not insert pumps on crude oil.
+        let passive = router.with_pumps(&path, None, PUMP_SPAN).unwrap();
+        assert_eq!(passive.len(), path.len());
+        assert!(passive.iter().all(|e| e.name == PIPE));
+        // Control: explicitly allowing a pump inserts one on the same 180-tile run.
+        let pumped = router.with_pumps(&path, Some(FIRST_CRUDE), PUMP_SPAN).unwrap();
+        assert!(pumped.iter().any(|e| e.name == PUMP));
+    }
+
+    #[test]
+    fn offshore_intake_selection_uses_baseline_rule_off_aquilo() {
+        for d in [N, E, S, W] {
+            let non_aquilo = FluidSupplier::offshore_intake_tiles_for_planet((10, 10), d, false);
+            assert_eq!(non_aquilo, crate::logistics::base::offshore_intake_tiles((10, 10), d).to_vec());
+            assert_eq!(non_aquilo.len(), 3, "non-Aquilo keeps the baseline single front row");
+            let aquilo = FluidSupplier::offshore_intake_tiles_for_planet((10, 10), d, true);
+            assert_eq!(aquilo, FluidSupplier::aquilo_offshore_intake_tiles((10, 10), d).to_vec());
+            assert_eq!(aquilo.len(), 6, "Aquilo protects both intake rows");
+        }
+    }
+
+    #[test]
+    fn offshore_pump_avoid_is_scoped_to_aquilo() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let pump = make(&data, "offshore-pump", 10, 10, N).unwrap();
+        let avoid: TS = [(50, 50)].into_iter().collect();
+        let non_aquilo = FluidSupplier::pump_avoid_tiles(&avoid, &pump, false, false);
+        assert_eq!(non_aquilo, avoid, "non-Aquilo offshore pump routes keep baseline avoid set");
+        let aquilo_ocean = FluidSupplier::pump_avoid_tiles(&avoid, &pump, true, true);
+        for t in FluidSupplier::aquilo_offshore_intake_tiles(pump.tile(), pump.d) {
+            assert!(aquilo_ocean.contains(&t), "Aquilo ocean pump must avoid its 6-tile intake");
+        }
+        let aquilo_coast = FluidSupplier::pump_avoid_tiles(&avoid, &pump, false, true);
+        for t in crate::logistics::base::offshore_intake_tiles(pump.tile(), pump.d) {
+            assert!(aquilo_coast.contains(&t), "Aquilo coast pump keeps baseline 3-tile intake avoidance");
+        }
+    }
+
+    #[test]
+    fn pumpjack_outlet_module_box_blocking_is_scoped_to_aquilo() {
+        let boxes = vec![(100, 100, 120, 120)];
+        let inside = (105, 105);
+        let outside = (130, 130);
+        assert!(!FluidSupplier::pumpjack_outlet_in_modules(inside, &boxes, false));
+        assert!(FluidSupplier::pumpjack_outlet_in_modules(inside, &boxes, true));
+        assert!(!FluidSupplier::pumpjack_outlet_in_modules(outside, &boxes, true));
+    }
+
+    #[test]
+    fn long_pipe_routes_1000_tile_synthetic_map_with_lakes_and_cliffs() {
+        use crate::geometry::routers::pipe_router::seg_len;
+        let data = crate::rules::gamedata::bundled_space_age();
+        let start = (40, 500);
+        let goal = (950, 500);
+        let mut blocked = FxSet::default();
+        // Two large lakes force a winding land path ~1,000 tiles long.
+        for x in 350..=470 {
+            for y in 0..=620 {
+                blocked.insert((x, y));
+            }
+        }
+        for x in 560..=650 {
+            for y in 300..=999 {
+                blocked.insert((x, y));
+            }
+        }
+        // Cliff walls with narrow breaks between them.
+        for k in 0..=90 {
+            blocked.insert((180 + k, 420 + k / 3));
+            blocked.insert((760 + k, 360 + k / 4));
+        }
+        blocked.remove(&start);
+        blocked.remove(&goal);
+        assert!(!blocked.contains(&start) && !blocked.contains(&goal));
+        let mut router = PipeRouter::new(
+            &data,
+            "sulfuric-acid",
+            (0, 0, 999, 999),
+            blocked.clone(),
+            FxSet::default(),
+            &[],
+            HashMap::new(),
+        );
+        let goals = HashSet::from([goal]);
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(30);
+        let path = route_long_pipe(
+            &mut router,
+            start,
+            &goals,
+            None,
+            deadline,
+            "sulfuric-acid",
+            LONG_PIPE_CORRIDOR,
+            Some(E),
+            false,
+        )
+        .expect("two-level long pipe route should succeed on synthetic terrain");
+        assert!(t0.elapsed() < Duration::from_secs(15), "synthetic route must stay fast");
+        assert_eq!(path.first().unwrap().tile(), start);
+        assert_eq!(path.last().unwrap().tile(), goal);
+        for e in &path {
+            assert!(!blocked.contains(&e.tile()), "pipe/pump tile {:?} entered blocked terrain", e.tile());
+        }
+        let cum = seg_len(&path);
+        let total = *cum.last().unwrap();
+        assert!(total > 1000, "winding route expected over 1,000 tiles, got {total}");
+        let pump_pos: Vec<i64> = path
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.name == PUMP)
+            .map(|(i, _)| cum[i])
+            .collect();
+        assert!(!pump_pos.is_empty(), "long line must contain pumps");
+        let mut prev = 0i64;
+        for &p in &pump_pos {
+            assert!(p - prev <= 300, "pump gap {} exceeds 300 tile extent limit", p - prev);
+            prev = p;
+        }
+        assert!(total - prev <= 300, "tail pump gap {} exceeds 300 tile extent limit", total - prev);
+
+        // Blocked endpoint fails fast with an explicit reason.
+        let mut ring = blocked.clone();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if (dx, dy) != (0, 0) {
+                    ring.insert((goal.0 + dx, goal.1 + dy));
+                }
+            }
+        }
+        let mut blocked_router = PipeRouter::new(
+            &data,
+            "sulfuric-acid",
+            (0, 0, 999, 999),
+            ring,
+            FxSet::default(),
+            &[],
+            HashMap::new(),
+        );
+        let err = route_long_pipe(
+            &mut blocked_router,
+            start,
+            &goals,
+            None,
+            Instant::now() + Duration::from_secs(10),
+            "sulfuric-acid",
+            LONG_PIPE_CORRIDOR,
+            Some(E),
+            false,
+        )
+        .expect_err("walled-in goal must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("长管线") && msg.contains("寻路失败"), "clear failure reason expected, got {msg}");
     }
 }

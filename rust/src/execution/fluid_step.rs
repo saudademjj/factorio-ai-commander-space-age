@@ -1,8 +1,10 @@
 use crate::core::{Error, Json, JsonExt, Result, Tile};
 use crate::geometry::{
+    bus_layout::BusState,
     routers::belt_router::Router as BeltRouter,
     templates::{
-        base::{add, make, opposite, Entity, Layout, E, N, S, W},
+        base::{add, dirv, make, opposite, Entity, Layout, E, N, S, W},
+        bus_tap::GROUP_PITCH,
         production,
         sa_machines::{entity_heating_kw, HEATING_TOWER, HEAT_PIPE},
     },
@@ -107,24 +109,38 @@ fn confirm_recorded_raw_feed(
         return Err(fail("缺少实际管口读数"));
     };
     let inlet_unit = inlet["unit"].as_u64().filter(|n| *n > 0).ok_or_else(|| fail("实际供料管缺失"))?;
-    let segment = inlet["segment"].as_u64().filter(|n| *n > 0).ok_or_else(|| fail("实际供料管不可连通"))?;
+    let aquilo_frozen = canonical_planet(&surface) == "aquilo"
+        && inlet["status"] == "unknown_segment"
+        && inlet["segment"].is_null();
+    let segment = inlet["segment"].as_u64().filter(|n| *n > 0);
+    if !aquilo_frozen && segment.is_none() {
+        return Err(fail("实际供料管不可连通"));
+    }
     let built = inlet["build_job"].as_i64().filter(|id| *id > 0);
     if physical["surface"] != surface || physical["tick"].as_u64().is_none()
-        || inlet["x"] != at.0 || inlet["y"] != at.1 || inlet["status"] != "ok" || inlet["name"] != entry.name
+        || inlet["x"] != at.0 || inlet["y"] != at.1
+        || (inlet["status"] != "ok" && !aquilo_frozen)
+        || inlet["name"] != entry.name
         || (entry.name == "pipe-to-ground" && inlet["direction"] != entry.d)
         || (built != Some(job) && (built.is_none() || inlet["original_build_job"] != job))
-        || stub["segment"] != segment || !inlet.list_of("connections").iter().any(|e| e["unit"] == stub["unit"])
+        || (!aquilo_frozen && stub["segment"].as_u64() != segment)
+        || (!(aquilo_frozen && inlet["connections"].as_array().is_none_or(Vec::is_empty))
+            && !inlet.list_of("connections").iter().any(|e| e["unit"] == stub["unit"]))
     {
         return Err(fail("原进料管与现存化工管口不连通或归属不符"));
     }
-    let mut local = stub.clone();
-    let contacts = local["connections"].as_array_mut().ok_or_else(|| fail("缺少管口连接"))?;
-    let count = contacts.len();
-    contacts.retain(|e| e["unit"] != inlet_unit);
-    if contacts.len() + 1 != count {
-        return Err(fail("原流体入口缺少双向连接"));
+    if !(aquilo_frozen && stub["connections"].as_array().is_none_or(Vec::is_empty)) {
+        let mut local = stub.clone();
+        let contacts = local["connections"].as_array_mut().ok_or_else(|| fail("缺少管口连接"))?;
+        let count = contacts.len();
+        contacts.retain(|e| e["unit"] != inlet_unit);
+        if contacts.len() + 1 != count {
+            return Err(fail("原流体入口缺少双向连接"));
+        }
+        super::chemical_network::confirm_port_reading(ctx, &plan.district_id, cell, cell_job, name, "in", &local)?;
+    } else {
+        super::chemical_network::confirm_port_reading(ctx, &plan.district_id, cell, cell_job, name, "in", stub)?;
     }
-    super::chemical_network::confirm_port_reading(ctx, &plan.district_id, cell, cell_job, name, "in", &local)?;
     for entities in record.entities.chunks(256) {
         let probe = ctx.bridge().call("check_placement", json!({
             "surface":surface,"mode":"instant","entities":ctx.to_specs(entities)
@@ -172,9 +188,25 @@ pub(super) fn run(
         .get("for")
         .and_then(Json::as_str)
         .ok_or_else(|| Error::Command("流体步骤缺少来源产线".into()))?;
-    let target = plan
-        .step(id)
-        .ok_or_else(|| Error::Command(format!("没有步骤 {id}")))?;
+    let external_target: Option<PlanStep> = step
+        .params
+        .get("_for_plan")
+        .and_then(Json::as_str)
+        .filter(|pid| *pid != plan.id)
+        .and_then(|pid| {
+            super::district::store(ctx)
+                .ok()?
+                .plans(Some(&ctx.surface()))
+                .ok()?
+                .get(pid)
+                .and_then(|rec| rec.plan.step(id).cloned())
+        });
+    let target = match external_target.as_ref() {
+        Some(t) => t,
+        None => plan
+            .step(id)
+            .ok_or_else(|| Error::Command(format!("没有步骤 {id}")))?,
+    };
     if let Some(port) = step.params.get("defense_oil") {
         let result = super::defense::connect_oil(
             ctx,
@@ -727,7 +759,11 @@ pub(crate) fn append_surface_feeds(
                 "heating_tower_power"
                     | "sa_cryo"
                     | "sa_chem_fluid"
+                    | "sa_emp"
+                    | "sa_foundry"
+                    | "sa_biochamber"
                     | "chemical_cell"
+                    | "module"
                     | "smelting"
                     | "silo"
                     | "depot"
@@ -761,6 +797,7 @@ pub(crate) fn append_surface_feeds(
 /// 1. Greedily covers every unheated freezing entity (`heating_radius = 1`, 3×3 halo).
 /// 2. Bridges every heat-pipe component back to `heat_sources` (`heating-tower`) using
 ///    multi-source Dijkstra (preferring dry/meltable tiles over ammoniacal ocean).
+#[cfg(test)]
 pub(crate) fn plan_aquilo_heat_pipes(
     heat_sources: &HashSet<Tile>,
     existing_heat: &HashSet<Tile>,
@@ -770,18 +807,61 @@ pub(crate) fn plan_aquilo_heat_pipes(
     blocked_extra: &HashSet<Tile>,
     allow_ocean: bool,
 ) -> (Vec<Tile>, usize, usize) {
+    plan_aquilo_heat_pipes_with_bus(
+        heat_sources,
+        existing_heat,
+        freezing,
+        occupied,
+        grid,
+        blocked_extra,
+        allow_ocean,
+        None,
+        &HashSet::new(),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_aquilo_heat_pipes_with_bus(
+    heat_sources: &HashSet<Tile>,
+    existing_heat: &HashSet<Tile>,
+    freezing: &[Vec<Tile>],
+    occupied: &HashSet<Tile>,
+    grid: &Grid,
+    blocked_extra: &HashSet<Tile>,
+    allow_ocean: bool,
+    bus_lane_origin: Option<(i64, i64)>,
+    penalized_tiles: &HashSet<Tile>,
+    unify_islands: bool,
+) -> (Vec<Tile>, usize, usize) {
     if heat_sources.is_empty() {
         return (vec![], freezing.len(), 0);
     }
+    // On Aquilo (`aquilo_heat`), bus lanes occupy only rows `y = b - 1 - 6*g` (`g >= 0`),
+    // leaving 5 inter-lane rows permanently free. Penalizing future bus-lane rows (and
+    // unoccupied cargo-landing-pad unloader aprons) keeps transit heat-pipes off those tiles.
+    let on_bus_lane = |t: Tile| -> bool {
+        bus_lane_origin.is_some_and(|(bx0, bb)| {
+            t.0 >= bx0 && t.1 < bb && (bb - 1 - t.1).rem_euclid(GROUP_PITCH) == 0
+        })
+    };
     let tile_cost = |t: Tile, placed: &HashSet<Tile>| -> Option<i64> {
         if occupied.contains(&t) || blocked_extra.contains(&t) || placed.contains(&t) {
             return None;
         }
-        match grid.at(t) {
-            b'.' | b'R' | b'T' | b'M' => Some(1),
-            b'I' if allow_ocean => Some(2),
-            _ => None,
-        }
+        let base = match grid.at(t) {
+            b'.' | b'R' | b'T' | b'M' => 1,
+            b'I' if allow_ocean => 2,
+            _ => return None,
+        };
+        let pen = if penalized_tiles.contains(&t) {
+            50
+        } else if on_bus_lane(t) {
+            10
+        } else {
+            0
+        };
+        Some(base + pen)
     };
     let halo = |foot: &[Tile]| -> HashSet<Tile> {
         foot.iter()
@@ -838,9 +918,10 @@ pub(crate) fn plan_aquilo_heat_pipes(
             }
         }
         let Some((&best, _)) = cov.iter().max_by_key(|(&t, &cnt)| {
+            let off_pen = i64::from(!on_bus_lane(t) && !penalized_tiles.contains(&t));
             let dry = i64::from(grid.at(t) != b'I');
             let adj_heat = i64::from([N, E, S, W].iter().any(|&d| placed.contains(&add(t, d, 1))));
-            (cnt, adj_heat, dry, -t.1, -t.0)
+            (off_pen, cnt, adj_heat, dry, -t.1, -t.0)
         }) else {
             break;
         };
@@ -958,6 +1039,9 @@ pub(crate) fn plan_aquilo_heat_pipes(
     // Phase 2a-unify: merge all separate heating-tower islands into ONE connected bus
     // thermal network so surplus heat from lighter boosters (e.g. 180°C south/outpost
     // towers) flows freely into heavier module/bus zones instead of stranding hot islands.
+    // Skipped on late expansions: each tower/root keeps its local island so unlit/remote
+    // bridge pipes do not dilute the gate average and are not dragged down by one tower.
+    if unify_islands {
     loop {
         let mut comp_of: HashMap<Tile, usize> = HashMap::new();
         let mut comps: Vec<Vec<Tile>> = Vec::new();
@@ -1046,6 +1130,7 @@ pub(crate) fn plan_aquilo_heat_pipes(
         }
     }
 
+    }
     // Phase 2b: entity-level hop-budget shortcut pass (single-entity Dijkstra).
     // Because Factorio 2.0 heat-pipes enforce a mandatory 1°C/tile `min_temperature_gradient`,
     // any freezing entity whose closest heat-pipe sits >26 hops from all heating-towers can stay
@@ -1058,7 +1143,7 @@ pub(crate) fn plan_aquilo_heat_pipes(
     const MAX_SHORTCUTS: usize = 256;
     const MAX_ATTEMPTS: usize = 800;
     const MAX_BRIDGE_STEPS: i64 = 28;
-    const MAX_COLD_WALK: i64 = 6;
+    const MAX_COLD_WALK: i64 = 14;
     let freezing_halos: Vec<Vec<Tile>> = freezing
         .iter()
         .map(|foot| {
@@ -1201,11 +1286,29 @@ pub(crate) fn heating_tower_conduction_tiles(t0x: i64, t0y: i64) -> [Tile; 5] {
 }
 
 /// Thermostat limits for Aquilo non-power thawing towers (`signal-T < limit`).
-/// 220°C / 180°C provides >150-190°C ΔT above the 30°C thaw threshold (comfortably driving
-/// heat through 35-40 hop branches with pipe-to-ground loads) while avoiding unnecessary
-/// 450°C+ over-heating of the 2,000+ tile heat-pipe mesh.
-const AQUILO_BUS_THERMOSTAT_C: i64 = 220;
-const AQUILO_OUTPOST_THERMOSTAT_C: i64 = 180;
+/// Starter-chest inserters (`aquilo-booster-buf`) burn rocket-fuel up to 250°C/160°C/120°C to
+/// drive rapid cold-start heat diffusion across 20-hop ammonia & oil manifolds, while continuous
+/// `solid-fuel` belt inserters (`aquilo-booster-fuel`, capped at `stack_size = 1`) hold steady-state
+/// temperatures at 155°C/130°C/115°C so 45-hop north-bus drops stay >70°C above freeze while
+/// upstream towers cap draw at 0.6 items/s and never starve the western ammonia core (`x < 50`).
+const AQUILO_BUS_THERMOSTAT_C: i64 = 250;
+const AQUILO_OUTPOST_THERMOSTAT_C: i64 = 160;
+const AQUILO_TOP_LANE_THERMOSTAT_C: i64 = 120;
+const AQUILO_BUS_BELT_THERMOSTAT_C: i64 = 100;
+const AQUILO_LATE_BELT_THERMOSTAT_C: i64 = 160;
+const AQUILO_LATE_EAST_BELT_THERMOSTAT_C: i64 = 160;
+const AQUILO_LATE_OUTPOST_BELT_THERMOSTAT_C: i64 = 145;
+const AQUILO_OUTPOST_BELT_THERMOSTAT_C: i64 = 90;
+const AQUILO_TOP_LANE_BELT_THERMOSTAT_C: i64 = 105;
+/// Minimum adjacent heat-pipe temperature (°C) at which Aquilo belts/inserters are
+/// treated as thawed (live measurements: unfrozen at 34-35 °C, frozen at <=28 °C).
+const AQUILO_THAW_C: i64 = 32;
+const AQUILO_TOWER_SOURCE_C: i64 = 160; // live burning tower tmax 160.1 C (bw gate log)
+/// Live heat pipes lose ~2 °C per hop under load (handoff §3/§5).
+const AQUILO_LIVE_HOP_DECAY_C: i64 = 2;
+/// Tuning clearance (tiles east of the local solid-fuel belt end) for the currently
+/// disabled local solid-fuel spur-branch mode.
+const AQUILO_LOCAL_SF_TOWER_CLEARANCE: i64 = 25;
 
 /// Pure-geometry Aquilo bus booster heating-tower planner:
 /// Places up to `target_xs.len()` compact thermostat-gated (`signal-T < 220`) `heating-tower`s
@@ -1237,6 +1340,7 @@ pub(crate) fn plan_aquilo_bus_boosters(
         grid,
         allow_ocean,
         &[],
+        AQUILO_BUS_BELT_THERMOSTAT_C,
     )
 }
 
@@ -1253,6 +1357,7 @@ pub(crate) fn plan_aquilo_bus_boosters_with_existing(
     grid: &Grid,
     allow_ocean: bool,
     existing_towers: &[Tile],
+    belt_temp_limit: i64,
 ) -> Result<(Vec<Entity>, HashSet<Tile>)> {
     let mut out_entities: Vec<Entity> = Vec::new();
     let mut tower_tiles: HashSet<Tile> = HashSet::new();
@@ -1334,24 +1439,40 @@ pub(crate) fn plan_aquilo_bus_boosters_with_existing(
                     ((t0x, t0y - 1), N, (t0x, t0y - 2)),
                     ((t0x + 2, t0y - 1), N, (t0x + 2, t0y - 2)),
                 ];
-                let buf = corner_bufs.into_iter().find(|&(bi, _, bc)| {
-                    bi != ins
-                        && bc != ins
-                        && !tfoot.contains(&bi)
-                        && !tfoot.contains(&bc)
-                        && !heat_ports.contains(&bi)
-                        && !heat_ports.contains(&bc)
-                        && tile_ok(bi, &used)
-                        && tile_ok(bc, &used)
-                });
+                let adj_occ = |t: Tile| -> i64 {
+                    [N, E, S, W]
+                        .into_iter()
+                        .filter(|&d| occupied.contains(&add(t, d, 1)))
+                        .count() as i64
+                };
+                let buf = corner_bufs
+                    .into_iter()
+                    .filter(|&(bi, _, bc)| {
+                        bi != ins
+                            && bc != ins
+                            && !tfoot.contains(&bi)
+                            && !tfoot.contains(&bc)
+                            && !heat_ports.contains(&bi)
+                            && !heat_ports.contains(&bc)
+                            && tile_ok(bi, &used)
+                            && tile_ok(bc, &used)
+                    })
+                    .min_by_key(|&(bi, _, bc)| {
+                        (
+                            adj_occ(bi) + adj_occ(bc),
+                            i64::from(grid.at(bi) == b'I') + i64::from(grid.at(bc) == b'I'),
+                        )
+                    });
                 let ocean_tiles = tfoot
                     .iter()
                     .chain(std::iter::once(&ins))
                     .chain(buf.iter().flat_map(|(bi, _, bc)| [bi, bc]))
                     .filter(|&&t| grid.at(t) == b'I')
                     .count() as i64;
+                let buf_pinch = buf.map(|(bi, _, bc)| (adj_occ(bi) + adj_occ(bc)) * 8).unwrap_or(0);
                 let score = (belt.0 - tx).abs() * 2
                     + ocean_tiles * 6
+                    + buf_pinch
                     + if buf.is_none() { 40 } else { 0 }
                     - (open_ports as i64) * 3;
                 if best.is_none_or(|(bs, ..)| score < bs) {
@@ -1367,10 +1488,11 @@ pub(crate) fn plan_aquilo_bus_boosters_with_existing(
         };
         let tower = make(data, HEATING_TOWER, t0x, t0y, N)?.role("aquilo-booster");
         let mut arm = make(data, "burner-inserter", ins.0, ins.1, ins_dir)?.role("aquilo-booster-fuel");
-        // Thermostat gate: read heating-tower temperature (`signal-T`) and only insert fuel
-        // while below `AQUILO_BUS_THERMOSTAT_C` (220°C, >180°C ΔT above the 30°C thaw threshold)
-        // so starter rocket-fuel and upstream solid-fuel aren't sunk into over-heating 2,000+ pipes.
-        arm.gate = Some((t0x + 1, t0y + 1, "signal-T".into(), AQUILO_BUS_THERMOSTAT_C));
+        // Continuous solid-fuel belt feed: hold steady-state temperature at
+        // `AQUILO_BUS_BELT_THERMOSTAT_C` with `stack_size = 1` (0.6 items/s max) so upstream
+        // towers never starve downstream ammonia-core towers on a 4.0 items/s solid-fuel belt.
+        arm.gate = Some((t0x + 1, t0y + 1, "signal-T".into(), belt_temp_limit));
+        arm.circuit = Some(crate::world::store::map_from(json!({"stack_size": 1})));
         for t in tower.tiles() {
             used.insert(t);
         }
@@ -1490,14 +1612,29 @@ pub(crate) fn plan_aquilo_local_boosters(
                     ((t0x, t0y - 1), N, (t0x, t0y - 2)),
                     ((t0x + 2, t0y - 1), N, (t0x + 2, t0y - 2)),
                 ];
-                let Some(buf) = corner_bufs.into_iter().find(|&(bi, _, bc)| {
-                    !tfoot.contains(&bi)
-                        && !tfoot.contains(&bc)
-                        && !heat_ports.contains(&bi)
-                        && !heat_ports.contains(&bc)
-                        && tile_ok(bi, &used)
-                        && tile_ok(bc, &used)
-                }) else {
+                let adj_occ = |t: Tile| -> i64 {
+                    [N, E, S, W]
+                        .into_iter()
+                        .filter(|&d| occupied.contains(&add(t, d, 1)))
+                        .count() as i64
+                };
+                let Some(buf) = corner_bufs
+                    .into_iter()
+                    .filter(|&(bi, _, bc)| {
+                        !tfoot.contains(&bi)
+                            && !tfoot.contains(&bc)
+                            && !heat_ports.contains(&bi)
+                            && !heat_ports.contains(&bc)
+                            && tile_ok(bi, &used)
+                            && tile_ok(bc, &used)
+                    })
+                    .min_by_key(|&(bi, _, bc)| {
+                        (
+                            adj_occ(bi) + adj_occ(bc),
+                            i64::from(grid.at(bi) == b'I') + i64::from(grid.at(bc) == b'I'),
+                        )
+                    })
+                else {
                     continue;
                 };
                 let (bi, _, bc) = buf;
@@ -1539,6 +1676,7 @@ pub(crate) fn plan_aquilo_local_boosters(
 /// `burner-inserter`s reliably grab moving fuel) and routes a yellow `transport-belt` spur to a
 /// thermostat-gated `burner-inserter` (`signal-T < AQUILO_BUS_THERMOSTAT_C`) on the spine tower,
 /// keeping north-bus spine towers permanently supplied once starter chest fuel is consumed.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_aquilo_booster_fuel_spur(
     data: &crate::rules::GameData,
@@ -1549,6 +1687,147 @@ pub(crate) fn plan_aquilo_booster_fuel_spur(
     blocked_extra: &HashSet<Tile>,
     grid: &Grid,
     allow_ocean: bool,
+    temp_limit: i64,
+) -> Result<Vec<Entity>> {
+    plan_aquilo_booster_fuel_spur_ex(
+        data,
+        tower_top_left,
+        source_belts,
+        obstacles,
+        occupied,
+        blocked_extra,
+        grid,
+        allow_ocean,
+        temp_limit,
+        Some(1),
+        false,
+    )
+}
+
+/// Replace three consecutive straight solid-fuel spur belts with an underground
+/// input/output pair and a heat pipe on the vacated middle tile whenever heat pipes
+/// already run on both sides of the belt. This thermally bridges parallel heat-pipe
+/// rows across the fuel belt without changing the belt route or occupied tiles.
+fn bridge_aquilo_spur_belts(
+    data: &crate::rules::GameData,
+    build_entities: &mut Vec<Entity>,
+    heat_pipes: &HashSet<Tile>,
+) -> Result<Vec<Tile>> {
+    if build_entities.len() < 3 {
+        return Ok(Vec::new());
+    }
+    let ug = data.underground_for("transport-belt")?;
+    let mut idx_by_tile: HashMap<Tile, usize> = HashMap::new();
+    let mut next_into: HashMap<Tile, Vec<i64>> = HashMap::new();
+    for (idx, e) in build_entities.iter().enumerate() {
+        if e.name == "transport-belt" && e.w == 1 && e.h == 1 {
+            idx_by_tile.insert(e.tile(), idx);
+        }
+        let flows = e.w == 1
+            && e.h == 1
+            && (e.name.ends_with("transport-belt")
+                || (e.name.ends_with("underground-belt")
+                    && e.ug.as_deref() == Some("output")));
+        if flows {
+            let nxt = add(e.tile(), e.d, 1);
+            next_into.entry(nxt).or_default().push(e.d);
+        }
+    }
+    let mut candidates: Vec<(Tile, usize)> = idx_by_tile.iter().map(|(&t, &i)| (t, i)).collect();
+    candidates.sort_unstable_by_key(|(t, _)| *t);
+    let mut removed = vec![false; build_entities.len()];
+    let mut bridges: Vec<Tile> = Vec::new();
+    for (t0, idx) in candidates {
+        if removed[idx]
+            || build_entities[idx].name != "transport-belt"
+            || build_entities[idx].tile() != t0
+        {
+            continue;
+        }
+        let d = build_entities[idx].d;
+        if d != N && d != E && d != S && d != W {
+            continue;
+        }
+        let t_m1 = add(t0, d, -1);
+        let t_p1 = add(t0, d, 1);
+        let (Some(&j), Some(&k)) = (idx_by_tile.get(&t_m1), idx_by_tile.get(&t_p1)) else {
+            continue;
+        };
+        if removed[j]
+            || removed[k]
+            || build_entities[j].name != "transport-belt"
+            || build_entities[k].name != "transport-belt"
+            || build_entities[j].d != d
+            || build_entities[k].d != d
+            || build_entities[j].tile() != t_m1
+            || build_entities[k].tile() != t_p1
+        {
+            continue;
+        }
+        let (p1, p2) = if d == E || d == W {
+            ((t0.0, t0.1 - 1), (t0.0, t0.1 + 1))
+        } else {
+            ((t0.0 - 1, t0.1), (t0.0 + 1, t0.1))
+        };
+        if !heat_pipes.contains(&p1) || !heat_pipes.contains(&p2) {
+            continue;
+        }
+        if bridges
+            .iter()
+            .any(|b| (b.0 - t0.0).abs() + (b.1 - t0.1).abs() < 10)
+        {
+            continue;
+        }
+        // Converting a belt triple to an underground pair would turn the first tile
+        // into an underground input, which cannot accept a perpendicular side-load.
+        // Skip any triple touched by a perpendicular feeder (e.g. a spur corner turn).
+        let mut has_side_feed = false;
+        for t in [t_m1, t0, t_p1] {
+            if next_into
+                .get(&t)
+                .is_some_and(|dirs| dirs.iter().any(|&fd| fd != d))
+            {
+                has_side_feed = true;
+                break;
+            }
+        }
+        if has_side_feed {
+            continue;
+        }
+        let role = build_entities[idx].role.clone();
+        let mut inp = make(data, &ug, t_m1.0, t_m1.1, d)?.role(&role);
+        inp.ug = Some("input".into());
+        let mut outp = make(data, &ug, t_p1.0, t_p1.1, d)?.role(&role);
+        outp.ug = Some("output".into());
+        build_entities[j] = inp;
+        build_entities[k] = outp;
+        removed[idx] = true;
+        bridges.push(t0);
+    }
+    if !bridges.is_empty() {
+        let mut idx = 0usize;
+        build_entities.retain(|_| {
+            let keep = !removed[idx];
+            idx += 1;
+            keep
+        });
+    }
+    Ok(bridges)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_aquilo_booster_fuel_spur_ex(
+    data: &crate::rules::GameData,
+    tower_top_left: Tile,
+    source_belts: &[Tile],
+    obstacles: &[Entity],
+    occupied: &HashSet<Tile>,
+    blocked_extra: &HashSet<Tile>,
+    grid: &Grid,
+    allow_ocean: bool,
+    temp_limit: i64,
+    tap_stack_size: Option<i64>,
+    heat_cost: bool,
 ) -> Result<Vec<Entity>> {
     if source_belts.is_empty() || !data.belts.contains_key("transport-belt") {
         return Ok(Vec::new());
@@ -1604,7 +1883,7 @@ pub(crate) fn plan_aquilo_booster_fuel_spur(
     nearest_sources.sort_by_key(|&(bx, by)| ((bx - cx).abs() + (by - cy).abs(), bx, by));
     nearest_sources.dedup();
     let mut src_cands: Vec<(Tile, Tile, i64, Tile)> = Vec::new();
-    for sb in nearest_sources.into_iter().take(24) {
+    for sb in nearest_sources.into_iter().take(40) {
         let mut dirs = [N, S, E, W];
         dirs.sort_by_key(|&d| {
             let p = add(sb, d, 1);
@@ -1618,7 +1897,7 @@ pub(crate) fn plan_aquilo_booster_fuel_spur(
                 break;
             }
         }
-        if src_cands.len() >= 10 {
+        if src_cands.len() >= 14 {
             break;
         }
     }
@@ -1651,21 +1930,48 @@ pub(crate) fn plan_aquilo_booster_fuel_spur(
     let gx1 = grid.x0 + grid.w as i64 - 1;
     let gy1 = grid.y0 + grid.h as i64 - 1;
     let bounds = (
-        (bx0 - 16).max(gx0),
-        (by0 - 16).max(gy0),
-        (bx1 + 16).min(gx1),
-        (by1 + 16).min(gy1),
+        (bx0 - 20).max(gx0),
+        (by0 - 20).max(gy0),
+        (bx1 + 20).min(gx1),
+        (by1 + 20).min(gy1),
     );
+    let mut non_heat_occ: HashSet<Tile> = HashSet::new();
+    let mut heat_present: HashSet<Tile> = HashSet::new();
+    for ob in obstacles {
+        if ob.name == HEAT_PIPE || ob.name == HEATING_TOWER {
+            heat_present.extend(ob.tiles());
+        } else {
+            non_heat_occ.extend(ob.tiles());
+        }
+    }
+    let has_adj_heat = |t: Tile| -> bool {
+        (-1..=1).any(|dx| (-1..=1).any(|dy| heat_present.contains(&(t.0 + dx, t.1 + dy))))
+    };
+    let endpoint_tiles: HashSet<Tile> = dst_cands
+        .iter()
+        .flat_map(|&(ins, _, belt)| [ins, belt])
+        .chain(src_cands.iter().flat_map(|&(_, ti, _, ss)| [ti, ss]))
+        .collect();
     let mut base_blocked: HashSet<Tile> = HashSet::new();
     for y in bounds.1..=bounds.3 {
         for x in bounds.0..=bounds.2 {
             let t = (x, y);
             if !tile_ok(t) {
                 base_blocked.insert(t);
+            } else if !endpoint_tiles.contains(&t)
+                && !has_adj_heat(t)
+                && ((non_heat_occ.contains(&(x, y - 1)) && non_heat_occ.contains(&(x, y + 1)))
+                    || (non_heat_occ.contains(&(x - 1, y)) && non_heat_occ.contains(&(x + 1, y))))
+            {
+                // Avoid squeezing a fuel spur into a sealed 1-tile crack between two non-heat
+                // walls (e.g. parallel belts) where no heat-pipe can ever touch it.
+                base_blocked.insert(t);
             }
         }
     }
-    let base_router = BeltRouter::new(data, "transport-belt", obstacles, bounds, &base_blocked, true)?;
+    let _ = heat_cost;
+    let mut base_router = BeltRouter::new(data, "transport-belt", obstacles, bounds, &base_blocked, true)?;
+    base_router.set_heat_cost(false);
     for &(dst_ins, dst_dir, dst_belt) in dst_cands.iter().take(6) {
         for &(_, tap_ins, tap_dir, src_spur) in &src_cands {
             if tap_ins == dst_ins || tap_ins == dst_belt || src_spur == dst_ins {
@@ -1682,6 +1988,8 @@ pub(crate) fn plan_aquilo_booster_fuel_spur(
             else {
                 continue;
             };
+            router.set_heat_cost(false);
+            router.set_no_ug_start(true);
             let goal_dir = opposite(dst_dir);
             let d_in = if src_spur == dst_belt && tap_dir == dst_dir {
                 match dst_dir {
@@ -1694,14 +2002,67 @@ pub(crate) fn plan_aquilo_booster_fuel_spur(
             let Ok(res) = router.route(src_spur, d_in, dst_belt, goal_dir, 12_000) else {
                 continue;
             };
-            if res.entities.is_empty() || res.entities.len() > 120 {
+            if res.entities.is_empty() || res.entities.len() > 180 {
                 continue;
             }
-            let tap = make(data, "burner-inserter", tap_ins.0, tap_ins.1, opposite(tap_dir))?
+            // The tap inserter must drop onto a surface transport belt. Starting the spur
+            // with an underground hood leaves the inserted fuel stuck/invisible on the hood.
+            if !res
+                .entities
+                .iter()
+                .any(|e| e.tile() == src_spur && e.name == "transport-belt")
+            {
+                continue;
+            }
+            // Reject self-sandwiching hairpin routes where any spur belt has no heat-reachable
+            // halo tile (e.g. a 1x2 pocket sealed off between the spur and its source belt).
+            let spur_tiles: HashSet<Tile> = res
+                .entities
+                .iter()
+                .flat_map(|e| e.tiles())
+                .chain([tap_ins, dst_ins])
+                .collect();
+            let can_reach_heat = |start: Tile| -> bool {
+                if heat_present.contains(&start) {
+                    return true;
+                }
+                if !tile_ok(start) || spur_tiles.contains(&start) {
+                    return false;
+                }
+                let mut seen: HashSet<Tile> = HashSet::from([start]);
+                let mut q: VecDeque<Tile> = VecDeque::from([start]);
+                while let Some(cur) = q.pop_front() {
+                    if (cur.0 - start.0).abs() + (cur.1 - start.1).abs() >= 5 || seen.len() >= 24 {
+                        return true;
+                    }
+                    for d in [N, E, S, W] {
+                        let nb = add(cur, d, 1);
+                        if heat_present.contains(&nb) {
+                            return true;
+                        }
+                        if tile_ok(nb) && !spur_tiles.contains(&nb) && seen.insert(nb) {
+                            q.push_back(nb);
+                        }
+                    }
+                }
+                false
+            };
+            let all_heatable = res.entities.iter().all(|e| {
+                let t = e.tile();
+                (-1..=1).any(|dx| (-1..=1).any(|dy| can_reach_heat((t.0 + dx, t.1 + dy))))
+            });
+            if !all_heatable {
+                continue;
+            }
+            let mut tap = make(data, "burner-inserter", tap_ins.0, tap_ins.1, opposite(tap_dir))?
                 .role("aquilo-booster-fuel");
+            if let Some(ss) = tap_stack_size {
+                tap.circuit = Some(crate::world::store::map_from(json!({"stack_size": ss})));
+            }
             let mut dst = make(data, "burner-inserter", dst_ins.0, dst_ins.1, dst_dir)?
                 .role("aquilo-booster-fuel");
-            dst.gate = Some((cx, cy, "signal-T".into(), AQUILO_BUS_THERMOSTAT_C));
+            dst.gate = Some((cx, cy, "signal-T".into(), temp_limit));
+            dst.circuit = Some(crate::world::store::map_from(json!({"stack_size": 1})));
             let mut out = Vec::with_capacity(res.entities.len() + 2);
             out.push(tap);
             out.push(dst);
@@ -1714,6 +2075,307 @@ pub(crate) fn plan_aquilo_booster_fuel_spur(
     Ok(Vec::new())
 }
 
+/// Along a newly routed solid-fuel spur, place relay heating towers beside the
+/// spur belt at bounded spacing so the fuel line ignites top-down: each lit relay
+/// (thermostat `temp_limit`) warms the next belt segment and relay until the
+/// destination tower receives fuel. Relay towers have no starter chest; they burn
+/// solid fuel picked from the same spur belt with a stack-1 burner arm.
+#[allow(clippy::too_many_arguments)]
+fn plan_aquilo_spur_relay_towers(
+    data: &crate::rules::GameData,
+    spur: &[Entity],
+    tower_role: &str,
+    temp_limit: i64,
+    occupied: &HashSet<Tile>,
+    blocked: &HashSet<Tile>,
+    reserved: &HashSet<Tile>,
+    grid: &Grid,
+    allow_ocean: bool,
+) -> Result<Vec<Entity>> {
+    // Maximum belt distance between two heat sources on the chain. At the live
+    // 2 C/hop decay and 32 C thaw threshold a 160 C tower reaches ~64 hops, so
+    // 28 tiles (56 hops) leaves margin and splits long roots into bounded links.
+    const RELAY_SPACING: i64 = 28;
+    let path: Vec<(Tile, &Entity)> = spur
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.name.as_str(),
+                "transport-belt" | "underground-belt" | "splitter"
+            )
+        })
+        .map(|e| (e.tile(), e))
+        .collect();
+    if path.len() < 8 {
+        return Ok(Vec::new());
+    }
+    let mut dists: Vec<i64> = Vec::with_capacity(path.len());
+    let mut cum = 0i64;
+    for (i, &(t, _)) in path.iter().enumerate() {
+        if i > 0 {
+            let prev = path[i - 1].0;
+            cum += ((t.0 - prev.0).abs() + (t.1 - prev.1).abs()).max(1);
+        }
+        dists.push(cum);
+    }
+    let total = cum;
+    if total <= RELAY_SPACING {
+        return Ok(Vec::new());
+    }
+    let path_set: HashSet<Tile> = spur.iter().flat_map(Entity::tiles).collect();
+    let mut used: HashSet<Tile> = occupied.clone();
+    used.extend(path_set.iter().copied());
+    let tile_ok = |t: Tile, used: &HashSet<Tile>| -> bool {
+        if used.contains(&t) || blocked.contains(&t) {
+            return false;
+        }
+        match grid.at(t) {
+            b'.' | b'R' | b'T' | b'M' => true,
+            b'I' => allow_ocean,
+            _ => false,
+        }
+    };
+    let mut out: Vec<Entity> = Vec::new();
+    let mut next_at = RELAY_SPACING;
+    while next_at + RELAY_SPACING / 2 <= total {
+        let mut cand_idx: Vec<usize> = (0..path.len()).collect();
+        cand_idx.sort_by_key(|&i| ((dists[i] - next_at).abs(), path[i].0));
+        let mut placed = false;
+        for i in cand_idx.into_iter().take(12) {
+            let e = path[i].1;
+            if e.name != "transport-belt" {
+                continue;
+            }
+            let belt = path[i].0;
+            for side in [S, N, E, W] {
+                let arm = add(belt, side, 1);
+                let (t0x, t0y) = match side {
+                    S => (belt.0 - 1, belt.1 + 2),
+                    N => (belt.0 - 1, belt.1 - 4),
+                    E => (belt.0 + 2, belt.1 - 1),
+                    W => (belt.0 - 4, belt.1 - 1),
+                    _ => continue,
+                };
+                if !tile_ok(arm, &used) || reserved.contains(&arm) {
+                    continue;
+                }
+                // Normally the tower sits at the original side offset; if its
+                // footprint would block a reserved bus lane row, try one-tile
+                // shifts that keep it attached to the same fuel arm.
+                let mut chosen: Option<(i64, i64, Vec<Tile>)> = None;
+                for (ox, oy) in [(0, 0), (0, 1), (0, -1), (1, 0), (-1, 0)] {
+                    let (tx, ty) = (t0x + ox, t0y + oy);
+                    let foot: Vec<Tile> = (0..3)
+                        .flat_map(|dx| (0..3).map(move |dy| (tx + dx, ty + dy)))
+                        .collect();
+                    if foot.iter().any(|t| reserved.contains(t))
+                        || !foot.iter().all(|t| tile_ok(*t, &used))
+                    {
+                        continue;
+                    }
+                    let attached = foot
+                        .iter()
+                        .any(|t| (t.0 - arm.0).abs() + (t.1 - arm.1).abs() == 1);
+                    if !attached {
+                        continue;
+                    }
+                    chosen = Some((tx, ty, foot));
+                    break;
+                }
+                let Some((tx, ty, foot)) = chosen else {
+                    continue;
+                };
+                let tower = make(data, HEATING_TOWER, tx, ty, N)?.role(tower_role);
+                let mut rel_arm = make(data, "burner-inserter", arm.0, arm.1, opposite(side))?
+                    .role("aquilo-booster-fuel");
+                rel_arm.gate = Some((tx + 1, ty + 1, "signal-T".into(), temp_limit));
+                rel_arm.circuit = Some(crate::world::store::map_from(json!({"stack_size": 1})));
+                for t in foot.iter().copied().chain(std::iter::once(arm)) {
+                    used.insert(t);
+                }
+                out.push(tower);
+                out.push(rel_arm);
+                placed = true;
+                break;
+            }
+            if placed {
+                break;
+            }
+        }
+        if !placed {
+            break;
+        }
+        next_at += RELAY_SPACING;
+    }
+    Ok(out)
+}
+
+/// Bus- and plan-derived zones used by the Aquilo heat step. Every boundary is
+/// computed from live `BusState` lane rows/feeds/module boxes and the current plan's
+/// module ids (no map-absolute coordinates, fixed plan names or tower counts), so
+/// translating or reshaping the base moves every zone with it.
+#[derive(Clone, Debug, PartialEq)]
+struct AquiloHeatRegions {
+    /// The bus already carries a second (`top`) solid-fuel lane, i.e. this is a late
+    /// bus expansion (p4/p5 in the stage-15 layout): a new north solid-fuel lane was
+    /// added on top of the base single-fuel-lane bus.
+    late_expansion: bool,
+    /// A previous plan's modules already extend the bus east of the top solid-fuel
+    /// lane feed (second late expansion, p5+): skip extra planet-wide relay towers.
+    second_late_expansion: bool,
+    /// Last feed column on the first (base) solid-fuel lane. East live-spur chains
+    /// start beyond it: one lane-group pitch east for the south corridor, two for the
+    /// upper-bus corridor.
+    first_sf_last_feed_x: i64,
+    /// First row south of the bus module band (bus corridor `slot_y` plus two
+    /// lane-group pitches); towers/belts at or below it belong to the south corridor.
+    south_band_y: i64,
+    /// Row below which belts are in the upper-bus corridor (first solid-fuel lane
+    /// row plus two lane-group pitches): north of this row is the upper-east zone.
+    upper_band_y: i64,
+    /// West boundary of the late east expansion: east edge of the base module boxes
+    /// (modules west of the top solid-fuel lane feed) minus half a bus slot gap, so
+    /// towers in the corridor just west of the expanded module row are included.
+    east_tower_x: i64,
+    /// Far-east sub-zone inside the current plan's module span (first quarter of the
+    /// span) used to skip relays already within tower range.
+    east_far_x: i64,
+    /// Northmost bus lane row.
+    top_lane_row: i64,
+    /// Row of the topmost solid-fuel lane.
+    top_sf_lane_row: i64,
+    /// Row separating the south and north halves of the bus lane rows; non-critical
+    /// freezing points at or north of it are far-north bus-lane belts.
+    north_half_row: i64,
+}
+
+fn aquilo_heat_regions(plan: &Plan, st: Option<&BusState>) -> AquiloHeatRegions {
+    let Some(st) = st else {
+        return AquiloHeatRegions {
+            late_expansion: false,
+            second_late_expansion: false,
+            first_sf_last_feed_x: 0,
+            south_band_y: 0,
+            upper_band_y: 0,
+            east_tower_x: 0,
+            east_far_x: 0,
+            top_lane_row: 0,
+            top_sf_lane_row: 0,
+            north_half_row: i64::MIN,
+        };
+    };
+    let geom = st.geom();
+    let solid_lanes: Vec<&crate::geometry::bus_layout::Lane> =
+        st.lanes.iter().filter(|l| l.item == "solid-fuel").collect();
+    let late_expansion = solid_lanes.len() >= 2;
+    let fallback_lane = st.lanes.iter().map(|l| l.index).min().unwrap_or(0);
+    let first_sf = solid_lanes.iter().map(|l| l.index).min().unwrap_or(fallback_lane);
+    let top_sf = solid_lanes.iter().map(|l| l.index).max().unwrap_or(first_sf);
+    let first_sf_row = geom.lane_row(first_sf);
+    let top_sf_lane_row = geom.lane_row(top_sf);
+    let lane_feed_max = |lane: i64| -> i64 {
+        st.feeds
+            .iter()
+            .filter(|f| f.lane == lane)
+            .map(|f| f.c)
+            .max()
+            .or_else(|| st.lanes.iter().find(|l| l.index == lane).map(|l| l.fc))
+            .unwrap_or(0)
+    };
+    let first_sf_last_feed_x = lane_feed_max(first_sf);
+    let top_sf_feed_x = lane_feed_max(top_sf);
+    let current_prefix = format!("{}:", plan.id);
+    let current_mods: Vec<&crate::geometry::bus_layout::ModuleRec> = st
+        .modules
+        .iter()
+        .filter(|m| m.id.starts_with(current_prefix.as_str()))
+        .collect();
+    let current_min_x = current_mods.iter().map(|m| m.x).min();
+    let current_max_end_x = current_mods.iter().map(|m| m.x + m.width).max();
+    let slot_gap = st.slot_gap.max(0);
+    let prior_max_end_x = st.modules.iter().map(|m| m.x + m.width).max().unwrap_or(st.x0);
+    let base_east_x = st
+        .modules
+        .iter()
+        .filter(|m| m.x + m.width <= top_sf_feed_x)
+        .map(|m| m.x + m.width)
+        .max();
+    let east_tower_x = base_east_x
+        .map(|bx| bx - slot_gap / 2)
+        .or_else(|| current_min_x.map(|mn| mn - slot_gap))
+        .unwrap_or(prior_max_end_x);
+    let east_far_x = match (current_min_x, current_max_end_x) {
+        (Some(mn), Some(mx)) if mx > mn => mn + (mx - mn) / 4,
+        _ => east_tower_x,
+    };
+    let second_late_expansion = late_expansion
+        && st
+            .modules
+            .iter()
+            .any(|m| !m.id.starts_with(current_prefix.as_str()) && m.x + m.width > top_sf_feed_x);
+    let mut lane_rows: Vec<i64> = st.lanes.iter().map(|l| geom.lane_row(l.index)).collect();
+    lane_rows.sort_unstable_by(|a, b| b.cmp(a));
+    let north_half_row = lane_rows.get(lane_rows.len() / 2).copied().unwrap_or(i64::MIN);
+    let top_lane_row = lane_rows.iter().min().copied().unwrap_or(0);
+    AquiloHeatRegions {
+        late_expansion,
+        second_late_expansion,
+        first_sf_last_feed_x,
+        south_band_y: geom.slot_y() + 2 * GROUP_PITCH,
+        upper_band_y: first_sf_row + 2 * GROUP_PITCH,
+        east_tower_x,
+        east_far_x,
+        top_lane_row,
+        top_sf_lane_row,
+        north_half_row,
+    }
+}
+
+/// Pick one top-lane tap tile per open vertical corridor between consecutive bus
+/// module boxes (the slot gaps), choosing the lane tile nearest each gap centre.
+/// Falls back to all lane tiles when no gap contains a lane tile.
+fn aquilo_top_lane_gate_tiles(
+    all: &[Tile],
+    modules: &[crate::geometry::bus_layout::ModuleRec],
+) -> Vec<Tile> {
+    let mut mod_spans: Vec<(i64, i64)> = modules
+        .iter()
+        .map(|m| (m.x, m.x + m.width))
+        .collect();
+    mod_spans.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (x0, x1) in mod_spans {
+        if let Some(last) = merged.last_mut() {
+            if x0 <= last.1 {
+                last.1 = last.1.max(x1);
+                continue;
+            }
+        }
+        merged.push((x0, x1));
+    }
+    let mut gates: Vec<Tile> = Vec::new();
+    for pair in merged.windows(2) {
+        let gap0 = pair[0].1;
+        let gap1 = pair[1].0;
+        if gap1 <= gap0 {
+            continue;
+        }
+        let center2 = gap0 + gap1;
+        if let Some(t) = all
+            .iter()
+            .copied()
+            .filter(|t| t.0 >= gap0 && t.0 < gap1)
+            .min_by_key(|t| ((2 * t.0 - center2).abs(), t.0))
+        {
+            if !gates.contains(&t) {
+                gates.push(t);
+            }
+        }
+    }
+    gates.sort_unstable();
+    if gates.is_empty() { all.to_vec() } else { gates }
+}
+
 fn run_aquilo_heat(
     ctx: &LogisticsContext,
     plan: &mut Plan,
@@ -1722,6 +2384,8 @@ fn run_aquilo_heat(
 ) -> Result<Json> {
     let data = ctx.data();
     let surface = ctx.surface();
+    let regions = aquilo_heat_regions(&*plan, ctx.bus_state(None).as_ref());
+    let heat_only = plan.steps[index].params.get("_heat_only") == Some(&json!(true));
     let mut entities: Vec<Entity> = Vec::new();
     let mut seen: HashSet<(String, i64, i64)> = HashSet::new();
     let mut push_entity = |e: Entity| {
@@ -1740,6 +2404,7 @@ fn run_aquilo_heat(
     }
     let mut power_tiles: HashSet<Tile> = HashSet::new();
     let mut power_heat_keepout: HashSet<Tile> = HashSet::new();
+    let mut power_reserve_tile: Option<Tile> = None;
     let mut power_water_targets: Vec<Tile> = Vec::new();
     let mut ht_steps: Vec<PlanStep> = plan
         .steps
@@ -1778,6 +2443,9 @@ fn run_aquilo_heat(
                 }
                 for e in lay.entities {
                     if is_ht_power {
+                        if e.name == "wooden-chest" && e.role == "power-reserve" {
+                            power_reserve_tile = Some(e.tile());
+                        }
                         for t in e.tiles() {
                             power_tiles.insert(t);
                             if matches!(e.name.as_str(), HEAT_PIPE | HEATING_TOWER | "heat-exchanger") {
@@ -1822,9 +2490,25 @@ fn run_aquilo_heat(
             }
         }
     }
+    let local_sf_step_ids: HashSet<String> = plan
+        .steps
+        .iter()
+        .filter(|s| {
+            s.status == "done"
+                && s.kind == "sa_cryo"
+                && (s.params.get("target").and_then(Json::as_str) == Some("solid-fuel")
+                    || s.params.get("recipe").and_then(Json::as_str)
+                        == Some("solid-fuel-from-ammonia"))
+        })
+        .map(|s| format!("{}:{}", plan.id, s.id))
+        .collect();
     let mut fuel_belts: Vec<Tile> = Vec::new();
     let mut yellow_fuel_belts: Vec<Tile> = Vec::new();
+    let mut local_sf_belts: Vec<Tile> = Vec::new();
+    let mut chained_spur_belts: Vec<Tile> = Vec::new();
     let mut fuel_belt_set: HashSet<Tile> = HashSet::new();
+    let mut local_sf_set: HashSet<Tile> = HashSet::new();
+    let mut chained_spur_set: HashSet<Tile> = HashSet::new();
     if let Some(assets) = ctx.with_snap(|snap| {
         snap.assets
             .assets
@@ -1833,6 +2517,21 @@ fn run_aquilo_heat(
             .cloned()
             .collect::<Vec<_>>()
     }) {
+        let existing_ht_centers: Vec<Tile> = assets
+            .iter()
+            .filter(|a| a.name == HEATING_TOWER)
+            .map(|a| (a.x + a.w / 2, a.y + a.h / 2))
+            .collect();
+        let tower_bi_tiles: HashSet<Tile> = assets
+            .iter()
+            .filter(|a| {
+                a.name == "burner-inserter"
+                    && existing_ht_centers
+                        .iter()
+                        .any(|&(hx, hy)| (a.x - hx).abs() <= 2 && (a.y - hy).abs() <= 2)
+            })
+            .map(|a| (a.x, a.y))
+            .collect();
         for a in assets {
             if fuel_step_ids.contains(&a.module_id) && data.belts.contains_key(&a.name) {
                 if fuel_belt_set.insert((a.x, a.y)) {
@@ -1841,8 +2540,50 @@ fn run_aquilo_heat(
                         yellow_fuel_belts.push((a.x, a.y));
                     }
                 }
+            } else if local_sf_step_ids.contains(&a.module_id)
+                && a.name == "transport-belt"
+                && local_sf_set.insert((a.x, a.y))
+            {
+                local_sf_belts.push((a.x, a.y));
+            } else if a.module_id.starts_with("aquilo_heat:")
+                && a.name == "transport-belt"
+                && ![(0, -1), (1, 0), (0, 1), (-1, 0)]
+                    .iter()
+                    .any(|&(dx, dy)| tower_bi_tiles.contains(&(a.x + dx, a.y + dy)))
+                && chained_spur_set.insert((a.x, a.y))
+            {
+                chained_spur_belts.push((a.x, a.y));
             }
             push_entity(Entity::new(&a.name, a.x, a.y, a.w, a.h, N));
+        }
+    }
+    // Propagate `power_tiles` & `power_heat_keepout` across ALL existing heat-conducting
+    // entities already connected to `heating_tower_power` (e.g., a 1-tile power-side spur
+    // placed in an earlier plan such as p4). Running AFTER `ctx.with_snap` loads prior
+    // `aquilo_heat:*` assets ensures later plans (p5+) never treat a power-side spur as
+    // `bus_heat` and bridge the 540°C steam power loop into the planet-wide bus network.
+    if !power_heat_keepout.is_empty() {
+        let existing_heat_tiles: HashSet<Tile> = entities
+            .iter()
+            .filter(|e| matches!(e.name.as_str(), HEAT_PIPE | HEATING_TOWER | "heat-exchanger"))
+            .flat_map(|e| e.tiles())
+            .collect();
+        let mut q: VecDeque<Tile> = power_tiles
+            .iter()
+            .copied()
+            .filter(|t| existing_heat_tiles.contains(t))
+            .collect();
+        let mut visited: HashSet<Tile> = q.iter().copied().collect();
+        while let Some(cur) = q.pop_front() {
+            power_tiles.insert(cur);
+            power_heat_keepout.insert(cur);
+            for d in [N, E, S, W] {
+                let nb = add(cur, d, 1);
+                power_heat_keepout.insert(nb);
+                if existing_heat_tiles.contains(&nb) && visited.insert(nb) {
+                    q.push_back(nb);
+                }
+            }
         }
     }
     let mut north_fuel_belts: Vec<Tile> = Vec::new();
@@ -1856,6 +2597,9 @@ fn run_aquilo_heat(
                     if e.y == ly && e.role == "bus-lane" && data.belts.contains_key(&e.name) {
                         if north_fuel_set.insert(e.tile()) {
                             north_fuel_belts.push(e.tile());
+                            if e.name == "transport-belt" && fuel_belt_set.insert(e.tile()) {
+                                yellow_fuel_belts.push(e.tile());
+                            }
                         }
                     }
                 }
@@ -1865,11 +2609,38 @@ fn run_aquilo_heat(
     if fuel_belts.is_empty() {
         fuel_belts = north_fuel_belts.clone();
     }
+    let top_sf_belts: Vec<Tile> = if let Some(st) = ctx.bus_state(None).filter(|b| b.aquilo_heat) {
+        if let Some(idx) = st
+            .lanes
+            .iter()
+            .filter(|l| l.item == "solid-fuel")
+            .map(|l| l.index)
+            .max()
+        {
+            let y = st.geom().lane_row(idx);
+            let all: Vec<Tile> = north_fuel_belts
+                .iter()
+                .copied()
+                .filter(|t| t.1 == y)
+                .collect();
+            // Tap the top solid-fuel lane only at the vertical corridors between bus
+            // module boxes (the open slot gaps between consecutive modules): those are
+            // the plan-derived columns where a spur belt can descend between modules
+            // instead of crossing them. Falls back to the whole lane when no gap tile is
+            // available on the lane row.
+            aquilo_top_lane_gate_tiles(&all, &st.modules)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
 
     let mut all_heat_sources: HashSet<Tile> = HashSet::new();
     let mut all_existing_heat: HashSet<Tile> = HashSet::new();
     let mut occupied: HashSet<Tile> = HashSet::new();
     let mut all_freezing: Vec<Vec<Tile>> = Vec::new();
+    let mut critical_relay_tiles: HashSet<Tile> = HashSet::new();
     let mut offshore_intakes: HashSet<Tile> = HashSet::new();
     let mut existing_poles: Vec<(Tile, f64, f64)> = Vec::new();
     for e in &entities {
@@ -1889,8 +2660,28 @@ fn run_aquilo_heat(
             all_existing_heat.extend(foot.iter().copied());
         } else if e.name == "offshore-pump" {
             offshore_intakes.extend(offshore_intake_tiles(e.tile(), e.d));
+            let f2 = add(e.tile(), e.d, 2);
+            let side = if e.d == N || e.d == S { E } else { S };
+            offshore_intakes.insert(f2);
+            offshore_intakes.insert(add(f2, side, 1));
+            offshore_intakes.insert(add(f2, opposite(side), 1));
         }
         if entity_heating_kw(&e.name, &data) > 0.0 || e.name == "electric-furnace" {
+            if matches!(
+                e.name.as_str(),
+                "pipe"
+                    | "pipe-to-ground"
+                    | "pump"
+                    | "pumpjack"
+                    | "offshore-pump"
+                    | "cryogenic-plant"
+                    | "chemical-plant"
+                    | "assembling-machine-3"
+                    | "electric-furnace"
+                    | "rocket-silo"
+            ) {
+                critical_relay_tiles.extend(foot.iter().copied());
+            }
             all_freezing.push(foot);
         }
     }
@@ -1927,19 +2718,63 @@ fn run_aquilo_heat(
         .bus_state(None)
         .map(|b| b.pole)
         .unwrap_or_else(|| tech.best("pole", &data, None));
+    // Exclude unfed standalone heating-towers (such as a robonet bootstrap tower with no
+    // adjacent burner-inserter) from active bus boosters so pad/bus booster passes place
+    // real thermostat-gated fueled towers and hop counts never treat dead towers as sources.
+    let burner_inserter_tiles: Vec<Tile> = entities
+        .iter()
+        .filter(|e| e.name == "burner-inserter")
+        .map(Entity::tile)
+        .collect();
+    let is_fueled_tower = |e: &Entity| {
+        let cx = e.x + e.w / 2;
+        let cy = e.y + e.h / 2;
+        burner_inserter_tiles
+            .iter()
+            .any(|&(ix, iy)| (ix - cx).abs() <= 2 && (iy - cy).abs() <= 2)
+    };
     let existing_bus_towers: Vec<Tile> = entities
         .iter()
         .filter(|e| {
             e.name == HEATING_TOWER
                 && !e.tiles().any(|t| power_tiles.contains(&t))
+                && is_fueled_tower(e)
         })
         .map(|e| (e.x + e.w / 2, e.y + e.h / 2))
         .collect();
-    let existing_bus_heat_sources: HashSet<Tile> = all_heat_sources
+    let existing_bus_heat_sources: HashSet<Tile> = entities
         .iter()
-        .copied()
-        .filter(|t| !power_tiles.contains(t))
+        .filter(|e| {
+            e.name == HEATING_TOWER
+                && !e.tiles().any(|t| power_tiles.contains(&t))
+                && is_fueled_tower(e)
+        })
+        .flat_map(|e| {
+            if e.w == 3 && e.h == 3 {
+                heating_tower_conduction_tiles(e.x, e.y).to_vec()
+            } else {
+                e.tiles().collect()
+            }
+        })
         .collect();
+    let mut pad_apron: HashSet<Tile> = HashSet::new();
+    let mut pad_clear_3: HashSet<Tile> = HashSet::new();
+    for e in &entities {
+        if e.name == "cargo-landing-pad" {
+            let (px, py, pw, ph) = (e.x, e.y, e.w, e.h);
+            for y in (py - 3)..(py + ph + 3) {
+                for x in (px - 3)..(px + pw + 3) {
+                    if x >= px && x < px + pw && y >= py && y < py + ph {
+                        continue;
+                    }
+                    pad_clear_3.insert((x, y));
+                    if x >= px - 2 && x < px + pw + 2 && y >= py - 2 && y < py + ph + 2 {
+                        pad_apron.insert((x, y));
+                    }
+                }
+            }
+        }
+    }
     let step_id = plan.steps[index].id.clone();
     let label = format!("aquilo_heat:{}:{step_id}", plan.id);
     let mut last_reason = String::new();
@@ -1947,15 +2782,47 @@ fn run_aquilo_heat(
         let mut build_entities: Vec<Entity> = Vec::new();
         let mut iter_occupied = occupied.clone();
         let mut iter_blocked = blocked_extra.clone();
+        let mut iter_chained_spurs = chained_spur_belts.clone();
         let mut heat_sources = all_heat_sources.clone();
         let mut existing_heat = all_existing_heat.clone();
         let mut freezing = all_freezing.clone();
         let mut booster_count = 0usize;
+        let mut pending_spur_towers: Vec<(Tile, i64)> = Vec::new();
+        let mut pending_outpost_towers: HashSet<Tile> = HashSet::new();
 
         // Place distributed thermostat-gated bus booster heating-towers along the solid-fuel
         // belt when `heating_tower_power` is present, keeping the 500°C steam power loop
         // thermally isolated from the 30°C bus thawing network across ALL subsequent plans.
-        if !power_tiles.is_empty()
+        if heat_only {
+            heat_sources = existing_bus_heat_sources.clone();
+            existing_heat.retain(|t| !power_tiles.contains(t));
+            freezing.retain(|foot| !foot.iter().all(|t| power_tiles.contains(t)));
+            iter_blocked.extend(power_heat_keepout.iter().copied());
+            // p4/p5 late expansions add new north bus solid-fuel lanes. The warm-up step
+            // runs before the final heat step that places the lane fuse towers, so keep
+            // warm-up heat pipes off those lanes (and reserve their north-side burner-arm
+            // row) instead of sealing the tower slots before the final heat step sees them.
+            if let Some(st) = ctx
+                .bus_state(None)
+                .filter(|b| b.aquilo_heat)
+            {
+                let solid_lanes: Vec<(i64, i64)> = st
+                    .lanes
+                    .iter()
+                    .filter(|l| l.item == "solid-fuel")
+                    .map(|l| (st.geom().lane_row(l.index), l.fc))
+                    .collect();
+                if !solid_lanes.is_empty() {
+                    let solid_rows: HashSet<i64> = solid_lanes.iter().map(|&(y, _)| y).collect();
+                    freezing.retain(|foot| !foot.iter().any(|t| solid_rows.contains(&t.1)));
+                    for &(y, fc) in &solid_lanes {
+                        for x in (fc - 2)..=(st.end_x + 1) {
+                            iter_blocked.insert((x, y - 1));
+                        }
+                    }
+                }
+            }
+        } else if !power_tiles.is_empty()
             && (!fuel_belts.is_empty() || !existing_bus_heat_sources.is_empty())
             && tech.recipe_enabled(HEATING_TOWER)
         {
@@ -1974,7 +2841,25 @@ fn run_aquilo_heat(
                         (mn, mx)
                     });
                 let span = (bus_max_x - bus_min_x).max(1);
-                let mut target_xs = if span >= 100 {
+                let bus_b = ctx.bus_state(None).map(|b| b.b).unwrap_or(0);
+                let mut mid_fuel_ys: Vec<i64> = fuel_belts
+                    .iter()
+                    .filter(|&&(fx, _)| fx >= bus_min_x && fx <= bus_max_x)
+                    .map(|&(_, fy)| fy)
+                    .collect();
+                mid_fuel_ys.sort_unstable();
+                let fuel_belt_far_south = !mid_fuel_ys.is_empty()
+                    && mid_fuel_ys[mid_fuel_ys.len() / 2] > bus_b + 24;
+                let mut target_xs = if fuel_belt_far_south {
+                    // When the fuel belt detoured south past a landing pad (e.g. y=32), place
+                    // only 2 belt-warming boosters there and let the factory-core booster pass
+                    // place high-value boosters directly beside the chemical plants / furnaces.
+                    if span >= 60 {
+                        vec![bus_min_x + span / 4, bus_min_x + (span * 3) / 4]
+                    } else {
+                        vec![bus_min_x + span / 2]
+                    }
+                } else if span >= 100 {
                     vec![
                         bus_min_x + span / 12,
                         bus_min_x + (span * 29) / 100,
@@ -2010,6 +2895,7 @@ fn run_aquilo_heat(
                     &grid,
                     allow_ocean,
                     &existing_bus_towers,
+                    AQUILO_BUS_BELT_THERMOSTAT_C,
                 )?
             } else {
                 (Vec::new(), HashSet::new())
@@ -2038,8 +2924,11 @@ fn run_aquilo_heat(
 
                 // Place belt-fed north-bus booster(s) directly beside the north `solid-fuel`
                 // bus lane (when distinct from south `fuel_belts`) so the north bus lanes
-                // (`ice`, `lithium-plate`, `solid-fuel`) thaw immediately.
-                if !north_fuel_belts.is_empty() && north_fuel_belts != fuel_belts {
+                // (`ice`, `lithium-plate`, `solid-fuel`) thaw immediately. Skip on late
+                // expansions (a second top solid-fuel bus lane exists) where `cryo_boost`
+                // already covers the east cryo row.
+                let late_expansion = regions.late_expansion;
+                if !late_expansion && !north_fuel_belts.is_empty() && north_fuel_belts != fuel_belts {
                     let nmin = north_fuel_belts.iter().map(|t| t.0).min().unwrap();
                     let nmax = north_fuel_belts.iter().map(|t| t.0).max().unwrap();
                     let nspan = (nmax - nmin).max(1);
@@ -2056,6 +2945,7 @@ fn run_aquilo_heat(
                         &grid,
                         allow_ocean,
                         &bus_tower_centers,
+                        AQUILO_BUS_BELT_THERMOSTAT_C,
                     )?;
                     if !ntiles.is_empty() {
                         for e in &nboost {
@@ -2071,33 +2961,57 @@ fn run_aquilo_heat(
                     }
                 }
 
-                // Cover any cryogenic-plant sitting in a thermal gap (>24 tiles from existing
-                // belt-fed bus boosters, e.g. `solid-fuel-from-ammonia`) with a local booster so
-                // fuel synthesis thaws rapidly without bunching redundant east-side towers.
-                let cryo_centers: Vec<Tile> = entities
+                // Cover core production machines (chemical plants, furnaces, cryogenic plants,
+                // assemblers, rocket silos) sitting >20 tiles from existing fueled boosters so
+                // ammonia/crude-oil synthesis and east bus expansion always have a close booster.
+                let mut cryo_centers: Vec<Tile> = entities
                     .iter()
-                    .filter(|e| e.name == "cryogenic-plant")
+                    .filter(|e| {
+                        matches!(
+                            e.name.as_str(),
+                            "chemical-plant"
+                                | "electric-furnace"
+                                | "cryogenic-plant"
+                                | "assembling-machine-3"
+                                | "rocket-silo"
+                        ) && !e.tiles().any(|t| power_tiles.contains(&t))
+                    })
                     .map(|e| (e.x + e.w / 2, e.y + e.h / 2))
                     .collect();
+                cryo_centers.sort_unstable();
+                let mut cryo_blocked = iter_blocked.clone();
+                cryo_blocked.extend(pad_clear_3.iter().copied());
+                // On late-stage bus expansions (p4+ after >=15 existing bus/outpost towers,
+                // leaving p2/p3 untouched), place ~5 evenly spaced cryo-row towers (<=27 tiles)
+                // so a booster lands near x=162 to bridge solid-fuel across x=158 into p4 while
+                // keeping p4 lean (~20 RF/tower) with no duplicate spine/top towers.
+                let cryo_dist = if late_expansion { 16 } else { 22 };
                 let (cryo_boost, cryo_tiles) = plan_aquilo_local_boosters(
                     &data,
                     &cryo_centers,
                     &bus_tower_centers,
                     &iter_occupied,
-                    &iter_blocked,
+                    &cryo_blocked,
                     &grid,
                     allow_ocean,
-                    24,
-                    14,
+                    cryo_dist,
+                    12,
                     "aquilo-booster",
                     AQUILO_BUS_THERMOSTAT_C,
                 )?;
-                let mut local_bus_towers: Vec<Tile> = Vec::new();
+                let mut local_bus_towers: Vec<(Tile, i64)> = Vec::new();
                 if !cryo_tiles.is_empty() {
                     for e in &cryo_boost {
                         if e.name == HEATING_TOWER {
                             bus_tower_centers.push((e.x + 1, e.y + 1));
-                            local_bus_towers.push((e.x, e.y));
+                            let cryo_belt_temp = if late_expansion && e.x >= regions.east_tower_x {
+                                AQUILO_LATE_EAST_BELT_THERMOSTAT_C
+                            } else if late_expansion {
+                                AQUILO_LATE_BELT_THERMOSTAT_C
+                            } else {
+                                AQUILO_BUS_BELT_THERMOSTAT_C
+                            };
+                            local_bus_towers.push(((e.x, e.y), cryo_belt_temp));
                             booster_count += 1;
                         }
                         iter_occupied.extend(e.tiles());
@@ -2107,21 +3021,122 @@ fn run_aquilo_heat(
                     existing_heat.extend(cryo_tiles);
                 }
 
+                // Late-stage Aquilo expansions add many northern bus lanes and module feed
+                // routes (e.g. lanes 36/40 at y=-55/-61). The cryo-row boosters sit 60+ tiles
+                // south, leaving those belts frozen and blocking module outputs. Place a sparse
+                // row of thermostat-gated bus boosters directly beside the highest solid-fuel
+                // bus lane, with their burner arms taking fuel from that lane itself (no long
+                // cross-bus spur belts that would collide with later p5 bus extensions).
+                if late_expansion {
+                    if let Some(st) = ctx
+                        .bus_state(None)
+                        .filter(|b| !b.modules.is_empty() && !b.lanes.is_empty())
+                    {
+                        let prefix = format!("{}:", plan.id);
+                        let xs: Vec<i64> = st
+                            .modules
+                            .iter()
+                            .filter(|m| m.id.starts_with(&prefix))
+                            .flat_map(|m| [m.x, m.x + m.width])
+                            .collect();
+                        if let (Some(&xmin), Some(&xmax)) = (xs.iter().min(), xs.iter().max()) {
+                            let anchor_lane = st
+                                .lanes
+                                .iter()
+                                .filter(|l| l.item == "solid-fuel")
+                                .map(|l| l.index)
+                                .max()
+                                .or_else(|| st.lanes.iter().map(|l| l.index).max())
+                                .unwrap_or(0);
+                            let anchor_y = st.geom().lane_row(anchor_lane);
+                            let lane_belts: Vec<Tile> = bus_ents
+                                .iter()
+                                .filter(|e| {
+                                    e.role == "bus-lane"
+                                        && e.y == anchor_y
+                                        && data.belts.contains_key(&e.name)
+                                })
+                                .map(Entity::tile)
+                                .collect();
+                            if !lane_belts.is_empty() {
+                                let lane_min_x = lane_belts.iter().map(|t| t.0).min().unwrap_or(xmin);
+                                let lane_max_x = lane_belts.iter().map(|t| t.0).max().unwrap_or(xmax);
+                                let mut targets: Vec<i64> = Vec::new();
+                                let mut tx = lane_min_x + 3;
+                                while tx <= lane_max_x - 2 {
+                                    targets.push(tx);
+                                    tx += 18;
+                                }
+                                if targets.is_empty() {
+                                    targets.push((lane_min_x + lane_max_x) / 2);
+                                } else if let Some(&last) = targets.last() {
+                                    if (lane_max_x - 4) - last > 8 {
+                                        targets.push(lane_max_x - 4);
+                                    }
+                                }
+                                // Force the arm/tower on the north side of the east-flowing
+                                // solid-fuel lane: the lane feed side-loads items onto its
+                                // north lane, so a south-side burner would only ever see the
+                                // empty near lane and starve.
+                                let mut top_blocked = iter_blocked.clone();
+                                for x in xmin..=xmax + 2 {
+                                    top_blocked.insert((x, anchor_y + 1));
+                                }
+                                let (top_boost, top_tiles) = plan_aquilo_bus_boosters_with_existing(
+                                    &data,
+                                    &lane_belts,
+                                    &targets,
+                                    &existing_poles,
+                                    &pole_name,
+                                    &iter_occupied,
+                                    &top_blocked,
+                                    &power_tiles,
+                                    &grid,
+                                    allow_ocean,
+                                    &bus_tower_centers,
+                                    AQUILO_LATE_EAST_BELT_THERMOSTAT_C,
+                                )?;
+                                if !top_tiles.is_empty() {
+                                    for e in &top_boost {
+                                        if e.name == HEATING_TOWER {
+                                            bus_tower_centers.push((e.x + 1, e.y + 1));
+                                            booster_count += 1;
+                                        }
+                                        iter_occupied.extend(e.tiles());
+                                    }
+                                    build_entities.extend(top_boost);
+                                    heat_sources.extend(top_tiles.iter().copied());
+                                    existing_heat.extend(top_tiles);
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Cover the north bus lane spine (`lane 0`, e.g. `ice` west of `solid-fuel`
                 // synthesis) with full-budget `"aquilo-booster"` towers so west/mid bus lanes
                 // stay well within thermal hop range instead of hanging on a low-fuel outpost tail.
-                if let Some(st) = ctx
-                    .bus_state(None)
+                // Skip on late expansions (p4+) where `cryo_boost` already covers the east bus.
+                if let Some(st) = (!late_expansion)
+                    .then(|| ctx.bus_state(None))
+                    .flatten()
                     .filter(|b| !b.modules.is_empty() && !b.lanes.is_empty())
                 {
                     let bmin = st.modules.iter().map(|m| m.x).min().unwrap();
                     let bmax = st.modules.iter().map(|m| m.x + m.width).max().unwrap();
                     let bspan = (bmax - bmin).max(1);
                     let spine_y = st.geom().lane_row(0);
-                    let spine_targets = vec![
-                        (bmin + bspan / 5, spine_y),
-                        (bmin + bspan / 2, spine_y),
-                    ];
+                    let spine_step = if late_expansion { 65 } else { 40 };
+                    let spine_dist = if late_expansion { 38 } else { 24 };
+                    let mut spine_targets: Vec<Tile> = Vec::new();
+                    let mut sx = bmin + 15;
+                    while sx < bmax - 15 {
+                        spine_targets.push((sx, spine_y));
+                        sx += spine_step;
+                    }
+                    if bspan >= spine_step {
+                        spine_targets.push((bmax - 10, spine_y));
+                    }
                     let (spine_boost, spine_tiles) = plan_aquilo_local_boosters(
                         &data,
                         &spine_targets,
@@ -2130,7 +3145,7 @@ fn run_aquilo_heat(
                         &iter_blocked,
                         &grid,
                         allow_ocean,
-                        24,
+                        spine_dist,
                         12,
                         "aquilo-booster",
                         AQUILO_BUS_THERMOSTAT_C,
@@ -2139,7 +3154,7 @@ fn run_aquilo_heat(
                         for e in &spine_boost {
                             if e.name == HEATING_TOWER {
                                 bus_tower_centers.push((e.x + 1, e.y + 1));
-                                local_bus_towers.push((e.x, e.y));
+                                local_bus_towers.push(((e.x, e.y), AQUILO_BUS_BELT_THERMOSTAT_C));
                                 booster_count += 1;
                             }
                             iter_occupied.extend(e.tiles());
@@ -2147,6 +3162,55 @@ fn run_aquilo_heat(
                         build_entities.extend(spine_boost);
                         heat_sources.extend(spine_tiles.iter().copied());
                         existing_heat.extend(spine_tiles);
+                    }
+                    // When late plans expand the north bus past the first lane-group pitch
+                    // (lane index >= GROUP_PITCH), add at most a sparse row of low-temperature
+                    // belt-warming towers along the top lane (step 72, min_dist 42, 90°C)
+                    // without draining core rocket-fuel or solid-fuel.
+                    let max_lane_idx = st.lanes.iter().map(|l| l.index).max().unwrap_or(0);
+                    if max_lane_idx >= GROUP_PITCH && !late_expansion {
+                        let top_step = 72;
+                        let top_dist = 32;
+                        // Place the upper-bus booster row at 3/4 of the bus height (e.g. lane 5
+                        // y=-30 on an 8-lane bus) so it warms the upper lanes (superconductor,
+                        // refined-concrete, processing-unit) and stays close to solid-fuel spurs
+                        // instead of sitting stranded above the topmost empty lane.
+                        let top_y = st.geom().lane_row((max_lane_idx * 3) / 4);
+                        let mut top_targets: Vec<Tile> = Vec::new();
+                        let mut tx = bmin + 24;
+                        while tx < bmax - 20 {
+                            top_targets.push((tx, top_y));
+                            tx += top_step;
+                        }
+                        if bspan >= top_step {
+                            top_targets.push((bmax - 16, top_y));
+                        }
+                        let (top_boost, top_tiles) = plan_aquilo_local_boosters(
+                            &data,
+                            &top_targets,
+                            &bus_tower_centers,
+                            &iter_occupied,
+                            &iter_blocked,
+                            &grid,
+                            allow_ocean,
+                            top_dist,
+                            12,
+                            "aquilo-outpost",
+                            AQUILO_TOP_LANE_THERMOSTAT_C,
+                        )?;
+                        if !top_tiles.is_empty() {
+                            for e in &top_boost {
+                                if e.name == HEATING_TOWER {
+                                    bus_tower_centers.push((e.x + 1, e.y + 1));
+                                    local_bus_towers.push(((e.x, e.y), AQUILO_TOP_LANE_BELT_THERMOSTAT_C));
+                                    booster_count += 1;
+                                }
+                                iter_occupied.extend(e.tiles());
+                            }
+                            build_entities.extend(top_boost);
+                            heat_sources.extend(top_tiles.iter().copied());
+                            existing_heat.extend(top_tiles);
+                        }
                     }
                 }
 
@@ -2172,7 +3236,7 @@ fn run_aquilo_heat(
                         for e in &pw_boost {
                             if e.name == HEATING_TOWER {
                                 bus_tower_centers.push((e.x + 1, e.y + 1));
-                                local_bus_towers.push((e.x, e.y));
+                                local_bus_towers.push(((e.x, e.y), AQUILO_BUS_BELT_THERMOSTAT_C));
                                 booster_count += 1;
                             }
                             iter_occupied.extend(e.tiles());
@@ -2182,65 +3246,26 @@ fn run_aquilo_heat(
                         existing_heat.extend(pw_tiles);
                     }
                 }
-
-                // Automatically feed each local bus booster (cryo-gap, north-bus spine, and
-                // power-water approach) from the solid-fuel belt via a yellow transport-belt
-                // spur so starter wooden-chest exhaustion can never re-freeze bus lanes.
-                if !local_bus_towers.is_empty() {
-                    let spur_sources = if !yellow_fuel_belts.is_empty() {
-                        &yellow_fuel_belts
-                    } else {
-                        &fuel_belts
-                    };
-                    if !spur_sources.is_empty() {
-                        let mut route_obstacles: Vec<Entity> =
-                            Vec::with_capacity(entities.len() + build_entities.len());
-                        route_obstacles.extend(entities.iter().cloned());
-                        route_obstacles.extend(build_entities.iter().cloned());
-                        for tower_tl in local_bus_towers {
-                            let spur = plan_aquilo_booster_fuel_spur(
-                                &data,
-                                tower_tl,
-                                spur_sources,
-                                &route_obstacles,
-                                &iter_occupied,
-                                &iter_blocked,
-                                &grid,
-                                allow_ocean,
-                            )?;
-                            if !spur.is_empty() {
-                                for se in &spur {
-                                    let foot: Vec<Tile> = se.tiles().collect();
-                                    iter_occupied.extend(foot.iter().copied());
-                                    if entity_heating_kw(&se.name, &data) > 0.0 {
-                                        freezing.push(foot);
-                                    }
-                                    route_obstacles.push(se.clone());
-                                }
-                                build_entities.extend(spur);
-                            }
-                        }
-                    }
-                }
-
                 // Cover Aquilo `cargo-landing-pad` / `pad_unloader` perimeters when located away
-                // from bus heating-towers so pad unloaders and export belts stay reliably thawed.
+                // from fueled bus heating-towers so pad unloaders and export belts stay reliably thawed.
                 let pad_targets: Vec<Tile> = entities
                     .iter()
                     .filter(|e| e.name == "cargo-landing-pad")
                     .map(|e| (e.x + e.w / 2, e.y + e.h / 2))
                     .collect();
                 if !pad_targets.is_empty() {
+                    let mut pad_blocked = iter_blocked.clone();
+                    pad_blocked.extend(pad_clear_3.iter().copied());
                     let (pad_boost, pad_tiles) = plan_aquilo_local_boosters(
                         &data,
                         &pad_targets,
                         &bus_tower_centers,
                         &iter_occupied,
-                        &iter_blocked,
+                        &pad_blocked,
                         &grid,
                         allow_ocean,
-                        28,
-                        12,
+                        32,
+                        16,
                         "aquilo-outpost",
                         AQUILO_OUTPOST_THERMOSTAT_C,
                     )?;
@@ -2248,6 +3273,7 @@ fn run_aquilo_heat(
                         for e in &pad_boost {
                             if e.name == HEATING_TOWER {
                                 bus_tower_centers.push((e.x + 1, e.y + 1));
+                                local_bus_towers.push(((e.x, e.y), AQUILO_OUTPOST_BELT_THERMOSTAT_C));
                                 booster_count += 1;
                             }
                             iter_occupied.extend(e.tiles());
@@ -2281,29 +3307,123 @@ fn run_aquilo_heat(
                         .filter(|e| e.name == HEATING_TOWER)
                         .count();
                     for e in &outposts {
+                        if e.name == HEATING_TOWER {
+                            // Long north-of-bus pipeline outposts (north of the topmost bus lane
+                            // row) span 45-70 heat-pipe hops between towers and need higher
+                            // temperature to bridge; compact south/east outposts stay lower on
+                            // late expansions.
+                            let t_limit = if late_expansion && !(e.y < regions.top_lane_row) {
+                                AQUILO_LATE_OUTPOST_BELT_THERMOSTAT_C
+                            } else if late_expansion {
+                                AQUILO_LATE_BELT_THERMOSTAT_C
+                            } else {
+                                AQUILO_OUTPOST_BELT_THERMOSTAT_C
+                            };
+                            local_bus_towers.push(((e.x, e.y), t_limit));
+                            pending_outpost_towers.insert((e.x, e.y));
+                        }
                         iter_occupied.extend(e.tiles());
                     }
                     build_entities.extend(outposts);
                     heat_sources.extend(outpost_tiles.iter().copied());
                     existing_heat.extend(outpost_tiles);
                 }
+
+                // Defer solid-fuel spur belt routing until AFTER factory heat-pipes are locked
+                // so spur belts can never sandwich existing ammonia/oil/water pipes off heat.
+                pending_spur_towers.extend(local_bus_towers);
+                // Also wire any existing standalone non-power heating-tower (e.g. a pre-built
+                // robonet tower) that lacks an adjacent belt-fed burner-inserter so it transitions
+                // onto permanent solid-fuel instead of cooling down to 30°C once starter RF empties.
+                let has_belt_arm = |t0x: i64, t0y: i64| -> bool {
+                    entities.iter().any(|arm| {
+                        arm.name == "burner-inserter"
+                            && arm.x >= t0x - 1
+                            && arm.x <= t0x + 3
+                            && arm.y >= t0y - 1
+                            && arm.y <= t0y + 3
+                            && entities.iter().any(|b| {
+                                (b.name.ends_with("transport-belt")
+                                    || b.name.ends_with("underground-belt"))
+                                    && (b.x - arm.x).abs() + (b.y - arm.y).abs() == 1
+                            })
+                    })
+                };
+                for e in &entities {
+                    if e.name == HEATING_TOWER
+                        && e.w == 3
+                        && e.h == 3
+                        && !e.tiles().any(|t| power_tiles.contains(&t))
+                        && !has_belt_arm(e.x, e.y)
+                        && !pending_spur_towers.iter().any(|&(pos, _)| pos == (e.x, e.y))
+                    {
+                        pending_spur_towers.push(((e.x, e.y), AQUILO_BUS_BELT_THERMOSTAT_C));
+                    }
+                }
             }
         }
 
-        let (mut pipe_tiles, mut unheated, mut disconnected) = plan_aquilo_heat_pipes(
+        let bus_lane_origin = ctx
+            .bus_state(None)
+            .filter(|b| b.aquilo_heat)
+            .map(|b| (b.x0, b.b));
+        // Reserve one open corner `(dst_ins, dst_belt)` dock per pending fuel-spur tower before
+        // routing factory heat-pipes so heat-pipes never seal off all 8 corner slots around a
+        // cryo booster (e.g. HT(204,6)) while keeping all 4 edge-center heat ports open.
+        let reserve_spur_docks = |towers: &[(Tile, i64)], occ: &HashSet<Tile>, blk: &HashSet<Tile>| -> HashSet<Tile> {
+            let tile_free = |t: Tile| -> bool {
+                !occ.contains(&t)
+                    && !blk.contains(&t)
+                    && match grid.at(t) {
+                        b'.' | b'R' | b'T' | b'M' => true,
+                        b'I' => allow_ocean,
+                        _ => false,
+                    }
+            };
+            let mut res = HashSet::new();
+            for &((t0x, t0y), _) in towers {
+                let corners = [
+                    ((t0x, t0y - 1), N),
+                    ((t0x + 2, t0y - 1), N),
+                    ((t0x, t0y + 3), S),
+                    ((t0x + 2, t0y + 3), S),
+                    ((t0x - 1, t0y), W),
+                    ((t0x - 1, t0y + 2), W),
+                    ((t0x + 3, t0y), E),
+                    ((t0x + 3, t0y + 2), E),
+                ];
+                for (ins, dir) in corners {
+                    let belt = add(ins, dir, 1);
+                    if tile_free(ins) && tile_free(belt) {
+                        res.insert(ins);
+                        res.insert(belt);
+                        break;
+                    }
+                }
+            }
+            res
+        };
+        let mut phase_b_blocked = iter_blocked.clone();
+        if regions.late_expansion {
+            phase_b_blocked.extend(reserve_spur_docks(&pending_spur_towers, &iter_occupied, &iter_blocked));
+        }
+        let (mut pipe_tiles, mut unheated, mut disconnected) = plan_aquilo_heat_pipes_with_bus(
             &heat_sources,
             &existing_heat,
             &freezing,
             &iter_occupied,
             &grid,
-            &iter_blocked,
+            &phase_b_blocked,
             allow_ocean,
+            bus_lane_origin,
+            &pad_apron,
+            !regions.late_expansion,
         );
         // Pipeline midpoint relay booster pass: if any freezing pipe/entity (such as the
-        // midpoint of a 100-tile fluorine pipeline) still sits >34 heat-pipe hops from all
+        // midpoint of a 100-tile fluorine pipeline) still sits >38 heat-pipe hops from all
         // towers, place up to 2 compact outpost relay towers near the coldest midpoints and
         // re-route heat-pipes so max_hops stays well below the thermal gradient limit.
-        if !power_tiles.is_empty() && tech.recipe_enabled(HEATING_TOWER) {
+        if !heat_only && !power_tiles.is_empty() && tech.recipe_enabled(HEATING_TOWER) {
             let mut all_heat: HashSet<Tile> = existing_heat.clone();
             all_heat.extend(pipe_tiles.iter().copied());
             let mut hops: HashMap<Tile, i64> = HashMap::new();
@@ -2333,6 +3453,21 @@ fn run_aquilo_heat(
                     let y1 = b.modules.iter().map(|m| m.y + m.height).max().unwrap() + 12;
                     (x0, y0, x1, y1)
                 });
+            let late_relay = regions.late_expansion;
+            let relay_min_h = 34;
+            // On the first late bus expansion (a second solid-fuel lane without a prior
+            // plan extending the bus past the top-lane feed), allow 5 relays to cover all
+            // segments of the 167-tile north fluorine pipeline plus the south cryo pipe
+            // corridor and far-east cryo row. On a second late expansion (previous plan
+            // modules already extend east of the top-lane feed, e.g. the rocket-silo plan),
+            // skip extra planet-wide relays.
+            let relay_cap = if regions.second_late_expansion {
+                0
+            } else if late_relay {
+                5
+            } else {
+                3
+            };
             let mut far_pts: Vec<(bool, i64, Tile)> = Vec::new();
             for foot in &freezing {
                 let best_h = foot
@@ -2343,72 +3478,584 @@ fn run_aquilo_heat(
                     .filter_map(|t| hops.get(&t).copied())
                     .min();
                 if let Some(h) = best_h {
-                    if h > 38 {
+                    if h > relay_min_h {
                         let pt = foot[0];
-                        let in_core = bus_core_box.is_some_and(|(x0, y0, x1, y1)| {
-                            pt.0 >= x0 && pt.0 <= x1 && pt.1 >= y0 && pt.1 <= y1
-                        });
-                        far_pts.push((in_core, h, pt));
+                        let is_critical = foot.iter().any(|t| critical_relay_tiles.contains(t));
+                        if late_relay && !is_critical && pt.1 <= regions.north_half_row {
+                            // Never waste late-stage relay towers (and RF) on far-north empty
+                            // bus belt lanes while long fluorine/brine pipelines need relays.
+                            continue;
+                        }
+                        let prio = if late_relay {
+                            is_critical
+                        } else {
+                            bus_core_box.is_some_and(|(x0, y0, x1, y1)| {
+                                pt.0 >= x0 && pt.0 <= x1 && pt.1 >= y0 && pt.1 <= y1
+                            })
+                        };
+                        far_pts.push((prio, h, pt));
                     }
                 }
             }
             far_pts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+            let mut cur_towers: Vec<Tile> = existing_bus_towers.clone();
+            cur_towers.extend(
+                build_entities
+                    .iter()
+                    .filter(|e| e.name == HEATING_TOWER)
+                    .map(|e| (e.x + 1, e.y + 1)),
+            );
+            let min_relay_sep = if late_relay { 34 } else { 28 };
             let mut relay_targets: Vec<Tile> = Vec::new();
             for (_, _, pt) in far_pts {
-                if relay_targets.len() >= 2 {
+                if relay_targets.len() >= relay_cap {
                     break;
+                }
+                if late_relay
+                    && pt.1 >= regions.south_band_y
+                    && pt.0 >= regions.east_far_x
+                    && cur_towers
+                        .iter()
+                        .any(|&(tx, ty)| (pt.0 - tx).abs() + (pt.1 - ty).abs() < 28)
+                {
+                    continue;
                 }
                 if relay_targets
                     .iter()
-                    .all(|&(rx, ry)| (pt.0 - rx).abs() + (pt.1 - ry).abs() > 28)
+                    .all(|&(rx, ry)| (pt.0 - rx).abs() + (pt.1 - ry).abs() > min_relay_sep)
                 {
                     relay_targets.push(pt);
                 }
             }
             if !relay_targets.is_empty() {
-                let mut cur_towers: Vec<Tile> = existing_bus_towers.clone();
-                cur_towers.extend(
-                    build_entities
-                        .iter()
-                        .filter(|e| e.name == HEATING_TOWER)
-                        .map(|e| (e.x + 1, e.y + 1)),
-                );
+                let mut relay_blocked = iter_blocked.clone();
+                relay_blocked.extend(pad_clear_3.iter().copied());
                 let (relays, relay_tiles) = plan_aquilo_local_boosters(
                     &data,
                     &relay_targets,
                     &cur_towers,
                     &iter_occupied,
-                    &iter_blocked,
+                    &relay_blocked,
                     &grid,
                     allow_ocean,
                     8,
-                    8,
+                    if late_relay { 12 } else { 8 },
                     "aquilo-outpost",
                     AQUILO_OUTPOST_THERMOSTAT_C,
                 )?;
                 if !relay_tiles.is_empty() {
-                    booster_count += relays
-                        .iter()
-                        .filter(|e| e.name == HEATING_TOWER)
-                        .count();
                     for e in &relays {
+                        if e.name == HEATING_TOWER {
+                            booster_count += 1;
+                            let t_limit = if late_relay {
+                                if e.x < regions.east_tower_x {
+                                    AQUILO_LATE_BELT_THERMOSTAT_C
+                                } else {
+                                    AQUILO_LATE_OUTPOST_BELT_THERMOSTAT_C
+                                }
+                            } else {
+                                AQUILO_OUTPOST_BELT_THERMOSTAT_C
+                            };
+                            pending_spur_towers.push(((e.x, e.y), t_limit));
+                        }
                         iter_occupied.extend(e.tiles());
                     }
                     build_entities.extend(relays);
                     heat_sources.extend(relay_tiles.iter().copied());
                     existing_heat.extend(relay_tiles);
-                    let rerouted = plan_aquilo_heat_pipes(
+                    let mut phase_c2_blocked = iter_blocked.clone();
+                    if regions.late_expansion {
+                        phase_c2_blocked.extend(reserve_spur_docks(&pending_spur_towers, &iter_occupied, &iter_blocked));
+                    }
+                    let rerouted = plan_aquilo_heat_pipes_with_bus(
                         &heat_sources,
                         &existing_heat,
                         &freezing,
                         &iter_occupied,
                         &grid,
-                        &iter_blocked,
+                        &phase_c2_blocked,
                         allow_ocean,
+                        bus_lane_origin,
+                        &pad_apron,
+                        !regions.late_expansion,
                     );
                     pipe_tiles = rerouted.0;
                     unheated = rerouted.1;
                     disconnected = rerouted.2;
+                }
+            }
+        }
+        // Phase D + E: Now that all factory pipes and machines have locked heat-pipe tiles,
+        // route yellow solid-fuel belt spurs to every local/pad/outpost/relay booster around
+        // the locked heat-pipes (avoiding cargo-landing-pad unloader aprons), then add minimal
+        // incremental heat-pipes to cover the new spur belts.
+        if !heat_only && !pending_spur_towers.is_empty() {
+            let chain_live_spurs = regions.late_expansion;
+            // Late expansions must not route tower spurs from the new bus solid-fuel lane
+            // (it can still be frozen/backed up before the new fuel plant warms up). Feed
+            // their boosters from the already-live fuel line/spur tree; new fuel-plant
+            // output goes to the dedicated top-lane booster row.
+            let mut main_sources: Vec<Tile> = if chain_live_spurs && !top_sf_belts.is_empty() {
+                // Late expansion: branch east tower spurs from the new top solid-fuel lane
+                // (hot fuse row with p4:s4 output), keeping the old live fuel line only as a
+                // fallback for far-west towers/outposts that are nearer to it.
+                let mut v = top_sf_belts.clone();
+                v.extend(fuel_belts.iter().copied());
+                v
+            } else if chain_live_spurs && !fuel_belts.is_empty() {
+                fuel_belts.clone()
+            } else if !yellow_fuel_belts.is_empty() {
+                yellow_fuel_belts.clone()
+            } else {
+                fuel_belts.clone()
+            };
+            // On late eastern bus expansions (p4+ after p2/p3 live spurs already carry solid-fuel
+            // to x≈136), periodic depth-bounded roots tap the surface solid-fuel bus lanes
+            // directly (both the old and new lane each carry a plant's ~4 SF/s) rather than
+            // chaining arbitrarily deep off an earlier tower's single 0.6/s spur tap.
+            if chain_live_spurs {
+                for &cs in &iter_chained_spurs {
+                    if !main_sources.contains(&cs) {
+                        main_sources.push(cs);
+                    }
+                }
+            }
+            let mut fallback_sources: Vec<Tile> = iter_chained_spurs.clone();
+            if !main_sources.is_empty() || !fallback_sources.is_empty() {
+                // Reserve the processing-unit lane row for future horizontal lane
+                // extensions (the rocket-silo / rocket-part plans extend this lane east
+                // to the silo): keep new relay-tower footprints off that row so a later
+                // plan can lay the lane without colliding with an old relay. Roots still
+                // tunnel under row gaps via the terrain lane-gap repair.
+                let mut reserved_lane_tiles: HashSet<Tile> = HashSet::new();
+                if chain_live_spurs {
+                    if let Some(st) = ctx.bus_state(None) {
+                        let geom = st.geom();
+                        for ln in &st.lanes {
+                            if ln.item != "processing-unit" {
+                                continue;
+                            }
+                            let row = geom.lane_row(ln.index);
+                            for x in grid.x0..grid.x0 + grid.w as i64 {
+                                reserved_lane_tiles.insert((x, row));
+                            }
+                        }
+                    }
+                }
+                let mut spur_occupied = iter_occupied.clone();
+                spur_occupied.extend(pipe_tiles.iter().copied());
+                let mut spur_blocked = iter_blocked.clone();
+                spur_blocked.extend(pad_clear_3.iter().copied());
+                let mut route_obstacles: Vec<Entity> =
+                    Vec::with_capacity(entities.len() + build_entities.len() + pipe_tiles.len());
+                route_obstacles.extend(entities.iter().cloned());
+                route_obstacles.extend(build_entities.iter().cloned());
+                for &pt in &pipe_tiles {
+                    route_obstacles.push(Entity::new(HEAT_PIPE, pt.0, pt.1, 1, 1, N));
+                }
+                let mut spur_freezing: Vec<Vec<Tile>> = Vec::new();
+                // Inductive hot-upstream source set: starts with already-fueled towers from
+                // prior plans (`all_heat_sources \ power_tiles`) and only adds a newly built
+                // tower AFTER its solid-fuel spur is escorted by short-hop heat-pipes from the
+                // already-lit upstream spine (preventing spurs from dangling on a cold 25°C
+                // downstream tower's network before fuel ever arrives).
+                let mut hot_sources: HashSet<Tile> = all_heat_sources
+                    .iter()
+                    .copied()
+                    .filter(|t| !power_tiles.contains(t))
+                    .collect();
+                let inductive_spur_heat = !hot_sources.is_empty() && regions.late_expansion;
+                let mut heat_with_factory: HashSet<Tile> = existing_heat.clone();
+                heat_with_factory.extend(pipe_tiles.iter().copied());
+                let mut local_sf_chained: Vec<Tile> = Vec::new();
+                // Periodic depth-bounded roots: split the load between the two surface
+                // solid-fuel bus lanes (each plant feeds ~4 SF/s). Eastern/local boosters
+                // (east of the base module span) tap the new top lane at plan-derived
+                // module-gap columns; western locals/outposts tap the older solid-fuel
+                // lane/chain so neither lane is stranded while the other starves.
+                let top_lane_direct: Vec<Tile> = if !top_sf_belts.is_empty() {
+                    top_sf_belts.clone()
+                } else {
+                    north_fuel_belts
+                        .iter()
+                        .copied()
+                        .filter(|t| t.1 == regions.top_sf_lane_row)
+                        .collect()
+                };
+                let old_lane_direct: Vec<Tile> = north_fuel_belts
+                    .iter()
+                    .copied()
+                    .filter(|t| t.1 > regions.top_sf_lane_row)
+                    .collect();
+                let all_lane_direct: Vec<Tile> = if !north_fuel_belts.is_empty() {
+                    north_fuel_belts.clone()
+                } else {
+                    main_sources.clone()
+                };
+                // Existing upper-bus (east of the first solid-fuel lane's last feed by
+                // two lane-group pitches, north of `upper_band_y`) and south-corridor
+                // (east of that feed by one lane-group pitch, south of `south_band_y`)
+                // live spur belts give late-stage east cryo expansions extra independent
+                // 18 MW rails alongside the lower east spur, so neither the east cryo row
+                // nor the south ammonia/crude-oil pipe corridor saturates one 0.6 SF/s tap.
+                let upper_east_x = regions.first_sf_last_feed_x + 2 * GROUP_PITCH;
+                let south_east_x = regions.first_sf_last_feed_x + GROUP_PITCH;
+                let upper_east_sources: Vec<Tile> = iter_chained_spurs
+                    .iter()
+                    .copied()
+                    .filter(|&(bx, by)| bx >= upper_east_x && by < regions.upper_band_y)
+                    .collect();
+                let mut upper_east_chained: Vec<Tile> = Vec::new();
+                let south_east_sources: Vec<Tile> = iter_chained_spurs
+                    .iter()
+                    .copied()
+                    .filter(|&(bx, by)| bx >= south_east_x && by >= regions.south_band_y)
+                    .collect();
+                let mut south_east_chained: Vec<Tile> = Vec::new();
+                let mut lower_east_count: usize = 0;
+                while !pending_spur_towers.is_empty() {
+                    let ref_pts = if !main_sources.is_empty() {
+                        &main_sources
+                    } else {
+                        &fallback_sources
+                    };
+                    let best_idx = pending_spur_towers
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, &((tx, ty), _))| {
+                            ref_pts
+                                .iter()
+                                .map(|&(sx, sy)| (tx + 1 - sx).abs() + (ty + 1 - sy).abs())
+                                .min()
+                                .unwrap_or(i64::MAX)
+                        })
+                        .map(|(i, _)| i)
+                        .unwrap();
+                    let (tower_tl, tower_temp_limit) = pending_spur_towers.remove(best_idx);
+                    // Fuel-tap budget across the Aquilo belt tree:
+                    // - Towers strictly east of a newly-built local `solid-fuel` cryo plant
+                    //   (east of the local plant belts' east edge by the tuning clearance)
+                    //   split onto their own dedicated local solid-fuel branch (single
+                    //   `Some(1)` tap = 0.6 SF/s so downstream recipes like `fluoroketone`
+                    //   keep half the output, then uncapped chaining eastward), keeping the
+                    //   booster right beside the plant so the plant always thaws first.
+                    // - Second+ east cryo towers (east of the current plan's module zone and
+                    //   north of the south band, before `local_sf`) split onto the independent
+                    //   upper-bus live spur while the first east cryo tower + south corridor
+                    //   stay on the lower spur.
+                    // - All direct taps on `s1-heating_tower_power-fuel-line` and
+                    //   western/northern taps: `Some(1)` (~0.6 SF/s) so
+                    //   `heating_tower_power` stays pinned above 620°C.
+                let local_sf_max_x: Option<i64> =
+                    local_sf_belts.iter().map(|t| t.0).max();
+                let use_local_sf = false
+                    && chain_live_spurs
+                    && !local_sf_belts.is_empty()
+                    && local_sf_max_x.is_some_and(|mx| tower_tl.0 >= mx + AQUILO_LOCAL_SF_TOWER_CLEARANCE);
+                    let use_south_east = chain_live_spurs
+                        && !use_local_sf
+                        && !south_east_sources.is_empty()
+                        && tower_tl.0 >= regions.east_tower_x
+                        && tower_tl.1 >= regions.south_band_y;
+                    let use_upper_east = chain_live_spurs
+                        && !use_local_sf
+                        && !use_south_east
+                        && !upper_east_sources.is_empty()
+                        && tower_tl.0 >= regions.east_tower_x
+                        && tower_tl.1 < regions.south_band_y
+                        && lower_east_count >= 1;
+                    let tap_stack = if chain_live_spurs
+                        && (tower_tl.0 >= regions.east_tower_x
+                            || tower_tl.1 <= regions.top_sf_lane_row)
+                    {
+                        None
+                    } else {
+                        Some(1)
+                    };
+                    let mut tapped_local_sf = false;
+                    let mut tapped_south_east = false;
+                    let mut tapped_upper_east = false;
+                    // Periodic depth-bounded roots replace long serial tap chains for all
+                    // close bus/local boosters; remote fluid-source outposts and pad
+                    // unloaders keep the previous live-spur sourcing.
+                    let use_periodic_lane = chain_live_spurs
+                        && !pending_outpost_towers.contains(&tower_tl)
+                        && tower_temp_limit != AQUILO_OUTPOST_BELT_THERMOSTAT_C;
+                    let mut spur = if use_periodic_lane {
+                        let direct_src: &[Tile] =
+                            if tower_tl.0 >= regions.east_tower_x && !top_lane_direct.is_empty() {
+                                &top_lane_direct
+                            } else if !old_lane_direct.is_empty() {
+                                &old_lane_direct
+                            } else {
+                                &all_lane_direct
+                            };
+                        let s = plan_aquilo_booster_fuel_spur_ex(
+                            &data,
+                            tower_tl,
+                            direct_src,
+                            &route_obstacles,
+                            &spur_occupied,
+                            &spur_blocked,
+                            &grid,
+                            allow_ocean,
+                            tower_temp_limit.max(95),
+                            Some(1),
+                            tech.recipe_enabled("cryogenic-science-pack"),
+                        )?;
+                        if !s.is_empty() {
+                            tapped_upper_east = true;
+                        }
+                        s
+                    } else if use_local_sf {
+                        let (src, stack) = if local_sf_chained.is_empty() {
+                            (&local_sf_belts, Some(1))
+                        } else {
+                            (&local_sf_chained, None)
+                        };
+                        let s = plan_aquilo_booster_fuel_spur_ex(
+                            &data,
+                            tower_tl,
+                            src,
+                            &route_obstacles,
+                            &spur_occupied,
+                            &spur_blocked,
+                            &grid,
+                            allow_ocean,
+                            tower_temp_limit.max(95),
+                            stack,
+                            tech.recipe_enabled("cryogenic-science-pack"),
+                        )?;
+                        if !s.is_empty() {
+                            tapped_local_sf = true;
+                        }
+                        s
+                    } else if use_south_east {
+                        let src = if south_east_chained.is_empty() {
+                            &south_east_sources
+                        } else {
+                            &south_east_chained
+                        };
+                        let s = plan_aquilo_booster_fuel_spur_ex(
+                            &data,
+                            tower_tl,
+                            src,
+                            &route_obstacles,
+                            &spur_occupied,
+                            &spur_blocked,
+                            &grid,
+                            allow_ocean,
+                            tower_temp_limit.max(95),
+                            None,
+                            tech.recipe_enabled("cryogenic-science-pack"),
+                        )?;
+                        if !s.is_empty() {
+                            tapped_south_east = true;
+                        }
+                        s
+                    } else if use_upper_east {
+                        let late_top_lane = !top_sf_belts.is_empty();
+                        // Periodic depth-bounded roots: each upper-east pending tower
+                        // gets a fresh surface-belt tap directly on the top solid-fuel
+                        // bus lane at the nearest module-gap gate column instead of
+                        // chaining arbitrarily deep off an earlier tower's spur.
+                        let combined_src: Vec<Tile> = if late_top_lane {
+                            main_sources.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        let src: &[Tile] = if late_top_lane {
+                            &combined_src
+                        } else if upper_east_chained.is_empty() {
+                            &upper_east_sources
+                        } else {
+                            &upper_east_chained
+                        };
+                        let s = plan_aquilo_booster_fuel_spur_ex(
+                            &data,
+                            tower_tl,
+                            src,
+                            &route_obstacles,
+                            &spur_occupied,
+                            &spur_blocked,
+                            &grid,
+                            allow_ocean,
+                            tower_temp_limit,
+                            None,
+                            tech.recipe_enabled("cryogenic-science-pack"),
+                        )?;
+                        if !s.is_empty() {
+                            tapped_upper_east = true;
+                        }
+                        s
+                    } else {
+                        Vec::new()
+                    };
+                    if spur.is_empty() && !main_sources.is_empty() {
+                        spur = plan_aquilo_booster_fuel_spur_ex(
+                            &data,
+                            tower_tl,
+                            &main_sources,
+                            &route_obstacles,
+                            &spur_occupied,
+                            &spur_blocked,
+                            &grid,
+                            allow_ocean,
+                            tower_temp_limit,
+                            tap_stack,
+                            tech.recipe_enabled("cryogenic-science-pack"),
+                        )?;
+                    }
+                    if spur.is_empty() && !fallback_sources.is_empty() {
+                        spur = plan_aquilo_booster_fuel_spur_ex(
+                            &data,
+                            tower_tl,
+                            &fallback_sources,
+                            &route_obstacles,
+                            &spur_occupied,
+                            &spur_blocked,
+                            &grid,
+                            allow_ocean,
+                            tower_temp_limit,
+                            tap_stack,
+                            tech.recipe_enabled("cryogenic-science-pack"),
+                        )?;
+                    }
+                    if !spur.is_empty() {
+                        let mut relay_entities: Vec<Entity> = Vec::new();
+                        if regions.late_expansion && use_periodic_lane {
+                            let mut relay_occupied = iter_occupied.clone();
+                            relay_occupied.extend(spur_occupied.iter().copied());
+                            relay_occupied.extend(pipe_tiles.iter().copied());
+                            for se in &spur {
+                                relay_occupied.extend(se.tiles());
+                            }
+                            relay_entities = plan_aquilo_spur_relay_towers(
+                                &data,
+                                &spur,
+                                "aquilo-booster-relay",
+                                AQUILO_LATE_EAST_BELT_THERMOSTAT_C,
+                                &relay_occupied,
+                                &iter_blocked,
+                                &reserved_lane_tiles,
+                                &grid,
+                                allow_ocean,
+                            )?;
+                        }
+                        if let Some((rx, ry)) = power_reserve_tile {
+                            if let Some(tap) = spur.first_mut() {
+                                if tap.name == "burner-inserter"
+                                    && tap.role == "aquilo-booster-fuel"
+                                    && tap.gate.is_none()
+                                {
+                                    tap.gate = Some((rx, ry, "solid-fuel".into(), 20));
+                                    tap.gate_cmp = Some("≥".into());
+                                }
+                            }
+                        }
+                        if chain_live_spurs
+                            && !use_local_sf
+                            && !tapped_upper_east
+                            && tower_tl.0 >= regions.east_tower_x
+                            && tower_tl.1 < regions.south_band_y
+                        {
+                            lower_east_count += 1;
+                        }
+                        let dst_bi = spur
+                            .iter()
+                            .find(|e| e.name == "burner-inserter" && e.gate.is_some())
+                            .map(Entity::tile);
+                        let mut this_spur_freezing: Vec<Vec<Tile>> = Vec::new();
+                        for se in &spur {
+                            let foot: Vec<Tile> = se.tiles().collect();
+                            spur_occupied.extend(foot.iter().copied());
+                            iter_occupied.extend(foot.iter().copied());
+                            let is_terminal_dst = dst_bi.is_some_and(|bi| {
+                                (se.x - bi.0).abs() + (se.y - bi.1).abs() == 1
+                            });
+                            if se.name == "transport-belt" && !is_terminal_dst {
+                                fallback_sources.push(se.tile());
+                                iter_chained_spurs.push(se.tile());
+                                if tapped_local_sf {
+                                    local_sf_chained.push(se.tile());
+                                }
+                                if tapped_south_east {
+                                    south_east_chained.push(se.tile());
+                                }
+                                if tapped_upper_east {
+                                    upper_east_chained.push(se.tile());
+                                }
+                                if chain_live_spurs && !tapped_upper_east && !tapped_south_east {
+                                    main_sources.push(se.tile());
+                                }
+                            }
+                            if entity_heating_kw(&se.name, &data) > 0.0
+                                || se.name == "burner-inserter"
+                            {
+                                this_spur_freezing.push(foot.clone());
+                                spur_freezing.push(foot.clone());
+                                freezing.push(foot);
+                            }
+                            route_obstacles.push(se.clone());
+                        }
+                        build_entities.extend(spur);
+                        if !relay_entities.is_empty() {
+                            for e in &relay_entities {
+                                iter_occupied.extend(e.tiles());
+                                spur_occupied.extend(e.tiles());
+                                route_obstacles.push(e.clone());
+                                if e.name == HEATING_TOWER && e.w == 3 && e.h == 3 {
+                                    let cond = heating_tower_conduction_tiles(e.x, e.y);
+                                    heat_sources.extend(cond.iter().copied());
+                                    heat_with_factory.extend(cond.iter().copied());
+                                } else if e.name == "burner-inserter" {
+                                    let foot: Vec<Tile> = e.tiles().collect();
+                                    spur_freezing.push(foot.clone());
+                                    freezing.push(foot);
+                                }
+                            }
+                            build_entities.extend(relay_entities);
+                        }
+                        if inductive_spur_heat && !this_spur_freezing.is_empty() {
+                            let (escort_pipes, _, _) = plan_aquilo_heat_pipes_with_bus(
+                                &hot_sources,
+                                &heat_with_factory,
+                                &this_spur_freezing,
+                                &spur_occupied,
+                                &grid,
+                                &iter_blocked,
+                                allow_ocean,
+                                bus_lane_origin,
+                                &pad_apron,
+                                !regions.late_expansion,
+                            );
+                            for pt in escort_pipes {
+                                if heat_with_factory.insert(pt) {
+                                    pipe_tiles.push(pt);
+                                    spur_occupied.insert(pt);
+                                    route_obstacles.push(Entity::new(HEAT_PIPE, pt.0, pt.1, 1, 1, N));
+                                }
+                            }
+                            hot_sources.extend(heating_tower_conduction_tiles(tower_tl.0, tower_tl.1));
+                        }
+                    }
+                }
+                if !spur_freezing.is_empty() {
+                    let (extra_pipes, extra_unheated, extra_disc) = plan_aquilo_heat_pipes_with_bus(
+                        &heat_sources,
+                        &heat_with_factory,
+                        &spur_freezing,
+                        &spur_occupied,
+                        &grid,
+                        &iter_blocked,
+                        allow_ocean,
+                        bus_lane_origin,
+                        &pad_apron,
+                        !regions.late_expansion,
+                    );
+                    pipe_tiles.extend(extra_pipes);
+                    unheated += extra_unheated;
+                    disconnected += extra_disc;
                 }
             }
         }
@@ -2456,6 +4103,181 @@ fn run_aquilo_heat(
                 }
             }
         }
+        {
+            let mut all_heat_for_bridge = existing_heat.clone();
+            all_heat_for_bridge.extend(pipe_tiles.iter().copied());
+            let bridges = bridge_aquilo_spur_belts(&data, &mut build_entities, &all_heat_for_bridge)?;
+            for bt in bridges {
+                if !pipe_tiles.contains(&bt) {
+                    pipe_tiles.push(bt);
+                }
+            }
+        }
+        if !heat_only && !build_entities.is_empty() && regions.late_expansion {
+            let mut lanes: Vec<AquiloLaneSpec> = Vec::new();
+            if let Some(st) = ctx.bus_state(None).filter(|b| b.aquilo_heat) {
+                let arms: HashSet<Tile> = build_entities
+                    .iter()
+                    .filter(|e| e.name == "burner-inserter")
+                    .flat_map(|e| e.tiles().collect::<Vec<_>>())
+                    .collect();
+                for ln in st.lanes.iter().filter(|l| l.item == "solid-fuel") {
+                    let y = st.geom().lane_row(ln.index);
+                    let mut tiles: Vec<Tile> = Vec::new();
+                    for e in entities.iter().chain(build_entities.iter()) {
+                        if e.y == y
+                            && e.x >= ln.fc
+                            && (data.belts.contains_key(&e.name)
+                                || data.undergrounds.contains_key(&e.name)
+                                || e.name.ends_with("splitter"))
+                        {
+                            for t in e.tiles() {
+                                if t.1 == y {
+                                    tiles.push(t);
+                                }
+                            }
+                        }
+                    }
+                    let mut new_towers: Vec<(Tile, Tile)> = Vec::new();
+                    for e in build_entities.iter().filter(|e| e.name == HEATING_TOWER && e.w == 3 && e.h == 3) {
+                        let cx = e.x + 1;
+                        let cy = e.y + 1;
+                        if cy == y - 3 && arms.contains(&(cx, y - 1)) {
+                            new_towers.push(((cx, cy), (cx, y - 1)));
+                        } else if cy == y + 3 && arms.contains(&(cx, y + 1)) {
+                            new_towers.push(((cx, cy), (cx, y + 1)));
+                        }
+                    }
+                    tiles.sort_unstable();
+                    tiles.dedup();
+                    new_towers.sort_unstable();
+                    if !new_towers.is_empty() && !tiles.is_empty() {
+                        let feed_x = ln.fc.min(tiles[0].0);
+                        let end_x = tiles.iter().map(|t| t.0).max().unwrap_or(feed_x);
+                        lanes.push(AquiloLaneSpec { y, feed_x, end_x, tiles, new_towers });
+                    }
+                }
+            }
+            if !lanes.is_empty() {
+                let mut occupied_all: HashSet<Tile> = HashSet::new();
+                for e in entities.iter().chain(build_entities.iter()) {
+                    if e.name == HEAT_PIPE {
+                        continue;
+                    }
+                    for t in e.tiles() {
+                        occupied_all.insert(t);
+                    }
+                }
+                let mut existing_pipes: HashSet<Tile> = entities
+                    .iter()
+                    .filter(|e| e.name == HEAT_PIPE)
+                    .flat_map(|e| e.tiles().collect::<Vec<_>>())
+                    .collect();
+                existing_pipes.extend(pipe_tiles.iter().copied());
+                let base_sources: Vec<(Tile, i64)> = entities
+                    .iter()
+                    .filter(|e| e.name == HEATING_TOWER && e.w == 3 && e.h == 3)
+                    .filter(|e| !e.tiles().any(|t| power_tiles.contains(&t)))
+                    .map(|e| ((e.x + 1, e.y + 1), 100))
+                    .collect();
+                let mut new_lane_pipes: BTreeSet<Tile> = BTreeSet::new();
+                let lane_blocked: HashSet<Tile> = iter_blocked.clone();
+                let extra_tower_centers: Vec<Tile> = build_entities
+                    .iter()
+                    .filter(|e| e.name == HEATING_TOWER && e.w == 3 && e.h == 3)
+                    .map(|e| (e.x + 1, e.y + 1))
+                    .collect();
+                let extra_freezing_feet: Vec<Vec<Tile>> = build_entities
+                    .iter()
+                    .filter(|e| {
+                        entity_heating_kw(&e.name, &data) > 0.0 || e.name == "electric-furnace"
+                    })
+                    .flat_map(|e| {
+                        let tiles: Vec<Tile> = e.tiles().collect();
+                        let mut feet = Vec::new();
+                        if tiles.len() > 6 {
+                            feet.push(tiles);
+                        } else {
+                            for t in tiles {
+                                feet.push(vec![t]);
+                            }
+                        }
+                        feet
+                    })
+                    .collect();
+                let lane_centers: HashSet<Tile> = lanes
+                    .iter()
+                    .flat_map(|l| l.new_towers.iter().map(|&(c, _)| c))
+                    .collect();
+                let belt_tiles: HashSet<Tile> = entities
+                    .iter()
+                    .chain(build_entities.iter())
+                    .filter(|e| {
+                        data.belts.contains_key(&e.name)
+                            || data.undergrounds.contains_key(&e.name)
+                            || e.name.ends_with("splitter")
+                    })
+                    .flat_map(|e| e.tiles().collect::<Vec<_>>())
+                    .collect();
+                let extra_tower_fuels: Vec<AquiloExtraTowerFuel> = build_entities
+                    .iter()
+                    .filter(|e| e.name == HEATING_TOWER && e.w == 3 && e.h == 3)
+                    .filter_map(|e| {
+                        let center = (e.x + 1, e.y + 1);
+                        if lane_centers.contains(&center)
+                            || !e.role.starts_with("aquilo-booster")
+                        {
+                            return None;
+                        }
+                        let mut arm: Option<Tile> = None;
+                        let mut pickups: Vec<Tile> = Vec::new();
+                        for a in build_entities.iter().filter(|x| {
+                            x.name == "burner-inserter" && x.role == "aquilo-booster-fuel"
+                        }) {
+                            if (a.x - (e.x + 1)).abs() > 2 || (a.y - (e.y + 1)).abs() > 2 {
+                                continue;
+                            }
+                            let dv = dirv(a.d);
+                            let pick = (a.x + dv.0, a.y + dv.1);
+                            if belt_tiles.contains(&pick) {
+                                arm.get_or_insert((a.x, a.y));
+                                if !pickups.contains(&pick) {
+                                    pickups.push(pick);
+                                }
+                            }
+                        }
+                        arm.map(|arm| AquiloExtraTowerFuel { center, arm, pickups })
+                    })
+                    .collect();
+                let issues = ensure_aquilo_lane_fuse(
+                    &grid,
+                    allow_ocean,
+                    &occupied_all,
+                    &lane_blocked,
+                    &existing_pipes,
+                    &mut new_lane_pipes,
+                    &lanes,
+                    &base_sources,
+                    true,
+                    &extra_tower_centers,
+                    &extra_freezing_feet,
+                    &extra_tower_fuels,
+                );
+                if !issues.is_empty() {
+                    crate::log_warn!(
+                        "fai.fluid",
+                        "Aquilo 固体燃料总线冷启动检查未通过（plan {}）：{:?}",
+                        plan.id,
+                        issues
+                    );
+                }
+                for t in new_lane_pipes {
+                    if !pipe_tiles.contains(&t) {
+                        pipe_tiles.push(t);
+                    }
+                }
+            }
+        }
         if pipe_tiles.is_empty() && build_entities.is_empty() {
             return Ok(json!({
                 "ok": true,
@@ -2495,20 +4317,48 @@ fn run_aquilo_heat(
                     to_pave.insert(tile, ch);
                 }
             }
-            if !to_pave.is_empty() && to_pave.len() as i64 <= FILL_MAX {
-                let tplan = planet_terrain_plan(&surface, &to_pave, &[], CONCRETE_ITEM, false)?;
-                if tplan["bom"]
-                    .as_object()
-                    .is_some_and(|bom| bom.keys().all(|item| tech.recipe_enabled(item)))
-                {
+            let max_pave = FILL_MAX * 6;
+            if !to_pave.is_empty() && to_pave.len() as i64 <= max_pave {
+                let mut batches: Vec<BTreeMap<Tile, char>> = Vec::new();
+                let mut cur = BTreeMap::new();
+                for (&tile, &ch) in &to_pave {
+                    cur.insert(tile, ch);
+                    if cur.len() >= FILL_MAX as usize {
+                        batches.push(std::mem::take(&mut cur));
+                    }
+                }
+                if !cur.is_empty() {
+                    batches.push(cur);
+                }
+                let mut plans = Vec::with_capacity(batches.len());
+                let mut all_enabled = true;
+                for batch in &batches {
+                    let tplan = planet_terrain_plan(&surface, batch, &[], CONCRETE_ITEM, false)?;
+                    if !tplan["bom"]
+                        .as_object()
+                        .is_some_and(|bom| bom.keys().all(|item| tech.recipe_enabled(item)))
+                    {
+                        all_enabled = false;
+                        break;
+                    }
+                    plans.push(tplan);
+                }
+                if all_enabled {
                     let agent = ctx.settings().agent_id;
-                    for stage in tplan.list_of("stages") {
-                        let mut payload = stage.clone();
-                        payload["mode"] = json!("instant");
-                        payload["surface"] = json!(surface);
-                        payload["agent"] = json!(agent);
-                        payload["request_id"] = json!(format!("{label}:ground"));
-                        ctx.bridge().call("terraform", payload)?;
+                    for (bidx, tplan) in plans.iter().enumerate() {
+                        for stage in tplan.list_of("stages") {
+                            let mut payload = stage.clone();
+                            payload["mode"] = json!("instant");
+                            payload["surface"] = json!(surface);
+                            payload["agent"] = json!(agent);
+                            let req_id = if plans.len() > 1 {
+                                format!("{label}:ground:{bidx}")
+                            } else {
+                                format!("{label}:ground")
+                            };
+                            payload["request_id"] = json!(req_id);
+                            ctx.bridge().call("terraform", payload)?;
+                        }
                     }
                     pre = ctx.bridge().call(
                         "check_placement",
@@ -2579,6 +4429,885 @@ fn run_aquilo_heat(
         last_reason = format!("Aquilo 热管预检冲突 {} 处：{:?}", pf.max(conflicts.len() as i64), conflicts.iter().take(3).collect::<Vec<_>>());
     }
     Ok(json!({"ok": false, "reason": last_reason}))
+}
+
+
+#[derive(Clone, Debug)]
+struct AquiloLaneSpec {
+    y: i64,
+    feed_x: i64,
+    end_x: i64,
+    tiles: Vec<Tile>,
+    new_towers: Vec<(Tile, Tile)>, // (center, arm tile), sorted west -> east
+}
+
+#[derive(Clone, Debug)]
+struct AquiloExtraTowerFuel {
+    center: Tile,
+    arm: Tile,
+    pickups: Vec<Tile>,
+}
+
+fn aquilo_pipe_temp_map(
+    pipes: &HashSet<Tile>,
+    sources: &[(Tile, i64)],
+    decay: i64,
+) -> HashMap<Tile, i64> {
+    let mut best: HashMap<Tile, i64> = HashMap::new();
+    let mut heap: BinaryHeap<(i64, Tile)> = BinaryHeap::new();
+    for &((cx, cy), temp) in sources {
+        for p in [(cx, cy - 2), (cx + 2, cy), (cx, cy + 2), (cx - 2, cy)] {
+            if pipes.contains(&p) {
+                let v = temp - decay;
+                if v > best.get(&p).copied().unwrap_or(i64::MIN / 4) {
+                    best.insert(p, v);
+                    heap.push((v, p));
+                }
+            }
+        }
+    }
+    while let Some((v, p)) = heap.pop() {
+        if best.get(&p).copied().unwrap_or(i64::MIN / 4) != v {
+            continue;
+        }
+        for nb in [(p.0 + 1, p.1), (p.0 - 1, p.1), (p.0, p.1 + 1), (p.0, p.1 - 1)] {
+            if pipes.contains(&nb) {
+                let nv = v - decay;
+                if nv > best.get(&nb).copied().unwrap_or(i64::MIN / 4) {
+                    best.insert(nb, nv);
+                    heap.push((nv, nb));
+                }
+            }
+        }
+    }
+    best
+}
+
+fn aquilo_tile_temp(map: &HashMap<Tile, i64>, t: Tile) -> i64 {
+    let mut m = -9999;
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            if let Some(&v) = map.get(&(t.0 + dx, t.1 + dy)) {
+                if v > m {
+                    m = v;
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Sequential cold-start fuse check for one solid-fuel bus lane.
+/// tower k may ignite only if every lane belt tile from the lane feed to tower k and
+/// tower k's burner-arm tile are above 30 C using only the already-burning towers
+/// (earlier stages + towers 1..k-1). Tower 1 may bootstrap itself from starter chest fuel,
+/// so it must sit within 10 tiles of the lane feed; its own lane segment is checked after
+/// it is lit (before tower 2 ignites).
+struct LaneFuseFront {
+    errors: Vec<String>,
+    cold_targets: Vec<Tile>,
+    hot_pipes: HashSet<Tile>,
+}
+
+fn aquilo_lane_fuse_front(
+    pipes: &HashSet<Tile>,
+    base_sources: &[(Tile, i64)],
+    lane_towers: &[(Tile, Tile)],
+    lane_tiles: &[Tile],
+    feed_x: i64,
+    end_x: i64,
+    require_first_near_feed: bool,
+    decay: i64,
+) -> LaneFuseFront {
+    let mut errors = Vec::new();
+    let mut active = base_sources.to_vec();
+    let mut last_cx = feed_x;
+    for (idx, &(center, arm)) in lane_towers.iter().enumerate() {
+        let cx = center.0;
+        if idx == 0 && require_first_near_feed && (cx - feed_x).abs() > 10 {
+            errors.push(format!(
+                "first lane tower x={cx} is {} tiles from lane feed x={feed_x} (max 10)",
+                (cx - feed_x).abs()
+            ));
+            return LaneFuseFront { errors, cold_targets: Vec::new(), hot_pipes: HashSet::new() };
+        }
+        let skip_bootstrap = idx == 0 && require_first_near_feed;
+        if !skip_bootstrap {
+            let map = aquilo_pipe_temp_map(pipes, &active, decay);
+            let mut cold: Vec<Tile> = Vec::new();
+            let mut cold_desc: Vec<(i64, i64)> = Vec::new();
+            for &(lx, ly) in lane_tiles {
+                if lx >= feed_x && lx <= cx {
+                    let t = aquilo_tile_temp(&map, (lx, ly));
+                    if t < AQUILO_THAW_C {
+                        cold.push((lx, ly));
+                        cold_desc.push((lx, t));
+                        if cold_desc.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let arm_t = aquilo_tile_temp(&map, arm);
+            if arm_t < AQUILO_THAW_C {
+                cold.push(arm);
+            }
+            if !cold.is_empty() {
+                if !cold_desc.is_empty() {
+                    errors.push(format!("tower x={cx} cold lane tiles before it: {cold_desc:?}"));
+                }
+                if arm_t < AQUILO_THAW_C {
+                    errors.push(format!("tower x={cx} arm tile {arm:?} temp {arm_t} < {AQUILO_THAW_C}"));
+                }
+                let hot_pipes: HashSet<Tile> = map
+                    .iter()
+                    .filter(|(_, &v)| v >= AQUILO_THAW_C)
+                    .map(|(&p, _)| p)
+                    .collect();
+                return LaneFuseFront { errors, cold_targets: cold, hot_pipes };
+            }
+        }
+        active.push((center, AQUILO_TOWER_SOURCE_C));
+        last_cx = cx;
+    }
+    let map = aquilo_pipe_temp_map(pipes, &active, decay);
+    let mut cold: Vec<Tile> = Vec::new();
+    let mut cold_desc: Vec<(i64, i64)> = Vec::new();
+    for &(lx, ly) in lane_tiles {
+        if lx > last_cx && lx <= end_x {
+            let t = aquilo_tile_temp(&map, (lx, ly));
+            if t < AQUILO_THAW_C {
+                cold.push((lx, ly));
+                cold_desc.push((lx, t));
+                if cold_desc.len() >= 6 {
+                    break;
+                }
+            }
+        }
+    }
+    if !cold.is_empty() {
+        errors.push(format!(
+            "lane tail east of last burning tower x={last_cx} stays cold: {cold_desc:?}"
+        ));
+        let hot_pipes: HashSet<Tile> = map
+            .iter()
+            .filter(|(_, &v)| v >= AQUILO_THAW_C)
+            .map(|(&p, _)| p)
+            .collect();
+        return LaneFuseFront { errors, cold_targets: cold, hot_pipes };
+    }
+    LaneFuseFront { errors, cold_targets: Vec::new(), hot_pipes: HashSet::new() }
+}
+
+pub(crate) fn aquilo_lane_fuse_issues(
+    pipes: &HashSet<Tile>,
+    base_sources: &[(Tile, i64)],
+    lane_towers: &[(Tile, Tile)],
+    lane_tiles: &[Tile],
+    feed_x: i64,
+    end_x: i64,
+    require_first_near_feed: bool,
+) -> Vec<String> {
+    aquilo_lane_fuse_front(
+        pipes,
+        base_sources,
+        lane_towers,
+        lane_tiles,
+        feed_x,
+        end_x,
+        require_first_near_feed,
+        AQUILO_LIVE_HOP_DECAY_C,
+    )
+    .errors
+}
+
+fn aquilo_lane_land_ok(grid: &Grid, allow_ocean: bool, t: Tile) -> bool {
+    match grid.at(t) {
+        b'.' | b'R' | b'T' | b'M' => true,
+        b'I' => allow_ocean,
+        _ => false,
+    }
+}
+
+fn aquilo_lane_connect_pipes(
+    grid: &Grid,
+    allow_ocean: bool,
+    occupied: &HashSet<Tile>,
+    blocked: &HashSet<Tile>,
+    pipes: &mut HashSet<Tile>,
+    new_pipes: &mut BTreeSet<Tile>,
+    relevant: &HashSet<Tile>,
+) {
+    for _round in 0..64 {
+        let mut comp_of: HashMap<Tile, usize> = HashMap::new();
+        let mut comps: Vec<Vec<Tile>> = Vec::new();
+        let mut world: Vec<Tile> = pipes.iter().copied().collect();
+        world.sort_unstable();
+        for &p in &world {
+            if comp_of.contains_key(&p) {
+                continue;
+            }
+            let cid = comps.len();
+            let mut members = Vec::new();
+            let mut q = VecDeque::new();
+            comp_of.insert(p, cid);
+            q.push_back(p);
+            while let Some(c) = q.pop_front() {
+                members.push(c);
+                for nb in [(c.0 + 1, c.1), (c.0 - 1, c.1), (c.0, c.1 + 1), (c.0, c.1 - 1)] {
+                    if pipes.contains(&nb) && !comp_of.contains_key(&nb) {
+                        comp_of.insert(nb, cid);
+                        q.push_back(nb);
+                    }
+                }
+            }
+            comps.push(members);
+        }
+        let mut rel_counts: HashMap<usize, usize> = HashMap::new();
+        for r in relevant {
+            if let Some(&cid) = comp_of.get(r) {
+                *rel_counts.entry(cid).or_default() += 1;
+            }
+        }
+        if rel_counts.len() <= 1 {
+            break;
+        }
+        let main_cid = *rel_counts.iter().max_by_key(|(_, &n)| n).unwrap().0;
+        let main_pipes: HashSet<Tile> = comps[main_cid].iter().copied().collect();
+        let other_rel: HashSet<usize> = rel_counts
+            .keys()
+            .copied()
+            .filter(|&cid| cid != main_cid)
+            .collect();
+        let mut visited: HashSet<Tile> = main_pipes.clone();
+        let mut prev: HashMap<Tile, Tile> = HashMap::new();
+        let mut q: VecDeque<Tile> = comps[main_cid].iter().copied().collect();
+        let mut hit_prev: Option<Tile> = None;
+        let mut expanded = 0usize;
+        'bfs: while let Some(cur) = q.pop_front() {
+            expanded += 1;
+            if expanded > 200_000 {
+                break;
+            }
+            for nb in [(cur.0 + 1, cur.1), (cur.0 - 1, cur.1), (cur.0, cur.1 + 1), (cur.0, cur.1 - 1)] {
+                if pipes.contains(&nb) {
+                    if let Some(&cid) = comp_of.get(&nb) {
+                        if other_rel.contains(&cid) {
+                            hit_prev = Some(cur);
+                            break 'bfs;
+                        }
+                    }
+                    continue;
+                }
+                if visited.contains(&nb)
+                    || occupied.contains(&nb)
+                    || blocked.contains(&nb)
+                    || !aquilo_lane_land_ok(grid, allow_ocean, nb)
+                {
+                    continue;
+                }
+                visited.insert(nb);
+                prev.insert(nb, cur);
+                q.push_back(nb);
+            }
+        }
+        let Some(mut cur) = hit_prev else {
+            break;
+        };
+        let mut path = Vec::new();
+        while !main_pipes.contains(&cur) {
+            if path.len() > 512 {
+                break;
+            }
+            path.push(cur);
+            match prev.get(&cur) {
+                Some(&p) => cur = p,
+                None => break,
+            }
+        }
+        if path.is_empty() {
+            break;
+        }
+        let mut added = false;
+        for t in path {
+            if occupied.contains(&t) || blocked.contains(&t) || !aquilo_lane_land_ok(grid, allow_ocean, t) {
+                continue;
+            }
+            if pipes.insert(t) {
+                new_pipes.insert(t);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+}
+
+fn aquilo_add_pipe_path_to_halo(
+    pipes: &mut HashSet<Tile>,
+    new_pipes: &mut BTreeSet<Tile>,
+    occupied: &HashSet<Tile>,
+    blocked: &HashSet<Tile>,
+    grid: &Grid,
+    allow_ocean: bool,
+    temp_map: &HashMap<Tile, i64>,
+    target: Tile,
+    decay: i64,
+    min_tile: i64,
+) -> bool {
+    let is_free = |t: Tile, pipes: &HashSet<Tile>| -> bool {
+        !pipes.contains(&t)
+            && !occupied.contains(&t)
+            && !blocked.contains(&t)
+            && aquilo_lane_land_ok(grid, allow_ocean, t)
+    };
+    let in_halo = |t: Tile| (t.0 - target.0).abs() <= 1 && (t.1 - target.1).abs() <= 1;
+    let touches_halo_pipe = |t: Tile, pipes: &HashSet<Tile>| {
+        [(t.0 + 1, t.1), (t.0 - 1, t.1), (t.0, t.1 + 1), (t.0, t.1 - 1)]
+            .iter()
+            .any(|&nb| in_halo(nb) && pipes.contains(&nb))
+    };
+    let mut best_free: HashMap<Tile, i64> = HashMap::new();
+    let mut prev: HashMap<Tile, Tile> = HashMap::new();
+    let mut heap: BinaryHeap<(i64, Tile)> = BinaryHeap::new();
+    for (&p, &v) in temp_map.iter() {
+        if v < min_tile + decay {
+            continue;
+        }
+        for nb in [(p.0 + 1, p.1), (p.0 - 1, p.1), (p.0, p.1 + 1), (p.0, p.1 - 1)] {
+            if !is_free(nb, pipes) {
+                continue;
+            }
+            let nv = v - decay;
+            if nv >= min_tile && nv > best_free.get(&nb).copied().unwrap_or(i64::MIN / 4) {
+                best_free.insert(nb, nv);
+                prev.insert(nb, p);
+                heap.push((nv, nb));
+            }
+        }
+    }
+    while let Some((v, cur)) = heap.pop() {
+        if best_free.get(&cur).copied() != Some(v) {
+            continue;
+        }
+        if in_halo(cur) || touches_halo_pipe(cur, pipes) {
+            let mut path = Vec::new();
+            let mut x = cur;
+            while !pipes.contains(&x) && path.len() < 256 {
+                path.push(x);
+                match prev.get(&x) {
+                    Some(&p) => x = p,
+                    None => break,
+                }
+            }
+            for p in path {
+                if pipes.insert(p) {
+                    new_pipes.insert(p);
+                }
+            }
+            return true;
+        }
+        if v < min_tile + decay {
+            continue;
+        }
+        for nb in [(cur.0 + 1, cur.1), (cur.0 - 1, cur.1), (cur.0, cur.1 + 1), (cur.0, cur.1 - 1)] {
+            if !is_free(nb, pipes) {
+                continue;
+            }
+            let nv = v - decay;
+            if nv >= min_tile && nv > best_free.get(&nb).copied().unwrap_or(i64::MIN / 4) {
+                best_free.insert(nb, nv);
+                prev.insert(nb, cur);
+                heap.push((nv, nb));
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_aquilo_lane_fuse(
+    grid: &Grid,
+    allow_ocean: bool,
+    occupied: &HashSet<Tile>,
+    blocked: &HashSet<Tile>,
+    existing_pipes: &HashSet<Tile>,
+    new_pipes: &mut BTreeSet<Tile>,
+    lanes: &[AquiloLaneSpec],
+    base_sources: &[(Tile, i64)],
+    require_first_near_feed: bool,
+    extra_tower_centers: &[Tile],
+    extra_freezing_feet: &[Vec<Tile>],
+    extra_tower_fuels: &[AquiloExtraTowerFuel],
+) -> Vec<String> {
+    let mut pipes: HashSet<Tile> = existing_pipes.clone();
+    pipes.extend(new_pipes.iter().copied());
+    let mut issues: Vec<String> = Vec::new();
+    for lane in lanes {
+        if lane.new_towers.is_empty() {
+            continue;
+        }
+        let mut relevant: HashSet<Tile> = HashSet::new();
+        for &(cx, cy) in &lane.new_towers {
+            let _ = (cx, cy);
+        }
+        // Force a heat-pipe port on the east/west (and north if free) side of every new
+        // lane tower so the tower actually injects heat into the lane backbone.
+        for &((cx, cy), _arm) in &lane.new_towers {
+            let ports = [(cx, cy - 2), (cx + 2, cy), (cx, cy + 2), (cx - 2, cy)];
+            let mut grown = 0usize;
+            for p in ports {
+                if p == (cx, lane.y - 1) || p == (cx, lane.y + 1) {
+                    continue; // burner arm occupies the lane-facing port
+                }
+                if occupied.contains(&p) || blocked.contains(&p) || !aquilo_lane_land_ok(grid, allow_ocean, p) {
+                    if pipes.contains(&p) {
+                        relevant.insert(p);
+                        grown += 1;
+                    }
+                    continue;
+                }
+                if !pipes.contains(&p) {
+                    pipes.insert(p);
+                    new_pipes.insert(p);
+                }
+                relevant.insert(p);
+                grown += 1;
+                if grown >= 2 {
+                    break;
+                }
+            }
+        }
+        let mut needed: Vec<Tile> = lane.tiles.clone();
+        for &(_, arm) in &lane.new_towers {
+            needed.push(arm);
+        }
+        for t in needed {
+            let mut near: Vec<Tile> = Vec::new();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    let p = (t.0 + dx, t.1 + dy);
+                    if pipes.contains(&p) {
+                        near.push(p);
+                    }
+                }
+            }
+            if !near.is_empty() {
+                relevant.extend(near);
+                continue;
+            }
+            // No adjacent pipe at all: add one on free ground in the 3x3 halo.
+            let mut cands: Vec<Tile> = Vec::new();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let p = (t.0 + dx, t.1 + dy);
+                    if !occupied.contains(&p)
+                        && !blocked.contains(&p)
+                        && aquilo_lane_land_ok(grid, allow_ocean, p)
+                    {
+                        cands.push(p);
+                    }
+                }
+            }
+            cands.sort_by_key(|p| ((p.0 - t.0).abs() + (p.1 - t.1).abs(), p.1, p.0));
+            if let Some(p) = cands.into_iter().next() {
+                pipes.insert(p);
+                new_pipes.insert(p);
+                relevant.insert(p);
+            }
+        }
+        aquilo_lane_connect_pipes(
+            grid,
+            allow_ocean,
+            occupied,
+            blocked,
+            &mut pipes,
+            new_pipes,
+            &relevant,
+        );
+        // Short-hop fuse repair: adding a nearby free pipe tile (or short free path)
+        // next to a cold lane tile/arm keeps the temperature gradient below 1 C/tile
+        // instead of relying on a long detour around a tower footprint or arm.
+        for _repair in 0..64 {
+            let front = aquilo_lane_fuse_front(
+                &pipes,
+                base_sources,
+                &lane.new_towers,
+                &lane.tiles,
+                lane.feed_x,
+                lane.end_x,
+                require_first_near_feed,
+                AQUILO_LIVE_HOP_DECAY_C,
+            );
+            if front.errors.is_empty() {
+                break;
+            }
+            if front.cold_targets.is_empty() || front.hot_pipes.is_empty() {
+                issues.append(&mut front.errors.clone());
+                break;
+            }
+            let mut added = None;
+            'targets: for &t in front.cold_targets.iter().take(4) {
+                let mut cands: Vec<Tile> = Vec::new();
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let p = (t.0 + dx, t.1 + dy);
+                        if pipes.contains(&p)
+                            || occupied.contains(&p)
+                            || blocked.contains(&p)
+                            || !aquilo_lane_land_ok(grid, allow_ocean, p)
+                        {
+                            continue;
+                        }
+                        if [(p.0 + 1, p.1), (p.0 - 1, p.1), (p.0, p.1 + 1), (p.0, p.1 - 1)]
+                            .iter()
+                            .any(|nb| front.hot_pipes.contains(nb))
+                        {
+                            cands.push(p);
+                        }
+                    }
+                }
+                cands.sort_by_key(|p| ((p.0 - t.0).abs() + (p.1 - t.1).abs(), p.1, p.0));
+                if let Some(p) = cands.into_iter().next() {
+                    pipes.insert(p);
+                    new_pipes.insert(p);
+                    added = Some(p);
+                    break 'targets;
+                }
+            }
+            if added.is_none() {
+                // Multi-source BFS from currently warm pipes to the 3x3 halo of the
+                // first cold target, laying only free tiles.
+                let t = front.cold_targets[0];
+                let mut visited: HashSet<Tile> = front.hot_pipes.clone();
+                let mut prev: HashMap<Tile, Tile> = HashMap::new();
+                let mut q: VecDeque<Tile> = front.hot_pipes.iter().copied().collect();
+                let mut hit: Option<Tile> = None;
+                let mut expanded = 0usize;
+                'bfs2: while let Some(cur) = q.pop_front() {
+                    expanded += 1;
+                    if expanded > 80_000 {
+                        break;
+                    }
+                    if (cur.0 - t.0).abs() <= 1 && (cur.1 - t.1).abs() <= 1 && !front.hot_pipes.contains(&cur) {
+                        hit = Some(cur);
+                        break;
+                    }
+                    for nb in [(cur.0 + 1, cur.1), (cur.0 - 1, cur.1), (cur.0, cur.1 + 1), (cur.0, cur.1 - 1)] {
+                        if visited.contains(&nb)
+                            || pipes.contains(&nb)
+                            || occupied.contains(&nb)
+                            || blocked.contains(&nb)
+                            || !aquilo_lane_land_ok(grid, allow_ocean, nb)
+                        {
+                            continue;
+                        }
+                        visited.insert(nb);
+                        prev.insert(nb, cur);
+                        q.push_back(nb);
+                    }
+                    let _ = &mut expanded;
+                    if hit.is_some() {
+                        break 'bfs2;
+                    }
+                }
+                if let Some(tile) = hit {
+                    let mut cur = tile;
+                    let mut path = Vec::new();
+                    while !front.hot_pipes.contains(&cur) {
+                        if path.len() > 128 {
+                            break;
+                        }
+                        path.push(cur);
+                        match prev.get(&cur) {
+                            Some(&p) => cur = p,
+                            None => break,
+                        }
+                    }
+                    for p in path {
+                        if !occupied.contains(&p)
+                            && !blocked.contains(&p)
+                            && aquilo_lane_land_ok(grid, allow_ocean, p)
+                            && pipes.insert(p)
+                        {
+                            new_pipes.insert(p);
+                            added = Some(p);
+                        }
+                    }
+                }
+            }
+            if added.is_none() {
+                issues.append(&mut front.errors.clone());
+                break;
+            }
+        }
+    }
+    // Generic coverage/port pass for every new tower and freezing belt/building in
+    // this heat step (e.g. spur belts wrapped around a tower's north/south side).
+    // Add a free heat-pipe in the entity halo when none exists, force a pipe on each
+    // free tower port, then bridge all these pieces into the same hot pipe network.
+    let mut extra_relevant: HashSet<Tile> = HashSet::new();
+    for &(cx, cy) in extra_tower_centers {
+        for p in [(cx, cy - 2), (cx + 2, cy), (cx, cy + 2), (cx - 2, cy)] {
+            if occupied.contains(&p) || blocked.contains(&p) || !aquilo_lane_land_ok(grid, allow_ocean, p) {
+                if pipes.contains(&p) {
+                    extra_relevant.insert(p);
+                }
+                continue;
+            }
+            if !pipes.contains(&p) {
+                pipes.insert(p);
+                new_pipes.insert(p);
+            }
+            extra_relevant.insert(p);
+        }
+    }
+    for foot in extra_freezing_feet {
+        let mut near: Vec<Tile> = Vec::new();
+        for &t in foot {
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    let p = (t.0 + dx, t.1 + dy);
+                    if pipes.contains(&p) {
+                        near.push(p);
+                    }
+                }
+            }
+        }
+        if !near.is_empty() {
+            extra_relevant.extend(near);
+            continue;
+        }
+        let mut cands: Vec<Tile> = Vec::new();
+        for &t in foot {
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let p = (t.0 + dx, t.1 + dy);
+                    if !pipes.contains(&p)
+                        && !occupied.contains(&p)
+                        && !blocked.contains(&p)
+                        && aquilo_lane_land_ok(grid, allow_ocean, p)
+                    {
+                        cands.push(p);
+                    }
+                }
+            }
+        }
+        cands.sort_by_key(|p| (p.1, p.0));
+        cands.dedup();
+        if let Some(p) = cands.into_iter().next() {
+            pipes.insert(p);
+            new_pipes.insert(p);
+            extra_relevant.insert(p);
+        }
+    }
+    if !extra_relevant.is_empty() {
+        aquilo_lane_connect_pipes(
+            grid,
+            allow_ocean,
+            occupied,
+            blocked,
+            &mut pipes,
+            new_pipes,
+            &extra_relevant,
+        );
+    }
+    // Short-hop coverage repair for every new freezing entity tile (e.g. spur belts
+    // wrapped tight around a tower where the nearest existing pipe is a long pipe-graph
+    // detour away even though a 1-3 tile free-ground bridge exists).
+    let mut all_sources: Vec<(Tile, i64)> = base_sources.to_vec();
+    for &c in extra_tower_centers {
+        all_sources.push((c, AQUILO_TOWER_SOURCE_C));
+    }
+    for _repair in 0..192 {
+        let map = aquilo_pipe_temp_map(&pipes, &all_sources, 2);
+        let mut cold: Vec<Tile> = Vec::new();
+        for foot in extra_freezing_feet {
+            for &t in foot {
+                if aquilo_tile_temp(&map, t) < AQUILO_THAW_C {
+                    cold.push(t);
+                    if cold.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+            if cold.len() >= 8 {
+                break;
+            }
+        }
+        if cold.is_empty() {
+            break;
+        }
+        let mut added = false;
+        for &t in &cold {
+            if aquilo_add_pipe_path_to_halo(
+                &mut pipes,
+                new_pipes,
+                occupied,
+                blocked,
+                grid,
+                allow_ocean,
+                &map,
+                t,
+                2,
+                32,
+            ) {
+                added = true;
+                break;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    // Causal ignition wavefront for every new tower in this heat step: lane towers
+    // (fed directly from a solid-fuel lane) and spur-fed towers (arm + pickup belt
+    // tiles). An unlit tower is NEVER treated as a heat source: a tower joins `active`
+    // only after its own fuel arm, pickups and connecting lane tiles are >=32 C at the
+    // live 2 C/pipe-hop decay from already-burning towers. The first lane tower within
+    // 10 tiles of the lane feed is the sole bootstrap (it owns ample starter RF).
+    {
+        struct FuseEvent {
+            center: Tile,
+            targets: Vec<Tile>,
+            bootstrap: bool,
+        }
+        let mut events: Vec<FuseEvent> = Vec::new();
+        for lane in lanes {
+            for (idx, &(center, arm)) in lane.new_towers.iter().enumerate() {
+                let mut targets = vec![arm];
+                if (arm.1 - lane.y).abs() == 1 {
+                    targets.push((arm.0, lane.y));
+                }
+                let bootstrap = idx == 0
+                    && require_first_near_feed
+                    && (center.0 - lane.feed_x).abs() <= 10;
+                events.push(FuseEvent { center, targets, bootstrap });
+            }
+        }
+        let mut ordered = extra_tower_fuels.to_vec();
+        ordered.sort_by_key(|t| (t.center.0, t.center.1));
+        for t in &ordered {
+            let mut targets: Vec<Tile> = vec![t.arm];
+            targets.extend(t.pickups.iter().copied());
+            events.push(FuseEvent { center: t.center, targets, bootstrap: false });
+        }
+        if !events.is_empty() {
+            let mut active: Vec<(Tile, i64)> = base_sources.to_vec();
+            let mut done = vec![false; events.len()];
+            let mut repair_rounds = 0usize;
+            loop {
+                repair_rounds += 1;
+                if repair_rounds > 2048 {
+                    for (i, ev) in events.iter().enumerate() {
+                        if !done[i] {
+                            issues.push(format!(
+                                "causal fuse repair limit reached for tower at {:?}",
+                                ev.center
+                            ));
+                        }
+                    }
+                    break;
+                }
+                let mut progressed = false;
+                let map = aquilo_pipe_temp_map(
+                    &pipes,
+                    &active,
+                    AQUILO_LIVE_HOP_DECAY_C,
+                );
+                for i in 0..events.len() {
+                    if done[i] {
+                        continue;
+                    }
+                    if events[i].bootstrap {
+                        done[i] = true;
+                        active.push((events[i].center, AQUILO_TOWER_SOURCE_C));
+                        progressed = true;
+                        continue;
+                    }
+                    if events[i]
+                        .targets
+                        .iter()
+                        .all(|&q| aquilo_tile_temp(&map, q) >= AQUILO_THAW_C)
+                    {
+                        done[i] = true;
+                        active.push((events[i].center, AQUILO_TOWER_SOURCE_C));
+                        progressed = true;
+                    }
+                }
+                if progressed {
+                    continue;
+                }
+                let remaining: Vec<usize> = (0..events.len()).filter(|&i| !done[i]).collect();
+                if remaining.is_empty() {
+                    break;
+                }
+                // No tower can ignite yet. Try one free-ground pipe bridge from the
+                // currently burning network to the nearest cold target of the first
+                // blocked event; if no bridge exists, report it and stop depending on it.
+                let map = aquilo_pipe_temp_map(
+                    &pipes,
+                    &active,
+                    AQUILO_LIVE_HOP_DECAY_C,
+                );
+                let mut repaired = false;
+                for &i in &remaining {
+                    let cold: Vec<Tile> = events[i]
+                        .targets
+                        .iter()
+                        .copied()
+                        .filter(|&q| aquilo_tile_temp(&map, q) < AQUILO_THAW_C)
+                        .collect();
+                    for q in cold.into_iter().take(12) {
+                        if aquilo_add_pipe_path_to_halo(
+                            &mut pipes,
+                            new_pipes,
+                            occupied,
+                            blocked,
+                            grid,
+                            allow_ocean,
+                            &map,
+                            q,
+                            AQUILO_LIVE_HOP_DECAY_C,
+                            AQUILO_THAW_C + 2,
+                        ) {
+                            repaired = true;
+                            break;
+                        }
+                    }
+                    if repaired {
+                        break;
+                    }
+                }
+                if !repaired {
+                    for i in remaining {
+                        let cold_count = events[i]
+                            .targets
+                            .iter()
+                            .filter(|&&q| aquilo_tile_temp(&map, q) < AQUILO_THAW_C)
+                            .count();
+                        issues.push(format!(
+                            "causal spur fuse could not warm tower at {:?} ({cold_count} cold targets left)",
+                            events[i].center
+                        ));
+                        done[i] = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    issues
 }
 
 fn fluid_port_row_ok(surface: &str, row: &Json, job: i64) -> bool {
@@ -2865,7 +5594,17 @@ mod tests {
         for arm in &arms {
             let (gx, gy, sig, limit) = arm.gate.as_ref().expect("thermostat gate required");
             assert_eq!(sig, "signal-T");
-            assert_eq!(*limit, AQUILO_BUS_THERMOSTAT_C);
+            let expected = if arm.role == "aquilo-booster-fuel" {
+                assert_eq!(
+                    arm.circuit.as_ref().and_then(|c| c.get("stack_size")),
+                    Some(&json!(1)),
+                    "belt fuel inserter must cap stack_size=1"
+                );
+                AQUILO_BUS_BELT_THERMOSTAT_C
+            } else {
+                AQUILO_BUS_THERMOSTAT_C
+            };
+            assert_eq!(*limit, expected);
             assert!(
                 towers.iter().any(|t| t.x + 1 == *gx && t.y + 1 == *gy),
                 "gate must target booster tower center"
@@ -3167,6 +5906,7 @@ mod tests {
             &grid,
             true,
             &[],
+            AQUILO_BUS_BELT_THERMOSTAT_C,
         )
         .unwrap();
         let centers1: Vec<Tile> = ents1
@@ -3193,6 +5933,7 @@ mod tests {
             &grid,
             true,
             &centers1,
+            AQUILO_BUS_BELT_THERMOSTAT_C,
         )
         .unwrap();
         assert!(ents2.is_empty(), "pass 2 must not duplicate already-placed bus boosters: {ents2:?}");
@@ -3246,20 +5987,28 @@ mod tests {
             &HashSet::new(),
             &grid,
             true,
+            AQUILO_BUS_BELT_THERMOSTAT_C,
         )
         .unwrap();
         assert!(!spur.is_empty(), "expected a yellow solid-fuel spur to the spine heating-tower");
 
         let inserters: Vec<&Entity> = spur.iter().filter(|e| e.name == "burner-inserter").collect();
         assert_eq!(inserters.len(), 2, "expected source tap + tower feed burner-inserters");
+        for ins in &inserters {
+            assert_eq!(
+                ins.circuit.as_ref().and_then(|c| c.get("stack_size")),
+                Some(&json!(1)),
+                "fuel spur burner-inserters must cap stack_size=1 so upstream taps never starve the bus"
+            );
+        }
         let gated = inserters
             .iter()
             .find(|e| e.gate.is_some())
             .expect("tower feed burner-inserter must carry thermostat gate");
         assert_eq!(
             gated.gate,
-            Some((18, -4, "signal-T".into(), AQUILO_BUS_THERMOSTAT_C)),
-            "thermostat gate must target spine tower center at AQUILO_BUS_THERMOSTAT_C"
+            Some((18, -4, "signal-T".into(), AQUILO_BUS_BELT_THERMOSTAT_C)),
+            "thermostat gate must target spine tower center at AQUILO_BUS_BELT_THERMOSTAT_C"
         );
         // None of the spur entities may overlap existing obstacles or block all heat-pipe ports.
         let heat_ports = [(18, -6), (20, -4), (18, -2), (16, -4)];
@@ -3278,4 +6027,499 @@ mod tests {
             "expected routed yellow belt/underground segments in spur"
         );
     }
+
+    #[test]
+    fn aquilo_module_step_appends_aquilo_heat() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut plan = Plan::new("p3", "cryogenic-plant", 0.02);
+        plan.steps.push(PlanStep::new("s1-cryogenic-plant", "module", "cryogenic-plant"));
+        append_surface_feeds(&mut plan, "aquilo", &data, true).unwrap();
+        assert!(
+            plan.steps.iter().any(|s| s.kind == "fluid" && s.params.get("aquilo_heat") == Some(&json!(true))),
+            "Aquilo module-only plans must append aquilo_heat step"
+        );
+    }
+
+    #[test]
+    fn aquilo_bus_booster_corner_buf_avoids_pinching_adjacent_pipes() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut grid = Grid::new(36, 12, 54, 24);
+        let rows: Vec<Json> = (0..12).map(|_| json!("..................")).collect();
+        grid.put_chunk(36, 12, &rows);
+        let fuel_belts: Vec<Tile> = (44..=46).map(|x| (x, 15)).collect();
+        let mut occupied: HashSet<Tile> = fuel_belts.iter().copied().collect();
+        // Horizontal crude-oil pipe run right north of corner_bufs[0] = ((43,19), (42,19)).
+        let pipes: Vec<Tile> = vec![(40, 18), (41, 18), (42, 18), (43, 18), (43, 17), (43, 16)];
+        occupied.extend(pipes.iter().copied());
+        let (ents, _) = plan_aquilo_bus_boosters_with_existing(
+            &data,
+            &fuel_belts,
+            &[45],
+            &[],
+            "small-electric-pole",
+            &occupied,
+            &HashSet::new(),
+            &HashSet::new(),
+            &grid,
+            true,
+            &[],
+            AQUILO_BUS_BELT_THERMOSTAT_C,
+        )
+        .unwrap();
+        let chest = ents.iter().find(|e| e.name == "wooden-chest").expect("booster chest");
+        assert!(
+            !pipes.iter().any(|&(px, py)| (px - chest.x).abs() + (py - chest.y).abs() == 1),
+            "booster chest at ({},{}) must not sit orthogonally adjacent to existing pipe run",
+            chest.x,
+            chest.y
+        );
+    }
+
+    #[test]
+    fn aquilo_heat_planner_avoids_horizontal_spines_on_future_bus_lane_rows() {
+        let mut grid = Grid::new(0, -18, 24, -8);
+        let rows: Vec<Json> = (0..10).map(|_| json!("........................")).collect();
+        grid.put_chunk(0, -18, &rows);
+        // Heating-tower center at (2, -13) (tiles 1..4, -14..-11) and freezing pipe far east at (20, -13).
+        let sources: HashSet<Tile> = (1..4).flat_map(|x| (-14..-11).map(move |y| (x, y))).collect();
+        let target = vec![(20, -13)];
+        let mut occupied = sources.clone();
+        occupied.extend(&target);
+        let (pipes, unheated, disconnected) = plan_aquilo_heat_pipes_with_bus(
+            &sources,
+            &sources,
+            &[target],
+            &occupied,
+            &grid,
+            &HashSet::new(),
+            true,
+            Some((-14, 0)),
+            &HashSet::new(),
+            true,
+        );
+        assert_eq!(unheated, 0);
+        assert_eq!(disconnected, 0);
+        let on_lane_row = pipes.iter().filter(|&&(_, y)| y == -13).count();
+        assert_eq!(
+            on_lane_row, 0,
+            "east-west heat spine must shift off bus-lane row y=-13 onto empty inter-lane rows: {pipes:?}"
+        );
+    }
+
+    #[test]
+    fn aquilo_heat_planner_avoids_transit_pipes_on_cargo_landing_pad_apron() {
+        let mut grid = Grid::new(-16, 16, 16, 42);
+        let rows: Vec<Json> = (0..26).map(|_| json!("................................")).collect();
+        grid.put_chunk(-16, 16, &rows);
+        // 8x8 cargo-landing-pad at (-6..2, 24..32), booster tower west at (-12, 27), freezing belt east at (8, 28).
+        let mut occupied: HashSet<Tile> = (-6..2).flat_map(|x| (24..32).map(move |y| (x, y))).collect();
+        let sources: HashSet<Tile> = (-13..-10).flat_map(|x| (26..29).map(move |y| (x, y))).collect();
+        let target = vec![(8, 28)];
+        occupied.extend(&sources);
+        occupied.extend(&target);
+        let mut pad_apron: HashSet<Tile> = HashSet::new();
+        for y in 22..34 {
+            for x in -8..4 {
+                if !(-6..2).contains(&x) || !(24..32).contains(&y) {
+                    pad_apron.insert((x, y));
+                }
+            }
+        }
+        let (pipes, unheated, disconnected) = plan_aquilo_heat_pipes_with_bus(
+            &sources,
+            &sources,
+            &[target],
+            &occupied,
+            &grid,
+            &HashSet::new(),
+            true,
+            None,
+            &pad_apron,
+            true,
+        );
+        assert_eq!(unheated, 0);
+        assert_eq!(disconnected, 0);
+        let on_apron = pipes.iter().filter(|t| pad_apron.contains(t)).count();
+        assert_eq!(
+            on_apron, 0,
+            "transit heat-pipes must route around cargo-landing-pad 2-tile unloader apron: {pipes:?}"
+        );
+    }
+    #[test]
+    fn aquilo_heat_stage_coverage_and_start_order_are_coordinate_independent() {
+        for (ox, oy) in [(1500i64, -900i64), (-800, 600)] {
+            let w = 80i64;
+            let h = 40i64;
+            let x0 = ox - 10;
+            let y0 = oy - 10;
+            let mut grid = Grid::new(x0, y0, x0 + w, y0 + h);
+            let rows: Vec<Json> = (0..h).map(|_| json!(".".repeat(w as usize))).collect();
+            grid.put_chunk(x0, y0, &rows);
+            // Upstream tower at arbitrary far coordinates; downstream tower + fuel pickup belt
+            // 45 tiles east are freezing entities that must be covered by pipes from upstream.
+            let up_tl = (ox + 4, oy + 10);
+            let sources: HashSet<Tile> =
+                heating_tower_conduction_tiles(up_tl.0, up_tl.1).into_iter().collect();
+            let down_tl = (ox + 48, oy + 10);
+            let down_foot: Vec<Tile> = (0..3)
+                .flat_map(|dx| (0..3).map(move |dy| (down_tl.0 + dx, down_tl.1 + dy)))
+                .collect();
+            let fuel_belt = vec![(down_tl.0 + 2, down_tl.1 + 4)];
+            let mut occupied = sources.clone();
+            occupied.extend(down_foot.iter().copied());
+            occupied.extend(fuel_belt.iter().copied());
+            let freezing = vec![down_foot.clone(), fuel_belt.clone()];
+            let (pipes, unheated, disconnected) = plan_aquilo_heat_pipes(
+                &sources,
+                &sources,
+                &freezing,
+                &occupied,
+                &grid,
+                &HashSet::new(),
+                true,
+            );
+            assert_eq!(unheated, 0, "offset ({ox},{oy}) must heat downstream tower + fuel belt");
+            assert_eq!(disconnected, 0, "offset ({ox},{oy}) heat-pipes must reach upstream tower");
+            assert!(
+                pipes.iter().all(|&(x, y)| {
+                    x >= up_tl.0 - 30
+                        && x <= down_tl.0 + 30
+                        && y >= up_tl.1 - 30
+                        && y <= down_tl.1 + 30
+                }),
+                "offset ({ox},{oy}) pipes leaked outside synthetic layout bounds: {pipes:?}"
+            );
+            // Start-order coverage: fuel pickup belt must be adjacent to a thawed heat-pipe,
+            // and that pipe must be reachable from the upstream (other) tower within 70 hops.
+            let pipe_set: HashSet<Tile> = pipes.iter().copied().collect();
+            let mut adjacent_targets: Vec<Tile> = Vec::new();
+            for &(fx, fy) in &fuel_belt {
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        let p = (fx + dx, fy + dy);
+                        if pipe_set.contains(&p) {
+                            adjacent_targets.push(p);
+                        }
+                    }
+                }
+            }
+            assert!(
+                !adjacent_targets.is_empty(),
+                "offset ({ox},{oy}) fuel pickup belt not adjacent to any heat-pipe"
+            );
+            let mut dist: HashMap<Tile, i64> = HashMap::new();
+            let mut q = VecDeque::new();
+            for &(sx, sy) in &sources {
+                for (dx, dy) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+                    let p = (sx + dx, sy + dy);
+                    if pipe_set.contains(&p) && dist.insert(p, 1).is_none() {
+                        q.push_back(p);
+                    }
+                }
+            }
+            while let Some(cur) = q.pop_front() {
+                let d0 = dist[&cur];
+                for d in [N, E, S, W] {
+                    let nb = add(cur, d, 1);
+                    if pipe_set.contains(&nb) && !dist.contains_key(&nb) {
+                        dist.insert(nb, d0 + 1);
+                        q.push_back(nb);
+                    }
+                }
+            }
+            let best_hops = adjacent_targets
+                .iter()
+                .filter_map(|p| dist.get(p).copied())
+                .min()
+                .unwrap_or(i64::MAX);
+            assert!(
+                best_hops <= 70,
+                "offset ({ox},{oy}) downstream fuel belt start-order hop distance {best_hops} too large"
+            );
+        }
+    }
+
+
+    fn load_lane_fuse_fixture(raw: &str) -> (HashSet<Tile>, Vec<(Tile, i64)>, Vec<(Tile, Tile)>, Vec<Tile>, i64, i64) {
+        let v: Json = serde_json::from_str(raw).unwrap();
+        let pipes: HashSet<Tile> = v["pipes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p[0].as_i64().unwrap(), p[1].as_i64().unwrap()))
+            .collect();
+        let base_sources: Vec<(Tile, i64)> = v["base_sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    (p[0][0].as_i64().unwrap(), p[0][1].as_i64().unwrap()),
+                    p[1].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        let lane_towers: Vec<(Tile, Tile)> = v["lane_towers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    (p[0][0].as_i64().unwrap(), p[0][1].as_i64().unwrap()),
+                    (p[1][0].as_i64().unwrap(), p[1][1].as_i64().unwrap()),
+                )
+            })
+            .collect();
+        let lane_tiles: Vec<Tile> = v["lane_tiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p[0].as_i64().unwrap(), p[1].as_i64().unwrap()))
+            .collect();
+        (
+            pipes,
+            base_sources,
+            lane_towers,
+            lane_tiles,
+            v["feed_x"].as_i64().unwrap(),
+            v["end_x"].as_i64().unwrap(),
+        )
+    }
+
+    #[test]
+    fn aquilo_spur_relay_towers_split_long_spurs_at_bounded_spacing() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let spur: Vec<Entity> = (0..100)
+            .map(|x| Entity::new("transport-belt", x, 0, 1, 1, N))
+            .collect();
+        let mut grid = Grid::new(-10, -10, 110, 10);
+        let rows: Vec<Json> = (0..20).map(|_| json!(".".repeat(120))).collect();
+        grid.put_chunk(-10, -10, &rows);
+        let relays = plan_aquilo_spur_relay_towers(
+            &data,
+            &spur,
+            "aquilo-booster-relay",
+            160,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &grid,
+            true,
+        )
+        .unwrap();
+        let towers: Vec<&Entity> = relays.iter().filter(|e| e.name == HEATING_TOWER).collect();
+        let arms: Vec<&Entity> = relays.iter().filter(|e| e.name == "burner-inserter").collect();
+        assert_eq!(towers.len(), 3, "100-tile spur needs relays at 28/56/84 tiles: {relays:?}");
+        assert_eq!(arms.len(), towers.len(), "each relay tower needs one fuel arm");
+        for pair in towers.windows(2) {
+            let dx = (pair[1].x + 1) - (pair[0].x + 1);
+            assert!(
+                (1..=30).contains(&dx),
+                "relay spacing must stay within the 160C reach bound (<=28 tiles + footprint): {dx}"
+            );
+        }
+        for arm in &arms {
+            assert_eq!(arm.role, "aquilo-booster-fuel");
+            assert_eq!(arm.gate.as_ref().map(|g| g.3), Some(160));
+            assert_eq!(
+                arm.circuit
+                    .as_ref()
+                    .and_then(|c| c.get("stack_size"))
+                    .and_then(Json::as_i64),
+                Some(1),
+                "relay arm must be stack-1 bounded (~0.6 SF/s)"
+            );
+            let belt_adj = spur
+                .iter()
+                .any(|b| (b.x - arm.x).abs() + (b.y - arm.y).abs() == 1);
+            assert!(belt_adj, "relay arm at ({},{}) must touch the same spur belt", arm.x, arm.y);
+        }
+    }
+
+    #[test]
+    fn aquilo_lane_fuse_fails_on_run_ay_and_passes_on_new_layout() {
+        let (pipes, base_sources, lane_towers, lane_tiles, feed_x, end_x) =
+            load_lane_fuse_fixture(include_str!("../../tests/fixtures/aquilo_lane_fuse_ay.json"));
+        let ay = aquilo_lane_fuse_issues(
+            &pipes,
+            &base_sources,
+            &lane_towers,
+            &lane_tiles,
+            feed_x,
+            end_x,
+            true,
+        );
+        assert!(
+            !ay.is_empty() && ay[0].contains("first lane tower"),
+            "run ay lane fuse must fail on the missing x=160 seed tower: {ay:?}"
+        );
+        let (pipes, base_sources, lane_towers, lane_tiles, feed_x, end_x) =
+            load_lane_fuse_fixture(include_str!("../../tests/fixtures/aquilo_lane_fuse_new.json"));
+        let new = aquilo_lane_fuse_issues(
+            &pipes,
+            &base_sources,
+            &lane_towers,
+            &lane_tiles,
+            feed_x,
+            end_x,
+            true,
+        );
+        assert!(
+            new.is_empty(),
+            "new layout lane fuse must pass sequentially west-to-east: {new:?}"
+        );
+    }
+
+    fn test_module_record(id: &str, x: i64, width: i64) -> crate::geometry::bus_layout::ModuleRec {
+        serde_json::from_value(json!({
+            "id": id, "name": id, "kind": "module",
+            "x": x, "y": 8, "width": width, "height": 10,
+            "entities": [], "ports": []
+        }))
+        .unwrap()
+    }
+
+    fn test_bus_state(
+        dx: i64,
+        dy: i64,
+        lanes: &[(i64, &str, i64)],
+        modules: &[(&str, i64, i64)],
+        feeds: &[(i64, i64)],
+    ) -> BusState {
+        let lanes_json: Vec<Json> = lanes
+            .iter()
+            .map(|&(index, item, fc)| json!({"index": index, "item": item, "fc": fc}))
+            .collect();
+        let modules_json: Vec<Json> = modules
+            .iter()
+            .map(|&(id, x, width)| {
+                json!({
+                    "id": id, "name": id, "kind": "module",
+                    "x": x + dx, "y": 8 + dy, "width": width, "height": 10,
+                    "entities": [], "ports": []
+                })
+            })
+            .collect();
+        let feeds_json: Vec<Json> = feeds
+            .iter()
+            .map(|&(lane, c)| json!({"lane": lane, "c": c + dx, "module": "m", "port": "out"}))
+            .collect();
+        serde_json::from_value(json!({
+            "x0": -14 + dx,
+            "B": dy,
+            "corridor": 8,
+            "slot_gap": 4,
+            "belt": "transport-belt",
+            "pole": "small-electric-pole",
+            "end_x": 280 + dx,
+            "lanes": lanes_json,
+            "feeds": feeds_json,
+            "modules": modules_json,
+            "aquilo_heat": true
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn aquilo_heat_regions_follow_bus_lanes_feeds_and_module_boxes() {
+        let lanes = [
+            (0, "ice", -6),
+            (4, "holmium-plate", 28),
+            (8, "lithium", 41),
+            (12, "lithium-plate", 64),
+            (16, "solid-fuel", 79),
+            (20, "processing-unit", 112),
+            (24, "superconductor", 122),
+            (28, "refined-concrete", 132),
+            (32, "cryogenic-plant", 140),
+            (36, "solid-fuel", 157),
+            (40, "lithium", 198),
+            (44, "cryogenic-science-pack", 275),
+        ];
+        let modules = [
+            ("p2:s1-chemical", -10, 6),
+            ("p3:s10-cryogenic-plant", 139, 13),
+            ("p4:s4-solid-fuel", 156, 12),
+            ("p4:s7-cryogenic-science-pack", 275, 46),
+        ];
+        let feeds = [(16, 79), (16, 88), (36, 157)];
+        let p4 = Plan::new("p4", "cryogenic-science-pack", 0.05);
+        let st = test_bus_state(0, 0, &lanes, &modules, &feeds);
+        let r = aquilo_heat_regions(&p4, Some(&st));
+        assert!(r.late_expansion, "second solid-fuel lane is a late bus expansion");
+        assert!(!r.second_late_expansion, "no previous plan extends east of top-lane feed yet");
+        assert_eq!(r.first_sf_last_feed_x, 88);
+        assert_eq!(r.south_band_y, 20);
+        assert_eq!(r.upper_band_y, -13);
+        assert_eq!(r.east_tower_x, 150);
+        assert_eq!(r.east_far_x, 197);
+        assert_eq!(r.top_lane_row, -67);
+        assert_eq!(r.top_sf_lane_row, -55);
+        assert_eq!(r.north_half_row, -37);
+
+        // Translating the whole base must translate every zone by the same offset.
+        let st_t = test_bus_state(1000, -500, &lanes, &modules, &feeds);
+        let rt = aquilo_heat_regions(&p4, Some(&st_t));
+        assert_eq!(rt.late_expansion, r.late_expansion);
+        assert_eq!(rt.second_late_expansion, r.second_late_expansion);
+        assert_eq!(rt.first_sf_last_feed_x, r.first_sf_last_feed_x + 1000);
+        assert_eq!(rt.south_band_y, r.south_band_y - 500);
+        assert_eq!(rt.upper_band_y, r.upper_band_y - 500);
+        assert_eq!(rt.east_tower_x, r.east_tower_x + 1000);
+        assert_eq!(rt.east_far_x, r.east_far_x + 1000);
+        assert_eq!(rt.top_lane_row, r.top_lane_row - 500);
+        assert_eq!(rt.top_sf_lane_row, r.top_sf_lane_row - 500);
+        assert_eq!(rt.north_half_row, r.north_half_row - 500);
+
+        // Second late expansion: previous (p4) modules already extend east of the
+        // top solid-fuel lane feed, and current p5 modules start a new east block.
+        let p5_modules = [
+            ("p2:s1-chemical", -10, 6),
+            ("p3:s10-cryogenic-plant", 139, 13),
+            ("p4:s7-cryogenic-science-pack", 275, 46),
+            ("p5:s1-raw", 328, 3),
+            ("p5:s7-silo", 345, 13),
+        ];
+        let p5 = Plan::new("p5", "rocket-part", 0.05);
+        let st5 = test_bus_state(0, 0, &lanes, &p5_modules, &feeds);
+        let r5 = aquilo_heat_regions(&p5, Some(&st5));
+        assert!(r5.late_expansion);
+        assert!(r5.second_late_expansion);
+        assert_eq!(r5.east_tower_x, 150);
+        assert_eq!(r5.east_far_x, 335);
+
+        // Base bus with a single solid-fuel lane is not a late expansion.
+        let base_lanes = &lanes[..5];
+        let p2 = Plan::new("p2", "lithium-plate", 0.05);
+        let st2 = test_bus_state(0, 0, base_lanes, &[("p2:s1-chemical", -10, 6)], &[(16, 79), (16, 88)]);
+        let r2 = aquilo_heat_regions(&p2, Some(&st2));
+        assert!(!r2.late_expansion);
+        assert!(!r2.second_late_expansion);
+    }
+
+    #[test]
+    fn aquilo_top_lane_gates_follow_module_box_gaps() {
+        let modules = vec![
+            test_module_record("a", 0, 10),
+            test_module_record("b", 20, 10),
+            test_module_record("c", 40, 10),
+        ];
+        let all: Vec<Tile> = (0..=50).map(|x| (x, 5)).collect();
+        let gates = super::aquilo_top_lane_gate_tiles(&all, &modules);
+        assert_eq!(gates, vec![(15, 5), (35, 5)], "one tap nearest each module gap centre");
+        // Translating modules and lane tiles translates the chosen taps.
+        let moved_mods = vec![
+            test_module_record("a", 1000, 10),
+            test_module_record("b", 1020, 10),
+            test_module_record("c", 1040, 10),
+        ];
+        let moved_all: Vec<Tile> = (1000..=1050).map(|x| (x, 5)).collect();
+        let moved_gates = super::aquilo_top_lane_gate_tiles(&moved_all, &moved_mods);
+        assert_eq!(moved_gates, vec![(1015, 5), (1035, 5)]);
+        // No lane tile inside any gap falls back to all lane tiles.
+        let sparse: Vec<Tile> = (0..=9).chain(20..=30).map(|x| (x, 5)).collect();
+        let fallback = super::aquilo_top_lane_gate_tiles(&sparse, &modules[..=1]);
+        assert_eq!(fallback, sparse);
+    }
+
 }

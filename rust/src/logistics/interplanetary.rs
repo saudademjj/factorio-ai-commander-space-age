@@ -306,7 +306,13 @@ impl InterplanetaryLogistics {
                 warnings.push(format!("平台 {} 同步源星补机请求失败：{}", name, err));
             }
         }
-        let pads_raw = obj_or_empty(self.c.bridge().call("landing_pads", json!({"surface": dst}))?);
+        let pads_raw = match self.c.bridge().call("landing_pads", json!({"surface": dst})) {
+            Ok(v) => obj_or_empty(v),
+            Err(_) => {
+                warnings.push(format!("目标星球 {} 地表尚未生成，稍后建好着陆台后再下货", dst));
+                json!({})
+            }
+        };
         let all_pads: Vec<Json> = lua_list(pads_raw.get("pads").unwrap_or(&Value::Null)).to_vec();
         let ai_pads: Vec<&Json> = all_pads.iter().filter(|p| p.is_object() && p.get("ai").map(truthy).unwrap_or(false)).collect();
         let mut pad_coords: Vec<Vec<f64>> = ai_pads.iter().filter(|p| p.get("x").is_some() && p.get("y").is_some()).map(|p| vec![as_f64(&p["x"]).unwrap_or(0.0), as_f64(&p["y"]).unwrap_or(0.0)]).collect();

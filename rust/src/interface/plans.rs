@@ -70,7 +70,7 @@ pub(super) fn factory(rt: &Runtime, args: &Parsed) -> Result<Json> {
         }
     }
     preview["plan"]=json!(id);
-    for key in ["ok","in_progress","left","results","power_link"] {
+    for key in ["ok","in_progress","left","results","power_link","aquilo_kickstart"] {
         if let Some(value)=run.get(key) { preview[key]=value.clone(); }
     }
     preview["built"]=json!(run["left"].as_array().is_some_and(Vec::is_empty) && run["ok"] != false

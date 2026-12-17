@@ -213,7 +213,8 @@ fn choose_machine(
         return Err(solver_err(format!("配方 {} 没有可用的制造类别", recipe.name)));
     }
     let has = |m: &Machine| cats.iter().any(|c| m.categories.contains(c));
-    let pick_sa = || -> Option<String> {
+    let is_aquilo = surface.is_some_and(|s| canonical_planet(s) == "aquilo");
+    let pick_sa = |allow_self: bool| -> Option<String> {
         if !use_sa || data.sa_machines.is_empty() {
             return None;
         }
@@ -224,6 +225,16 @@ fn choose_machine(
         for name in ordered {
             let m = &data.sa_machines[&name];
             if ["mining-drill", "lab", "agricultural-tower"].contains(&m.kind.as_str()) {
+                continue;
+            }
+            // Never self-bootstrap a solid-only Space Age machine with itself (e.g. crafting the
+            // first cryogenic-plant inside a cryogenic-plant) when an assembler can craft it.
+            let has_fluid = recipe
+                .ingredients
+                .iter()
+                .chain(&recipe.products)
+                .any(|a| a.kind == "fluid");
+            if is_aquilo && !allow_self && !has_fluid && recipe.products.iter().any(|p| p.name == name) {
                 continue;
             }
             if name == "biochamber"
@@ -239,11 +250,13 @@ fn choose_machine(
         None
     };
     if prefer_sa {
-        if let Some(s) = pick_sa() {
+        if let Some(s) = pick_sa(false) {
             return Ok(s);
         }
     }
-    if cats.iter().any(|c| CRAFTING_CATS.contains(&c.as_str())) {
+    if cats.iter().any(|c| CRAFTING_CATS.contains(&c.as_str()))
+        || (is_aquilo && data.machines.get(assembler).is_some_and(&has))
+    {
         if let Some(m) = data.machines.get(assembler) {
             if available(assembler) && has(m) && machine_ok_on(data, m, surface) {
                 return Ok(assembler.into());
@@ -273,7 +286,7 @@ fn choose_machine(
             return Ok(name.clone());
         }
     }
-    if let Some(s) = pick_sa() {
+    if let Some(s) = pick_sa(true) {
         return Ok(s);
     }
     let cl: Vec<String> = cats.iter().map(|c| format!("'{}'", c)).collect();
@@ -919,5 +932,67 @@ mod tests {
         // x0 = -1 与 x0 ≥ 0 矛盾
         assert_eq!(highs_eq(&[1.0], &[vec![(0, 1.0)]], &[-1.0]).unwrap_err(), "约束不可行");
         assert!(is_model_status("约束不可行") && !is_model_status("COPT_CreateEnvWithConfig (-1): no license"));
+    }
+
+    #[test]
+    fn sa_machine_recipes_avoid_self_bootstrap_and_pick_assembler() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut warnings = Vec::new();
+        let cryo_recipe = &data.recipes["cryogenic-plant"];
+        let m = machine_for(
+            &data,
+            cryo_recipe,
+            "assembling-machine-3",
+            "electric-furnace",
+            &mut warnings,
+            Some("aquilo"),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            m, "assembling-machine-3",
+            "cryogenic-plant recipe must use assembler instead of self-bootstrapping in cryogenic-plant"
+        );
+        let pack_recipe = &data.recipes["cryogenic-science-pack"];
+        let m_pack = machine_for(
+            &data,
+            pack_recipe,
+            "assembling-machine-3",
+            "electric-furnace",
+            &mut warnings,
+            Some("aquilo"),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(m_pack, "cryogenic-plant");
+    }
+
+    #[test]
+    fn sa_machine_recipes_keep_baseline_selection_outside_aquilo() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let cases = [
+            ("fulgora", "electromagnetic-plant", "electromagnetic-plant"),
+            ("vulcanus", "foundry", "foundry"),
+            ("gleba", "biochamber", "biochamber"),
+            ("aquilo", "cryogenic-plant", "assembling-machine-3"),
+            ("aquilo", "cryogenic-science-pack", "cryogenic-plant"),
+        ];
+        for (surface, recipe, expected) in cases {
+            let mut warnings = Vec::new();
+            let machine = machine_for(
+                &data,
+                &data.recipes[recipe],
+                "assembling-machine-3",
+                "electric-furnace",
+                &mut warnings,
+                Some(surface),
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(machine, expected, "{recipe} on {surface}");
+        }
     }
 }

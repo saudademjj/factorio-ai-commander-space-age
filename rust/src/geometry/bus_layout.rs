@@ -2169,6 +2169,39 @@ impl BusManager {
         let old: HashSet<(String, Option<Tile>)> =
             before.into_iter().map(|i| (i.kind, i.at)).collect();
         let v = |r: &RouteResult| self.conflicts_with_old(&local_base, &old, r);
+        if st.aquilo_heat && st.corridor >= 8 {
+            // Keep corridor rows b+2 (and ideally b+3) free of vertical tap/feed surface belts
+            // so every Aquilo bus drop tunnels across with underground belts, preserving an
+            // unbroken east-west heat-pipe highway that prevents fluid manifolds from sealing
+            // themselves inside unheated pockets between adjacent vertical tap belts.
+            for open_rows in [&[bounds.1 + 1, bounds.1 + 2][..], &[bounds.1 + 1][..]] {
+                let mut heat_blocked = blocked.clone();
+                for &hr in open_rows {
+                    for tx in bounds.0..=bounds.2 {
+                        let t = (tx, hr);
+                        if t != start && t != goal {
+                            heat_blocked.insert(t);
+                        }
+                    }
+                }
+                if let Ok(res) = route_with_retry(
+                    &self.data,
+                    &st.belt,
+                    &local_base.entities,
+                    bounds,
+                    start,
+                    d_in,
+                    goal,
+                    goal_dir,
+                    &heat_blocked,
+                    Some(&v),
+                    8,
+                    true,
+                ) {
+                    return Some(res);
+                }
+            }
+        }
         route_with_retry(&self.data, &st.belt, &local_base.entities, bounds, start, d_in, goal, goal_dir, &blocked, Some(&v), 8, true).ok()
     }
 
@@ -2349,7 +2382,8 @@ impl BusManager {
                         && Self::spare(ln) <= 1e-9
                         && st.key_end(ln) < px)
                     && ln.supply + p.rate <= cap + 1e-9
-                    && st.south_load(ln) + p.rate <= cap / 2.0 + 1e-9
+                    && st.south_load(ln) + p.rate
+                        <= if st.aquilo_heat { cap * 0.75 } else { cap / 2.0 } + 1e-9
             })
             .collect();
         if quota {
@@ -2670,9 +2704,117 @@ impl BusManager {
         Ok(())
     }
 
+    /// A lane detour around a cliff on another row may cross the row of a
+    /// lane that is currently trimmed (keyed) or otherwise empty. Later the
+    /// trimmed lane can be extended east past those detour portals. Open a
+    /// tiny underground bridge on the newly active lane over every foreign
+    /// detour entity tile instead of colliding with the portal.
+    fn heal_detour_crossings(&self, st: &mut BusState) -> Result<()> {
+        if st.lane_detours.is_empty() || st.lanes.is_empty() {
+            return Ok(());
+        }
+        let geom = st.geom();
+        let ug = self.data.underground_for(&geom.belt)?;
+        let max_len = self.data.undergrounds.get(&ug).map(|u| u.max_distance - 1).unwrap_or(4).max(1);
+        let mut rows: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+        for (&owner, detours) in &st.lane_detours {
+            for dt in detours {
+                for e in &dt.entities {
+                    rows.entry(e.y).or_default().push((e.x, owner));
+                }
+            }
+        }
+        for ln in &st.lanes {
+            let y = geom.lane_row(ln.index);
+            let Some(ents) = rows.get(&y) else { continue };
+            let mut blockers: Vec<i64> = ents
+                .iter()
+                .filter(|(_, owner)| *owner != ln.index)
+                .map(|(x, _)| *x)
+                .collect();
+            blockers.sort_unstable();
+            blockers.dedup();
+            if blockers.is_empty() {
+                continue;
+            }
+            let all_x: HashSet<i64> = ents.iter().map(|(x, _)| *x).collect();
+            let mut stops: HashSet<i64> = st
+                .taps
+                .iter()
+                .filter(|t| t.lane == ln.index)
+                .map(|t| t.x)
+                .chain(st.feeds.iter().filter(|f| f.lane == ln.index).map(|f| f.c))
+                .collect();
+            // Splitters / side feeds also occupy their lane columns and make
+            // an underground portal there invalid.
+            for t in st.taps.iter().filter(|t| t.lane == ln.index) {
+                stops.extend((t.x - 1..=t.x + 1).filter(|x| *x != t.x));
+            }
+            let mut gaps: Vec<(i64, i64)> = Vec::new();
+            let mut i = 0;
+            while i < blockers.len() {
+                let first = blockers[i];
+                let mut b = first;
+                i += 1;
+                // merge_windows() also merges windows closer than 3 columns.
+                while i < blockers.len() && blockers[i] < b + 3 {
+                    b = blockers[i];
+                    i += 1;
+                }
+                let mut a = first;
+                let mut ok = false;
+                for _ in 0..32 {
+                    let left = a - 1;
+                    let right = b + 1;
+                    let bad_left = all_x.contains(&left) || stops.contains(&left);
+                    let bad_right = all_x.contains(&right) || stops.contains(&right);
+                    if !bad_left && !bad_right && left >= ln.fc {
+                        ok = true;
+                        break;
+                    }
+                    if b - a + 1 >= max_len {
+                        break;
+                    }
+                    if bad_left && a - 1 >= ln.fc {
+                        a -= 1;
+                    } else if bad_right {
+                        b += 1;
+                    } else if a - 1 >= ln.fc {
+                        a -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !ok || b - a + 1 > max_len {
+                    return Err(bus_err(format!(
+                        "车道 {} 在被其它车道绕障占用的 [{},{}] 处找不到合法地下桥位",
+                        ln.index, first, b
+                    )));
+                }
+                let covered = st
+                    .lane_gaps
+                    .get(&ln.index)
+                    .is_some_and(|gs| gs.iter().any(|&(c, d)| c <= a && b <= d));
+                if !covered {
+                    gaps.push((a, b));
+                }
+            }
+            for gap in gaps {
+                let entry = st.lane_gaps.entry(ln.index).or_default();
+                if !entry.contains(&gap) {
+                    entry.push(gap);
+                }
+                entry.sort_unstable();
+                entry.dedup();
+            }
+        }
+        Ok(())
+    }
+
     /// 沿走廊补电线杆，并保证每个产线的电网接到主干上。已有的杆不动。
     pub fn extend_spine(&self, st: &mut BusState) -> Result<()> {
         let d = &self.data;
+        self.heal_detour_crossings(st)?;
         if st.modules.is_empty() {
             return Ok(());
         }
@@ -2681,7 +2823,8 @@ impl BusManager {
         let (r0, r1) = st.geom().corridor_rows();
         let mid = (r0 + r1).div_euclid(2);
         let mut rows: Vec<i64> = (r0..=r1).collect();
-        rows.sort_by_key(|r| ((r - mid).abs(), *r));
+        let heat_row = (st.aquilo_heat && st.corridor >= 8).then_some(r0 + 1);
+        rows.sort_by_key(|r| (i64::from(Some(*r) == heat_row), (r - mid).abs(), *r));
         let reach = d.poles.get(&st.pole).map(|p| p.wire_distance).unwrap_or(7.5);
         let x_lo = st.modules.iter().map(|m| m.x).min().unwrap();
         let x_hi = st.modules.iter().map(|m| m.x + m.width - 1).max().unwrap();
@@ -2776,6 +2919,43 @@ mod demolish_tests {
         let mut out: Vec<_> = st.lanes.iter().map(|l| (l.index, l.item.clone(), (l.supply * 1e6).round() / 1e6, (l.demand * 1e6).round() / 1e6)).collect();
         out.sort_by_key(|r| r.0);
         out
+    }
+
+    #[test]
+    fn extending_trimmed_lane_bridges_foreign_detour_portals() {
+        let data = crate::rules::gamedata::bundled();
+        let items = ["iron-plate".to_string(), "copper-plate".to_string()];
+        let mut bus = BusManager::create(
+            0, 0, &items, "transport-belt", 6, 4, "small-electric-pole",
+            &Default::default(), data.clone(), true,
+        ).unwrap();
+        bus.state.end_x = 30;
+        let y0 = bus.state.geom().lane_row(0);
+        let portal = make(&data, "underground-belt", 10, y0, S)
+            .unwrap().ug_kind("input").role("bus-lane-detour");
+        bus.state.lane_detours.insert(1, vec![LaneDetour {
+            x0: 8, x1: 12, entities: vec![portal],
+        }]);
+        bus.state.lanes[0].key = Some("reserved".into());
+        bus.state.taps.push(TapRec {
+            lane: 0, x: 20, module: "furnace".into(), port: "iron-plate".into(),
+            rate: 1.0, share_output: false,
+        });
+        let mut st = bus.state.clone();
+        bus.extend_spine(&mut st).unwrap();
+        bus.state = st;
+        assert_eq!(bus.state.lane_gaps.get(&0), Some(&vec![(10, 10)]));
+        let lay = bus.full_layout_of(&bus.state, true).unwrap();
+        let at = |x: i64| -> Vec<(String, Option<String>)> {
+            lay.entities.iter()
+                .filter(|e| e.x == x && e.y == y0 && e.role == "bus-lane")
+                .map(|e| (e.name.clone(), e.ug.clone()))
+                .collect()
+        };
+        assert!(at(9).iter().any(|(name, ug)| name == "underground-belt" && ug.as_deref() == Some("input")));
+        assert!(at(11).iter().any(|(name, ug)| name == "underground-belt" && ug.as_deref() == Some("output")));
+        assert!(at(10).is_empty());
+        assert!(!lay.collisions().iter().any(|(t, _, _)| *t == (10, y0)));
     }
 
     #[test]
@@ -3977,5 +4157,78 @@ mod demolish_tests {
         let res = mgr.add_module(&depot_lay, Some("p21:s96-depot"), "depot", Some(184)).unwrap();
         assert_eq!(res.taps.len(), items.len());
         assert!(res.report.ok(), "wide depot failed validation: {:?}", res.report);
+    }
+
+    #[test]
+    fn aquilo_heated_lithium_cell_taps_group1_holmium_lane() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut st = BusState::new(-14, 0);
+        st.corridor = 8;
+        st.slot_gap = 4;
+        st.belt = "express-transport-belt".into();
+        st.pole = "small-electric-pole".into();
+        st.end_x = 30;
+        st.aquilo_heat = true;
+        st.trim_shared = true;
+        st.lanes.push(Lane {
+            index: 0,
+            item: "ice".into(),
+            fc: -5,
+            from_west: true,
+            supply: 3.8,
+            demand: 1.1,
+            key: None,
+            to_end: false,
+            quota: false,
+        });
+        st.taps.push(TapRec { lane: 0, x: 11, module: "p2:s3-water".into(), port: "in".into(), rate: 1.1, share_output: false });
+
+        let mut raw_holmium = Layout::default();
+        raw_holmium.belt_line(&data, "express-transport-belt", &[(0, 3), (0, 2), (0, 1), (0, 0)], N, "raw").unwrap();
+        raw_holmium.ports.push(Port::new("in", "in", vec!["holmium-plate".into()], 0, 3, N, 0.1).external());
+        raw_holmium.ports.push(Port::new("out", "out", vec!["holmium-plate".into()], 0, 0, N, 0.1));
+
+        let spec = crate::geometry::templates::chemical::ChemicalCell {
+            recipe: "lithium".into(),
+            machine: "chemical-plant".into(),
+            inputs: indexmap::IndexMap::from([
+                ("holmium-plate".into(), 0.05),
+                ("lithium-brine".into(), 2.5),
+                ("ammonia".into(), 2.5),
+            ]),
+            outputs: indexmap::IndexMap::from([("lithium".into(), 0.25)]),
+            belt: "express-transport-belt".into(),
+            inserter: "fast-inserter".into(),
+            pole: "small-electric-pole".into(),
+            modules: vec![],
+        };
+        let lay = crate::geometry::templates::chemical::build_heated(&spec, &data).unwrap();
+        let norm = normalize(&lay);
+        assert!(
+            norm.ports.iter().filter(|p| !p.external).all(|p| p.y == 0),
+            "heated lithium bus ports must stay at y=0 after normalize: {:?}",
+            norm.ports
+        );
+        let mut mgr = BusManager::new(st, data);
+        let raw_res = mgr.add_module(&raw_holmium, Some("p2:s4-raw"), "raw_lane", Some(28)).unwrap();
+        assert!(raw_res.report.ok(), "raw holmium lane failed: {:?}", raw_res.report);
+        let res = mgr.add_module(&lay, Some("p2:s7-chemical"), "chemical_cell", Some(35)).unwrap();
+        assert!(res.report.ok(), "heated lithium cell failed bus validation: {:?}", res.report);
+        assert_eq!(res.taps.len(), 1);
+        assert_eq!(res.taps[0].lane, 4);
+        assert_eq!(res.feeds.len(), 1);
+        assert_eq!(res.feeds[0].lane, 8);
+        let heat_row_hits: Vec<_> = mgr
+            .state
+            .routes
+            .iter()
+            .flat_map(|r| r.entities.iter())
+            .filter(|e| e.y == 2)
+            .map(|e| (e.name.clone(), e.x, e.y))
+            .collect();
+        assert!(
+            heat_row_hits.is_empty(),
+            "Aquilo bus corridor row b+2 (y=2) must stay open for east-west heat-pipes: {heat_row_hits:?}"
+        );
     }
 }

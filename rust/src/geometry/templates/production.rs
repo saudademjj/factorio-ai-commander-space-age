@@ -119,7 +119,8 @@ fn smelting_ex(spec: Smelting, data: &GameData, aquilo_heat: bool) -> Result<Lay
     let bb = positions(nb);
     let heated_rows = aquilo_heat && !burner && !beacon && !double_in && !double_out && size >= 3;
     let pitch = if heated_rows { size + 1 } else { size };
-    let bottom = (1 + (na - 1) * pitch + size)
+    let y_start = if heated_rows { 3 } else { 1 };
+    let bottom = (y_start + (na - 1) * pitch + size)
         .max(3 + ba.last().copied().unwrap_or(-3))
         .max(3 + bb.last().copied().unwrap_or(-3));
     let mut lay = Layout::default();
@@ -134,20 +135,33 @@ fn smelting_ex(spec: Smelting, data: &GameData, aquilo_heat: bool) -> Result<Lay
     let mut shared_items: Vec<String> = Vec::new();
     let mut shared_split: IndexMap<String, f64> = IndexMap::new();
     let mut shared_x: Vec<i64> = Vec::new();
-    let out_end = if heated_rows {
-        1 + (na - 1) * pitch + size
+    let ug = if heated_rows { Some(data.underground_for(&tiers.belt)?) } else { None };
+    if let Some(ug_name) = ug.as_deref() {
+        // Keep row y=2 and every inter-furnace row (y=6, 10, ...) open across vertical belts
+        // so `add_heat_pipes` stays in y >= 0 with a single connected heat network.
+        for k in (0..na).rev() {
+            let iy = y_start + k * pitch + 1;
+            lay.place(data, &tiers.belt, out, iy, N, "out")?;
+            if k > 0 {
+                lay.place_with(data, ug_name, out, iy - 1, N, "out", |e| e.ug = Some("input".into()))?;
+                lay.place_with(data, ug_name, out, iy - 3, N, "out", |e| e.ug = Some("output".into()))?;
+            }
+        }
+        lay.place_with(data, ug_name, out, 3, N, "out", |e| e.ug = Some("input".into()))?;
+        lay.place_with(data, ug_name, out, 1, N, "out", |e| e.ug = Some("output".into()))?;
+        lay.place(data, &tiers.belt, out, 0, N, "out")?;
     } else {
-        2 + (na - 1) * size + if double_out { 2 } else { 0 }
-    };
-    column(
-        &mut lay,
-        data,
-        &tiers.belt,
-        out,
-        0..out_end,
-        N,
-        "out",
-    )?;
+        let out_end = 2 + (na - 1) * size + if double_out { 2 } else { 0 };
+        column(
+            &mut lay,
+            data,
+            &tiers.belt,
+            out,
+            0..out_end,
+            N,
+            "out",
+        )?;
+    }
     for (side, (n, inlet, furnace, input_arm, output_arm, arms, beacons, beacon_x)) in [
         (na, s, s + 2, s + 1, oa, W, ba, 0),
         (nb, ib, s + 5 + size, ib - 1, out + 1, E, bb, ib + 1 + extra),
@@ -159,14 +173,27 @@ fn smelting_ex(spec: Smelting, data: &GameData, aquilo_heat: bool) -> Result<Lay
             continue;
         }
         if spec.bus_inputs && !burner {
-            let in_end = if heated_rows { 1 + (n - 1) * pitch + size } else { bottom + 1 };
-            column(&mut lay, data, &tiers.belt, inlet, 0..in_end, S, "in")?;
+            if let Some(ug_name) = ug.as_deref() {
+                lay.place(data, &tiers.belt, inlet, 0, S, "in")?;
+                lay.place_with(data, ug_name, inlet, 1, S, "in", |e| e.ug = Some("input".into()))?;
+                lay.place_with(data, ug_name, inlet, 3, S, "in", |e| e.ug = Some("output".into()))?;
+                for k in 0..n {
+                    let iy = y_start + k * pitch + 1;
+                    lay.place(data, &tiers.belt, inlet, iy, S, "in")?;
+                    if k + 1 < n {
+                        lay.place_with(data, ug_name, inlet, iy + 1, S, "in", |e| e.ug = Some("input".into()))?;
+                        lay.place_with(data, ug_name, inlet, iy + 3, S, "in", |e| e.ug = Some("output".into()))?;
+                    }
+                }
+            } else {
+                column(&mut lay, data, &tiers.belt, inlet, 0..bottom + 1, S, "in")?;
+            }
         } else {
             column(&mut lay, data, &tiers.belt, inlet, 1..bottom + 1 + i64::from(separate), N, "in")?;
         }
         let mut last = 0;
         for k in 0..n {
-            let y = 1 + k * pitch;
+            let y = y_start + k * pitch;
             lay.place_with(data, &spec.furnace, furnace, y, N, "", |ent| {
                 ent.smelts = Some(spec.product.clone());
                 if !spec.modules.is_empty() {
@@ -174,10 +201,10 @@ fn smelting_ex(spec: Smelting, data: &GameData, aquilo_heat: bool) -> Result<Lay
                 }
             })?;
             if heated_rows {
-                // Leave a 1-tile open heat-pipe corridor south of each furnace and place inserters
-                // adjacent to that corridor so add_heat_pipes never traps entities north of y=0.
-                lay.place(data, &tiers.inserter, input_arm, y + 2, arms, "")?;
-                lay.place(data, &tiers.inserter, output_arm, y + 2, arms, "")?;
+                // Inserters sit at y+1 (aligned with normal belt tiles between underground gaps),
+                // poles at y, leaving row y=2 and every inter-furnace row y+3 open for heat-pipes.
+                lay.place(data, &tiers.inserter, input_arm, y + 1, arms, "")?;
+                lay.place(data, &tiers.inserter, output_arm, y + 1, arms, "")?;
                 lay.place(data, &tiers.pole, input_arm, y, N, "power")?;
                 if side == 0 {
                     lay.place(data, &tiers.pole, output_arm, y, N, "power")?;
@@ -380,29 +407,40 @@ pub fn chain(spec: Chain, data: &GameData) -> Result<Layout> {
             belt("z_east", item2, &[(3, 0, S), (3, 1, W)], spec.z_rates[item2])?;
         }
     }
+    let aquilo_feed_bridge = spec.aquilo_heat && (x_two || has_y);
     if let Some(item) = spec.x_items.first() {
-        belt(
-            "x_west",
-            item,
-            &[(iw, 0, S), (iw, 1, S), (iw, 2, S), (iw, 3, E)],
-            spec.x_rates[item],
-        )?;
+        if aquilo_feed_bridge {
+            // Bridge x_west over row y=2 (below, after `belt` borrow ends) so (x, 2)/(ie, 2)
+            // never become trapped pockets around the y-belt underground entrance on Aquilo.
+            belt("x_west", item, &[(iw, 0, S)], spec.x_rates[item])?;
+        } else {
+            belt(
+                "x_west",
+                item,
+                &[(iw, 0, S), (iw, 1, S), (iw, 2, S), (iw, 3, E)],
+                spec.x_rates[item],
+            )?;
+        }
     }
     if x_two {
         let item = &spec.x_items[1];
-        belt(
-            "x_east",
-            item,
-            &[
-                (me, 0, S),
-                (me, 1, S),
-                (me, 2, S),
-                (me, 3, W),
-                (ie, 3, W),
-                (y, 3, W),
-            ],
-            spec.x_rates[item],
-        )?;
+        if spec.aquilo_heat {
+            belt("x_east", item, &[(me, 0, S)], spec.x_rates[item])?;
+        } else {
+            belt(
+                "x_east",
+                item,
+                &[
+                    (me, 0, S),
+                    (me, 1, S),
+                    (me, 2, S),
+                    (me, 3, W),
+                    (ie, 3, W),
+                    (y, 3, W),
+                ],
+                spec.x_rates[item],
+            )?;
+        }
     }
     if let Some(item) = spec.y_items.first() {
         if spec.y_items.len() == 1 {
@@ -419,30 +457,48 @@ pub fn chain(spec: Chain, data: &GameData) -> Result<Layout> {
         }
         lay.place(data, &t.belt, y, 1, S, "y")?;
         if x_two {
-            for (row, kind) in [(2, "input"), (4, "output")] {
+            let out_row = if spec.aquilo_heat { 5 } else { 4 };
+            for (row, kind) in [(2, "input"), (out_row, "output")] {
                 lay.place_with(data, &ug, y, row, S, "y", |e| e.ug = Some(kind.into()))?;
             }
         } else {
-            column(&mut lay, data, &t.belt, y, 2..4, S, "y")?;
+            let y_end = if spec.aquilo_heat { 5 } else { 4 };
+            column(&mut lay, data, &t.belt, y, 2..y_end, S, "y")?;
+        }
+    }
+    if aquilo_feed_bridge && !spec.x_items.is_empty() {
+        lay.place_with(data, &ug, iw, 1, S, "feed", |e| e.ug = Some("input".into()))?;
+        lay.place_with(data, &ug, iw, 3, S, "feed", |e| e.ug = Some("output".into()))?;
+        lay.place(data, &t.belt, iw, 4, E, "feed")?;
+    }
+    if spec.aquilo_heat && x_two {
+        lay.place_with(data, &ug, me, 1, S, "feed", |e| e.ug = Some("input".into()))?;
+        lay.place_with(data, &ug, me, 3, S, "feed", |e| e.ug = Some("output".into()))?;
+        for &(bx, by) in &[(me, 4), (ie, 4), (y, 4)] {
+            lay.place(data, &t.belt, bx, by, W, "feed")?;
         }
     }
     if spec.z_items.len() >= 2 {
-        column(&mut lay, data, &t.belt, 2, 1..4, S, "z")?;
+        let z_end = if spec.aquilo_heat { 5 } else { 4 };
+        column(&mut lay, data, &t.belt, 2, 1..z_end, S, "z")?;
     }
     if !spec.x_items.is_empty() {
-        lay.place(data, &t.belt, x, 3, S, "x")?;
+        let x_row = if spec.aquilo_heat && (x_two || has_y) { 4 } else { 3 };
+        lay.place(data, &t.belt, x, x_row, S, "x")?;
     }
     lay.place(data, &t.pole, iow, 1, N, "power")?;
     if spec.stages.first().is_some_and(|s| s.n_east > 0) {
         lay.place(data, &t.pole, ioe, 1, N, "power")?;
     }
-    let mut begin = 4;
+    let mut begin = if spec.aquilo_heat { 7 } else { 4 };
+    let pitch = if spec.aquilo_heat { 5 } else { 3 };
+    let mut aquilo_door_rows: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
     let mut in_x = spec.x_items.clone();
     for (i, stage) in spec.stages.iter().enumerate() {
         let west = &data.recipes[&stage.west];
         let east_name = stage.east.as_ref().unwrap_or(&stage.west);
         let last = i + 1 == spec.stages.len();
-        let mut end = begin + 3 * stage.n_west.max(stage.n_east) - 1;
+        let mut end = begin + pitch * stage.n_west.max(stage.n_east) - 1;
         if beacon {
             for n in [stage.n_west, stage.n_east] {
                 if n >= 3 {
@@ -450,13 +506,37 @@ pub fn chain(spec: Chain, data: &GameData) -> Result<Layout> {
                 }
             }
         }
-        column(&mut lay, data, &t.belt, x, begin..end + 1, S, "x")?;
+        let x_start = if i == 0 {
+            if spec.aquilo_heat && (x_two || has_y) { 5 } else { 4 }
+        } else if spec.aquilo_heat {
+            begin - 1
+        } else {
+            begin
+        };
+        column(&mut lay, data, &t.belt, x, x_start..end + 1, S, "x")?;
         if has_y {
-            let start = begin + i64::from(x_two || i > 0);
+            let start = if i == 0 {
+                if spec.aquilo_heat {
+                    if x_two { 6 } else { 5 }
+                } else if x_two {
+                    5
+                } else {
+                    4
+                }
+            } else if spec.aquilo_heat {
+                begin
+            } else {
+                begin + 1
+            };
             column(&mut lay, data, &t.belt, y, start..end + 1, S, "y")?;
         }
         if has_z {
-            column(&mut lay, data, &t.belt, 2, begin..end + 1, S, "z")?;
+            let z_start = if i == 0 {
+                if spec.aquilo_heat { 5 } else { 4 }
+            } else {
+                begin
+            };
+            column(&mut lay, data, &t.belt, 2, z_start..end + 1, S, "z")?;
         }
         for (name, n, m, inside, outside, outbelt, bx, dir, x_near) in [
             (&stage.west, stage.n_west, mw, iw, iow, ow, 1, E, true),
@@ -488,7 +568,7 @@ pub fn chain(spec: Chain, data: &GameData) -> Result<Layout> {
                 }
             }
             for k in 0..n {
-                let row = begin + 3 * k;
+                let row = begin + pitch * k;
                 lay.place_with(data, &spec.assembler, m, row, N, "", |e| {
                     e.recipe = Some(name.clone());
                     e.modules = spec.modules.get(name).filter(|x| !x.is_empty()).cloned();
@@ -503,8 +583,15 @@ pub fn chain(spec: Chain, data: &GameData) -> Result<Layout> {
                     lay.place(data, &spec.long_inserter, outside, row + 1, W, "")?;
                 }
                 lay.place(data, &spec.out_inserter, outside, row, dir, "")?;
-                for col in [inside, outside] {
-                    lay.place(data, &t.pole, col, row + 2, N, "power")?;
+                if spec.aquilo_heat {
+                    // On Aquilo, place the row pole at (m + 1, row - 1) instead of blocking
+                    // `(inside, row + 2)` / `(outside, row + 2)` so every inserter and central
+                    // belt connects to one continuous heat-pipe network across `row + 3`.
+                    lay.place(data, &t.pole, m + 1, row - 1, N, "power")?;
+                } else {
+                    for col in [inside, outside] {
+                        lay.place(data, &t.pole, col, row + 2, N, "power")?;
+                    }
                 }
             }
             if beacon {
@@ -515,7 +602,29 @@ pub fn chain(spec: Chain, data: &GameData) -> Result<Layout> {
                     })?;
                 }
             }
-            column(&mut lay, data, &t.belt, outbelt, begin..end + 2, S, "out")?;
+            if spec.aquilo_heat {
+                // Leave a 1-tile underground heat-pipe door at `row + 3` on every output belt
+                // so multi-machine west/east chambers connect straight out to the perimeter.
+                let mut doors: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+                for k in 0..n {
+                    let door_y = begin + pitch * k + 3;
+                    doors.insert(door_y);
+                    aquilo_door_rows.insert(door_y);
+                }
+                for ry in begin..end + 2 {
+                    if doors.contains(&ry) {
+                        continue;
+                    } else if doors.contains(&(ry + 1)) {
+                        lay.place_with(data, &ug, outbelt, ry, S, "out", |e| e.ug = Some("input".into()))?;
+                    } else if doors.contains(&(ry - 1)) {
+                        lay.place_with(data, &ug, outbelt, ry, S, "out", |e| e.ug = Some("output".into()))?;
+                    } else {
+                        lay.place(data, &t.belt, outbelt, ry, S, "out")?;
+                    }
+                }
+            } else {
+                column(&mut lay, data, &t.belt, outbelt, begin..end + 2, S, "out")?;
+            }
         }
         let bottom = end + 2;
         in_x = west.products.iter().map(|a| a.name.clone()).collect();
@@ -535,7 +644,21 @@ pub fn chain(spec: Chain, data: &GameData) -> Result<Layout> {
                 W,
                 "merge",
             )?;
-            column(&mut lay, data, &t.belt, 0, 0..bottom + 1, N, "return")?;
+            if spec.aquilo_heat && !aquilo_door_rows.is_empty() {
+                for ry in 0..bottom + 1 {
+                    if aquilo_door_rows.contains(&ry) {
+                        continue;
+                    } else if aquilo_door_rows.contains(&(ry - 1)) {
+                        lay.place_with(data, &ug, 0, ry, N, "return", |e| e.ug = Some("input".into()))?;
+                    } else if aquilo_door_rows.contains(&(ry + 1)) {
+                        lay.place_with(data, &ug, 0, ry, N, "return", |e| e.ug = Some("output".into()))?;
+                    } else {
+                        lay.place(data, &t.belt, 0, ry, N, "return")?;
+                    }
+                }
+            } else {
+                column(&mut lay, data, &t.belt, 0, 0..bottom + 1, N, "return")?;
+            }
             lay.ports
                 .push(Port::new("out", "out", in_x.clone(), 0, 0, N, spec.rate));
         } else {
@@ -564,10 +687,7 @@ pub fn chain(spec: Chain, data: &GameData) -> Result<Layout> {
                 }
             }
         }
-        begin = bottom + 1;
-    }
-    if spec.aquilo_heat {
-        lay = super::sa_machines::add_heat_pipes(&lay, data)?;
+        begin = if spec.aquilo_heat { bottom + 2 } else { bottom + 1 };
     }
     lay.info = json!({"kind":"assembler_chain","product":spec.product,"rate":spec.rate,
         "stages":spec.stages,"x_items":spec.x_items,"y_items":spec.y_items})
@@ -576,6 +696,10 @@ pub fn chain(spec: Chain, data: &GameData) -> Result<Layout> {
     .clone();
     if !spec.z_items.is_empty() {
         lay.info.insert("z_items".into(), json!(spec.z_items));
+    }
+    if spec.aquilo_heat {
+        lay = open_aquilo_north_corridor(&lay, &t.belt, data)?;
+        lay = super::sa_machines::add_heat_pipes(&lay, data)?;
     }
     Ok(lay)
 }
@@ -887,6 +1011,189 @@ mod space_template_tests {
         let (sx, sy) = target.center();
         assert!((px - sx).abs() <= 25.0 && (py - sy).abs() <= 25.0);
     }
+
+    #[test]
+    fn aquilo_stage15_16_heated_templates_keep_bus_ports_at_y0() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let cases: Vec<(&str, &str, Json)> = vec![
+            ("smelting-lithium-plate-2", "smelting", json!({
+                "product": "lithium-plate", "furnaces": 2, "furnace": "electric-furnace",
+                "fuel": "coal", "modules": [], "beacons": false, "beacon_modules": [],
+                "bus_inputs": true, "belt": "express-transport-belt",
+                "inserter": "fast-inserter", "pole": "small-electric-pole", "aquilo_heat": true
+            })),
+            ("smelting-lithium-plate-3", "smelting", json!({
+                "product": "lithium-plate", "furnaces": 3, "furnace": "electric-furnace",
+                "fuel": "coal", "modules": [], "beacons": false, "beacon_modules": [],
+                "bus_inputs": true, "belt": "express-transport-belt",
+                "inserter": "fast-inserter", "pole": "small-electric-pole", "aquilo_heat": true
+            })),
+            ("smelting-lithium-plate-4", "smelting", json!({
+                "product": "lithium-plate", "furnaces": 4, "furnace": "electric-furnace",
+                "fuel": "coal", "modules": [], "beacons": false, "beacon_modules": [],
+                "bus_inputs": true, "belt": "express-transport-belt",
+                "inserter": "fast-inserter", "pole": "small-electric-pole", "aquilo_heat": true
+            })),
+            ("module-cryogenic-plant", "module", json!({
+                "product": "cryogenic-plant", "rate": 0.02,
+                "stages": [{"west": "cryogenic-plant", "east": null, "n_west": 1, "n_east": 0}],
+                "x_items": ["refined-concrete", "superconductor"],
+                "y_items": ["lithium-plate", "processing-unit"],
+                "x_rates": {"refined-concrete": 0.4, "superconductor": 0.4},
+                "y_rates": {"lithium-plate": 0.4, "processing-unit": 0.4},
+                "assembler": "assembling-machine-3",
+                "long_inserter": "long-handed-inserter", "out_inserter": "fast-inserter",
+                "modules": {}, "beacons": false, "beacon_modules": [],
+                "belt": "express-transport-belt", "inserter": "fast-inserter",
+                "pole": "small-electric-pole", "aquilo_heat": true
+            })),
+            ("module-cryogenic-plant-yellow", "module", json!({
+                "product": "cryogenic-plant", "rate": 0.02,
+                "stages": [{"west": "cryogenic-plant", "east": null, "n_west": 1, "n_east": 0}],
+                "x_items": ["processing-unit", "superconductor"],
+                "y_items": ["lithium-plate", "refined-concrete"],
+                "x_rates": {"processing-unit": 0.4, "superconductor": 0.4},
+                "y_rates": {"lithium-plate": 0.4, "refined-concrete": 0.4},
+                "assembler": "assembling-machine-3",
+                "long_inserter": "long-handed-inserter", "out_inserter": "fast-inserter",
+                "modules": {}, "beacons": false, "beacon_modules": [],
+                "belt": "transport-belt", "inserter": "fast-inserter",
+                "pole": "small-electric-pole", "aquilo_heat": true
+            })),
+            ("module-cryogenic-plant-2x2-yellow", "module", json!({
+                "product": "cryogenic-plant", "rate": 0.08,
+                "stages": [{"west": "cryogenic-plant", "east": null, "n_west": 2, "n_east": 2}],
+                "x_items": ["processing-unit", "superconductor"],
+                "y_items": ["lithium-plate", "refined-concrete"],
+                "x_rates": {"processing-unit": 0.8, "superconductor": 0.8},
+                "y_rates": {"lithium-plate": 0.8, "refined-concrete": 0.8},
+                "assembler": "assembling-machine-3",
+                "long_inserter": "long-handed-inserter", "out_inserter": "fast-inserter",
+                "modules": {}, "beacons": false, "beacon_modules": [],
+                "belt": "transport-belt", "inserter": "fast-inserter",
+                "pole": "small-electric-pole", "aquilo_heat": true
+            })),
+            ("silo-rocket-part", "silo", json!({
+                "items": ["processing-unit", "low-density-structure", "rocket-fuel"],
+                "rates": {"processing-unit": 0.05, "low-density-structure": 0.05, "rocket-fuel": 0.05},
+                "recipe": "rocket-part", "auto_launch": false, "modules": [],
+                "belt": "express-transport-belt", "inserter": "fast-inserter",
+                "pole": "small-electric-pole", "aquilo_heat": true
+            })),
+            ("sa_cryo-fluoroketone", "sa_cryo", json!({
+                "recipe": "fluoroketone", "machines": 1, "rate": 5.0, "target": null,
+                "belt": "express-transport-belt", "inserter": "fast-inserter",
+                "long_inserter": "long-handed-inserter", "pole": "small-electric-pole",
+                "inserter_stack": 1, "modules": [], "beacons": false, "beacon_modules": [],
+                "egg_burner": false, "aquilo_heat": true
+            })),
+            ("sa_cryo-fluoroketone-cooling", "sa_cryo", json!({
+                "recipe": "fluoroketone-cooling", "machines": 1, "rate": 5.0, "target": null,
+                "belt": "express-transport-belt", "inserter": "fast-inserter",
+                "long_inserter": "long-handed-inserter", "pole": "small-electric-pole",
+                "inserter_stack": 1, "modules": [], "beacons": false, "beacon_modules": [],
+                "egg_burner": false, "aquilo_heat": true
+            })),
+            ("sa_cryo-cryogenic-science-pack", "sa_cryo", json!({
+                "recipe": "cryogenic-science-pack", "machines": 2, "rate": 0.5, "target": null,
+                "belt": "express-transport-belt", "inserter": "fast-inserter",
+                "long_inserter": "long-handed-inserter", "pole": "small-electric-pole",
+                "inserter_stack": 1, "modules": [], "beacons": false, "beacon_modules": [],
+                "egg_burner": false, "aquilo_heat": true
+            })),
+            ("sa_chem_fluid-ice-melting", "sa_chem_fluid", json!({
+                "recipe": "ice-melting", "machines": 1, "rate": 20.0, "target": null,
+                "belt": "express-transport-belt", "inserter": "fast-inserter",
+                "long_inserter": "long-handed-inserter", "pole": "small-electric-pole",
+                "inserter_stack": 1, "modules": [], "beacons": false, "beacon_modules": [],
+                "egg_burner": false, "aquilo_heat": true
+            })),
+            ("raw_lane-aquilo", "raw_lane", json!({
+                "item": "holmium-plate", "rate": 0.5,
+                "belt": "express-transport-belt", "pole": "small-electric-pole",
+                "aquilo_heat": true
+            })),
+            ("export_depot-cryo", "export_depot", json!({
+                "items": ["cryogenic-science-pack"],
+                "limits": {"cryogenic-science-pack": 2000},
+                "belt": "express-transport-belt", "inserter": "fast-inserter",
+                "pole": "small-electric-pole", "chest": "passive-provider-chest",
+                "meters": true, "aquilo_heat": true
+            })),
+            ("byproduct_buffer-ice-recycler-void", "byproduct_buffer", json!({
+                "item": "ice", "rate": 4.0,
+                "belt": "transport-belt", "inserter": "fast-inserter",
+                "pole": "small-electric-pole", "recycler_void": true,
+                "aquilo_heat": true
+            })),
+            ("byproduct_buffer-ice-chests", "byproduct_buffer", json!({
+                "item": "ice", "rate": 4.0,
+                "belt": "transport-belt", "inserter": "fast-inserter",
+                "pole": "small-electric-pole", "chest": "steel-chest", "chests": 6,
+                "aquilo_heat": true
+            })),
+        ];
+        let mut failures = Vec::new();
+        for (label, kind, spec) in cases {
+            match layout(kind, &spec, &data) {
+                Err(e) => failures.push(format!("{label}: build err {e}")),
+                Ok(lay) => {
+                    let norm = crate::geometry::bus_layout::normalize(&lay);
+                    let bad_ports: Vec<_> = norm
+                        .ports
+                        .iter()
+                        .filter(|p| !p.external && p.y != 0)
+                        .map(|p| format!("{}@({},{})", p.name, p.x, p.y))
+                        .collect();
+                    let unheated = lay.info.get("unheated").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+                    let hcomps = lay.info.get("heat_components").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+                    let colls = lay.collisions().len();
+                    let pow_ok = super::super::base::check_power(&lay, &data, &[]).ok();
+                    let blocked_out: Vec<_> = lay
+                        .ports
+                        .iter()
+                        .filter(|p| lay.occupied(p.outside()))
+                        .map(|p| p.name.clone())
+                        .collect();
+                    if !bad_ports.is_empty() || unheated > 0 || hcomps > 1 || colls > 0 || !pow_ok || !blocked_out.is_empty() {
+                        failures.push(format!(
+                            "{label}: raw_bbox={:?} bad_ports={bad_ports:?} unheated={unheated} hcomps={hcomps} colls={colls} pow_ok={pow_ok} blocked_out={blocked_out:?}",
+                            lay.bbox()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "Aquilo heated template failures:\n{}", failures.join("\n"));
+    }
+}
+
+/// Shift a bus-facing layout 4 tiles south and bridge every north bus port (`y == 0`)
+/// through an underground-belt pair at `y=1 <-> y=3`, leaving row `y=2` completely open
+/// across the full module width so `add_heat_pipes` never spills north of `y=0`.
+fn open_aquilo_north_corridor(lay: &Layout, belt: &str, data: &GameData) -> Result<Layout> {
+    let ug = data.underground_for(belt)?;
+    let mut out = lay.moved(0, 4);
+    let bus_ports: Vec<(usize, i64, bool)> = out
+        .ports
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.external && p.y == 4 && matches!(p.kind.as_str(), "in" | "out"))
+        .map(|(i, p)| (i, p.x, p.kind == "in"))
+        .collect();
+    for (idx, px, is_in) in bus_ports {
+        if is_in {
+            out.place(data, belt, px, 0, S, "in")?;
+            out.place_with(data, &ug, px, 1, S, "in", |e| e.ug = Some("input".into()))?;
+            out.place_with(data, &ug, px, 3, S, "in", |e| e.ug = Some("output".into()))?;
+        } else {
+            out.place_with(data, &ug, px, 3, N, "out", |e| e.ug = Some("input".into()))?;
+            out.place_with(data, &ug, px, 1, N, "out", |e| e.ug = Some("output".into()))?;
+            out.place(data, belt, px, 0, N, "out")?;
+        }
+        out.ports[idx].y = 0;
+    }
+    Ok(out)
 }
 
 pub fn layout(kind: &str, spec: &Json, data: &GameData) -> Result<Layout> {
@@ -901,8 +1208,11 @@ pub fn layout(kind: &str, spec: &Json, data: &GameData) -> Result<Layout> {
             }
         }
         "silo" => {
-            let lay = silo(serde_json::from_value(spec.clone())?, data)?;
+            let parsed: Silo = serde_json::from_value(spec.clone())?;
+            let belt = parsed.tiers.belt.clone();
+            let lay = silo(parsed, data)?;
             if spec.get("aquilo_heat") == Some(&json!(true)) {
+                let lay = open_aquilo_north_corridor(&lay, &belt, data)?;
                 super::sa_machines::add_heat_pipes(&lay, data)
             } else {
                 Ok(lay)
@@ -938,8 +1248,16 @@ pub fn layout(kind: &str, spec: &Json, data: &GameData) -> Result<Layout> {
         "kovarex" => super::nuclear::kovarex(&serde_json::from_value(spec.clone())?, data),
         "solar" => super::solar::build_solar(&serde_json::from_value(spec.clone())?, data),
         "rail_inlet" | "raw_lane" | "rail_tank" | "bus_export" | "byproduct_buffer" => {
-            let lay = rail_receiver(kind, &serde_json::from_value(spec.clone())?, data)?;
+            let parsed: RailReceiver = serde_json::from_value(spec.clone())?;
+            let belt = parsed.belt.clone();
+            let recycler_void = parsed.recycler_void;
+            let lay = rail_receiver(kind, &parsed, data)?;
             if spec.get("aquilo_heat") == Some(&json!(true)) {
+                let lay = if kind == "byproduct_buffer" && !recycler_void {
+                    open_aquilo_north_corridor(&lay, &belt, data)?
+                } else {
+                    lay
+                };
                 super::sa_machines::add_heat_pipes(&lay, data)
             } else {
                 Ok(lay)
@@ -976,6 +1294,10 @@ struct RailReceiver {
     chest: Option<String>,
     #[serde(default)]
     chests: Option<i64>,
+    #[serde(default)]
+    recycler_void: bool,
+    #[serde(default)]
+    aquilo_heat: bool,
 }
 
 fn rail_receiver(kind: &str, spec: &RailReceiver, data: &GameData) -> Result<Layout> {
@@ -995,20 +1317,48 @@ fn rail_receiver(kind: &str, spec: &RailReceiver, data: &GameData) -> Result<Lay
         layout.place(data, &spec.pole, 1, 1, N, "power")?;
         layout.ports.push(Port::new("in", "in", item(), 0, 0, S, spec.rate));
         layout.ports.push(Port::new("out", "out", item(), 0, 3, S, spec.rate).external());
+    } else if kind == "byproduct_buffer" && spec.recycler_void {
+        let inserter = spec.inserter.as_deref().unwrap_or("fast-inserter");
+        let ug = data.underground_for(&spec.belt)?;
+        layout.name = format!("void:{}", spec.item);
+        // Bus input at (0,0) -> underground bridge (0,1)..(0,3) leaves y=2 open across
+        // the module so Aquilo heat-pipes connect without spilling north of y=0.
+        layout.place(data, &spec.belt, 0, 0, S, "buffer")?;
+        layout.place_with(data, &ug, 0, 1, S, "buffer", |e| e.ug = Some("input".into()))?;
+        layout.place_with(data, &ug, 0, 3, S, "buffer", |e| e.ug = Some("output".into()))?;
+        layout.belt_line(data, &spec.belt, &[(0, 4), (0, 5)], S, "buffer")?;
+        layout.place(data, inserter, 1, 4, W, "buffer")?;
+        layout.place(data, inserter, 1, 5, W, "buffer")?;
+        // Two 2x4 recyclers nose-to-nose: south recycler drops directly into north recycler,
+        // north recycler drops directly back into south recycler, voiding 75% per 0.0625s pass.
+        layout.place(data, "recycler", 2, 4, S, "void-recycler")?;
+        layout.place(data, "recycler", 2, 8, N, "void-recycler")?;
+        layout.place(data, &spec.pole, 1, 0, N, "power")?;
+        // Keep (0,6) and (1,6) open so Aquilo heat-pipes connect to inserter (1,5), while
+        // pole (0,7) stays within 7.5-tile small-electric-pole wire reach of (1,0).
+        layout.place(data, &spec.pole, 0, 7, N, "power")?;
+        super::sa_machines::ensure_connected_power(&mut layout, data, &spec.pole)?;
+        layout.ports.push(Port::new("in", "in", item(), 0, 0, S, spec.rate));
     } else if kind == "byproduct_buffer" {
         let inserter = spec.inserter.as_deref().unwrap_or("fast-inserter");
         let chest = spec.chest.as_deref().unwrap_or("steel-chest");
         let chests = spec.chests.unwrap_or(8).clamp(2, 12);
+        let pitch = if spec.aquilo_heat { 2 } else { 1 };
+        let span = chests * pitch;
         layout.name = format!("buffer:{}", spec.item);
-        let belt_tiles: Vec<_> = (0..chests).map(|y| (0, y)).collect();
+        let belt_tiles: Vec<_> = (0..span).map(|y| (0, y)).collect();
         layout.belt_line(data, &spec.belt, &belt_tiles, S, "buffer")?;
-        for y in 0..chests {
+        for i in 0..chests {
+            let y = i * pitch;
             layout.place(data, inserter, 1, y, W, "buffer")?;
             layout.place(data, chest, 2, y, N, "buffer")?;
         }
         layout.place(data, &spec.pole, 3, 1, N, "power")?;
-        if chests > 4 {
-            layout.place(data, &spec.pole, 3, chests - 2, N, "power")?;
+        if span > 4 {
+            layout.place(data, &spec.pole, 3, span - 2, N, "power")?;
+        }
+        if spec.aquilo_heat {
+            super::sa_machines::ensure_connected_power(&mut layout, data, &spec.pole)?;
         }
         layout.ports.push(Port::new("in", "in", item(), 0, 0, S, spec.rate));
     } else {
@@ -1113,5 +1463,36 @@ mod shared_inlet_tests {
         assert_eq!(ins.len(), 1);
         assert_eq!(ins[0].items, vec!["iron-ore".to_string()]);
         assert!(ins[0].external);
+    }
+
+    #[test]
+    fn shared_inlet_coexists_with_aquilo_heated_rows() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let cooled = smelting_ex(spec("electric-furnace", 2, true), &data, false).unwrap();
+        let cooled_ins = inlets(&cooled);
+        assert_eq!(cooled_ins.len(), 1, "{:?}", cooled.ports);
+        assert_eq!(cooled_ins[0].name, "in");
+        assert!(cooled_ins[0].external);
+        assert_eq!(cooled.entities.iter().filter(|e| e.name == "splitter").count(), 1);
+
+        let heated = smelting_ex(spec("electric-furnace", 2, true), &data, true).unwrap();
+        let heated_ins = inlets(&heated);
+        assert_eq!(heated_ins.len(), 2, "{:?}", heated.ports);
+        assert_eq!(
+            heated_ins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["in_a", "in_b"]
+        );
+        assert!(heated_ins.iter().all(|p| p.external));
+        assert!(heated.entities.iter().all(|e| e.name != "splitter"));
+        let out = heated.ports.iter().find(|p| p.kind == "out").unwrap();
+        let out_entities: Vec<_> = heated
+            .entities
+            .iter()
+            .filter(|e| e.role == "out" && e.x == out.x)
+            .collect();
+        assert!(out_entities.iter().any(|e| e.name == "underground-belt" && e.is_ug_input()));
+        assert!(out_entities.iter().any(|e| e.name == "underground-belt" && e.is_ug_output()));
+        let with_pipes = super::super::sa_machines::add_heat_pipes(&heated, &data).unwrap();
+        assert!(with_pipes.entities.iter().any(|e| e.name == "heat-pipe"));
     }
 }

@@ -153,17 +153,27 @@ fn machine_matches(root: &OwnedRoot, contact: &Json) -> bool {
     };
     contact["name"] == root.stub.machine
         && recipe_matches
-        && matches_build(contact, root.machine_job.unwrap_or(root.job), Some(root.machine_unit), root.machine_original_job)
+        && matches_build(
+            contact,
+            root.machine_job.unwrap_or(root.job),
+            (root.machine_unit > 0).then_some(root.machine_unit),
+            root.machine_original_job,
+        )
         && contact["x"].as_f64() == Some(root.stub.machine_center.0)
         && contact["y"].as_f64() == Some(root.stub.machine_center.1)
         && contact["unit"].as_u64().is_some_and(|n| n > 0 && n != root.unit)
 }
 
 fn check_isolated(ctx: &LogisticsContext, district: &str, roots: &mut [OwnedRoot], rows: &[Json]) -> Result<()> {
+    let is_aquilo = crate::rules::surface_ctx::canonical_planet(&ctx.surface()) == "aquilo";
     let mut segments = BTreeSet::new();
     for (root, row) in roots.iter_mut().zip(rows) {
         let live = confirm_recorded_stub(ctx, district, &root.module, &root.stub, root.job, root.unit, row)?;
-        if !row["segment"].as_u64().is_some_and(|s| segments.insert(s)) {
+        if let Some(s) = row["segment"].as_u64().filter(|&v| v > 0) {
+            if !segments.insert(s) {
+                return Err(err("专用化工管口在施工前已经同网"));
+            }
+        } else if !(is_aquilo && row["status"] == "unknown_segment") {
             return Err(err("专用化工管口在施工前已经同网"));
         }
         root.unit = live.unit;
@@ -618,28 +628,34 @@ impl Topology {
     }
 }
 
-fn verify(topology: &Topology, parts: &[Entity], rows: &[Json], job: i64, data: &GameData) -> Result<Vec<u64>> {
+fn verify(surface: &str, topology: &Topology, parts: &[Entity], rows: &[Json], job: i64, data: &GameData) -> Result<Vec<u64>> {
     let graph = network(parts, data)?;
     let pipe_indices: Vec<_> = graph.segments.iter().enumerate().filter_map(|(i, group)| group.map(|g| (i, g))).collect();
     if job <= 0 || pipe_indices.len() != rows.len() || topology.roots.is_empty() || topology.added.is_empty() {
         return Err(err("现场管网无法对应待确认的施工任务"));
     }
+    let is_aquilo = crate::rules::surface_ctx::canonical_planet(surface) == "aquilo";
     let mut units = BTreeSet::new();
     let mut receipt = vec![0; parts.len()];
     let mut actual_segments = BTreeMap::new();
     let mut planned_segments = BTreeMap::new();
     for (&(i, group), row) in pipe_indices.iter().zip(rows) {
         let pipe = &parts[i];
-        let segment = row["segment"].as_u64().filter(|v| *v > 0).ok_or_else(|| err("现场管段无法识别"))?;
-        if actual_segments.insert(group, segment).is_some_and(|previous| previous != segment)
-            || planned_segments.insert(segment, group).is_some_and(|previous| previous != group)
-        {
-            return Err(err("实际分段与管网设计不一致"));
+        let aquilo_frozen = is_aquilo && row["status"] == "unknown_segment" && row["segment"].is_null();
+        if let Some(segment) = row["segment"].as_u64().filter(|v| *v > 0) {
+            if actual_segments.insert(group, segment).is_some_and(|previous| previous != segment)
+                || planned_segments.insert(segment, group).is_some_and(|previous| previous != group)
+            {
+                return Err(err("实际分段与管网设计不一致"));
+            }
+        } else if !aquilo_frozen {
+            return Err(err("现场管段无法识别"));
         }
         let unit = row["unit"].as_u64().filter(|v| *v > 0 && units.insert(*v)).ok_or_else(|| err("现场管线缺失或重复"))?;
         let recorded = topology.roots.get(i).map_or((job, None, None),
             |r| (r.job, Some(r.unit), r.original_job));
-        if row["x"] != pipe.x || row["y"] != pipe.y || row["name"] != pipe.name || row["status"] != "ok"
+        if row["x"] != pipe.x || row["y"] != pipe.y || row["name"] != pipe.name
+            || (row["status"] != "ok" && !aquilo_frozen)
             || !matches_build(row, recorded.0, recorded.1, recorded.2)
             || (pipe.name == PTG && row["direction"] != pipe.d)
         {
@@ -649,6 +665,13 @@ fn verify(topology: &Topology, parts: &[Entity], rows: &[Json], job: i64, data: 
     }
     for (&(i, _), row) in pipe_indices.iter().zip(rows) {
         let pipe = &parts[i];
+        if is_aquilo
+            && row["status"] == "unknown_segment"
+            && row["segment"].is_null()
+            && row["connections"].as_array().is_none_or(Vec::is_empty)
+        {
+            continue;
+        }
         let contacts = row["connections"].as_array().ok_or_else(|| err("游戏没有提供物理连接"))?;
         let mut permitted = BTreeSet::new();
         for &j in &graph.edges[i] {
@@ -714,8 +737,9 @@ pub(super) fn confirm(
     let parts = topology.parts();
     let positions: Vec<_> = parts.iter().filter(|e| e.name != PUMP).map(Entity::tile).collect();
     let data = ctx.data();
+    let surface = ctx.surface();
     let validate = |reply: &Json| -> Result<Vec<u64>> {
-        let units = verify(&topology, &parts, reply["rows"].as_array().unwrap(), job, &data)?;
+        let units = verify(&surface, &topology, &parts, reply["rows"].as_array().unwrap(), job, &data)?;
         if verify_layout {
             let count = proposal.request["entities"].as_array().filter(|e| !e.is_empty())
                 .ok_or_else(|| err("原施工记录没有实体布局"))?.len() as u64;
@@ -828,14 +852,14 @@ mod tests {
             json!({"x":e.x,"y":e.y,"status":"ok","name":e.name,"unit":i+1,
                    "build_job":owner,"direction":e.d,"segment":77,"connections":links})
         }).collect();
-        assert_eq!(verify(&topology,&pipes,&rows,103,&data).unwrap(), [1,2,3,4]);
+        assert_eq!(verify("nauvis",&topology,&pipes,&rows,103,&data).unwrap(), [1,2,3,4]);
         for (i, field, altered) in [
             (0, "unit", json!(5)), (1, "build_job", json!(103)), (2, "direction", json!(N)),
             (3, "segment", json!(79)), (2, "connections", json!([{"unit":1},{"unit":4},{"unit":99}])),
         ] {
             let mut faulty = rows.clone();
             faulty[i][field] = altered;
-            assert!(verify(&topology,&pipes,&faulty,103,&data).is_err(), "{field}");
+            assert!(verify("nauvis",&topology,&pipes,&faulty,103,&data).is_err(), "{field}");
         }
         let mut restored = rows.clone();
         restored[2]["unit"] = json!(30);
@@ -843,11 +867,20 @@ mod tests {
         restored[2]["original_build_job"] = json!(103);
         restored[0]["connections"][0]["unit"] = json!(30);
         restored[3]["connections"][1]["unit"] = json!(30);
-        assert_eq!(verify(&topology, &pipes, &restored, 103, &data).unwrap(), [1, 2, 30, 4]);
+        assert_eq!(verify("nauvis", &topology, &pipes, &restored, 103, &data).unwrap(), [1, 2, 30, 4]);
         restored[2]["original_build_job"] = json!(99);
-        assert!(verify(&topology, &pipes, &restored, 103, &data).is_err());
+        assert!(verify("nauvis", &topology, &pipes, &restored, 103, &data).is_err());
+        // Aquilo frozen unknown_segment (with empty connections `{}`) passes physical verification while Nauvis rejects it.
+        let mut frozen = rows.clone();
+        for row in &mut frozen {
+            row["status"] = json!("unknown_segment");
+            row["segment"] = json!(null);
+            row["connections"] = json!({});
+        }
+        assert_eq!(verify("aquilo", &topology, &pipes, &frozen, 103, &data).unwrap(), [1, 2, 3, 4]);
+        assert!(verify("nauvis", &topology, &pipes, &frozen, 103, &data).is_err());
         rows[0]["connections"][1]["recipe"] = json!("light-oil-cracking");
-        assert!(verify(&topology,&pipes,&rows,103,&data).is_err());
+        assert!(verify("nauvis",&topology,&pipes,&rows,103,&data).is_err());
     }
 
     #[test]
@@ -896,7 +929,7 @@ mod tests {
             json!({"x":5,"y":0,"status":"ok","name":PTG,"unit":4,"build_job":103,"direction":E,"segment":88,
                 "connections":[{"unit":2},{"unit":3}]}),
         ];
-        assert_eq!(verify(&topology, &pipes, &rows, 103, &data).unwrap(), [1, 2, 3, 4]);
+        assert_eq!(verify("nauvis", &topology, &pipes, &rows, 103, &data).unwrap(), [1, 2, 3, 4]);
     }
 
     #[test]

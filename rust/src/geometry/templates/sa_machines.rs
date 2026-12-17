@@ -591,6 +591,8 @@ pub struct SaSpec {
     pub loop_return: bool,
     #[serde(default)]
     pub no_seed_return: bool,
+    #[serde(default)]
+    pub output_cap: bool,
 }
 
 impl SaSpec {
@@ -612,6 +614,7 @@ impl SaSpec {
             aquilo_heat: false,
             loop_return: false,
             no_seed_return: false,
+            output_cap: false,
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -1134,9 +1137,14 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
             | "rocket-fuel-from-jelly"
     );
     let has_igniter = direct
-        && has_igniter_recipe
+        && (has_igniter_recipe || spec.output_cap)
         && fl_out.is_empty()
         && !spec.egg_burner
+        && main_so.as_ref().is_none_or(|m| m.0 != "spoilage")
+        && !matches!(
+            spec.recipe.as_str(),
+            "iron-bacteria" | "copper-bacteria" | "iron-bacteria-cultivation" | "copper-bacteria-cultivation"
+        )
         && data.recipes.contains_key("nutrients-from-spoilage")
         && data.sizes.contains_key("assembling-machine-2");
     let nutrients_high_out = has_igniter && spec.recipe == "nutrients-from-bioflux" && has_main && so_in.len() == 1;
@@ -1219,6 +1227,28 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
     } else {
         req_out_rate
     };
+    let cap_out = spec.output_cap
+        && direct
+        && !aq
+        && !spec.egg_burner
+        && matches!(
+            spec.recipe.as_str(),
+            "nutrients-from-bioflux" | "jellynut-processing" | "yumako-processing"
+        )
+        && main_so
+            .as_ref()
+            .is_some_and(|m| data.items.get(&m.0).is_some_and(|item| item.spoil_ticks > 0));
+    let cap_out_ins = if data.inserters.contains_key("inserter") {
+        "inserter"
+    } else {
+        spec.inserter.as_str()
+    };
+    let cap_out_per_s = if cap_out_ins == "inserter" { 0.83 } else { 2.3 };
+    let mut cap_out_left = if cap_out {
+        (((req_out_rate / cap_out_per_s) - 1e-6).ceil() as i64).max(1) as usize
+    } else {
+        0
+    };
     if let Some(ms) = &main_so {
         if bioflux_3in {
             let west_out: Vec<Tile> = (0..=(my + 1)).rev().map(|y| (0, y)).collect();
@@ -1230,22 +1260,27 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
         lay.ports.push(port("out", "out", &ms.0, 0, 0, N, cap_out_rate, false));
     }
     let mut purge: Vec<String> = Vec::new();
-    if main_so.as_ref().is_none_or(|m| m.0 != "spoilage") {
+    if main_so.as_ref().is_none_or(|m| m.0 != "spoilage") || has_igniter {
         purge.push("spoilage".into());
     }
     for b in &by_so {
         if !purge.contains(b) {
             purge.push(b.clone());
         }
-        // Space Age bacteria byproducts spoil into ore inside the biochamber output slot.
-        let spoiled_ore = match b.as_str() {
-            "iron-bacteria" => Some("iron-ore"),
-            "copper-bacteria" => Some("copper-ore"),
-            _ => None,
-        };
-        if let Some(ore) = spoiled_ore {
-            if main_so.as_ref().is_none_or(|m| m.0 != ore) && !purge.iter().any(|p| p == ore) {
-                purge.push(ore.into());
+    }
+    // 任意产物（包括主产物本身，例如目标是 iron-bacteria/copper-bacteria 时）在输出槽
+    // 里腐败后的物品也必须清走，否则只过滤主产物的输出臂会被输出槽里的矿石卡死。
+    for (item, _) in &so_out {
+        let spoiled = data
+            .items
+            .get(item)
+            .and_then(|proto| proto.spoil_result.as_deref())
+            .filter(|spoil| *spoil != item.as_str())
+            .filter(|spoil| main_so.as_ref().is_none_or(|m| m.0 != *spoil))
+            .map(str::to_string);
+        if let Some(spoil) = spoiled {
+            if !purge.contains(&spoil) {
+                purge.push(spoil);
             }
         }
     }
@@ -1625,12 +1660,27 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
                     e.filter = Some(ms.0.clone());
                 })?;
             } else {
-                lay.place_with(data, io, mx + 2, y_out_ins, S, "out", |e| {
-                    e.filter = Some(ms.0.clone());
+                let capped = cap_out && cap_out_left > 0;
+                let out_name = if capped { cap_out_ins } else { io };
+                lay.place_with(data, out_name, mx + 2, y_out_ins, S, "out", |e| {
+                    if capped {
+                        // Output-meter inserters must also be able to eject spoilage that forms
+                        // in the producer's output slot while downstream demand is paused; a
+                        // target-only filter deadlocks the machine in full_output forever once
+                        // the output slot spoils.
+                        e.filters = Some(vec![ms.0.clone(), "spoilage".into()]);
+                        e.spoil_priority = Some("spoiled-first".into());
+                        e.circuit = Some(crate::world::store::map_from(json!({"stack_size": 1})));
+                    } else {
+                        e.filter = Some(ms.0.clone());
+                    }
                     if spec.recipe == "pentapod-egg" {
                         e.spoil_priority = Some("fresh-first".into());
                     }
                 })?;
+                if capped {
+                    cap_out_left -= 1;
+                }
             }
             if spec.recipe == "pentapod-egg" && !aq && y_out_ins >= 0 {
                 let er = if out_long { &spec.long_inserter } else { &spec.inserter };
@@ -1645,8 +1695,22 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
                 && direct
                 && y_out_ins >= 0
                 && fl_out.is_empty()
+                && (!cap_out || cap_out_left > 0)
             {
-                lay.place_with(data, io, mx, y_out_ins, S, "out", |e| e.filter = Some(ms.0.clone()))?;
+                let capped = cap_out;
+                let out_name = if capped { cap_out_ins } else { io };
+                lay.place_with(data, out_name, mx, y_out_ins, S, "out", |e| {
+                    if capped {
+                        e.filters = Some(vec![ms.0.clone(), "spoilage".into()]);
+                        e.spoil_priority = Some("spoiled-first".into());
+                        e.circuit = Some(crate::world::store::map_from(json!({"stack_size": 1})));
+                    } else {
+                        e.filter = Some(ms.0.clone());
+                    }
+                })?;
+                if capped {
+                    cap_out_left -= 1;
+                }
                 if mx >= 1 {
                     lay.place(data, &spec.pole, mx - 1, my, N, "power")?;
                 }
@@ -1657,7 +1721,9 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
                 // west to fruit processors & bioflux) plus a 1-tile direct self-fueling inserter so
                 // 3x pentapod-egg + all downstream rocket-part biochambers stay fully fueled without
                 // over-draining bioflux ahead of agricultural-science-pack.
-                lay.place_with(data, &spec.inserter, mx - 1, my + 1, E, "out", |e| e.filter = Some(ms.0.clone()))?;
+                if !cap_out {
+                    lay.place_with(data, &spec.inserter, mx - 1, my + 1, E, "out", |e| e.filter = Some(ms.0.clone()))?;
+                }
                 let west_north: Vec<Tile> = ((y_out_belt + 1)..=(my + 1)).rev().map(|y| (0, y)).collect();
                 lay.belt_line(data, belt, &west_north, N, "out")?;
                 if spec.loop_return {
@@ -1672,7 +1738,9 @@ pub fn build_biochamber_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
             }
         }
         let fi = if direct { &spec.inserter } else { &spec.long_inserter };
-        lay.place(data, fi, mx + 1, y_in_row, S, "fuel")?;
+        lay.place_with(data, fi, mx + 1, y_in_row, S, "fuel", |e| {
+            e.filter = Some("nutrients".into());
+        })?;
         if !purge.is_empty() {
             let pf = purge.clone();
             lay.place_with(data, &spec.inserter, mx + 3, my + 1, W, "spoilage", |e| {
@@ -2424,6 +2492,35 @@ mod tests {
             }),
             "spoilage-targeted iron-bacteria must purge both iron-bacteria and iron-ore"
         );
+        // Main-output bacteria (iron-bacteria/copper-bacteria) must also purge their spoiled ore.
+        for (recipe, target, ore) in [
+            ("iron-bacteria", "iron-bacteria", "iron-ore"),
+            ("copper-bacteria", "copper-bacteria", "copper-ore"),
+        ] {
+            let mut bs = SaSpec::new(recipe);
+            bs.machines = 1;
+            bs.rate = 0.06;
+            bs.target = Some(target.into());
+            bs.belt = "fast-transport-belt".into();
+            bs.output_cap = true;
+            let bl = build_biochamber_row(&bs, &data).unwrap();
+            assert!(bl.collisions().is_empty(), "{recipe} collisions: {:?}", bl.collisions());
+            assert!(check_power(&bl, &data, &[]).ok(), "{recipe} power");
+            assert!(
+                simulate_flow(&bl, &data, None).issues.is_empty(),
+                "{recipe} flow: {:?}",
+                simulate_flow(&bl, &data, None).issues
+            );
+            assert!(
+                bl.entities.iter().any(|e| {
+                    e.role == "spoilage"
+                        && e.filters.as_ref().is_some_and(|fs| {
+                            fs.iter().any(|f| f == "spoilage") && fs.iter().any(|f| f == ore)
+                        })
+                }),
+                "{recipe} main output must purge spoilage and {ore}"
+            );
+        }
         // rocket-fuel-from-jelly (with water fluid input) must also support electric igniter cleanly.
         let mut rf_spec = SaSpec::new("rocket-fuel-from-jelly");
         rf_spec.machines = 1;
@@ -2474,5 +2571,91 @@ mod tests {
                 "yumako-2/{pole} expected 2 heating-tower spoilage incinerators"
             );
         }
+    }
+
+    #[test]
+    fn gleba_output_cap_uses_stack_one_basic_inserters_matching_planned_rate() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        for (recipe, target, rate, want_basic, loop_return) in [
+            ("jellynut-processing", "jelly", 0.6667, 1usize, false),
+            ("yumako-processing", "yumako-mash", 1.6667, 2usize, false),
+            ("nutrients-from-bioflux", "nutrients", 1.5, 2usize, true),
+        ] {
+            let mut spec = SaSpec::new(recipe);
+            spec.rate = rate;
+            spec.target = Some(target.into());
+            spec.output_cap = true;
+            spec.loop_return = loop_return;
+            spec.belt = "fast-transport-belt".into();
+            spec.pole = "small-electric-pole".into();
+            let lay = build_biochamber_row(&spec, &data).unwrap();
+            assert!(lay.collisions().is_empty(), "{recipe} collisions: {:?}", lay.collisions());
+            let flow = simulate_flow(&lay, &data, None);
+            assert!(flow.issues.is_empty(), "{recipe} flow: {:?}", flow.issues);
+            let outs: Vec<_> = lay
+                .entities
+                .iter()
+                .filter(|e| {
+                    e.role == "out"
+                        && (e.filter.as_deref() == Some(target)
+                            || e.filters
+                                .as_ref()
+                                .is_some_and(|f| f.iter().any(|x| x == target)))
+                })
+                .collect();
+            assert_eq!(outs.len(), want_basic, "{recipe} output inserter count");
+            for e in outs {
+                assert_eq!(e.name, "inserter", "{recipe} capped output must be stack-1 basic inserter");
+                assert!(
+                    e.filters.as_ref().is_some_and(|f| f.iter().any(|x| x == "spoilage")),
+                    "{recipe} capped output inserter must also eject spoilage"
+                );
+                assert_eq!(
+                    e.circuit.as_ref().and_then(|m| m.get("stack_size")),
+                    Some(&serde_json::json!(1)),
+                    "{recipe} capped output must override inserter stack size to 1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gleba_bus_output_cap_enables_fuel_spoilage_igniter_for_other_biochambers() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        for (recipe, target, rate) in [
+            ("burnt-spoilage", "carbon", 0.1667),
+            ("carbon-fiber", "carbon-fiber", 0.25),
+        ] {
+            let mut spec = SaSpec::new(recipe);
+            spec.rate = rate;
+            spec.target = Some(target.into());
+            spec.output_cap = true;
+            spec.belt = "fast-transport-belt".into();
+            spec.inserter = "fast-inserter".into();
+            spec.long_inserter = "long-handed-inserter".into();
+            spec.pole = "small-electric-pole".into();
+            let lay = build_biochamber_row(&spec, &data).unwrap();
+            assert!(lay.collisions().is_empty(), "{recipe} collisions: {:?}", lay.collisions());
+            let flow = simulate_flow(&lay, &data, None);
+            assert!(flow.issues.is_empty(), "{recipe} flow: {:?}", flow.issues);
+            assert!(
+                lay.entities.iter().any(|e| e.recipe.as_deref() == Some("nutrients-from-spoilage")),
+                "{recipe} must include the fuel-path spoilage igniter assembler"
+            );
+        }
+        // A spoilage-output producer cannot statically source its igniter's spoilage input
+        // without also starving its product output; keep its normal fuel-spoilage chest path.
+        let mut spec = SaSpec::new("iron-bacteria");
+        spec.rate = 0.6667;
+        spec.target = Some("spoilage".into());
+        spec.output_cap = true;
+        spec.belt = "fast-transport-belt".into();
+        spec.inserter = "fast-inserter".into();
+        spec.long_inserter = "long-handed-inserter".into();
+        spec.pole = "small-electric-pole".into();
+        let lay = build_biochamber_row(&spec, &data).unwrap();
+        assert!(lay.collisions().is_empty(), "iron-bacteria collisions: {:?}", lay.collisions());
+        let flow = simulate_flow(&lay, &data, None);
+        assert!(flow.issues.is_empty(), "iron-bacteria flow: {:?}", flow.issues);
     }
 }

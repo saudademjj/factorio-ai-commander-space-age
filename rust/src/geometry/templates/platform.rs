@@ -3601,17 +3601,18 @@ pub fn build_export_depot(spec: &ExportDepotSpec, data: &GameData) -> Result<Lay
             "export_depot 无法完整覆盖电网 {power:?}"
         )));
     }
-    if spec.aquilo_heat {
-        lay = super::sa_machines::add_heat_pipes(&lay, data)?;
-    }
-    let width = lay.entities.iter().map(|e| e.x + e.w).max().unwrap_or(0);
     lay.info = crate::world::store::map_from(json!({
         "kind": "export_depot",
-        "width": width,
+        "width": 0,
         "export_items": spec.items,
         "stock": Value::Object(stock),
         "share_inputs": true,
     }));
+    if spec.aquilo_heat {
+        lay = super::sa_machines::add_heat_pipes(&lay, data)?;
+    }
+    let width = lay.entities.iter().map(|e| e.x + e.w).max().unwrap_or(0);
+    lay.info.insert("width".into(), json!(width));
     Ok(lay)
 }
 
@@ -3704,6 +3705,8 @@ pub struct PlatformSupply {
     pub rockets: i64,
     pub draw_kw: f64,
     pub generation_kw: f64,
+    /// Number of local rocket silos to append when the platform depot is far from old silos.
+    pub local_silos: i64,
 }
 
 /// Prepare the legacy plan's exact cargo counts and nominal rates, without
@@ -3745,6 +3748,7 @@ fn ground_supply(lay: PlatformLayout, horizon_s: f64, robots: i64, orbit: &str) 
     let rockets = rockets_for(&bill);
     Ok(PlatformSupply {
         bill, hub_stores, depot, exports: lay.exports, rockets, draw_kw, generation_kw,
+        local_silos: 1,
     })
 }
 

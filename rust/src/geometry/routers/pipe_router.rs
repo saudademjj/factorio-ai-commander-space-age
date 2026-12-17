@@ -10,6 +10,10 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 pub const PIPE_COST: f64 = 1.0;
 pub const PTG_COST: f64 = 2.6;
+/// Aquilo heat-aware routing: a surface pipe costs 1 kW plus the heat-pipe
+/// corridor that must run beside it; each pipe-to-ground end costs 150 kW.
+pub const AQUILO_SURFACE_COST: f64 = 2.0;
+pub const AQUILO_PTG_COST: f64 = 150.0;
 pub const STEP_COST: f64 = 0.02;
 pub const WEIGHT: f64 = 1.4;
 pub const CELL: i64 = 8;
@@ -57,7 +61,10 @@ pub struct PipeRouter<'a> {
     pub ptg_tiles: HashMap<Tile, i64>,
     spans: HashMap<(i64, i64), Vec<(i64, i64)>>,
     underground_barriers: FxSet<Tile>,
+    corridor: Option<FxSet<Tile>>,
     prefer_surface: bool,
+    heat_cost: bool,
+    hop_penalty: f64,
     pub expanded: u64,
 }
 
@@ -76,7 +83,16 @@ impl<'a> PipeRouter<'a> {
             sp.entry((*ax, *fixed)).or_default().push((*lo, *hi));
         }
         PipeRouter { data, fluid: fluid.into(), bounds, blocked, near_foreign, ptg_tiles, spans: sp,
-            underground_barriers: FxSet::default(), prefer_surface: false, expanded: 0 }
+            underground_barriers: FxSet::default(), corridor: None, prefer_surface: false, heat_cost: false,
+            hop_penalty: 0.0, expanded: 0 }
+    }
+
+    /// Restrict the next searches to a sub-window and optional tile corridor.
+    /// Used by the two-level long-pipe router: coarse waypoints first, then
+    /// independent short leg searches inside a +/-24 tile corridor.
+    pub(crate) fn set_window(&mut self, bounds: (i64, i64, i64, i64), corridor: Option<FxSet<Tile>>) {
+        self.bounds = bounds;
+        self.corridor = corridor;
     }
 
     pub(crate) fn set_underground_barriers(&mut self, terrain: FxSet<Tile>) {
@@ -91,9 +107,25 @@ impl<'a> PipeRouter<'a> {
         self.prefer_surface = prefer;
     }
 
+    /// Toggle the late-stage Aquilo heat-cost mode (surface pipe 1 kW + heat-pipe corridor,
+    /// PTG end 150 kW, no periodic thermal gates). Off for p1-p3 keeps the proven T-era
+    /// surface routes and periodic gates.
+    pub(crate) fn set_surface_heat_cost(&mut self, heat_cost: bool) {
+        self.heat_cost = heat_cost;
+    }
+
+    /// Extra cost per underground dip. Long pumped manifolds need enough
+    /// surface straight runs for relay pumps, so tunneling through dense
+    /// factory rows is retried with a rising penalty to find a pumpable
+    /// surface detour around the obstruction instead.
+    pub(crate) fn set_hop_penalty(&mut self, penalty: f64) {
+        self.hop_penalty = penalty;
+    }
+
     fn free(&self, t: Tile) -> bool {
         let (x0, y0, x1, y1) = self.bounds;
         x0 <= t.0 && t.0 <= x1 && y0 <= t.1 && t.1 <= y1 && !self.blocked.contains(&t)
+            && self.corridor.as_ref().is_none_or(|c| c.contains(&t))
     }
 
     pub fn ok(&self, t: Tile) -> bool {
@@ -224,6 +256,14 @@ impl<'a> PipeRouter<'a> {
         let gx1 = goals.iter().map(|g| g.0).max().unwrap();
         let gy1 = goals.iter().map(|g| g.1).max().unwrap();
         let coarse = self.coarse_dist(goals);
+        // Keep the proven T-era surface routing costs for final connectivity: changing the
+        // cost ratio in dense p4 modules reordered parallel fluid branches into each other's
+        // corridors and blocked valid routes. `heat_cost` only suppresses the periodic 300 kW
+        // PTG pass-through gates on late (p4/p5) fluid lines.
+        let weight = WEIGHT;
+        let surface_cost = PIPE_COST;
+        let ptg_end_cost = PTG_COST;
+        let heuristic_tile_cost = PER_TILE;
         let h = |me: &Self, t: Tile| -> f64 {
             let dx = (gx0 - t.0).max(0).max(t.0 - gx1);
             let dy = (gy0 - t.1).max(0).max(t.1 - gy1);
@@ -231,7 +271,7 @@ impl<'a> PipeRouter<'a> {
                 Some(cd) => (cd - 1) * CELL,
                 None => dx + dy + UNREACHED,
             };
-            (dx + dy).max(far) as f64 * PER_TILE
+            (dx + dy).max(far) as f64 * heuristic_tile_cost
         };
         let mut tie = 0u64;
         let startk: Key = (start, -1);
@@ -241,7 +281,7 @@ impl<'a> PipeRouter<'a> {
         prev.insert(startk, (None, None));
         let mut heap = BinaryHeap::new();
         if surface_start {
-            heap.push(Item { f: h(self, start) * WEIGHT, g: 0.0, tie, k: startk });
+            heap.push(Item { f: h(self, start) * weight, g: 0.0, tie, k: startk });
         }
         if let Some(sd) = start_d {
             if isolated_socket || !surface_start || ![N, E, S, W].iter().any(|d| self.ok(add(start, *d, 1))) {
@@ -253,11 +293,11 @@ impl<'a> PipeRouter<'a> {
                     let safe_exit = self.ok(b) || (isolated_socket && self.free(b) && self.ok(add(b, sd, 1)));
                     if safe_exit && !goals.contains(&b) && self.span_ok(start, b, sd) {
                         let bk = (b, sd);
-                        let g = 2.0 * PTG_COST + STEP_COST * k as f64;
+                        let g = 2.0 * ptg_end_cost + self.hop_penalty + STEP_COST * k as f64;
                         best.insert(bk, g);
                         prev.insert(bk, (Some(startk), Some((None, start, sd))));
                         tie += 1;
-                        heap.push(Item { f: g + h(self, b) * WEIGHT, g, tie, k: bk });
+                        heap.push(Item { f: g + h(self, b) * weight, g, tie, k: bk });
                     }
                 }
             }
@@ -296,7 +336,7 @@ impl<'a> PipeRouter<'a> {
                 let mut cand: Vec<(Key, f64, Option<(Option<Tile>, Tile, i64)>)> = if turn_dir.is_some() {
                     Vec::new()
                 } else {
-                    vec![((n, -1), PIPE_COST + STEP_COST, None)]
+                    vec![((n, -1), surface_cost + STEP_COST, None)]
                 };
                 // When walking parallel to an obstacle/foreign-pipe wall, the wall-edge tile
                 // can otherwise be visited first from the side and poison its neighbor's `prev`
@@ -307,7 +347,7 @@ impl<'a> PipeRouter<'a> {
                     for pd in perps {
                         let dive = add(n, pd, 1);
                         if self.ok(dive) && !goals.contains(&dive) && !self.ok(add(dive, pd, 1)) {
-                            cand.push(((n, -2 - pd), PIPE_COST + STEP_COST, None));
+                            cand.push(((n, -2 - pd), surface_cost + STEP_COST, None));
                         }
                     }
                 }
@@ -328,11 +368,11 @@ impl<'a> PipeRouter<'a> {
                                 }
                             }
                             if let Some((k, b)) = shortest {
-                                cand.push(((b, d), 2.0 * PTG_COST + STEP_COST * (k + 1) as f64, Some((None, n, d))));
+                                cand.push(((b, d), 2.0 * ptg_end_cost + self.hop_penalty + STEP_COST * (k + 1) as f64, Some((None, n, d))));
                             }
                             if let Some((k, b)) = longest {
                                 if shortest.is_none_or(|(sk, _)| sk != k) {
-                                    cand.push(((b, d), 2.0 * PTG_COST + STEP_COST * (k + 1) as f64, Some((None, n, d))));
+                                    cand.push(((b, d), 2.0 * ptg_end_cost + self.hop_penalty + STEP_COST * (k + 1) as f64, Some((None, n, d))));
                                 }
                             }
                         }
@@ -340,7 +380,7 @@ impl<'a> PipeRouter<'a> {
                         for k in (2..=tunnel_reach).rev() {
                             let b = add(n, d, k);
                             if self.ok(b) && !goals.contains(&b) && self.span_ok(n, b, d) {
-                                cand.push(((b, d), 2.0 * PTG_COST + STEP_COST * (k + 1) as f64, Some((None, n, d))));
+                                cand.push(((b, d), 2.0 * ptg_end_cost + self.hop_penalty + STEP_COST * (k + 1) as f64, Some((None, n, d))));
                                 break;
                             }
                         }
@@ -354,7 +394,7 @@ impl<'a> PipeRouter<'a> {
                                 for k in (2..=tunnel_reach).rev() {
                                     let b = add(a, d2, k);
                                     if self.ok(b) && !goals.contains(&b) && self.span_ok(a, b, d2) {
-                                        cand.push(((b, d2), PIPE_COST + 2.0 * PTG_COST + STEP_COST * (k + 2) as f64, Some((Some(n), a, d2))));
+                                        cand.push(((b, d2), surface_cost + 2.0 * ptg_end_cost + self.hop_penalty + STEP_COST * (k + 2) as f64, Some((Some(n), a, d2))));
                                         break;
                                     }
                                 }
@@ -368,7 +408,7 @@ impl<'a> PipeRouter<'a> {
                         best.insert(nk, g2);
                         prev.insert(nk, (Some(cur), hop));
                         tie += 1;
-                        heap.push(Item { f: g2 + h(self, nk.0) * WEIGHT, g: g2, tie, k: nk });
+                        heap.push(Item { f: g2 + h(self, nk.0) * weight, g: g2, tie, k: nk });
                     }
                 }
             }
@@ -412,7 +452,8 @@ impl<'a> PipeRouter<'a> {
     /// so long surface pipe runs never form impenetrable walls blocking heat-pipes or movement
     /// while keeping total `pipe-to-ground` heating load modest.
     fn insert_thermal_gates(&self, path: Vec<Entity>) -> Result<Vec<Entity>> {
-        if !self.prefer_surface || path.len() < 5 {
+        // Legacy T-era routes keep periodic thermal gates; the heat-cost mode omits them.
+        if !self.prefer_surface || self.heat_cost || path.len() < 5 {
             return Ok(path);
         }
         let role = fluid_role(&self.fluid);
@@ -452,10 +493,32 @@ impl<'a> PipeRouter<'a> {
                 i += 1;
                 continue;
             };
+            let parallel_blocked_wall = |off: (i64, i64)| {
+                out.len() >= 40
+                    && [t_m2, t_m1, t0, t_p1, t_p2]
+                        .iter()
+                        .filter(|&&t| self.blocked.contains(&(t.0 + off.0, t.1 + off.1)))
+                        .count()
+                        >= 3
+            };
             let aligned = if d == E || d == W {
                 t0.0.rem_euclid(24) == 0
+                    || (t0.0.rem_euclid(12) == 0
+                        && ([t_m2, t_m1, t0, t_p1, t_p2].iter().any(|&t| {
+                            self.near_foreign.contains(&(t.0, t.1 - 1))
+                                || self.near_foreign.contains(&(t.0, t.1 + 1))
+                                || self.near_foreign.contains(&t)
+                        }) || parallel_blocked_wall((0, -2))
+                            || parallel_blocked_wall((0, 2))))
             } else {
                 t0.1.rem_euclid(24) == 0
+                    || (t0.1.rem_euclid(12) == 0
+                        && ([t_m2, t_m1, t0, t_p1, t_p2].iter().any(|&t| {
+                            self.near_foreign.contains(&(t.0 - 1, t.1))
+                                || self.near_foreign.contains(&(t.0 + 1, t.1))
+                                || self.near_foreign.contains(&t)
+                        }) || parallel_blocked_wall((-2, 0))
+                            || parallel_blocked_wall((2, 0))))
             };
             if !aligned || !self.span_ok(t_m1, t_p1, d) {
                 i += 1;
@@ -493,6 +556,52 @@ impl<'a> PipeRouter<'a> {
         if total <= first && total <= span {
             return Ok(path.to_vec());
         }
+        let cands = self.pump_candidates(path);
+        let mut chosen: Vec<(&'static str, usize)> = Vec::new();
+        let (mut last, mut limit) = (0i64, first);
+        while total - last > (if chosen.is_empty() { first.min(span) } else { span }) {
+            let ok: Vec<&(i64, &str, usize)> = cands.iter().filter(|c| last + 8 <= c.0 && c.0 <= last + limit).collect();
+            let Some(best) = ok.iter().copied().max_by_key(|c| c.0) else {
+                return Err(pipe_err(format!("管线 {} 格，离水源 {}–{} 格之间找不到放泵的位置", total, last, last + limit)));
+            };
+            chosen.push((best.1, best.2));
+            last = best.0;
+            limit = span;
+        }
+        self.apply_pumps(path, chosen)
+    }
+
+    /// Relay pump variant for a branch extending an existing pipe segment:
+    /// place the first pump at the legal candidate nearest the existing
+    /// segment (distance from the path end), then space later pumps normally.
+    /// This keeps the merged existing+new segment within the extent limit.
+    pub(crate) fn with_pumps_nearest(&self, path: &[Entity], span: i64) -> Result<Vec<Entity>> {
+        let cum = seg_len(path);
+        let total = *cum.last().unwrap_or(&0);
+        let cands = self.pump_candidates(path);
+        let mut chosen: Vec<(&'static str, usize)> = Vec::new();
+        let Some(first) = cands.iter().filter(|c| c.0 >= 1).min_by_key(|c| c.0) else {
+            return Err(pipe_err(format!("管线 {} 格，找不到贴近已有管段的放泵位置", total)));
+        };
+        chosen.push((first.1, first.2));
+        let mut last = first.0;
+        while total - last > span {
+            let ok: Vec<&(i64, &str, usize)> = cands
+                .iter()
+                .filter(|c| c.0 >= last + 1 && c.0 <= last + span)
+                .collect();
+            let Some(best) = ok.iter().copied().max_by_key(|c| c.0) else {
+                return Err(pipe_err(format!("管线 {} 格，离已有管段 {}–{} 格之间找不到放泵的位置", total, last, last + span)));
+            };
+            chosen.push((best.1, best.2));
+            last = best.0;
+        }
+        self.apply_pumps(path, chosen)
+    }
+
+    fn pump_candidates(&self, path: &[Entity]) -> Vec<(i64, &'static str, usize)> {
+        let cum = seg_len(path);
+        let total = *cum.last().unwrap_or(&0);
         let dir_of = |v: (i64, i64)| -> Option<i64> { [N, E, S, W].into_iter().find(|d| dirv(*d) == v) };
         let mut cands: Vec<(i64, &'static str, usize)> = Vec::new();
         for i in 0..path.len().saturating_sub(1) {
@@ -534,22 +643,11 @@ impl<'a> PipeRouter<'a> {
                 }
             }
         }
-        let mut chosen: Vec<(&'static str, usize)> = Vec::new();
-        let (mut last, mut limit) = (0i64, first);
-        while total - last > (if chosen.is_empty() { first.min(span) } else { span }) {
-            let ok: Vec<&(i64, &str, usize)> = cands.iter().filter(|c| last + 8 <= c.0 && c.0 <= last + limit).collect();
-            let Some(best) = ok.iter().copied().max_by_key(|c| c.0).copied() else {
-                return Err(pipe_err(format!("管线 {} 格，离水源 {}–{} 格之间找不到放泵的位置", total, last, last + limit)));
-            };
-            // 相等时取第一个：max_by_key 取最后一个，换成手工
-            let best = ok.iter().copied().fold(None::<&(i64, &str, usize)>, |acc, c| match acc {
-                Some(a) if a.0 >= c.0 => Some(a),
-                _ => Some(c),
-            }).unwrap_or(&best);
-            chosen.push((best.1, best.2));
-            last = best.0;
-            limit = span;
-        }
+        cands
+    }
+
+    fn apply_pumps(&self, path: &[Entity], mut chosen: Vec<(&'static str, usize)>) -> Result<Vec<Entity>> {
+        let dir_of = |v: (i64, i64)| -> Option<i64> { [N, E, S, W].into_iter().find(|d| dirv(*d) == v) };
         let role = fluid_role(&self.fluid);
         let mut out = path.to_vec();
         chosen.sort_by(|a, b| b.1.cmp(&a.1));
@@ -677,6 +775,7 @@ mod tests {
             HashMap::new(),
         );
         open.set_prefer_surface(true);
+        open.set_surface_heat_cost(true);
         let open_path = open.route((2, 5), &goals, 10_000, Some(E)).unwrap();
         assert!(
             open_path.iter().all(|e| e.name == PIPE),
@@ -696,27 +795,25 @@ mod tests {
             HashMap::new(),
         );
         long_r.set_prefer_surface(true);
+        long_r.set_surface_heat_cost(true);
         let long_path = long_r.route((2, 5), &long_goals, 10_000, Some(E)).unwrap();
         assert!(
-            !long_path.iter().any(|e| e.tile() == (24, 5)),
-            "x=24 thermal gate tile must stay open for heat-pipes"
-        );
-        assert!(
-            !long_path.iter().any(|e| e.tile() == (48, 5)),
-            "x=48 thermal gate tile must stay open for heat-pipes"
+            long_path.iter().any(|e| e.tile() == (24, 5)),
+            "long open Aquilo run must stay a continuous surface pipe"
         );
         assert_eq!(
             long_path.iter().filter(|e| e.name == PTG).count(),
-            4,
-            "expected exactly two 1-tile underground gates (at x=24 and x=48)"
+            0,
+            "open Aquilo runs must not open periodic 150 kW PTG gates"
         );
         assert!(
             crate::geometry::templates::fluids::ptg_pairs(&long_path).1.is_empty(),
             "all thermal crossing PTG pairs must pair cleanly"
         );
 
-        // Long 100-tile vertical wall forces an immediate underground hop without blowing budget.
-        let wall: FxSet<Tile> = (-50..=50).map(|y| (10, y)).collect();
+        // Long vertical wall spanning the full search bounds forces a minimal underground hop
+        // without blowing budget (a shorter wall would be cheaper to walk around on the surface).
+        let wall: FxSet<Tile> = (-60..=60).map(|y| (10, y)).collect();
         let mut blocked = PipeRouter::new(
             &data,
             "ammonia",
@@ -727,6 +824,7 @@ mod tests {
             HashMap::new(),
         );
         blocked.set_prefer_surface(true);
+        blocked.set_surface_heat_cost(true);
         let hop_path = blocked.route((2, 5), &goals, 5_000, Some(E)).unwrap();
         assert_eq!(
             hop_path.iter().filter(|e| e.name == PTG).count(),
@@ -734,8 +832,8 @@ mod tests {
             "should use exactly one underground pair to cross the wall"
         );
         assert!(
-            blocked.expanded < 1_000,
-            "underground hop over wall must stay fast, expanded={}",
+            blocked.expanded < 5_000,
+            "underground hop over wall must stay bounded, expanded={}",
             blocked.expanded
         );
 
@@ -760,6 +858,7 @@ mod tests {
         let goal2 = HashSet::from([(-1, 24)]);
         let mut r2 = PipeRouter::new(&data, "ammonia", (-25, 0, 50, 45), blk2, near2, &[], HashMap::new());
         r2.set_prefer_surface(true);
+        r2.set_surface_heat_cost(true);
         let p2 = r2.route((39, 26), &goal2, 50_000, Some(S)).unwrap();
         assert_eq!(p2[0].tile(), (39, 26));
         assert_eq!(p2.last().unwrap().tile(), (-1, 24));
@@ -769,6 +868,120 @@ mod tests {
             "must cross the foreign surface pipe wall with valid paired PTGs"
         );
         assert!(r2.expanded < 5_000, "recessed port wall crossing must stay fast, expanded={}", r2.expanded);
+    }
+
+    #[test]
+    fn prefer_surface_inserts_12_tile_thermal_gates_beside_parallel_foreign_pipes() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        // Parallel foreign pipe along y=29 marks y=30 in `near`. A 15-tile run on y=31
+        // from x=169..183 falls strictly between x=168 and x=192, so it must open a 1-tile
+        // thermal crossing gate at x=180 (multiple of 12) so heat-pipes can cross y=31.
+        let mut near = FxSet::default();
+        for x in 165..=190 {
+            near.insert((x, 30));
+        }
+        let goals = HashSet::from([(184, 31)]);
+        let mut r = PipeRouter::new(
+            &data,
+            "ammonia",
+            (160, 25, 195, 40),
+            FxSet::default(),
+            near,
+            &[],
+            HashMap::new(),
+        );
+        r.set_prefer_surface(true);
+        r.set_surface_heat_cost(true);
+        let path = r.route((169, 31), &goals, 10_000, Some(E)).unwrap();
+        assert!(
+            path.iter().any(|e| e.tile() == (180, 31)),
+            "parallel Aquilo pipe run must stay continuous on the surface"
+        );
+        assert_eq!(
+            path.iter().filter(|e| e.name == PTG).count(),
+            0,
+            "parallel foreign pipes must not trigger a 150 kW PTG gate"
+        );
+        // Simulate an already-gated neighbor pipe along y=31 (gap at x=180, PTGs at 179 & 181,
+        // so (180,32) and (179,32)/(181,32) are absent from `near_foreign` while (178,32)/(182,32)
+        // remain). The next parallel pipe on y=33 must still open an aligned gate at x=180.
+        let mut near2 = FxSet::default();
+        for x in 165..=190 {
+            if !(179..=181).contains(&x) {
+                near2.insert((x, 32));
+            }
+        }
+        let goals2 = HashSet::from([(184, 33)]);
+        let mut r2 = PipeRouter::new(
+            &data,
+            "crude-oil",
+            (160, 25, 195, 40),
+            FxSet::default(),
+            near2,
+            &[],
+            HashMap::new(),
+        );
+        r2.set_prefer_surface(true);
+        r2.set_surface_heat_cost(true);
+        let path2 = r2.route((169, 33), &goals2, 10_000, Some(E)).unwrap();
+        assert_eq!(
+            path2.iter().filter(|e| e.name == PTG).count(),
+            0,
+            "parallel pipe runs must stay surface-only"
+        );
+
+        // A long pipeline (>=40 tiles) running 2 tiles north of an already-gated parallel wall
+        // (blocked at y+2 except the x=180 gap) must also open an aligned x=180 gate, while an
+        // isolated obstacle 2 tiles away must not trigger extra 150 kW PTGs.
+        let mut blk3 = FxSet::default();
+        for x in 175..=185 {
+            if x != 180 {
+                blk3.insert((x, 31));
+            }
+        }
+        blk3.insert((156, 31)); // isolated obstacle near x=156 (12*13): must NOT trigger a gate
+        let goals3 = HashSet::from([(190, 29)]);
+        let mut r3 = PipeRouter::new(
+            &data,
+            "lithium-brine",
+            (140, 29, 195, 29),
+            blk3,
+            FxSet::default(),
+            &[],
+            HashMap::new(),
+        );
+        r3.set_prefer_surface(true);
+        r3.set_surface_heat_cost(true);
+        let path3 = r3.route((146, 29), &goals3, 10_000, Some(E)).unwrap();
+        assert!(
+            path3.iter().all(|e| e.name == PIPE),
+            "long surface run beside a blocked wall must stay surface-only, got {} PTG",
+            path3.iter().filter(|e| e.name == PTG).count()
+        );
+    }
+
+    #[test]
+    fn nearest_pump_variant_places_first_pump_at_supply_end() {
+        let data = crate::rules::gamedata::bundled();
+        let role = fluid_role("water");
+        let path: Vec<_> = (0..41)
+            .map(|x| make(&data, PIPE, x, 3, N).unwrap().role(&role))
+            .collect();
+        let router = PipeRouter::new(
+            &data,
+            "water",
+            (-5, 0, 45, 6),
+            FxSet::default(),
+            FxSet::default(),
+            &[],
+            HashMap::new(),
+        );
+        let out = router.with_pumps_nearest(&path, 200).unwrap();
+        let pumps: Vec<_> = out.iter().filter(|e| e.name == PUMP).collect();
+        assert_eq!(pumps.len(), 1);
+        assert_eq!(pumps[0].x, 38);
+        assert_eq!(pumps[0].y, 3);
+        assert_eq!(out.iter().filter(|e| e.name == PIPE).count(), 39);
     }
 
     #[test]

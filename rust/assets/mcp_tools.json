@@ -1283,6 +1283,20 @@
           "type": "integer",
           "minimum": 0,
           "description": "[rail_network_status] 低燃料告警阈值"
+         },
+         "unload_items": {
+          "anyOf": [
+           {
+            "type": "object",
+            "additionalProperties": {
+             "type": "integer"
+            }
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[robonet] 着陆台建成后写入的轨道进口卸货清单（物品→数量）；用于在拆分区/新落点建成着陆台时接住平台货物"
          }
         }
        },
@@ -2127,6 +2141,11 @@
           "type": "integer",
           "exclusiveMinimum": 0,
           "description": "[quota_add] 追加定额件数（正整数，必填）"
+         },
+         "local_silos": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[plan_platform] 本地火箭发射井数量（默认 1；发射等待时限紧张时设 2）"
          }
         }
        },

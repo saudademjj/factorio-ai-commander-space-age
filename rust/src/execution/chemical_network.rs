@@ -313,7 +313,35 @@ pub(super) struct LiveStub {
     pub machine_original_job: Option<i64>,
 }
 
-fn observe_stub(stub: &PlacedStub, row: &Json, job: i64, unit: Option<u64>, rebuilt: bool) -> Option<LiveStub> {
+fn observe_stub(surface: &str, stub: &PlacedStub, row: &Json, job: i64, unit: Option<u64>, rebuilt: bool) -> Option<LiveStub> {
+    // On Aquilo, freshly placed frozen pipes return nil for `get_fluid_segment_id(1)`
+    // (`status = "unknown_segment"`) AND empty `{}` for `fluidbox.get_connections(1)`
+    // until heated, while physical `(x, y)`, `name`, `unit`, and `build_job` remain exact.
+    let aquilo_frozen = crate::rules::surface_ctx::canonical_planet(surface) == "aquilo"
+        && row["status"] == "unknown_segment"
+        && row["segment"].is_null();
+    let from_job = |part: &Json| part["build_job"] == job || part["original_build_job"] == job;
+    if aquilo_frozen && row["connections"].as_array().is_none_or(Vec::is_empty) {
+        if row["x"] != stub.pipe.0 || row["y"] != stub.pipe.1 || row["name"] != PIPE {
+            return None;
+        }
+        let pipe_unit = row["unit"].as_u64().filter(|&u| u > 0)?;
+        let pipe_job = row["build_job"].as_i64().filter(|&j| j > 0)?;
+        let orig_job = row["original_build_job"].as_i64().filter(|n| *n > 0);
+        if (!rebuilt && !from_job(row))
+            || (pipe_job == job && unit.is_some_and(|old| old != pipe_unit))
+        {
+            return None;
+        }
+        return Some(LiveStub {
+            unit: pipe_unit,
+            job: pipe_job,
+            original_job: orig_job,
+            machine_unit: 0,
+            machine_job: pipe_job,
+            machine_original_job: orig_job,
+        });
+    }
     let mut matching = row["connections"].as_array()?.iter();
     let machine = matching.next()?;
     let recipe_matches = if stub.recipe.is_empty() {
@@ -321,8 +349,10 @@ fn observe_stub(stub: &PlacedStub, row: &Json, job: i64, unit: Option<u64>, rebu
     } else {
         machine["recipe"] == stub.recipe
     };
+    let status_ok = (row["status"] == "ok" && row["segment"].as_u64().is_some_and(|v| v > 0))
+        || aquilo_frozen;
     if matching.next().is_some() || row["x"] != stub.pipe.0 || row["y"] != stub.pipe.1
-        || row["name"] != PIPE || row["status"] != "ok" || row["segment"].as_u64()? == 0
+        || row["name"] != PIPE || !status_ok
         || machine["name"] != stub.machine || !recipe_matches
         || machine["x"].as_f64() != Some(stub.machine_center.0) || machine["y"].as_f64() != Some(stub.machine_center.1)
     {
@@ -336,7 +366,6 @@ fn observe_stub(stub: &PlacedStub, row: &Json, job: i64, unit: Option<u64>, rebu
         machine_job: machine["build_job"].as_i64()?,
         machine_original_job: machine["original_build_job"].as_i64().filter(|n| *n > 0),
     };
-    let from_job = |part: &Json| part["build_job"] == job || part["original_build_job"] == job;
     if live.unit == 0 || live.machine_unit == 0 || live.unit == live.machine_unit
         || live.job <= 0 || live.machine_job <= 0
         || (!rebuilt && (!from_job(row) || !from_job(machine)))
@@ -350,7 +379,8 @@ fn observe_stub(stub: &PlacedStub, row: &Json, job: i64, unit: Option<u64>, rebu
 pub(super) fn confirm_recorded_stub(
     ctx: &LogisticsContext, district: &str, module: &str, stub: &PlacedStub, job: i64, unit: u64, row: &Json,
 ) -> Result<LiveStub> {
-    if let Some(live) = observe_stub(stub, row, job, Some(unit), false) {
+    let surface = ctx.surface();
+    if let Some(live) = observe_stub(&surface, stub, row, job, Some(unit), false) {
         return Ok(live);
     }
     // Defense repair can rebuild a pipe separately from its machine. Require
@@ -365,7 +395,7 @@ pub(super) fn confirm_recorded_stub(
                 && (a.x as f64 + a.w as f64 / 2., a.y as f64 + a.h as f64 / 2.) == stub.machine_center)
     }).unwrap_or(false);
     if recorded {
-        if let Some(live) = observe_stub(stub, row, job, Some(unit), true) {
+        if let Some(live) = observe_stub(&surface, stub, row, job, Some(unit), true) {
             return Ok(live);
         }
     }
@@ -378,12 +408,20 @@ fn verify_stub_snapshot(surface: &str, job: i64, stubs: &[PlacedStub], observed:
         return Err(error("缺少本地表面或施工任务的现场读数"));
     }
     let rows = observed["rows"].as_array().filter(|r| r.len() == stubs.len()).ok_or_else(|| error("读数不完整"))?;
+    let is_aquilo = crate::rules::surface_ctx::canonical_planet(surface) == "aquilo";
     let mut units = BTreeSet::new();
     let mut segments = BTreeSet::new();
     let mut units_in_order = Vec::with_capacity(rows.len());
     for (stub, row) in stubs.iter().zip(rows) {
-        let live = observe_stub(stub, row, job, None, false).ok_or_else(|| error(&stub.port))?;
-        if !units.insert(live.unit) || !row["segment"].as_u64().is_some_and(|v| segments.insert(v)) {
+        let live = observe_stub(surface, stub, row, job, None, false).ok_or_else(|| error(&stub.port))?;
+        if !units.insert(live.unit) {
+            return Err(error(&stub.port));
+        }
+        if let Some(seg) = row["segment"].as_u64().filter(|&v| v > 0) {
+            if !segments.insert(seg) {
+                return Err(error(&stub.port));
+            }
+        } else if !(is_aquilo && row["status"] == "unknown_segment") {
             return Err(error(&stub.port));
         }
         units_in_order.push(live.unit);
@@ -573,11 +611,23 @@ mod tests {
         let mut replacement = witnessed["rows"][0].clone();
         replacement["unit"] = json!(71);
         replacement["build_job"] = json!(83);
-        assert!(observe_stub(&stubs[0], &replacement, 18, Some(41), false).is_none());
-        let observed = observe_stub(&stubs[0], &replacement, 18, Some(41), true).unwrap();
+        assert!(observe_stub("nauvis", &stubs[0], &replacement, 18, Some(41), false).is_none());
+        let observed = observe_stub("nauvis", &stubs[0], &replacement, 18, Some(41), true).unwrap();
         assert_eq!((observed.unit, observed.job, observed.machine_unit, observed.machine_job), (71, 83, 40, 18));
         replacement["connections"][0]["build_job"] = Json::Null;
-        assert!(observe_stub(&stubs[0], &replacement, 18, Some(41), true).is_none());
+        assert!(observe_stub("nauvis", &stubs[0], &replacement, 18, Some(41), true).is_none());
+        // On Aquilo, freshly placed frozen pipes return status="unknown_segment", segment=null,
+        // and empty connections `{}` while retaining exact physical unit/build_job; Nauvis rejects.
+        let mut frozen = witnessed.clone();
+        frozen["surface"] = json!("aquilo");
+        for row in frozen["rows"].as_array_mut().unwrap() {
+            row["status"] = json!("unknown_segment");
+            row["segment"] = Json::Null;
+            row["connections"] = json!({});
+        }
+        assert_eq!(verify_stub_snapshot("aquilo", 18, &stubs, &frozen).unwrap(), [41, 42]);
+        frozen["surface"] = json!("nauvis");
+        assert!(verify_stub_snapshot("nauvis", 18, &stubs, &frozen).is_err());
         for (field, change) in [
             ("segment", json!(31)), ("x", json!(999)), ("unit", json!(42)),
             ("connections", json!([])), ("build_job", Json::Null)

@@ -4597,6 +4597,36 @@
      "allows_bool": false,
      "list_numeric_only": false,
      "dict_numeric_only": false
+    },
+    {
+     "name": "unload_items",
+     "required": false,
+     "default": null,
+     "has_factory": false,
+     "factory": null,
+     "type": {
+      "kind": "union",
+      "of": [
+       {
+        "kind": "dict",
+        "key": {
+         "kind": "str"
+        },
+        "value": {
+         "kind": "int"
+        }
+       },
+       {
+        "kind": "none"
+       }
+      ]
+     },
+     "constraints": {},
+     "alias": null,
+     "numeric": false,
+     "allows_bool": false,
+     "list_numeric_only": false,
+     "dict_numeric_only": false
     }
    ],
    "extra": "forbid",
@@ -6495,6 +6525,24 @@
      "constraints": {},
      "alias": null,
      "numeric": false,
+     "allows_bool": false,
+     "list_numeric_only": false,
+     "dict_numeric_only": false
+    },
+    {
+     "name": "local_silos",
+     "required": false,
+     "default": 1,
+     "has_factory": false,
+     "factory": null,
+     "type": {
+      "kind": "int"
+     },
+     "constraints": {
+      "ge": 1
+     },
+     "alias": null,
+     "numeric": true,
      "allows_bool": false,
      "list_numeric_only": false,
      "dict_numeric_only": false

@@ -612,12 +612,21 @@ pub(super) fn unfillable_spans(grid: &Grid, area: BoxI, surface: &str, enabled: 
     spans
 }
 
+fn max_fill_tiles(surface: &str) -> i64 {
+    if crate::rules::surface_ctx::canonical_planet(surface) == "aquilo" {
+        FILL_MAX * 6
+    } else {
+        FILL_MAX
+    }
+}
+
 /// Why placement cannot fill `wet` now: more tiles than one fill may cover, a tile
 /// this surface has no cover for, or a fill material whose recipe is still locked.
 fn unfillable(surface: &str, wet: &BTreeMap<Tile, char>, enabled: impl Fn(&str) -> bool) -> Option<String> {
     let &(first, _) = wet.keys().next()?;
-    if wet.len() as i64 > FILL_MAX {
-        return Some(format!("x={first} 起有 {} 格水面/熔岩，超过一次填海上限 {FILL_MAX}", wet.len()));
+    let max_fill = max_fill_tiles(surface);
+    if wet.len() as i64 > max_fill {
+        return Some(format!("x={first} 起有 {} 格水面/熔岩，超过一次填海上限 {max_fill}", wet.len()));
     }
     let Ok(plan) = planet_terrain_plan(surface, wet, &[], CONCRETE_ITEM, false) else {
         return Some(format!("x={first} 起有 {} 格水面/熔岩，这个星球上填不了", wet.len()));
@@ -864,9 +873,25 @@ pub(super) fn add_by_bus(ctx: &LogisticsContext, plan: &mut Plan, bus: &BusState
         .count() as i64;
     let geom = bus.geom();
     let reach = bridge_width(ctx, bus)?;
-    let x1 = (bus.end_x + width + 32)
-        .min(bus.end_x + LOOK_MAX)
-        .min(bounds.x1);
+    // Aquilo silo plans place their 13-wide rocket-silo module at the east end of
+    // the bus footprint (after the raw lanes), beyond the pre-silo district box and
+    // often beyond the currently revealed scanner columns. Do not clip the terrain
+    // prefill to the stale district bound for these plans; the water span below is
+    // extended to cover the full planned corridor so the silo placement never lands
+    // on unfilled ocean.
+    let aquilo_silo = crate::rules::surface_ctx::canonical_planet(&ctx.surface()) == "aquilo"
+        && plan.steps.iter().any(|s| s.kind == "silo");
+    let x1 = if aquilo_silo {
+        // width includes the 13-wide silo module + slot gap, but the bus allocator
+        // places the silo after the raw lanes with its own routing clearance and
+        // its eastward drop/belt row can sit a full module corridor past them; add
+        // a 128-tile east corridor margin so every silo candidate + drop belts are dry.
+        (bus.end_x + width + 128).min(bus.end_x + LOOK_MAX)
+    } else {
+        (bus.end_x + width + 32)
+            .min(bus.end_x + LOOK_MAX)
+            .min(bounds.x1)
+    };
     let surface = ctx.surface();
     let planet = crate::rules::surface_ctx::canonical_planet(&surface);
     // When landfill is already unlocked on Nauvis/Gleba, pre-fill water across
@@ -928,7 +953,14 @@ pub(super) fn add_by_bus(ctx: &LogisticsContext, plan: &mut Plan, bus: &BusState
         }
     }
     let area = BoxI::new(
-        (bus.end_x - reach - 4).max(bus.x0 + 2).max(bounds.x0),
+        if aquilo_silo {
+            // The silo's shared-input belt taps run across the existing bus
+            // district; prefill every wet tile across the bus width so the
+            // silo candidate and its belt connections never land on ocean.
+            bus.x0.max(bounds.x0)
+        } else {
+            (bus.end_x - reach - 4).max(bus.x0 + 2).max(bounds.x0)
+        },
         (geom.north_edge(bus.rows() + new_lanes + 1) - 1).max(bounds.y0),
         x1,
         geom.slot_y().min(bounds.y1),
@@ -937,12 +969,38 @@ pub(super) fn add_by_bus(ctx: &LogisticsContext, plan: &mut Plan, bus: &BusState
         return Ok(());
     }
     let grid = ctx.scan_grid(area.x0, area.y0, area.x1, area.y1)?;
-    let wide: Vec<_> = spans(&grid, &area)
+    let mut wide: Vec<_> = spans(&grid, &area)
         .into_iter()
         .filter(|&(start, end)| {
-            end - start + 1 > reach && !bus.gaps.iter().any(|&(a, b)| a <= start && end <= b)
+            (aquilo_silo || end - start + 1 > reach)
+                && !bus.gaps.iter().any(|&(a, b)| a <= start && end <= b)
         })
         .collect();
+    if aquilo_silo {
+        // Do not ask the terrain guard to fill through another corridor's leased
+        // boxes (the terrain apply rejects spans overlapping other leases). Drop any
+        // wet span that overlaps existing corridor boxes; the remaining silo-bus
+        // spans still cover the belt-tap gaps.
+        let leased: Vec<BoxI> = ctx
+            .with_snap(|snap| {
+                snap.spatial
+                    .corridors
+                    .values()
+                    .flat_map(|c| c.boxes.iter().copied())
+                    .collect()
+            })
+            .unwrap_or_default();
+        wide.retain(|&(a, b)| {
+            let span = BoxI::new(a, area.y0, b + 1, area.y1);
+            !leased.iter().any(|boxed| boxed.overlaps(&span))
+        });
+        if let Some(idx) = (0..wide.len()).max_by_key(|&i| wide[i].1) {
+            let target_end = (x1 - 1).max(wide[idx].1);
+            if target_end > wide[idx].1 {
+                wide[idx].1 = target_end;
+            }
+        }
+    }
     if wide.is_empty() {
         return Ok(());
     }
@@ -1079,6 +1137,9 @@ fn terrain_materials(ctx: &LogisticsContext, step: &PlanStep, strict: bool) -> R
         s.spatial_registry()
             .query_obstacles(None, &[district], &[], true, true)
     })?;
+    let is_aquilo = crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo";
+    let max_span = if is_aquilo { SPAN_MAX * 2 } else { SPAN_MAX };
+    let max_fill = max_fill_tiles(&surface);
     let mut tiles = BTreeMap::new();
     let mut cliffs = Vec::new();
     let mut size = 0;
@@ -1096,7 +1157,7 @@ fn terrain_materials(ctx: &LogisticsContext, step: &PlanStep, strict: bool) -> R
         let area = BoxI::new(a, y0, b + 1, y1);
         size += area.width() * area.height();
         if size > 160_000
-            || (strict && (width > SPAN_MAX || others.iter().any(|o| o.overlaps(&area))))
+            || (strict && (width > max_span || others.iter().any(|o| o.overlaps(&area))))
         {
             return Err(Error::Command(
                 "改地形范围过大或进入其他领地与公共走廊".into(),
@@ -1110,9 +1171,9 @@ fn terrain_materials(ctx: &LogisticsContext, step: &PlanStep, strict: bool) -> R
             }
         }
     }
-    if strict && tiles.len() as i64 > FILL_MAX {
+    if strict && tiles.len() as i64 > max_fill {
         return Err(Error::Command(format!(
-            "总线走廊需要改地形 {} 格，超过单次上限 {FILL_MAX}",
+            "总线走廊需要改地形 {} 格，超过单次上限 {max_fill}",
             tiles.len()
         )));
     }
@@ -1121,7 +1182,32 @@ fn terrain_materials(ctx: &LogisticsContext, step: &PlanStep, strict: bool) -> R
         .get("overlay_item")
         .and_then(Json::as_str)
         .unwrap_or(CONCRETE_ITEM);
-    planet_terrain_plan(&surface, &tiles, &cliffs, overlay, false)
+    if tiles.len() <= FILL_MAX as usize {
+        return planet_terrain_plan(&surface, &tiles, &cliffs, overlay, false);
+    }
+    let Some(batches) = split_water_batches(&tiles, FILL_MAX as usize, max_fill as usize) else {
+        return planet_terrain_plan(&surface, &tiles, &cliffs, overlay, false);
+    };
+    let mut total_bom: BTreeMap<String, i64> = BTreeMap::new();
+    let mut all_stages: Vec<Json> = Vec::new();
+    for (idx, batch) in batches.iter().enumerate() {
+        let batch_cliffs: &[(f64, f64)] = if idx == 0 { &cliffs } else { &[] };
+        let part = planet_terrain_plan(&surface, batch, batch_cliffs, overlay, false)?;
+        if let Some(obj) = part["bom"].as_object() {
+            for (k, v) in obj {
+                if let Some(n) = v.as_i64() {
+                    *total_bom.entry(k.clone()).or_insert(0) += n;
+                }
+            }
+        }
+        all_stages.extend(part.list_of("stages").iter().cloned());
+    }
+    Ok(json!({
+        "surface": surface,
+        "planet": crate::rules::surface_ctx::canonical_planet(&surface),
+        "bom": total_bom,
+        "stages": all_stages,
+    }))
 }
 
 pub(super) fn advance(
@@ -1173,12 +1259,19 @@ pub(crate) fn submit(
     let agent = ctx.settings().agent_id;
     let bridge = ctx.bridge();
     let mut out = Vec::with_capacity(stages.len());
-    for stage in stages {
+    for (idx, stage) in stages.iter().enumerate() {
         let mut payload = stage.clone();
-        let label = format!(
-            "{surface}:{key}:{}:{}",
-            stage["tile_item"], stage["overlay_item"]
-        );
+        let label = if stages.len() > 1 {
+            format!(
+                "{surface}:{key}:{}:{}:{idx}",
+                stage["tile_item"], stage["overlay_item"]
+            )
+        } else {
+            format!(
+                "{surface}:{key}:{}:{}",
+                stage["tile_item"], stage["overlay_item"]
+            )
+        };
         payload["mode"] = json!(mode);
         payload["surface"] = json!(surface);
         payload["agent"] = json!(agent);
@@ -1446,6 +1539,7 @@ fn pipe_lane_gaps_with_poles(
     managed: &[BoxI],
     pole_corridors: &[BoxI],
 ) -> BTreeMap<i64, Vec<(i64, i64)>> {
+    let aquilo_heat = bus.state.aquilo_heat;
     let mut proposed: BTreeSet<(i64, i64)> = conflicts
         .list_of("conflicts")
         .iter()
@@ -1472,12 +1566,15 @@ fn pipe_lane_gaps_with_poles(
                 what,
                 "small-electric-pole" | "medium-electric-pole" | "big-electric-pole"
             );
-            if !is_conduit && !is_pole {
+            let is_heat = aquilo_heat && what == "heat-pipe";
+            if !is_conduit && !is_pole && !is_heat {
                 return None;
             }
             let tile = (row["x"].as_f64()?.floor() as i64, row["y"].as_f64()?.floor() as i64);
             let blocker = (row["at"]["x"].as_f64()?.floor() as i64, row["at"]["y"].as_f64()?.floor() as i64);
-            let in_managed = if is_conduit {
+            let in_managed = if is_heat {
+                true
+            } else if is_conduit {
                 managed.iter().any(|area| area.contains_tile(tile))
             } else {
                 (row["name"].as_str().is_some_and(is_ug)
@@ -1494,7 +1591,7 @@ fn pipe_lane_gaps_with_poles(
             .then_some(tile)
         })
         .collect();
-    if proposed.is_empty() || (managed.is_empty() && pole_corridors.is_empty()) {
+    if proposed.is_empty() || (!aquilo_heat && managed.is_empty() && pole_corridors.is_empty()) {
         return BTreeMap::new();
     }
     // When preflight truncates conflicts (>40), also bridge every other newly added
@@ -1597,7 +1694,21 @@ pub(super) fn belt_lane_gaps(
                 .values()
                 .filter(|lease| super::district::is_managed_belt(lease))
                 .collect();
-            belt_lane_gaps_from(before, trial, pending, conflicts, &corridors, reach)
+            let mut existing_belts: HashSet<Tile> = HashSet::new();
+            for asset in snap.assets.assets.values() {
+                if is_belt_blocker(&asset.name) {
+                    existing_belts.extend(asset.tiles());
+                }
+            }
+            belt_lane_gaps_from(
+                before,
+                trial,
+                pending,
+                conflicts,
+                &corridors,
+                &existing_belts,
+                reach,
+            )
         })
         .unwrap_or_default())
 }
@@ -1608,9 +1719,10 @@ fn belt_lane_gaps_from(
     pending: &Diff,
     conflicts: &Json,
     corridors: &[&CorridorLease],
+    existing_belts: &HashSet<Tile>,
     reach: i64,
 ) -> BTreeMap<i64, Vec<(i64, i64)>> {
-    if reach <= 0 || corridors.is_empty() {
+    if reach <= 0 {
         return BTreeMap::new();
     }
     let geom = trial.state.geom();
@@ -1637,7 +1749,18 @@ fn belt_lane_gaps_from(
         {
             continue;
         }
-        let Some(span) = narrow_belt_span_at(corridors, tile, reach) else {
+        let Some(span) = narrow_belt_span_at(corridors, tile, reach).or_else(|| {
+            // Any narrow north-south surface belt column (including a fuel-root
+            // column that is not registered as a managed trunk corridor) can be
+            // crossed by opening a 1-tile underground window in the new east-west
+            // lane: entrance at x-1, hidden tile x, exit at x+1. Reject wide or
+            // horizontal obstacles where a single-tile window would break traffic.
+            let vertical = existing_belts.contains(&(x, y - 1))
+                && existing_belts.contains(&(x, y + 1));
+            let horizontal = existing_belts.contains(&(x - 1, y))
+                || existing_belts.contains(&(x + 1, y));
+            (vertical && !horizontal).then_some((x, x))
+        }) else {
             continue;
         };
         let Some(lane) = trial
@@ -3746,7 +3869,7 @@ mod tests {
 
     #[test]
     fn belt_lane_gaps_bridges_u_shaped_corridor_legs_and_adjacent_trunks_from_other_obstructions() {
-        use super::belt_lane_gaps_from;
+        use super::{belt_lane_gaps_from, HashSet};
 
         let data = crate::rules::gamedata::bundled();
         let items = ["iron-plate".into(), "copper-plate".into()];
@@ -3809,12 +3932,89 @@ mod tests {
             &pending,
             &conflicts,
             &[&u_corridor, &adj_corridor, &horiz_corridor],
+            &HashSet::new(),
             4,
         );
         assert_eq!(
             gaps,
             std::collections::BTreeMap::from([(1, vec![(20, 22), (82, 82)])])
         );
+    }
+
+    #[test]
+    fn belt_lane_gaps_bridges_narrow_vertical_belt_root_without_corridor_lease() {
+        use super::{belt_lane_gaps_from, HashSet, Tile};
+        let data = crate::rules::gamedata::bundled_space_age();
+        let items = ["ice".into(), "iron-plate".into()];
+        let mut bus = BusManager::create(0, 0, &items, "transport-belt", 8, 4,
+            "small-electric-pole", &Default::default(), data, true).unwrap();
+        bus.state.end_x = 120;
+        let y1 = bus.state.geom().lane_row(1);
+        let pending = Diff {
+            add: bus.bus_entities(&bus.state, true).unwrap(),
+            remove: vec![],
+        };
+        let x = 60i64;
+        let conflicts = json!({
+            "conflicts": [],
+            "other_obstructions": [
+                {"name": "transport-belt", "x": x as f64 + 0.5, "y": y1 as f64 + 0.5, "reason": "ai_entity", "what": "transport-belt"}
+            ]
+        });
+        let root: HashSet<Tile> = HashSet::from([
+            (x, y1 - 1),
+            (x, y1),
+            (x, y1 + 1),
+        ]);
+        let gaps = belt_lane_gaps_from(
+            &bus.state,
+            &bus,
+            &pending,
+            &conflicts,
+            &[],
+            &root,
+            4,
+        );
+        assert_eq!(
+            gaps,
+            std::collections::BTreeMap::from([(1, vec![(x, x)])]),
+            "a narrow vertical fuel-root belt must get a 1-tile lane window"
+        );
+        // A wide or horizontal existing belt is not treated as a bridgeable column.
+        let wide: HashSet<Tile> = HashSet::from([
+            (x - 1, y1),
+            (x, y1),
+            (x + 1, y1),
+            (x, y1 - 1),
+            (x, y1 + 1),
+        ]);
+        assert!(belt_lane_gaps_from(
+            &bus.state, &bus, &pending, &conflicts, &[], &wide, 4
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn pipe_lane_gaps_bridges_aquilo_heat_pipes_on_bus_lanes_without_corridor_lease() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let items = ["ice".into()];
+        let mut bus = BusManager::create(0, 0, &items, "express-transport-belt", 8, 4,
+            "small-electric-pole", &Default::default(), data, true).unwrap();
+        bus.state.aquilo_heat = true;
+        bus.state.end_x = 40;
+        let y0 = bus.state.geom().lane_row(0);
+        let pending = Diff { add: bus.bus_entities(&bus.state, true).unwrap(), remove: vec![] };
+        let conflicts = json!({
+            "conflicts": [
+                {"name": "express-transport-belt", "x": 15.5, "y": y0 as f64 + 0.5, "reason": "ai_entity", "what": "heat-pipe", "at": {"x": 15.5, "y": y0 as f64 + 0.5}}
+            ]
+        });
+        assert_eq!(
+            pipe_lane_gaps_from(&bus, &pending, &conflicts, &[]),
+            std::collections::BTreeMap::from([(0, vec![(15, 15)])])
+        );
+        bus.state.aquilo_heat = false;
+        assert!(pipe_lane_gaps_from(&bus, &pending, &conflicts, &[]).is_empty());
     }
 }
 

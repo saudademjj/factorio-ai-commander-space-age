@@ -103,6 +103,44 @@ fn robonet(rt:&Runtime,args:&Parsed)->Result<Json> {
         tx.upsert_assets=entities_to_asset_records(&crate::logistics::base::entlikes(&entities),"ai",
             &ctx.active_district_id(),&label,&label,false);
         crate::execution::district::store(ctx)?.commit(&tx,Some(&ctx.surface()))?;
+        if out.get("feeder_kind").and_then(Json::as_str) == Some("landing_pad") {
+            if let Some(items) = args.p("unload_items").as_object().filter(|m| !m.is_empty()) {
+                let raw = out.get("landing_pad").and_then(Json::as_array);
+                let (rx, ry) = raw
+                    .and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?)))
+                    .unwrap_or((0.0, 0.0));
+                let pads_raw = ctx.bridge().call("landing_pads", json!({"surface": ctx.surface()}))?;
+                let mut coords: Vec<Vec<f64>> = pads_raw
+                    .list_of("pads")
+                    .iter()
+                    .filter_map(|p| {
+                        let px = p["x"].as_f64()?;
+                        let py = p["y"].as_f64()?;
+                        if raw.is_some() && (px - rx).abs().max((py - ry).abs()) > 24.0 {
+                            return None;
+                        }
+                        Some(vec![px, py])
+                    })
+                    .collect();
+                if coords.is_empty() {
+                    return Err(Error::Command("着陆台已建但找不到可下达卸货请求的实体坐标".into()));
+                }
+                coords.sort_by(|a, b| (a[0] - rx).abs().max((a[1] - ry).abs()).partial_cmp(&(b[0] - rx).abs().max((b[1] - ry).abs())).unwrap_or(std::cmp::Ordering::Equal));
+                coords.truncate(1);
+                let planet = crate::rules::surface_ctx::canonical_planet(&ctx.surface());
+                let reply = ctx.bridge().call("landing_request", json!({
+                    "surface": ctx.surface(),
+                    "pads": coords,
+                    "planet": planet,
+                    "items": items,
+                }))?;
+                let missing = reply.list_of("pads").iter().any(|p| p["missing"] == true);
+                if missing || reply.list_of("pads").is_empty() {
+                    return Err(Error::Command("着陆台卸货请求未找到目标着陆台".into()));
+                }
+                out["landing_request"] = reply;
+            }
+        }
         if out["relocated_landing_pad"] == true {
             let mut req_items = serde_json::Map::new();
             let ct = p("construction_target").unwrap_or(0);

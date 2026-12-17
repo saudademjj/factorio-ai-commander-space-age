@@ -129,33 +129,60 @@ fn connect_stub(
     goals: &HashSet<Tile>, pumpable: bool, enforce_extent: bool,
 ) -> Result<Vec<Entity>> {
     let start = add(stub.pipe, stub.outward, 1);
-    let mut accepted = Vec::new();
-    router.route_checked(start, goals, 75_000, Some(stub.outward), true, |router, branch| {
-        let validate = |branch: &[Entity]| {
-            let joined_parts: Vec<_> = parts.iter().chain(branch).cloned().collect();
-            joined(&joined_parts, router.data, seed, enforce_extent)
-        };
-        let error = match validate(branch) {
-            Ok(_) => {
-                accepted = branch.to_vec();
-                return Ok(());
-            }
-            Err(error) => error,
-        };
-        if pumpable {
-            for allowance in [220, 180, 140, 100, 65, 40, 24, 12] {
-                let Ok(pumped) = router.with_pumps(branch, Some(allowance), 200) else { continue };
-                if pumped.iter().any(|p| p.name == PUMP) && validate(&pumped).is_ok() {
-                    accepted = pumped;
+    let penalties: &[f64] = if pumpable { &[0.0, 12.0, 48.0, 150.0] } else { &[0.0] };
+    let mut last_error = None;
+    for &penalty in penalties {
+        router.set_hop_penalty(penalty);
+        let mut accepted = Vec::new();
+        let result = router.route_checked(start, goals, 75_000, Some(stub.outward), true, |router, branch| {
+            let validate = |branch: &[Entity]| {
+                let joined_parts: Vec<_> = parts.iter().chain(branch).cloned().collect();
+                joined(&joined_parts, router.data, seed, enforce_extent)
+            };
+            let error = match validate(branch) {
+                Ok(_) => {
+                    accepted = branch.to_vec();
                     return Ok(());
+                }
+                Err(error) => error,
+            };
+            if pumpable {
+                for allowance in [220, 180, 140, 100, 65, 40, 24, 12] {
+                    let Ok(pumped) = router.with_pumps(branch, Some(allowance), 200) else { continue };
+                    if pumped.iter().any(|p| p.name == PUMP) && validate(&pumped).is_ok() {
+                        accepted = pumped;
+                        return Ok(());
+                    }
+                }
+                // Extending an already-long segment sometimes needs the first
+                // new relay pump right at the connection, not at the usual
+                // 200-tile spacing from the branch's own supply end.
+                if let Ok(pumped) = router.with_pumps_nearest(branch, 200) {
+                    if pumped.iter().any(|p| p.name == PUMP) && validate(&pumped).is_ok() {
+                        accepted = pumped;
+                        return Ok(());
+                    }
+                }
+            }
+            Err(error)
+        });
+        match result {
+            Ok(_) => return Ok(accepted),
+            Err(error) => {
+                let retry = pumpable && (error.to_string().contains("管段过长")
+                    || error.to_string().contains("放泵"));
+                last_error = Some(error);
+                if !retry {
+                    break;
                 }
             }
         }
-        Err(error)
-    }).map_err(|error| pipe_err(format!(
-        "{} 总管无法把管口 {:?} 接到 {:?}：{error}", router.fluid, stub.pipe, seed
-    )))?;
-    Ok(accepted)
+    }
+    Err(pipe_err(format!(
+        "{} 总管无法把管口 {:?} 接到 {:?}：{}",
+        router.fluid, stub.pipe, seed,
+        last_error.map(|e| e.to_string()).unwrap_or_else(|| "没有可施工的管道路线".into())
+    )))
 }
 
 /// Plan one dedicated manifold without tapping other fluid equipment, even
@@ -612,6 +639,74 @@ mod tests {
         let combined: Vec<_> = world.into_iter().chain(added).collect();
         let rep = check_sa_fluids(&combined, &data, true);
         assert!(rep.ok(), "fluid issues: {:?}", rep.issues);
+    }
+
+    #[test]
+    fn very_long_single_supply_stub_uses_multiple_relay_pumps_within_extent_limit() {
+        let data = crate::rules::gamedata::bundled();
+        let role = fluid_role("light-oil");
+        let src = make(&data, PIPE, 10, 10, N).unwrap().role(&role);
+        let sink = make(&data, PIPE, 592, 6, N).unwrap().role(&role);
+        let world = vec![src.clone(), sink.clone()];
+        let stubs = [
+            Stub { pipe: src.tile(), outward: S },
+            Stub { pipe: sink.tile(), outward: S },
+        ];
+        let added = route_supplied(
+            &data,
+            "light-oil",
+            (0, 0, 600, 30),
+            &stubs,
+            &world,
+            &FxSet::default(),
+            &[src.tile()],
+        )
+        .unwrap();
+        assert!(
+            added.iter().filter(|e| e.name == PUMP).count() >= 2,
+            "a 582-tile supply manifold needs at least two relay pumps"
+        );
+        let mut all = world;
+        all.extend(added);
+        let net = joined(&all, &data, src.tile(), true).unwrap();
+        assert!(net.extents.iter().all(|b| b.width().max(b.height()) <= EXTENT_MAX - 12));
+    }
+
+    #[test]
+    fn dense_diagonal_wall_cluster_detours_for_pumpable_relays() {
+        let data = crate::rules::gamedata::bundled();
+        let role = fluid_role("light-oil");
+        let src = make(&data, PIPE, 10, 30, N).unwrap().role(&role);
+        let sink = make(&data, PIPE, 592, 26, N).unwrap().role(&role);
+        let world = vec![src.clone(), sink.clone()];
+        let stubs = [
+            Stub { pipe: src.tile(), outward: S },
+            Stub { pipe: sink.tile(), outward: S },
+        ];
+        // Dense vertical occluders force repeated short underground jumps on
+        // the direct line, leaving no legal relay-pump site; the router must
+        // retry with tunnel penalty and take a pumpable surface detour.
+        let mut blocked = FxSet::default();
+        for x in (120..=460).step_by(3) {
+            for y in 8..=52 {
+                blocked.insert((x, y));
+            }
+        }
+        let added = route_supplied(
+            &data,
+            "light-oil",
+            (0, 0, 600, 60),
+            &stubs,
+            &world,
+            &blocked,
+            &[src.tile()],
+        )
+        .unwrap();
+        assert!(added.iter().filter(|e| e.name == PUMP).count() >= 2);
+        let mut all = world;
+        all.extend(added);
+        let net = joined(&all, &data, src.tile(), true).unwrap();
+        assert!(net.extents.iter().all(|b| b.width().max(b.height()) <= EXTENT_MAX - 12));
     }
 
     #[test]

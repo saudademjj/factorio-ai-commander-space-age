@@ -1749,6 +1749,9 @@ impl Supplier {
                     let _tg = timing::stage("route");
                     let mut router = Router::new(&data, belt, &obstacles, bounds, &union, true)?;
                     router.set_underground_barriers(barriers.clone());
+                    // Keep proven T-era belt routes on Aquilo; the surface-pipe heat-cost
+                    // experiment is limited to fluid lines (p4/p5) to avoid layout holes.
+                    router.set_heat_cost(false);
                     let route = router.route(start, d_in, goal, goal_dir, expansion_budget);
                     timing::add("route_build", router.stats.build_s);
                     timing::add("route_precheck", router.stats.precheck_s);

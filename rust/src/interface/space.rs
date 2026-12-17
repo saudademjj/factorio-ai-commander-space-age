@@ -2228,6 +2228,7 @@ fn ensure_route_source_export(
     let mut linked_robonet = 0usize;
     let mut retrofitted_inlet_spoilage = 0usize;
     let mut retrofitted_seed_burners = 0usize;
+    let mut retrofitted_lane_burners = 0usize;
     let mut retrofitted_spoilage_drains = 0usize;
     let mut retrofitted_lava_sinks = 0usize;
     let mut gleba_kickstart: Option<Json> = None;
@@ -2283,6 +2284,26 @@ fn ensure_route_source_export(
                 )?;
                 retrofitted_spoilage_drains = added_drains;
                 warnings.extend(drain_warns);
+                let (added_seed_ports, seed_port_warns) =
+                    ensure_gleba_seed_port_overflow_burner(
+                        &src_ctx,
+                        src,
+                        &district_id,
+                        &fresh_bus,
+                        mode,
+                    )?;
+                retrofitted_seed_burners += added_seed_ports;
+                warnings.extend(seed_port_warns);
+                let (added_lane_burners, lane_burner_warns) =
+                    ensure_gleba_lane_end_overflow_burners(
+                        &src_ctx,
+                        src,
+                        &district_id,
+                        &fresh_bus,
+                        mode,
+                    )?;
+                retrofitted_lane_burners = added_lane_burners;
+                warnings.extend(lane_burner_warns);
                 let (ks, ks_warn) = ensure_gleba_biochambers_running(
                     &src_ctx,
                     src,
@@ -2579,6 +2600,7 @@ fn ensure_route_source_export(
         "linked_robonet": linked_robonet,
         "retrofitted_inlet_spoilage": retrofitted_inlet_spoilage,
         "retrofitted_seed_burners": retrofitted_seed_burners,
+        "retrofitted_lane_burners": retrofitted_lane_burners,
         "retrofitted_spoilage_drains": retrofitted_spoilage_drains,
         "retrofitted_lava_sinks": retrofitted_lava_sinks,
         "robonet_link_ok": robonet_link_ok,
@@ -2953,6 +2975,795 @@ fn ensure_gleba_farm_seed_overflow_burner(
         if !progress.list_of("left").is_empty() {
             return Err(Error::Command(format!(
                 "{src} 农业塔 ({tx},{ty}) 种子溢出焚烧补装未完成（{plan_id}）：{progress}"
+            )));
+        }
+        retrofitted += 1;
+    }
+    Ok((retrofitted, warnings))
+}
+
+/// Retrofits external `out_seed` ports of Gleba fruit-processing biochambers with a small
+/// overflow `heating-tower`: the template's seed-return belt dead-ends at the module bottom,
+/// so without a sink the machine fills with seeds and stops in `full_output`. Places a short
+/// extension belt, a seed-filtered inserter, a heating-tower and (when needed) one grid-connected
+/// pole adjacent to the port using existing module power. Idempotent and non-fatal.
+fn ensure_gleba_seed_port_overflow_burner(
+    ctx: &LogisticsContext,
+    src: &str,
+    district_id: &str,
+    bus: &BusState,
+    mode: BuildMode,
+) -> Result<(usize, Vec<String>)> {
+    if mode == BuildMode::Ghost || crate::rules::surface_ctx::canonical_planet(src) != "gleba" {
+        return Ok((0, vec![]));
+    }
+    let data = ctx.data();
+    if !data.sizes.contains_key("heating-tower")
+        || !ctx.tech().entity_enabled("heating-tower", &data)
+    {
+        return Ok((0, vec![]));
+    }
+    #[derive(Clone, Copy)]
+    struct PoleCov {
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        supply: f64,
+        wire: f64,
+    }
+    let make_cov = |name: &str, x: i64, y: i64| -> Option<PoleCov> {
+        let p = data.poles.get(name)?;
+        Some(PoleCov {
+            x,
+            y,
+            w: p.size.0.max(1),
+            h: p.size.1.max(1),
+            supply: p.supply_distance,
+            wire: p.wire_distance,
+        })
+    };
+    let tile_covered = |t: (i64, i64), poles: &[PoleCov]| -> bool {
+        let tx = t.0 as f64 + 0.5;
+        let ty = t.1 as f64 + 0.5;
+        poles.iter().any(|p| {
+            let cx = p.x as f64 + p.w as f64 / 2.0;
+            let cy = p.y as f64 + p.h as f64 / 2.0;
+            (tx - cx).abs() <= p.supply + 1e-6 && (ty - cy).abs() <= p.supply + 1e-6
+        })
+    };
+    let wire_reaches_any = |cand: PoleCov, poles: &[PoleCov]| -> bool {
+        let ax = cand.x as f64 + cand.w as f64 / 2.0;
+        let ay = cand.y as f64 + cand.h as f64 / 2.0;
+        poles.iter().any(|p| {
+            let bx = p.x as f64 + p.w as f64 / 2.0;
+            let by = p.y as f64 + p.h as f64 / 2.0;
+            (ax - bx).hypot(ay - by) <= cand.wire.min(p.wire) + 1e-6
+        })
+    };
+    let store = district::store(ctx)?;
+    let (mut asset_tiles, mut all_poles) = store.with_snapshot(Some(src), |snap| {
+        let mut tiles: HashSet<(i64, i64)> = HashSet::new();
+        let mut poles: Vec<PoleCov> = Vec::new();
+        for a in snap.assets.assets.values() {
+            if a.owner != "ai" {
+                continue;
+            }
+            for dx in 0..a.w.max(1) {
+                for dy in 0..a.h.max(1) {
+                    tiles.insert((a.x + dx, a.y + dy));
+                }
+            }
+            if let Some(cov) = make_cov(&a.name, a.x, a.y) {
+                poles.push(cov);
+            }
+        }
+        (tiles, poles)
+    })?;
+    let banned = ctx.zones()?.1;
+    let mut occupied_bus_tiles: HashSet<(i64, i64)> = HashSet::new();
+    for m in bus.modules.iter().chain(&bus.detached) {
+        for e in &m.entities {
+            occupied_bus_tiles.extend(e.tiles());
+            if let Some(cov) = make_cov(&e.name, e.x, e.y) {
+                all_poles.push(cov);
+            }
+        }
+    }
+    for e in &bus.poles {
+        occupied_bus_tiles.extend(e.tiles());
+        if let Some(cov) = make_cov(&e.name, e.x, e.y) {
+            all_poles.push(cov);
+        }
+    }
+    let pole_name = if data.poles.contains_key(&bus.pole) {
+        bus.pole.clone()
+    } else {
+        "small-electric-pole".to_string()
+    };
+    let pole_proto = data.poles.get(&pole_name).cloned();
+    let inserter_name = ctx.tech().best("inserter", &data, None);
+    let mut sites: Vec<(String, String, i64, i64, String)> = Vec::new();
+    for m in bus.modules.iter().chain(&bus.detached) {
+        for port in &m.ports {
+            if port.kind == "out"
+                && port.external
+                && port.name.starts_with("out_seed")
+                && port.items.len() == 1
+                && matches!(port.items[0].as_str(), "jellynut-seed" | "yumako-seed")
+            {
+                sites.push((
+                    m.id.clone(),
+                    port.name.clone(),
+                    port.x,
+                    port.y,
+                    port.items[0].clone(),
+                ));
+            }
+        }
+    }
+    sites.sort_by_key(|s| (s.2, s.3, s.0.clone(), s.1.clone()));
+    let mut retrofitted = 0usize;
+    let mut warnings = Vec::new();
+    for (mid, port_name, ex, ey, seed) in sites {
+        let plan_id = format!(
+            "gleba-seed-port-overflow-{src}-{}",
+            short_hash(&[src, district_id, &mid, &port_name])
+        );
+        let mut recorded =
+            store.with_snapshot(Some(src), |s| s.plans.get(&plan_id).cloned())?;
+        if recorded.as_ref().is_some_and(|r| {
+            r.status == "done"
+                || (!r.plan.steps.is_empty() && r.plan.steps.iter().all(|s| s.status == "done"))
+        }) {
+            continue;
+        }
+        if recorded.as_ref().is_none_or(|r| r.status == "abandoned") {
+            let make_ins = |x: i64, y: i64, d: i64| {
+                let mut e = Entity::new(&inserter_name, x, y, 1, 1, d).role("seed-overflow");
+                e.filter = Some(seed.clone());
+                e
+            };
+            let make_tower = |x: i64, y: i64| {
+                Entity::new("heating-tower", x, y, 3, 3, N).role("seed-overflow")
+            };
+            let mut physical: Vec<(Vec<Entity>, (i64, i64))> = Vec::new();
+            // 1. Extend the south-facing seed belt one tile, then insert south into a tower.
+            for tx in [ex, ex - 2] {
+                physical.push((
+                    vec![
+                        Entity::new(&bus.belt_now(), ex, ey + 1, 1, 1, S).role("seed-overflow"),
+                        make_ins(ex, ey + 2, N),
+                        make_tower(tx, ey + 3),
+                    ],
+                    (ex, ey + 2),
+                ));
+            }
+            // 2. Pick directly from the existing endpoint into a south-side tower.
+            for tx in [ex, ex - 2] {
+                physical.push((
+                    vec![make_ins(ex, ey + 1, N), make_tower(tx, ey + 2)],
+                    (ex, ey + 1),
+                ));
+            }
+            // 3. Pick east/west from the endpoint (when south is occupied).
+            for ty in [ey, ey - 2] {
+                physical.push((
+                    vec![make_ins(ex + 1, ey, W), make_tower(ex + 2, ty)],
+                    (ex + 1, ey),
+                ));
+            }
+            physical.push((
+                vec![make_ins(ex - 1, ey, E), make_tower(ex - 4, ey)],
+                (ex - 1, ey),
+            ));
+            physical.push((
+                vec![make_ins(ex - 1, ey, E), make_tower(ex - 4, ey - 2)],
+                (ex - 1, ey),
+            ));
+
+            let mut chosen: Option<Vec<Entity>> = None;
+            let mut already_live = false;
+            for (base, ins_tile) in physical {
+                if base.iter().any(|e| {
+                    e.tiles().any(|t| {
+                        occupied_bus_tiles.contains(&t)
+                            || asset_tiles.contains(&t)
+                            || crate::logistics::base::is_tile_in_boxes(t, &banned)
+                    })
+                }) {
+                    continue;
+                }
+                let mut cand = base.clone();
+                if !tile_covered(ins_tile, &all_poles) {
+                    let Some(pp) = pole_proto.as_ref() else {
+                        continue;
+                    };
+                    let pw = pp.size.0.max(1);
+                    let ph = pp.size.1.max(1);
+                    let mut spots: Vec<(i64, i64)> = Vec::new();
+                    for dx in -3..=4 {
+                        for dy in -3..=4 {
+                            spots.push((ins_tile.0 + dx, ins_tile.1 + dy));
+                        }
+                    }
+                    spots.sort_by_key(|&(px, py)| {
+                        (
+                            (px - ins_tile.0).pow(2) + (py - ins_tile.1).pow(2),
+                            px,
+                            py,
+                        )
+                    });
+                    let mut found = None;
+                    for (px, py) in spots {
+                        let cov = PoleCov {
+                            x: px,
+                            y: py,
+                            w: pw,
+                            h: ph,
+                            supply: pp.supply_distance,
+                            wire: pp.wire_distance,
+                        };
+                        if !tile_covered(ins_tile, &[cov]) {
+                            continue;
+                        }
+                        if !all_poles.is_empty() && !wire_reaches_any(cov, &all_poles) {
+                            continue;
+                        }
+                        let ptiles: Vec<(i64, i64)> = (0..pw)
+                            .flat_map(|dx| (0..ph).map(move |dy| (px + dx, py + dy)))
+                            .collect();
+                        if ptiles.iter().any(|t| {
+                            occupied_bus_tiles.contains(t)
+                                || asset_tiles.contains(t)
+                                || crate::logistics::base::is_tile_in_boxes(*t, &banned)
+                                || cand.iter().any(|e| e.tiles().any(|et| et == *t))
+                        }) {
+                            continue;
+                        }
+                        found = Some((px, py));
+                        break;
+                    }
+                    let Some((px, py)) = found else {
+                        continue;
+                    };
+                    cand.push(Entity::new(&pole_name, px, py, pw, ph, N).role("power"));
+                }
+                let mut check = ctx.bridge().call(
+                    "check_placement",
+                    json!({
+                        "surface": src,
+                        "mode": mode.as_str(),
+                        "entities": ctx.to_specs(&cand),
+                    }),
+                )?;
+                let mut conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
+                let mut pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
+                let mut exists = check["preflight"]["exists"].as_u64().unwrap_or(0);
+                let has_water = check.list_of("conflicts").iter().any(|row| {
+                    matches!(row["reason"].as_str(), Some("water" | "meltable"))
+                });
+                if mode == BuildMode::Instant && conflict > 0 && pblock == 0 && has_water {
+                    let mut diff = crate::geometry::bus_layout::Diff {
+                        add: cand.clone(),
+                        remove: vec![],
+                    };
+                    if crate::execution::terrain::fill_blocking_water(
+                        ctx,
+                        &plan_id,
+                        &mut check,
+                        &mut diff,
+                        false,
+                    )? {
+                        check = ctx.bridge().call(
+                            "check_placement",
+                            json!({
+                                "surface": src,
+                                "mode": mode.as_str(),
+                                "entities": ctx.to_specs(&cand),
+                            }),
+                        )?;
+                        conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
+                        pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
+                        exists = check["preflight"]["exists"].as_u64().unwrap_or(0);
+                    }
+                }
+                if conflict == 0 && pblock == 0 {
+                    if exists > 0 {
+                        already_live = true;
+                    } else {
+                        chosen = Some(cand);
+                    }
+                    break;
+                }
+            }
+            if already_live {
+                continue;
+            }
+            let Some(entities) = chosen else {
+                warnings.push(format!(
+                    "{src} 模块 {mid} 种子出口 {port_name} ({ex},{ey}) 加装溢出焚烧塔受阻（冲突或供电不足）"
+                ));
+                continue;
+            };
+            for e in &entities {
+                occupied_bus_tiles.extend(e.tiles());
+                asset_tiles.extend(e.tiles());
+                if let Some(cov) = make_cov(&e.name, e.x, e.y) {
+                    all_poles.push(cov);
+                }
+            }
+            let mut plan = Plan::new(&plan_id, &format!("gleba-seed-port-overflow:{src}"), 0.0);
+            plan.district_id = district_id.to_string();
+            let mut step = PlanStep::new(
+                "burner",
+                "standalone",
+                &format!("为 {src} 模块 {mid} 种子出口 {port_name} 加装溢出焚烧塔"),
+            );
+            step.params
+                .insert("entities".into(), serde_json::to_value(&entities)?);
+            step.params.insert("_skip_follow_up".into(), json!(true));
+            plan.steps.push(step);
+            let snap = store.save_plan(&plan, Some(src), "pending")?;
+            recorded = snap.plans.get(&plan_id).cloned();
+        }
+        let Some(recorded) = recorded else {
+            continue;
+        };
+        let progress = plan_run::run_locked(
+            ctx,
+            recorded,
+            plan_run::Options {
+                mode: Some(mode),
+                max_steps: 1,
+                wait: true,
+                timeout: 120.0,
+            },
+        )?;
+        if !progress.list_of("left").is_empty() {
+            return Err(Error::Command(format!(
+                "{src} 模块 {mid} 种子出口 {port_name} 溢出焚烧补装未完成（{plan_id}）：{progress}"
+            )));
+        }
+        retrofitted += 1;
+    }
+    Ok((retrofitted, warnings))
+}
+
+/// Adds a powered overflow/spoilage `heating-tower` sink at the trimmed end of Gleba bus lanes
+/// whose plan-local feed producer is output-metered (e.g. fresh `nutrients`/`jelly`). The last
+/// tap splitter currently has no continuation belt after its trimmed endpoint, so surplus product
+/// and spoilage back the whole lane; extending the east output into a short belt + inserter +
+/// heating-tower keeps the lane flowing (and lets spoilage leave the producer). Idempotent,
+/// non-fatal, and adds a pole chain when the sink is outside the existing power grid.
+fn ensure_gleba_lane_end_overflow_burners(
+    ctx: &LogisticsContext,
+    src: &str,
+    district_id: &str,
+    bus: &BusState,
+    mode: BuildMode,
+) -> Result<(usize, Vec<String>)> {
+    if mode == BuildMode::Ghost || crate::rules::surface_ctx::canonical_planet(src) != "gleba" {
+        return Ok((0, vec![]));
+    }
+    let data = ctx.data();
+    if !data.sizes.contains_key("heating-tower")
+        || !ctx.tech().entity_enabled("heating-tower", &data)
+    {
+        return Ok((0, vec![]));
+    }
+    #[derive(Clone, Copy)]
+    struct PoleCov {
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        supply: f64,
+        wire: f64,
+    }
+    let pole_name = if data.poles.contains_key(&bus.pole) {
+        bus.pole.clone()
+    } else {
+        "small-electric-pole".to_string()
+    };
+    let Some(pole_proto) = data.poles.get(&pole_name).cloned() else {
+        return Ok((0, vec![]));
+    };
+    let pw = pole_proto.size.0.max(1);
+    let ph = pole_proto.size.1.max(1);
+    let make_cov = |x: i64, y: i64| -> PoleCov {
+        PoleCov {
+            x,
+            y,
+            w: pw,
+            h: ph,
+            supply: pole_proto.supply_distance,
+            wire: pole_proto.wire_distance,
+        }
+    };
+    let center_of = |p: &PoleCov| -> (f64, f64) {
+        (p.x as f64 + p.w as f64 / 2.0, p.y as f64 + p.h as f64 / 2.0)
+    };
+    let tile_covered = |t: (i64, i64), p: &PoleCov| -> bool {
+        let (tx, ty) = (t.0 as f64 + 0.5, t.1 as f64 + 0.5);
+        let (cx, cy) = center_of(p);
+        (tx - cx).abs() <= p.supply + 1e-6 && (ty - cy).abs() <= p.supply + 1e-6
+    };
+    let store = district::store(ctx)?;
+    let (capped_modules, asset_tiles, mut all_poles): (
+        HashSet<String>,
+        HashSet<(i64, i64)>,
+        Vec<PoleCov>,
+    ) = store.with_snapshot(Some(src), |snap| {
+        let mut capped = HashSet::new();
+        for (pid, rec) in &snap.plans {
+            for step in &rec.plan.steps {
+                if step.params.get("output_cap").is_some_and(crate::core::utils::truthy) {
+                    capped.insert(format!("{pid}:{}", step.id));
+                }
+            }
+        }
+        let mut tiles = HashSet::new();
+        let mut poles = Vec::new();
+        for a in snap.assets.assets.values() {
+            if a.owner != "ai" {
+                continue;
+            }
+            for dx in 0..a.w.max(1) {
+                for dy in 0..a.h.max(1) {
+                    tiles.insert((a.x + dx, a.y + dy));
+                }
+            }
+            if data.poles.contains_key(&a.name) {
+                poles.push(make_cov(a.x, a.y));
+            }
+        }
+        (capped, tiles, poles)
+    })?;
+    for e in &bus.poles {
+        all_poles.push(make_cov(e.x, e.y));
+    }
+    for m in bus.modules.iter().chain(&bus.detached) {
+        for e in &m.entities {
+            if data.poles.contains_key(&e.name) {
+                all_poles.push(make_cov(e.x, e.y));
+            }
+        }
+    }
+    let mut occupied: HashSet<(i64, i64)> = asset_tiles;
+    for e in &bus.poles {
+        occupied.extend(e.tiles());
+    }
+    for m in bus.modules.iter().chain(&bus.detached) {
+        for e in &m.entities {
+            occupied.extend(e.tiles());
+        }
+    }
+    let banned = ctx.zones()?.1;
+
+    let mut sites: Vec<(i64, i64, i64, String)> = Vec::new();
+    for ln in &bus.lanes {
+        if ln.to_end {
+            continue;
+        }
+        let perishable = data
+            .items
+            .get(&ln.item)
+            .is_some_and(|it| it.spoil_ticks > 0)
+            || ln.item == "spoilage";
+        if !perishable {
+            continue;
+        }
+        let taps: Vec<&crate::geometry::bus_layout::TapRec> =
+            bus.taps.iter().filter(|t| t.lane == ln.index).collect();
+        let feeds: Vec<&crate::geometry::bus_layout::FeedRec> =
+            bus.feeds.iter().filter(|f| f.lane == ln.index).collect();
+        if taps.is_empty() || feeds.is_empty() {
+            continue;
+        }
+        let Some(last_x) = taps.iter().map(|t| t.x).max() else {
+            continue;
+        };
+        let mut prefix: Option<&str> = None;
+        let mut same_plan = true;
+        let mut has_capped_feed = false;
+        for mid in taps
+            .iter()
+            .map(|t| t.module.as_str())
+            .chain(feeds.iter().map(|f| f.module.as_str()))
+        {
+            let p = mid.split(':').next().unwrap_or(mid);
+            match prefix {
+                None => prefix = Some(p),
+                Some(prev) if prev != p => {
+                    same_plan = false;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        for f in &feeds {
+            if capped_modules.contains(&f.module) {
+                has_capped_feed = true;
+            }
+        }
+        if !same_plan || prefix.is_none() || !has_capped_feed {
+            continue;
+        }
+        let row = bus.geom().lane_row(ln.index);
+        sites.push((ln.index, last_x, row, ln.item.clone()));
+    }
+    sites.sort_by_key(|s| (s.1, s.2, s.0));
+    let belt = bus.belt_now();
+    let sink_inserter = ctx.tech().best("inserter", &data, None);
+    let mut retrofitted = 0usize;
+    let mut warnings = Vec::new();
+    let block_tile = |t: (i64, i64), occupied: &HashSet<(i64, i64)>| -> bool {
+        occupied.contains(&t) || crate::logistics::base::is_tile_in_boxes(t, &banned)
+    };
+    // Greedy BFS on free pole tiles from the closest existing network poles to a pole tile that
+    // covers `ins_tile`. Wire reach is small compared with the bus-to-sink distance, so a chain
+    // of small poles is normally required.
+    let pole_chain = |ins_tile: (i64, i64),
+                      cand_tiles: &HashSet<(i64, i64)>,
+                      occupied: &HashSet<(i64, i64)>,
+                      all_poles: &[PoleCov]|
+     -> Option<Vec<Entity>> {
+        if all_poles.iter().any(|p| tile_covered(ins_tile, p)) {
+            return Some(vec![]);
+        }
+        let wire = pole_proto.wire_distance;
+        if wire <= 1.0 {
+            return None;
+        }
+        let x_lo = ins_tile.0 - 10;
+        let x_hi = ins_tile.0 + 20;
+        let y_lo = (ins_tile.1 - 10).min(0);
+        let y_hi = ins_tile.1.max(0) + 24;
+        let in_box = |x: i64, y: i64| x >= x_lo && x <= x_hi && y >= y_lo && y <= y_hi;
+        let footprint_free = |x: i64, y: i64| -> bool {
+            (0..pw).all(|dx| {
+                (0..ph).all(|dy| {
+                    let t = (x + dx, y + dy);
+                    !block_tile(t, occupied) && !cand_tiles.contains(&t)
+                })
+            })
+        };
+        use std::collections::VecDeque;
+        let mut parent: HashMap<(i64, i64), Option<(i64, i64)>> = HashMap::new();
+        let mut covs: HashMap<(i64, i64), PoleCov> = HashMap::new();
+        let mut queue: VecDeque<(i64, i64)> = VecDeque::new();
+        for p in all_poles {
+            let key = (p.x, p.y);
+            if !in_box(key.0, key.1) || parent.contains_key(&key) {
+                continue;
+            }
+            parent.insert(key, None);
+            covs.insert(key, *p);
+            queue.push_back(key);
+        }
+        if queue.is_empty() {
+            return None;
+        }
+        let reach = wire.ceil() as i64;
+        let mut goal: Option<(i64, i64)> = None;
+        while let Some((x, y)) = queue.pop_front() {
+            let Some(cur) = covs.get(&(x, y)).copied() else {
+                continue;
+            };
+            if parent.get(&(x, y)).is_some_and(|p| p.is_some()) && tile_covered(ins_tile, &cur) {
+                goal = Some((x, y));
+                break;
+            }
+            let (cx, cy) = center_of(&cur);
+            for dx in -reach..=reach {
+                for dy in -reach..=reach {
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if !in_box(nx, ny) || parent.contains_key(&(nx, ny)) {
+                        continue;
+                    }
+                    let nc = make_cov(nx, ny);
+                    let (nx_c, ny_c) = center_of(&nc);
+                    let d2 = (cx - nx_c).powi(2) + (cy - ny_c).powi(2);
+                    let max_wire = cur.wire.min(nc.wire);
+                    if d2 > (max_wire - 0.05).max(0.5).powi(2) {
+                        continue;
+                    }
+                    if !footprint_free(nx, ny) {
+                        continue;
+                    }
+                    parent.insert((nx, ny), Some((x, y)));
+                    covs.insert((nx, ny), nc);
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+        let goal = goal?;
+        let mut path: Vec<(i64, i64)> = Vec::new();
+        let mut cur = goal;
+        while let Some(prev) = parent.get(&cur).copied().flatten() {
+            path.push(cur);
+            cur = prev;
+        }
+        path.reverse();
+        Some(
+            path.into_iter()
+                .map(|(x, y)| Entity::new(&pole_name, x, y, pw, ph, N).role("power"))
+                .collect(),
+        )
+    };
+    for (lane_index, last_x, row, item) in sites {
+        let plan_id = format!(
+            "gleba-lane-overflow-{src}-{}",
+            short_hash(&[src, district_id, &lane_index.to_string(), &last_x.to_string(), &row.to_string(), &item])
+        );
+        let mut recorded =
+            store.with_snapshot(Some(src), |s| s.plans.get(&plan_id).cloned())?;
+        if recorded.as_ref().is_some_and(|r| {
+            r.status == "done"
+                || (!r.plan.steps.is_empty() && r.plan.steps.iter().all(|s| s.status == "done"))
+        }) {
+            continue;
+        }
+        if recorded.as_ref().is_none_or(|r| r.status == "abandoned") {
+            // Last tap splitter state column is `last_x`; its east (continuation) output tile is
+            // `(last_x + 1, row)`, currently missing because the trimmed lane ends at the tap.
+            let cont_x = last_x + 1;
+            let mut chosen: Option<Vec<Entity>> = None;
+            let mut already_live = false;
+            // Extend the trimmed lane east until a free pocket for the inserter + 3x3
+            // heating-tower is found (dense bus rows adjacent to the tail tap often collide).
+            'search: for k in 1i64..=80 {
+                let x_end = cont_x + k;
+                let bt = (x_end, row);
+                if occupied.contains(&bt) || crate::logistics::base::is_tile_in_boxes(bt, &banned) {
+                    break;
+                }
+                let belts: Vec<Entity> = (cont_x..=x_end)
+                    .map(|x| Entity::new(&belt, x, row, 1, 1, E).role("lane-overflow"))
+                    .collect();
+                let mut variants: Vec<Vec<Entity>> = Vec::new();
+                // South-side inserter picks north from the continuation belt and drops into a
+                // south heating-tower.
+                let mut south = belts.clone();
+                south.push(
+                    Entity::new(&sink_inserter, x_end, row + 1, 1, 1, N)
+                        .role("lane-overflow"),
+                );
+                south.push(Entity::new("heating-tower", x_end - 1, row + 2, 3, 3, N).role("lane-overflow"));
+                variants.push(south);
+                // North-side variant.
+                let mut north = belts.clone();
+                north.push(
+                    Entity::new(&sink_inserter, x_end, row - 1, 1, 1, S)
+                        .role("lane-overflow"),
+                );
+                north.push(Entity::new("heating-tower", x_end - 1, row - 4, 3, 3, N).role("lane-overflow"));
+                variants.push(north);
+                // Pick east from the belt end and drop into an east-side tower.
+                for ty in [row - 1, row - 2] {
+                    let mut east = belts.clone();
+                    east.push(
+                        Entity::new(&sink_inserter, x_end + 1, row, 1, 1, W)
+                            .role("lane-overflow"),
+                    );
+                    east.push(Entity::new("heating-tower", x_end + 2, ty, 3, 3, N).role("lane-overflow"));
+                    variants.push(east);
+                }
+                for base in variants {
+                    if base.iter().any(|e| {
+                        e.tiles().any(|t| {
+                            occupied.contains(&t)
+                                || crate::logistics::base::is_tile_in_boxes(t, &banned)
+                        })
+                    }) {
+                        continue;
+                    }
+                    let ins_tile = base
+                        .iter()
+                        .find(|e| data.inserters.contains_key(&e.name))
+                        .map(|e| e.tile())
+                        .unwrap();
+                    let cand_tiles: HashSet<(i64, i64)> =
+                        base.iter().flat_map(|e| e.tiles()).collect();
+                    let Some(poles) = pole_chain(ins_tile, &cand_tiles, &occupied, &all_poles) else {
+                        continue;
+                    };
+                    let mut cand = base;
+                    for p in poles {
+                        cand.push(p);
+                    }
+                    let mut check = ctx.bridge().call(
+                        "check_placement",
+                        json!({
+                            "surface": src,
+                            "mode": mode.as_str(),
+                            "entities": ctx.to_specs(&cand),
+                        }),
+                    )?;
+                    let mut conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
+                    let mut pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
+                    let exists = check["preflight"]["exists"].as_u64().unwrap_or(0);
+                    let has_water = check.list_of("conflicts").iter().any(|row| {
+                        matches!(row["reason"].as_str(), Some("water" | "meltable"))
+                    });
+                    if mode == BuildMode::Instant && conflict > 0 && pblock == 0 && has_water {
+                        let mut diff = crate::geometry::bus_layout::Diff { add: cand.clone(), remove: vec![] };
+                        if crate::execution::terrain::fill_blocking_water(
+                            ctx,
+                            &plan_id,
+                            &mut check,
+                            &mut diff,
+                            false,
+                        )? {
+                            check = ctx.bridge().call(
+                                "check_placement",
+                                json!({
+                                    "surface": src,
+                                    "mode": mode.as_str(),
+                                    "entities": ctx.to_specs(&cand),
+                                }),
+                            )?;
+                            conflict = check["preflight"]["conflict"].as_u64().unwrap_or(0);
+                            pblock = check["preflight"]["player_block"].as_u64().unwrap_or(0);
+                        }
+                    }
+                    if conflict == 0 && pblock == 0 {
+                        if exists as usize == cand.len() {
+                            already_live = true;
+                        } else {
+                            chosen = Some(cand);
+                        }
+                        break 'search;
+                    }
+                }
+            }
+            if already_live {
+                continue;
+            }
+            let Some(entities) = chosen else {
+                warnings.push(format!(
+                    "{src} 车道 {lane_index} ({item}) 末端 ({last_x},{row}) 补装溢出焚烧塔受阻"
+                ));
+                continue;
+            };
+            for e in &entities {
+                occupied.extend(e.tiles());
+                if data.poles.contains_key(&e.name) {
+                    all_poles.push(make_cov(e.x, e.y));
+                }
+            }
+            let mut plan = Plan::new(&plan_id, &format!("gleba-lane-overflow:{src}"), 0.0);
+            plan.district_id = district_id.to_string();
+            let mut step = PlanStep::new(
+                "burner",
+                "standalone",
+                &format!("为 {src} 车道 {lane_index} ({item}) 末端加装溢出焚烧塔"),
+            );
+            step.params
+                .insert("entities".into(), serde_json::to_value(&entities)?);
+            step.params.insert("_skip_follow_up".into(), json!(true));
+            plan.steps.push(step);
+            let snap = store.save_plan(&plan, Some(src), "pending")?;
+            recorded = snap.plans.get(&plan_id).cloned();
+        }
+        let Some(recorded) = recorded else {
+            continue;
+        };
+        let progress = plan_run::run_locked(
+            ctx,
+            recorded,
+            plan_run::Options {
+                mode: Some(mode),
+                max_steps: 1,
+                wait: true,
+                timeout: 120.0,
+            },
+        )?;
+        if !progress.list_of("left").is_empty() {
+            return Err(Error::Command(format!(
+                "{src} 车道 {lane_index} 末端溢出焚烧补装未完成（{plan_id}）：{progress}"
             )));
         }
         retrofitted += 1;

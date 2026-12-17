@@ -21,6 +21,10 @@ use std::time::Instant;
 
 pub const TURN_COST: f64 = 0.5;
 pub const UG_EXTRA: f64 = 0.5;
+/// Aquilo heat-aware belt costs: a surface belt tile is 10 kW (+ its share of
+/// the adjacent heat-pipe corridor); each underground belt end burns 50 kW.
+pub const AQUILO_SURFACE_BELT_COST: f64 = 11.0;
+pub const AQUILO_UG_PAIR_COST: f64 = 100.0;
 const LONG_ROUTE_DISTANCE: i64 = 192;
 
 /// 简单快速的整数哈希（FxHash 同款）。
@@ -219,6 +223,8 @@ pub struct Router<'a> {
     ug_tiles: FxMap<(i64, i64), Vec<i64>>,
     span_idx: FxMap<(i64, i64), Vec<(i64, i64)>>,
     underground_barriers: FxSet<Tile>,
+    heat_cost: bool,
+    no_ug_start: bool,
     pub stats: RouterStats,
 }
 
@@ -308,7 +314,7 @@ impl<'a> Router<'a> {
         }
         let stats = RouterStats { build_s: t0.elapsed().as_secs_f64(), ..Default::default() };
         Ok(Router { data, belt: belt.into(), ug, allow_underground, max_dist, bounds, bw, bh, hard, inflow, ug_tiles, span_idx,
-            underground_barriers: FxSet::default(), stats })
+            underground_barriers: FxSet::default(), heat_cost: false, no_ug_start: false, stats })
     }
 
     #[inline(always)]
@@ -360,6 +366,15 @@ impl<'a> Router<'a> {
 
     pub(crate) fn set_underground_barriers(&mut self, terrain: FxSet<Tile>) {
         self.underground_barriers = terrain;
+    }
+
+    pub(crate) fn set_heat_cost(&mut self, heat_cost: bool) {
+        self.heat_cost = heat_cost;
+    }
+
+    /// Keep the first route tile a surface belt so an inserter tapping onto it can drop items.
+    pub(crate) fn set_no_ug_start(&mut self, no_ug_start: bool) {
+        self.no_ug_start = no_ug_start;
     }
 
     /// 宽松连通预检（区间并查集）。真实路线一定满足这个条件，所以不连通就一定找不到路线。
@@ -468,10 +483,13 @@ impl<'a> Router<'a> {
             )));
         }
         let queued = |st: State, g: f64, tie: u64| {
-            let estimate = match &distances {
+            let raw = match &distances {
                 Some(costs) => costs[self.idx(st.0).expect("queued tile in bounds")] as f64,
                 None => manhattan(st.0) as f64,
             };
+            // Heat-aware Aquilo costs are ~10-14x the unweighted step unit; keep the
+            // heuristic an admissible lower bound for both surface and UG actions.
+            let estimate = raw * if self.heat_cost { 8.0 } else { 1.0 };
             HeapItem { f: g + estimate, remaining: if distances.is_some() { estimate } else { 0.0 }, tie, g, st }
         };
         let start_state: State = (start, d_in);
@@ -500,7 +518,9 @@ impl<'a> Router<'a> {
             let (t, din) = st;
             if t == goal {
                 if din != opposite(goal_dir) {
-                    let cost = g + 1.0 + if goal_dir != din { TURN_COST } else { 0.0 };
+                    let step_cost = if self.heat_cost { AQUILO_SURFACE_BELT_COST } else { 1.0 };
+                    let turn = if self.heat_cost { 1.0 } else { TURN_COST };
+                    let cost = g + step_cost + if goal_dir != din { turn } else { 0.0 };
                     if final_.as_ref().map(|f| cost < f.2).unwrap_or(true) {
                         final_ = Some((st, Action::B(t, goal_dir), cost));
                     }
@@ -516,7 +536,9 @@ impl<'a> Router<'a> {
                     continue;
                 }
                 let ns: State = (nt, dout);
-                let ng = g + 1.0 + if dout != din { TURN_COST } else { 0.0 };
+                let step_cost = if self.heat_cost { AQUILO_SURFACE_BELT_COST } else { 1.0 };
+                let turn = if self.heat_cost { 1.0 } else { TURN_COST };
+                let ng = g + step_cost + if dout != din { turn } else { 0.0 };
                 let k = state_key(&ns);
                 if ng < best.get(&k).copied().unwrap_or(f64::INFINITY) - 1e-12 {
                     best.insert(k, ng);
@@ -524,6 +546,9 @@ impl<'a> Router<'a> {
                     tie += 1;
                     heap.push(queued(ns, ng, tie));
                 }
+            }
+            if self.no_ug_start && t == start {
+                continue;
             }
             for k in 2..=self.max_dist {
                 let ex = add(t, din, k);
@@ -533,7 +558,11 @@ impl<'a> Router<'a> {
                 if !self.free(ex, start) || !self.ug_ok(t, ex, din) {
                     continue;
                 }
-                let cost_ug = g + k as f64 + 1.0 + UG_EXTRA;
+                let cost_ug = if self.heat_cost {
+                    g + AQUILO_UG_PAIR_COST + k as f64 * 0.1
+                } else {
+                    g + k as f64 + 1.0 + UG_EXTRA
+                };
                 if ex == goal && din == goal_dir {
                     if final_.as_ref().map(|f| cost_ug < f.2).unwrap_or(true) {
                         final_ = Some((st, Action::U(t, ex, din), cost_ug));

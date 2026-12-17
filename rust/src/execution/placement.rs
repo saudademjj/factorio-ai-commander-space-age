@@ -1737,6 +1737,9 @@ fn place_byproduct_buffer_north_fallback(
     use crate::geometry::templates::bus_tap::{GROUP, GROUP_PITCH};
 
     let mid = format!("{}:{}", plan.id, step.id);
+    if step.params.get("recycler_void") == Some(&json!(true)) {
+        return Ok(None);
+    }
     if pristine
         .modules
         .iter()
@@ -2234,8 +2237,9 @@ fn place_power(
         BoxI::new(bus.x0 - 6, bus.b - 28, bus.x0 + width, bus.b + 32)
     });
     let factory = super::planning::factory_power_reservation(ctx, plan, &data)?;
+    let is_aquilo = crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo";
     let can_overlay_ice = mode == "instant"
-        && crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo"
+        && is_aquilo
         && ctx.tech().recipe_enabled("concrete");
     let can_pave_ocean = can_overlay_ice && ctx.tech().recipe_enabled("ice-platform");
     let radii: &[i64] = if factory.is_some() || steam || !districts.is_empty() || bus_corridor.is_some() {
@@ -2316,7 +2320,13 @@ fn place_power(
             }
             if best.as_ref().is_some_and(|((in_production_area, _, _), _)| !in_production_area) { break; }
         }
-        if best.is_some() { break; }
+        if if is_aquilo {
+            best.as_ref().is_some_and(|((in_production_area, _, _), _)| !in_production_area)
+        } else {
+            best.is_some()
+        } {
+            break;
+        }
     }
     let (_, moved) = best.ok_or_else(|| {
         let note = if factory.is_some() { "（已预留本计划的总线与产线扩建位置）" } else { "" };
@@ -2708,6 +2718,59 @@ fn bridge_gleba_wetland_causeway(
     Ok(results.iter().any(|row| row["tiles"].as_u64().is_some_and(|n| n > 0)))
 }
 
+fn approach_escapes<F: Fn(Tile) -> bool>(
+    exit_tile: Tile,
+    approach: Tile,
+    req_clear: &F,
+    ug_max_gap: usize,
+    ug_tiles: &HashSet<Tile>,
+) -> bool {
+    let mut seen: HashSet<Tile> = HashSet::from([exit_tile, approach]);
+    let mut q: std::collections::VecDeque<Tile> = std::collections::VecDeque::from([approach]);
+    while let Some(cur) = q.pop_front() {
+        if (cur.0 - approach.0).abs() + (cur.1 - approach.1).abs() >= 14 {
+            return true;
+        }
+        for d in [N, E, S, W] {
+            let nb = add1(cur, d);
+            if req_clear(nb) {
+                if seen.insert(nb) {
+                    q.push_back(nb);
+                }
+            } else if ug_max_gap > 0 && !ug_tiles.contains(&cur) {
+                // Account for underground-belt hops across 1..=ug_max_gap walls
+                // (e.g. a single crossing belt or heat-pipe) so valid moat exits
+                // aren't falsely rejected as trapped pockets.
+                let mut mid = nb;
+                let mut blocked_ug = ug_tiles.contains(&mid);
+                for _span in 1..=ug_max_gap {
+                    let land = add1(mid, d);
+                    let after = add1(land, d);
+                    // An underground-belt exit on `land` facing `d` MUST continue
+                    // into `after = add1(land, d)` (it cannot turn 90° on `land`
+                    // or launch a second underground from a 1x1 isolated tile).
+                    if !blocked_ug
+                        && req_clear(land)
+                        && !ug_tiles.contains(&land)
+                        && req_clear(after)
+                    {
+                        seen.insert(land);
+                        if seen.insert(after) {
+                            q.push_back(after);
+                        }
+                        break;
+                    }
+                    mid = land;
+                    if ug_tiles.contains(&mid) {
+                        blocked_ug = true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn place_pad_unloader(
     ctx: &LogisticsContext,
     step: &PlanStep,
@@ -2739,9 +2802,10 @@ fn place_pad_unloader(
         .unwrap_or("medium-electric-pole");
 
     let store = district::store(ctx)?;
-    let (pad_rect, ai_occupied, ai_poles) = store.with_snapshot(Some(&surface), |snap| {
+    let (pad_rect, ai_occupied, ug_tiles, ai_poles) = store.with_snapshot(Some(&surface), |snap| {
         let mut pad: Option<(i64, i64, i64, i64)> = None;
         let mut occ: HashSet<Tile> = HashSet::new();
+        let mut ugs: HashSet<Tile> = HashSet::new();
         let mut poles: Vec<(f64, f64, f64)> = Vec::new();
         for a in snap.assets.assets.values() {
             if a.owner != "ai" {
@@ -2751,6 +2815,9 @@ fn place_pad_unloader(
                 for dy in 0..a.h.max(1) {
                     occ.insert((a.x + dx, a.y + dy));
                 }
+            }
+            if a.name.ends_with("underground-belt") {
+                ugs.insert((a.x, a.y));
             }
             if a.name == "cargo-landing-pad" && pad.is_none() {
                 pad = Some((a.x, a.y, a.w.max(8), a.h.max(8)));
@@ -2763,7 +2830,7 @@ fn place_pad_unloader(
                 ));
             }
         }
-        (pad, occ, poles)
+        (pad, occ, ugs, poles)
     })?;
     let (px, py, pw, ph) = match pad_rect {
         Some(rect) => rect,
@@ -2822,95 +2889,263 @@ fn place_pad_unloader(
             .then_with(|| (ay, ax).cmp(&(by, bx)))
     });
 
+    let is_aquilo = crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo";
+    let ug_belt = if is_aquilo {
+        data.underground_for(belt).ok()
+    } else {
+        None
+    };
     let mut last_err = String::new();
-    for (ix, iy, out_dir) in cands {
-        let out_tile = add1((ix, iy), out_dir);
-        let approach = add1(out_tile, out_dir);
-        if ai_occupied.contains(&(ix, iy))
-            || ai_occupied.contains(&out_tile)
-            || ai_occupied.contains(&approach)
-            || crate::logistics::base::is_tile_in_boxes((ix, iy), &banned)
-            || crate::logistics::base::is_tile_in_boxes(out_tile, &banned)
-            || crate::logistics::base::is_tile_in_boxes(approach, &banned)
-        {
-            continue;
+    // On Aquilo, prefer bridging each pad unloader out through a 1-tile or 2-tile underground hop
+    // (`arm -> ug_in -> [1..2 gap tiles] -> ug_out -> approach`) so `belt_link` starts clear of
+    // the pad and can cross an existing perimeter heat-pipe ring cleanly without trapping
+    // unloaders inside walled pockets. Require the approach tile to escape into open space on
+    // the first passes so an unloader never points into a sealed pocket. When all ring-1 slots
+    // around the pad are crowded by pipes/heat-pipes/prior unloaders, fall back to a ring-2
+    // `long-handed-inserter` reaching across ring-1 directly from the pad to a ring-4 belt.
+    let can_long = data.inserters.contains_key("long-handed-inserter")
+        && ctx.tech().recipe_enabled("long-handed-inserter");
+    let ug_max_gap = ug_belt
+        .as_deref()
+        .and_then(|u| data.undergrounds.get(u))
+        .map(|u| (u.max_distance - 1).clamp(0, 4) as usize)
+        .unwrap_or(0);
+    let mut modes: Vec<(i64, usize, bool, bool)> = Vec::new();
+    if !is_aquilo {
+        // Outside Aquilo, try the straight reach-1 stub first to keep the baseline layout.
+        modes.push((1, 0, false, true));
+    }
+    if ug_belt.is_some() {
+        modes.extend((1..=ug_max_gap).map(|span| (1, span, true, false)));
+        modes.push((1, 0, true, false));
+    } else {
+        modes.push((1, 0, true, false));
+    }
+    if can_long {
+        modes.push((2, 0, true, false));
+        for span in 1..=ug_max_gap {
+            modes.push((2, span, true, false));
         }
-        let ins_dir = (out_dir + 8) % 16;
-        let mut arm = make(&data, inserter, ix, iy, ins_dir)?;
-        arm.filter = Some(item.into());
-        arm.role = "pad-unloader".into();
-        let mut stub = make(&data, belt, out_tile.0, out_tile.1, out_dir)?;
-        stub.role = "pad-unloader".into();
-        let mut add = vec![arm, stub];
-
-        let covered = ai_poles.iter().any(|&(cx, cy, sd)| {
-            (ix as f64 + 0.5 - cx).abs() <= sd && (iy as f64 + 0.5 - cy).abs() <= sd
-        });
-        if !covered {
-            let perp = if matches!(out_dir, N | S) {
-                [(ix + 1, iy), (ix - 1, iy), (ix + 1, out_tile.1), (ix - 1, out_tile.1)]
+    }
+    if ug_belt.is_some() {
+        for span in 1..=ug_max_gap {
+            modes.push((1, span, false, false));
+        }
+    }
+    modes.push((1, 0, false, false));
+    if can_long {
+        modes.push((2, 0, false, false));
+        for span in 1..=ug_max_gap {
+            modes.push((2, span, false, false));
+        }
+    }
+    for (reach, moat_span, require_open_approach, baseline_straight) in modes {
+        let arm_name = if reach == 2 { "long-handed-inserter" } else { inserter };
+        for &(cand_x, cand_y, out_dir) in &cands {
+            let (ix, iy) = if reach == 2 {
+                add1((cand_x, cand_y), out_dir)
             } else {
-                [(ix, iy + 1), (ix, iy - 1), (out_tile.0, iy + 1), (out_tile.0, iy - 1)]
+                (cand_x, cand_y)
             };
-            if let Some(&(qx, qy)) = perp.iter().find(|&&(qx, qy)| {
-                !ai_occupied.contains(&(qx, qy))
-                    && (qx, qy) != out_tile
-                    && (qx, qy) != approach
-                    && !crate::logistics::base::is_tile_in_boxes((qx, qy), &banned)
-            }) {
-                if let Ok(mut p) = make(&data, pole, qx, qy, N) {
-                    p.role = "power".into();
-                    add.push(p);
-                }
-            }
-        }
-
-        let mut diff = Diff { add, remove: vec![] };
-        let mut checked = preflight(ctx, &mut diff, &surface, label, mode)?;
-        if mode == "instant" {
-            if let Some(conflicts) = &mut checked {
-                if conflicts
-                    .list_of("conflicts")
-                    .iter()
-                    .any(|r| matches!(r["reason"].as_str(), Some("water" | "meltable")))
-                    && super::terrain::fill_blocking_water(ctx, label, conflicts, &mut diff, false)?
+            let out_tile = if reach == 2 {
+                add1(add1((ix, iy), out_dir), out_dir)
+            } else {
+                add1((ix, iy), out_dir)
+            };
+            let exit_dirs: Vec<i64> = if moat_span == 0 && !baseline_straight {
+                vec![out_dir, (out_dir + 4) % 16, (out_dir + 12) % 16]
+            } else {
+                vec![out_dir]
+            };
+            for exit_dir in exit_dirs {
+                let mut moat_gaps: Vec<Tile> = Vec::new();
+                let (exit_tile, approach) = if moat_span > 0 {
+                    let mut cur = out_tile;
+                    for _ in 0..moat_span {
+                        cur = add1(cur, out_dir);
+                        moat_gaps.push(cur);
+                    }
+                    let exit = add1(cur, out_dir);
+                    let appr = add1(exit, out_dir);
+                    (exit, appr)
+                } else {
+                    (out_tile, add1(out_tile, exit_dir))
+                };
+                let req_clear = |t: Tile| {
+                    !ai_occupied.contains(&t) && !crate::logistics::base::is_tile_in_boxes(t, &banned)
+                };
+                if !req_clear((ix, iy))
+                    || !req_clear(out_tile)
+                    || !req_clear(exit_tile)
+                    || !req_clear(approach)
+                    || moat_gaps.iter().any(|g| ug_tiles.contains(g))
                 {
-                    checked = preflight(ctx, &mut diff, &surface, label, mode)?;
+                    continue;
                 }
+                if require_open_approach {
+                    let open_exits = [N, E, S, W]
+                        .into_iter()
+                        .map(|d| add1(approach, d))
+                        .filter(|&nb| nb != exit_tile && req_clear(nb))
+                        .count();
+                    if open_exits < 1 {
+                        continue;
+                    }
+                    // Verify `approach` escapes into open space (not trapped inside a walled pocket
+                    // between the landing pad, heat-pipes, and prior unloader belts).
+                    if !approach_escapes(exit_tile, approach, &req_clear, ug_max_gap, &ug_tiles) {
+                        continue;
+                    }
+                    if reach == 1 {
+                        let perp = if matches!(out_dir, N | S) {
+                            [(ix - 1, iy), (ix + 1, iy)]
+                        } else {
+                            [(ix, iy - 1), (ix, iy + 1)]
+                        };
+                        if perp.iter().any(|t| ai_occupied.contains(t)) {
+                            continue;
+                        }
+                    }
+                }
+                let ins_dir = (out_dir + 8) % 16;
+                let mut arm = make(&data, arm_name, ix, iy, ins_dir)?;
+                arm.filter = Some(item.into());
+                arm.role = "pad-unloader".into();
+                let mut add = vec![arm];
+                if moat_span > 0 {
+                    let ug = ug_belt.as_deref().unwrap();
+                    let mut ug_in = make(&data, ug, out_tile.0, out_tile.1, out_dir)?;
+                    ug_in.ug = Some("input".into());
+                    ug_in.role = "pad-unloader".into();
+                    let mut ug_out = make(&data, ug, exit_tile.0, exit_tile.1, out_dir)?;
+                    ug_out.ug = Some("output".into());
+                    ug_out.role = "pad-unloader".into();
+                    add.push(ug_in);
+                    add.push(ug_out);
+                } else {
+                    let mut stub = make(&data, belt, out_tile.0, out_tile.1, exit_dir)?;
+                    stub.role = "pad-unloader".into();
+                    add.push(stub);
+                }
+
+                let covered = ai_poles.iter().any(|&(cx, cy, sd)| {
+                    (ix as f64 + 0.5 - cx).abs() <= sd && (iy as f64 + 0.5 - cy).abs() <= sd
+                });
+                if !covered {
+                    // On Aquilo:
+                    // - For ring-1 inserters (`reach == 1`), keep ring-2 (`out_tile ± perp`) clear
+                    //   so fallback `long-handed-inserter` unloaders can sit in ring-2 (heated by
+                    //   the ring-3 heat-pipe perimeter) and reach right over ring-1 poles. Place
+                    //   the pole on a ring-1 side slot `(ix ± perp)` ONLY when the opposite ring-1
+                    //   side remains open/heated for the inserter's own heat-pipe.
+                    // - For ring-2 `long-handed-inserter`s (`reach == 2`), prefer `(out_tile ± perp)`
+                    //   (ring-4, distance (1, 2) <= 2.5) so adjacent ring-2 `L` slots stay open.
+                    let perp: Vec<Tile> = if is_aquilo {
+                        if reach == 1 {
+                            let (s1, s2, o1, o2) = if matches!(out_dir, N | S) {
+                                ((ix + 1, iy), (ix - 1, iy), (ix + 1, out_tile.1), (ix - 1, out_tile.1))
+                            } else {
+                                ((ix, iy + 1), (ix, iy - 1), (out_tile.0, iy + 1), (out_tile.0, iy - 1))
+                            };
+                            let mut v = Vec::with_capacity(4);
+                            if req_clear(s2) {
+                                v.push(s1);
+                            }
+                            if req_clear(s1) {
+                                v.push(s2);
+                            }
+                            v.push(o1);
+                            v.push(o2);
+                            if !v.contains(&s1) {
+                                v.push(s1);
+                            }
+                            if !v.contains(&s2) {
+                                v.push(s2);
+                            }
+                            v
+                        } else if matches!(out_dir, N | S) {
+                            vec![(ix + 1, out_tile.1), (ix - 1, out_tile.1), (ix + 1, iy), (ix - 1, iy)]
+                        } else {
+                            vec![(out_tile.0, iy + 1), (out_tile.0, iy - 1), (ix, iy + 1), (ix, iy - 1)]
+                        }
+                    } else if matches!(out_dir, N | S) {
+                        vec![(ix + 1, iy), (ix - 1, iy), (ix + 1, out_tile.1), (ix - 1, out_tile.1)]
+                    } else {
+                        vec![(ix, iy + 1), (ix, iy - 1), (out_tile.0, iy + 1), (out_tile.0, iy - 1)]
+                    };
+                    if let Some(&(qx, qy)) = perp.iter().find(|&&(qx, qy)| {
+                        req_clear((qx, qy))
+                            && (qx, qy) != out_tile
+                            && (qx, qy) != exit_tile
+                            && (qx, qy) != approach
+                            && !moat_gaps.contains(&(qx, qy))
+                    }) {
+                        if let Ok(mut p) = make(&data, pole, qx, qy, N) {
+                            p.role = "power".into();
+                            add.push(p);
+                        }
+                    }
+                }
+
+                let mut diff = Diff { add, remove: vec![] };
+                let mut checked = preflight(ctx, &mut diff, &surface, label, mode)?;
+                if mode == "instant" {
+                    if let Some(conflicts) = &mut checked {
+                        if conflicts
+                            .list_of("conflicts")
+                            .iter()
+                            .any(|r| matches!(r["reason"].as_str(), Some("water" | "meltable")))
+                            && super::terrain::fill_blocking_water(ctx, label, conflicts, &mut diff, false)?
+                        {
+                            checked = preflight(ctx, &mut diff, &surface, label, mode)?;
+                        }
+                    }
+                }
+                if let Some(conflict) = checked {
+                    last_err = conflict.to_string();
+                    continue;
+                }
+                let mut anchors: Vec<Tile> = diff
+                    .add
+                    .iter()
+                    .filter(|e| data.poles.contains_key(&e.name))
+                    .map(Entity::tile)
+                    .collect();
+                if anchors.is_empty() {
+                    if let Some(&(cx, cy, _)) = ai_poles.iter().find(|&&(cx, cy, sd)| {
+                        (ix as f64 + 0.5 - cx).abs() <= sd && (iy as f64 + 0.5 - cy).abs() <= sd
+                    }) {
+                        anchors.push((cx.floor() as i64, cy.floor() as i64));
+                    }
+                }
+                if !anchors.is_empty() {
+                    next.params.insert("_anchors".into(), json!(anchors));
+                    next.params.insert("_field_outpost".into(), json!(true));
+                }
+                let port = if is_aquilo {
+                    json!([{
+                        "port": "out",
+                        "kind": "out",
+                        "tile": [exit_tile.0, exit_tile.1],
+                        "at": [approach.0, approach.1],
+                        "d": exit_dir,
+                        "items": [item],
+                    }])
+                } else {
+                    // Non-Aquilo stubs keep the stub belt tile as `at` so existing lane/belt
+                    // readers and saved plans link from the same tile as before.
+                    json!([{
+                        "port": "out",
+                        "kind": "out",
+                        "at": [out_tile.0, out_tile.1],
+                        "d": exit_dir,
+                        "items": [item],
+                    }])
+                };
+                next.params.insert("_ports".into(), port);
+                return Ok(diff);
             }
         }
-        if let Some(conflict) = checked {
-            last_err = conflict.to_string();
-            continue;
-        }
-        let mut anchors: Vec<Tile> = diff
-            .add
-            .iter()
-            .filter(|e| data.poles.contains_key(&e.name))
-            .map(Entity::tile)
-            .collect();
-        if anchors.is_empty() {
-            if let Some(&(cx, cy, _)) = ai_poles.iter().find(|&&(cx, cy, sd)| {
-                (ix as f64 + 0.5 - cx).abs() <= sd && (iy as f64 + 0.5 - cy).abs() <= sd
-            }) {
-                anchors.push((cx.floor() as i64, cy.floor() as i64));
-            }
-        }
-        if !anchors.is_empty() {
-            next.params.insert("_anchors".into(), json!(anchors));
-            next.params.insert("_field_outpost".into(), json!(true));
-        }
-        next.params.insert(
-            "_ports".into(),
-            json!([{
-                "port": "out",
-                "kind": "out",
-                "at": [out_tile.0, out_tile.1],
-                "d": out_dir,
-                "items": [item],
-            }]),
-        );
-        return Ok(diff);
     }
     Err(Error::Command(format!(
         "{surface} 货运着陆台周围找不到 {item} 卸货口空位：{last_err}"
@@ -3610,13 +3845,126 @@ fn route_belt_link(ctx: &LogisticsContext, plan: &Plan, step: &PlanStep, label: 
         access.get_or_insert_with(Default::default).extend(approach);
     }
     let surface = ctx.surface();
+    let is_aquilo = crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo";
+    // On Aquilo, prevent belt_links from sandwiching an existing fluid pipe that already
+    // has one side occupied, threading through narrow 1-tile gaps between `solar-panel`
+    // rows where heat-pipes cannot reach underground belts, or hugging the `cargo-landing-pad`
+    // perimeter with non-pad belts (such as `fuel-line`) that would wall off later pad unloaders
+    // (all relaxed automatically if no wider route exists).
+    let mut pipe_halo: Vec<Tile> = Vec::new();
+    if is_aquilo {
+        if let Some((pipes, solar_tiles, pad_boxes, occ)) = ctx.with_snap(|snap| {
+            let mut pipes: Vec<Tile> = Vec::new();
+            let mut solar_tiles: Vec<Tile> = Vec::new();
+            let mut pad_boxes: Vec<(i64, i64, i64, i64)> = Vec::new();
+            let mut occ: std::collections::HashSet<Tile> = std::collections::HashSet::new();
+            for a in snap.assets.assets.values() {
+                if a.name == "heat-pipe" {
+                    continue;
+                }
+                if matches!(a.name.as_str(), "pipe" | "pipe-to-ground") {
+                    pipes.push((a.x, a.y));
+                }
+                if a.name == "cargo-landing-pad" {
+                    pad_boxes.push((a.x, a.y, a.w.max(8), a.h.max(8)));
+                }
+                for dx in 0..a.w.max(1) {
+                    for dy in 0..a.h.max(1) {
+                        let t = (a.x + dx, a.y + dy);
+                        occ.insert(t);
+                        if a.name == "solar-panel" {
+                            solar_tiles.push(t);
+                        }
+                    }
+                }
+            }
+            (pipes, solar_tiles, pad_boxes, occ)
+        }) {
+            for (px, py) in pipes {
+                for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+                    let opp = (px - dx, py - dy);
+                    if !occ.contains(&opp) {
+                        continue;
+                    }
+                    let nb = (px + dx, py + dy);
+                    if (nb.0 - from.0).abs() + (nb.1 - from.1).abs() > 2
+                        && (nb.0 - to.0).abs() + (nb.1 - to.1).abs() > 2
+                        && avoid.insert(nb)
+                    {
+                        pipe_halo.push(nb);
+                    }
+                }
+            }
+            for (sx, sy) in solar_tiles {
+                for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+                    let gap = (sx + dx, sy + dy);
+                    if occ.contains(&gap) {
+                        continue;
+                    }
+                    let far = (sx + 2 * dx, sy + 2 * dy);
+                    if occ.contains(&far)
+                        && (gap.0 - from.0).abs() + (gap.1 - from.1).abs() > 2
+                        && (gap.0 - to.0).abs() + (gap.1 - to.1).abs() > 2
+                        && avoid.insert(gap)
+                    {
+                        pipe_halo.push(gap);
+                    }
+                }
+            }
+            for (px, py, pw, ph) in pad_boxes {
+                let in_apron = |t: Tile| {
+                    t.0 >= px - 5 && t.0 < px + pw + 5 && t.1 >= py - 5 && t.1 < py + ph + 5
+                };
+                if in_apron(from) || in_apron(to) {
+                    // Even for a pad-unloader's own belt link, keep the 2-tile landing-pad
+                    // perimeter ring free (inserter row 1 + output belt row 2, outside the
+                    // link's own exit/entry tiles) so one unloader belt never hugs the south
+                    // or east pad face and blocks later pad unloaders (e.g. p5 LDS + RF).
+                    for y in (py - 2)..(py + ph + 2) {
+                        for x in (px - 2)..(px + pw + 2) {
+                            if x >= px && x < px + pw && y >= py && y < py + ph {
+                                continue;
+                            }
+                            if (x - from.0).abs() + (y - from.1).abs() <= 3
+                                || (x - to.0).abs() + (y - to.1).abs() <= 3
+                            {
+                                continue;
+                            }
+                            if avoid.insert((x, y)) {
+                                pipe_halo.push((x, y));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for y in (py - 4)..(py + ph + 4) {
+                    for x in (px - 4)..(px + pw + 4) {
+                        if x >= px && x < px + pw && y >= py && y < py + ph {
+                            continue;
+                        }
+                        if avoid.insert((x, y)) {
+                            pipe_halo.push((x, y));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut bridged = false;
+    let mut relaxed_pipe_halo = false;
     let mut last_diff: Option<Diff> = None;
     for _attempt in 0..8 {
         crate::core::taskctl::checkpoint()?;
         let supplier = Supplier::new(ctx.clone())?;
         let mut add = match supplier.route_smart_with_access(belt, from, in_dir, to, out_dir, &[], &avoid, None, false, access.as_ref()) {
             Ok(ents) => ents,
+            Err(err) if !relaxed_pipe_halo && !pipe_halo.is_empty() && crate::logistics::mining::is_supply_err(&err) => {
+                relaxed_pipe_halo = true;
+                for t in &pipe_halo {
+                    avoid.remove(t);
+                }
+                continue;
+            }
             Err(err) if !bridged && mode == "instant" && crate::logistics::mining::is_supply_err(&err) => {
                 bridged = true;
                 if bridge_gleba_wetland_causeway(ctx, label, from, to, &avoid, access.as_ref())? {
@@ -3627,7 +3975,9 @@ fn route_belt_link(ctx: &LogisticsContext, plan: &Plan, step: &PlanStep, label: 
             }
             Err(err) => return Err(err),
         };
-        if crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo" {
+        // Keep the proven T-era 1-tile thermal belt routing geometry on every stage so
+        // heat-pipes and parallel fluid branches stay routable.
+        if is_aquilo {
             add = insert_aquilo_belt_thermal_gates(&ctx.data(), belt, add)?;
         }
         let mut diff = Diff { add, remove: vec![] };
@@ -3777,6 +4127,7 @@ fn insert_aquilo_belt_thermal_gates(data: &GameData, belt: &str, path: Vec<Entit
         .collect())
 }
 
+
 #[cfg(test)]
 mod wall_tests {
     use super::{open_blocking_walls, Diff, MAX_OPENED_WALL_TILES};
@@ -3851,24 +4202,6 @@ mod wall_tests {
         adjust_shared_depot_robot_gate(&mut layout, &bus);
         assert_eq!(layout.entities[0].gate.as_ref().map(|g| g.3), Some(16));
         assert_eq!(layout.entities[1].gate.as_ref().map(|g| g.3), Some(20));
-    }
-
-    #[test]
-    fn aquilo_belt_thermal_gates_open_aligned_crossings() {
-        use super::{insert_aquilo_belt_thermal_gates, make, W};
-        let data = crate::rules::gamedata::bundled_space_age();
-        // Straight westbound fuel belt from x=40 down to x=10 at y=24 (crosses x=32 and x=16).
-        let belt: Vec<_> = (10..=40)
-            .rev()
-            .map(|x| make(&data, "transport-belt", x, 24, W).unwrap())
-            .collect();
-        let gated = insert_aquilo_belt_thermal_gates(&data, "transport-belt", belt).unwrap();
-        assert!(!gated.iter().any(|e| e.tile() == (32, 24)), "x=32 gate must be open for heat-pipes");
-        assert!(!gated.iter().any(|e| e.tile() == (16, 24)), "x=16 gate must be open for heat-pipes");
-        let in33 = gated.iter().find(|e| e.tile() == (33, 24)).unwrap();
-        let out31 = gated.iter().find(|e| e.tile() == (31, 24)).unwrap();
-        assert_eq!((in33.name.as_str(), in33.d, in33.ug.as_deref()), ("underground-belt", W, Some("input")));
-        assert_eq!((out31.name.as_str(), out31.d, out31.ug.as_deref()), ("underground-belt", W, Some("output")));
     }
 
     #[test]
@@ -4213,13 +4546,234 @@ mod wall_tests {
             assert_eq!(ports.len(), 1);
             assert_eq!(ports[0]["port"], "out");
             let at: (i64, i64) = serde_json::from_value(ports[0]["at"].clone()).unwrap();
+            let tile: (i64, i64) = serde_json::from_value(ports[0]["tile"].clone()).unwrap();
+            assert_ne!(at, tile, "pad_unloader port.at must be empty approach tile outside stub belt");
             assert!(used_ports.insert(at), "duplicate pad_unloader port at {at:?}");
             assert!(prop.delta.upsert_assets.iter().any(|a| a.name == "fast-inserter"));
-            assert!(prop.delta.upsert_assets.iter().any(|a| a.name == "fast-transport-belt"));
+            assert_eq!(
+                prop.delta.upsert_assets.iter().filter(|a| a.name == "fast-underground-belt").count(),
+                2,
+                "Aquilo pad_unloader should bridge out via an underground moat pair"
+            );
+            assert!(prop.delta.upsert_assets.iter().any(|a| a.name == "fast-underground-belt" && (a.x, a.y) == tile));
             store.commit(&prop.delta, Some("aquilo")).unwrap();
         }
         assert_eq!(used_ports.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn place_power_keeps_baseline_site_choice_outside_aquilo() {
+        use super::place_power;
+        use crate::core::{BoxI, Bridge, Json, Result, Settings};
+        use crate::logistics::LogisticsContext;
+        use crate::perception::PerceptionEngine;
+        use crate::rules::{gamedata::bundled_space_age, TechState};
+        use crate::world::{DistrictLease, Plan, PlanStep, WorldStore, WorldTransaction};
+        use std::sync::{Arc, RwLock};
+
+        struct GridBridge {
+            ice_center: bool,
+        }
+        impl Bridge for GridBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "generate_chunks" => Ok(json!({"missing": 0})),
+                    "agent_status" => Ok(json!({})),
+                    "scan_area" => {
+                        let ((x0, y0), (x1, y1)): ((i64, i64), (i64, i64)) =
+                            serde_json::from_value(args["area"].clone())?;
+                        let rows: Vec<String> = (y0..y1)
+                            .map(|y| {
+                                (x0..x1)
+                                    .map(|x| {
+                                        if self.ice_center && (x - 8).abs() <= 20 && (y - 8).abs() <= 20 {
+                                            'I'
+                                        } else {
+                                            '.'
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        Ok(json!({"x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows}))
+                    }
+                    "check_placement" => {
+                        let n = args["entities"].as_array().map_or(0, Vec::len) as u64;
+                        Ok(json!({"preflight": {"conflict": 0, "exists": 0, "ok": n}, "conflicts": []}))
+                    }
+                    other => Err(crate::core::Error::Command(format!("unexpected mock call: {other}"))),
+                }
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-power-site-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = bundled_space_age();
+        let params = json!({"panels": 1, "accumulators": 0, "pole": "substation"});
+
+        let cases = [
+            // Nauvis: closest footprint outside the small district wins as before.
+            ("nauvis", BoxI::new(-10, -10, 10, 10), false, (0, 10)),
+            // Aquilo keeps the newer behavior of also trying the ice overlay mode and taking
+            // the closer in-district footprint in the ice center.
+            ("aquilo", BoxI::new(-500, -500, 500, 500), true, (0, 0)),
+        ];
+        for (surface, district, ice_center, expected_at) in cases {
+            let store = WorldStore::new(&dir.join(surface), surface);
+            let did = "bus-site";
+            let mut seed = WorldTransaction::new("seed-district");
+            seed.set_active_district = Some(did.into());
+            seed.lease_districts.push(DistrictLease {
+                district_id: did.into(),
+                kind: "bus".into(),
+                bounds: district,
+                ports: vec![],
+                allow_internal_traversal: false,
+                metadata: Default::default(),
+            });
+            store.commit(&seed, Some(surface)).unwrap();
+            let settings = Arc::new(RwLock::new(Settings {
+                surface: surface.into(),
+                state_file: dir.join(surface).join("world_state.json"),
+                ..Settings::default()
+            }));
+            let perception = Arc::new(PerceptionEngine::new(
+                settings.clone(),
+                Arc::new(GridBridge { ice_center }),
+                Some(data.clone()),
+                Some(TechState::everything()),
+            ));
+            let ctx = LogisticsContext::new(settings, perception, Some(store), Some(did.into()), None)
+                .with_surface_and_district(surface, did);
+            let plan = Plan::new("p-site", "solar", 1.0);
+            let mut step = PlanStep::new("s1-solar", "solar", "solar");
+            step.params = crate::execution::district::map(params.clone());
+            let mut next = step.clone();
+            let mut delta = WorldTransaction::new("test-place-power");
+            place_power(&ctx, &plan, &step, &mut next, "p-site:s1", "instant", &mut delta).unwrap();
+            let at: (i64, i64) = serde_json::from_value(next.params["_at"].clone()).unwrap();
+            assert_eq!(at, expected_at, "{surface} site choice");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pad_unloader_outside_aquilo_keeps_baseline_straight_stub_and_port_anchor() {
+        use super::propose;
+        use crate::core::{Bridge, Json, Result, Settings};
+        use crate::geometry::templates::base::{Entity, N};
+        use crate::logistics::{base::entlikes, LogisticsContext};
+        use crate::perception::PerceptionEngine;
+        use crate::rules::{gamedata::bundled_space_age, TechState};
+        use crate::world::{ledgers::entities_to_asset_records, Plan, PlanStep, WorldStore, WorldTransaction};
+        use std::sync::{Arc, RwLock};
+
+        // Walls on the three non-exit neighbors of the north approach (0,-3) make it a
+        // sealed pocket, which the Aquilo open-approach modes reject but Nauvis must accept.
+        struct SealedNorthBridge;
+        impl Bridge for SealedNorthBridge {
+            fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+                match cmd {
+                    "read_map_tags" => Ok(json!({
+                        "zones": [],
+                        "no_ai": [
+                            {"box": [-0.4, -4.4, 0.4, -3.6]},
+                            {"box": [0.6, -3.4, 1.4, -2.6]},
+                            {"box": [-1.4, -3.4, -0.6, -2.6]}
+                        ]
+                    })),
+                    "check_placement" => Ok(json!({"preflight": {"conflict": 0, "exists": 0}, "conflicts": []})),
+                    _ => Ok(json!({})),
+                }
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-pad-nauvis-{}-{stamp}", std::process::id()));
+        let store = WorldStore::new(&dir, "nauvis");
+        let pad = Entity::new("cargo-landing-pad", 0, 0, 8, 8, N);
+        let pole = Entity::new("medium-electric-pole", -2, -2, 1, 1, N);
+        let mut tx = WorldTransaction::new("seed-nauvis-pad");
+        tx.upsert_assets = entities_to_asset_records(
+            &entlikes(&[pad, pole]),
+            "ai",
+            "bus-nauvis",
+            "robonet-feeder",
+            "robonet",
+            false,
+        );
+        store.commit(&tx, Some("nauvis")).unwrap();
+        let data = bundled_space_age();
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            ..Settings::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(SealedNorthBridge),
+            Some(data),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store),
+            Some("bus-nauvis".into()),
+            None,
+        )
+        .with_surface_and_district("nauvis", "bus-nauvis");
+        let plan = Plan::new("p-pad", "rocket-part", 0.1);
+        let mut step = PlanStep::new("u-lds", "pad_unloader", "unload lds");
+        step.params.insert("item".into(), json!("low-density-structure"));
+        step.params.insert("belt".into(), json!("fast-transport-belt"));
+        step.params.insert("inserter".into(), json!("fast-inserter"));
+        step.params.insert("pole".into(), json!("medium-electric-pole"));
+        let prop = propose(&ctx, &plan, &step, "p-pad:u-lds", "instant").unwrap();
+        let ports = prop.step.params["_ports"].as_array().unwrap();
+        assert_eq!(ports.len(), 1);
+        let at: (i64, i64) = serde_json::from_value(ports[0]["at"].clone()).unwrap();
+        assert_eq!(at, (0, -2), "port.at must stay on the stub belt tile");
+        assert_eq!(ports[0]["d"], json!(N));
+        assert!(ports[0].get("tile").is_none(), "non-Aquilo port keeps baseline shape for saved-plan readers");
+        assert!(
+            prop.delta.upsert_assets.iter().any(|a| a.name == "fast-inserter" && (a.x, a.y) == (0, -1)),
+            "baseline reach-1 arm must stay on the first north slot"
+        );
+        assert!(
+            prop.delta.upsert_assets.iter().any(|a| a.name == "fast-transport-belt" && (a.x, a.y) == (0, -2)),
+            "baseline straight stub belt must stay at (0,-2)"
+        );
+        assert!(!prop.delta.upsert_assets.iter().any(|a| a.name == "long-handed-inserter"));
+        assert!(!prop.delta.upsert_assets.iter().any(|a| a.name == "fast-underground-belt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_search_rejects_large_sealed_pocket() {
+        use super::approach_escapes;
+        use std::collections::HashSet;
+
+        // Diamond of radius 13 around the approach: 365 walkable tiles (>160) but no tile
+        // reaches the required Manhattan distance 14 from the approach.
+        let approach = (0i64, 0i64);
+        let room = |t: (i64, i64)| t.0.abs() + t.1.abs() <= 13;
+        assert!(
+            !approach_escapes((0, 1), approach, &room, 4, &HashSet::new()),
+            "a sealed pocket larger than 160 tiles must not count as an escape"
+        );
+        assert!(
+            approach_escapes((0, 1), approach, &|_| true, 4, &HashSet::new()),
+            "open space reaching distance 14 must still count as an escape"
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 [English](README.md) · **简体中文**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/saudademjj/factorio-ai-commander-space-age/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=fff&labelColor=0F172A)](https://github.com/saudademjj/factorio-ai-commander-space-age/actions/workflows/ci.yml)
+[![main CI](https://img.shields.io/github/actions/workflow/status/saudademjj/factorio-ai-commander-space-age/ci.yml?branch=main&style=flat-square&label=main%20CI&logo=githubactions&logoColor=fff&labelColor=0F172A)](https://github.com/saudademjj/factorio-ai-commander-space-age/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/saudademjj/factorio-ai-commander-space-age?style=flat-square&color=D97706&labelColor=0F172A)](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/latest)
 [![Factorio 2.1 + Space Age](https://img.shields.io/badge/Factorio-2.1%20%2B%20Space%20Age-D97706?style=flat-square&labelColor=0F172A)](https://factorio.com)
 [![Rust](https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=fff)](https://www.rust-lang.org)
@@ -20,6 +20,27 @@
 </div>
 
 在游戏聊天里敲一句 `@ai 建一条 30/min 红瓶产线`，或者从 Claude Code、Cursor 等 MCP 客户端接进来，游戏里的工程师就会自己算配比、铺传送带，再按设定放蓝图虚影或拿背包里的材料亲手建好，不走作弊指令。项目打包成原生 Rust 程序（`fai`、`fai-mcp` 和几个配套工具），再配一个轻量的 `factorio_ai_bridge` Lua 模组，不用额外装运行环境。
+
+## 太空时代进度 · 2026-12-17
+
+> **当前分支为开发快照 `dev/aquilo-stage15`。** 请用存档副本测试。它从 v113 之前的代码独立开发。正式局用的是 [`main`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/main)。
+
+**正式局已通过 16 个阶段中的 14 个。** 这局关闭了敌人，沿用前期存档，在 `fixed-v113` 上完成了第 14 阶段的 Gleba 远征，解锁了 Aquilo。期间有人手动下达货船调度和科研指令。第 15 阶段的 Aquilo 远征和第 16 阶段的太阳系边缘航行仍待验证。
+
+[`main`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/main) 上的 **v113** 改进了货船出发前的物资检查和矿场补建，也能处理科研腐烂物堆积、Vulcanus 石头副产物堵塞和 Fulgora 回收线卡死。要使用这版，请按[构建说明](docs/BUILDING.md)编译主分支并配套使用同一提交的模组。v113 是源码快照编号，下载页的安装包有独立版本号。
+
+### 开发分支
+
+以下四个分支均未通过完整游戏验收。表中记录的是各项最近一次测试，分支中还包含后续未验证的改动。
+
+| 分支 | 测试进展与待解决的问题 |
+| --- | --- |
+| [`dev/aquilo-stage15`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/dev/aquilo-stage15) | Aquilo 排练完成前 18 步。第 19 步（共 62 步）完成了 116 个子任务中的 114 个，仓库传送带与悬崖冲突。 |
+| [`dev/space-routes`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/dev/space-routes) | 目标是在燃料和氧化剂各达到容量的 90% 后才出发。经 Gleba 和 Fulgora 的路线各需验证 3 次往返。验证前请勿派船前往 Aquilo。 |
+| [`dev/oil-supply`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/dev/oil-supply) | 2 号火箭发射井附近的新支管使管线超长，导致炼油停产。修复后需验证火箭燃料产量达到每秒 0.12 个，且塑料和轻质结构产量不下降。 |
+| [`dev/fulgora-rail`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/dev/fulgora-rail) | Fulgora 两条铁路建成后，回收线在 36,000 刻内平均每秒消耗 40.4 份废料。目标为每秒 44 份，还需验证机车缺燃料和车厢混货后的自动恢复。 |
+
+公开仓包含 Rust 程序、Lua 模组和回归测试数据。上述战役使用的存档和外部控制脚本未随源码发布。
 
 ## 为什么用 Rust 重写
 
