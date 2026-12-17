@@ -3,7 +3,7 @@ use crate::core::{BuildMode, Error, Json, Result, Tile};
 use crate::logistics::{
     mining::is_supply_err,
     rail_direct::{missing_rail_techs, RailOpts, RailSupplier},
-    LogisticsContext,
+    LogisticsContext, Supplier,
 };
 use crate::world::{Plan, PlanStep, PlanRecord};
 use indexmap::IndexMap;
