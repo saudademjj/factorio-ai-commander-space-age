@@ -22,6 +22,25 @@
 
 Type `@ai build 30/min red science` in game chat, or connect from Claude Code, Cursor, or any other MCP client. An in-game engineer works out the ratios, routes the belts, and places the machines without cheats. Everything ships as native Rust binaries (`fai`, `fai-mcp`, and a few helpers) plus the `factorio_ai_bridge` Lua mod, with no runtime to install.
 
+## Space Age campaign · 2026-12-17
+
+**The campaign has cleared 14 of 16 stages.** The run continued from an existing save with enemies disabled. It finished the Gleba expedition on `fixed-v113` and unlocked Aquilo. An operator issued freight and research orders during the run. The Aquilo expedition (stage 15) and the trip to the solar system edge (stage 16) remain unverified.
+
+**v113** on [`main`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/main) improves freighter departure checks and mine replacement. It also repairs blocked lab spoilage belts, stone overflow on Vulcanus and stalled recycling loops on Fulgora. To use this snapshot, [build from source](docs/BUILDING.md) and use the mod from the same commit. Downloadable packages have a separate version number.
+
+### Development branches
+
+These snapshots include work in progress. The table reports the latest playtests. Subsequent edits still need an end-to-end run in Factorio.
+
+| Branch | Playtest results and remaining checks |
+| --- | --- |
+| [`dev/aquilo-stage15`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/dev/aquilo-stage15) | The Aquilo rehearsal cleared the first 18 steps. Step 19 of 62 completed 114 of 116 tasks before depot belts ran into cliffs. |
+| [`dev/space-routes`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/dev/space-routes) | The proposed departure rule requires both fuel and oxidizer to reach 90% capacity. Keep Aquilo ships docked until three round trips via Gleba and three via Fulgora succeed. |
+| [`dev/oil-supply`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/dev/oil-supply) | A new branch pipe near the second rocket silo exceeded the pipeline length limit and stopped refining. The fix must sustain at least 0.12 rocket fuel/s without reducing plastic or low density structure output. |
+| [`dev/fulgora-rail`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/dev/fulgora-rail) | With two rail lines on Fulgora, the recyclers consumed 40.4 scrap/s over 36,000 ticks. The target is 44/s, with automatic recovery from empty locomotive fuel tanks and mixed cargo. |
+
+The repository includes the Rust programs, Lua mod and regression fixtures. The campaign saves and external controller scripts are separate.
+
 ## Why Rust
 
 This is a rewrite of the [original Python version](https://github.com/saudademjj/factorio-ai-commander). Factory planning does real math: a linear program solves the recipe ratios, then A* routes belts tile by tile around whatever is already on the ground. The Rust rewrite runs the same algorithms on the same game data and produces identical layouts, tile for tile, much faster ([method and all numbers](docs/BENCHMARKS.md)):

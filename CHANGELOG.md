@@ -5,6 +5,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Space Age campaign build `fixed-v113` (2026-12-17)
+
+- Freighters check supplies before departure and can borrow stock reserved for other ships parked at the same home planet.
+- `plan_logistics` with `kind="check_mines"` checks the current district in detail and reports depleted or underperforming mines elsewhere. Set `spec.all=true` for a full check across districts. With `repair=true`, this also expands the repair scope.
+- Repairs clear lab spoilage, drain surplus stone into lava on Vulcanus and unblock scrap recycling loops on Fulgora.
+- The campaign reached the end of stage 14 on this source snapshot. See the [campaign notes](README.md) for the four experimental branches and their playtest limits.
+
 ### Added
 
 - `evolve_factory(action='electrify_smelting')` rebuilds a burner smelting line as a one-column electric line in its own bus slot. The module keeps its id, x, bus taps and feeds, so no lane or other module moves. The line's own mines and belts come down unless another line still taps them; in that case only the part in the new module's way is removed. A new ore mine is then built for the new inlet: right away in instant mode, otherwise the reply names the follow-up call. Belts and inserters that stay where the old module had them are rebuilt empty in instant mode, so leftover coal cannot block the ore. Call it without `module_id` to list candidates; pass `apply=false` to preview. The new line starts without modules or beacons, as the burner line had. It checks power headroom, district bounds and registered corridors first.
