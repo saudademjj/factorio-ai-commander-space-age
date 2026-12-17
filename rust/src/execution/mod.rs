@@ -1,4 +1,5 @@
 pub(crate) mod bootstrap;
+pub(crate) mod starter_line;
 pub(crate) mod byproduct_sink;
 pub(crate) mod lab_spoilage_sink;
 pub(crate) mod bots;

@@ -107,6 +107,11 @@ pub(super) fn execute(rt: &Runtime, args: &Parsed) -> Result<Json> {
     match action {
         "run" => {
             let id = id.ok_or_else(|| Error::Command("需要 plan_id".into()))?;
+            if args.p("retire_starter") == true {
+                return crate::execution::starter_line::retire(ctx, id,
+                    args.p("build_mode").as_str().and_then(BuildMode::parse),
+                    args.p("step_timeout_s").as_f64().unwrap());
+            }
             plan_run::run(
                 ctx,
                 id,
@@ -364,6 +369,18 @@ mod bootstrap_stage_schema_tests {
         let short_q = json!({"queue": ["t1","t2"]});
         let msg_prereq = describe_research_queue_failure("advanced-circuit", &short_q, &ts);
         assert!(msg_prereq.contains("plastics") && !msg_prereq.contains("已满"), "{msg_prereq}");
+    }
+
+    #[test]
+    fn starter_schema_rejects_unknown_forms_and_defaults_to_auto() {
+        let mut arg = json!({"goal_type":"production","spec":{"product":"automation-science-pack","rate":0.5}});
+        assert_eq!(parse_tool_args("plan_factory",&arg).unwrap().p("form"), "auto");
+        arg["spec"]["form"] = json!("compact");
+        assert!(parse_tool_args("plan_factory",&arg).is_ok());
+        arg["spec"]["form"] = json!("other");
+        assert!(parse_tool_args("plan_factory",&arg).is_err());
+        assert!(parse_tool_args("execute_plan",&json!({"plan_id":"p1","options":{"retire_starter":true}})).is_ok());
+        assert!(parse_tool_args("bootstrap_starter",&json!({"stage":"red_science","options":{"prepare_only":true}})).is_ok());
     }
 
     #[test]

@@ -1617,11 +1617,25 @@ fn plan_locked(
         .to_string(),
         _ => spec["product"].as_str().unwrap().to_string(),
     };
+    let mut form_reason = None;
+    if goal == "production" && product == super::starter_line::RED {
+        match super::starter_line::plan(ctx, spec, &existing, power_mode)? {
+            Ok(out) => return Ok(out),
+            Err(reason) => form_reason = Some(reason),
+        }
+    } else if spec["form"] == "compact" {
+        return Err(Error::Command("小产线只支持母星红瓶".into()));
+    }
     let closure_ingredients: IndexMap<String, f64> = lab_tech
         .as_ref()
         .map(|target| research_closure_ingredients(&tech, target))
         .unwrap_or_default();
     let packs: Vec<String> = closure_ingredients.keys().cloned().collect();
+    if goal == "research" {
+        if let Some(out) = super::starter_line::research(ctx, &existing, &packs, &product, spec)? {
+            return Ok(out);
+        }
+    }
     let head = if goal == "smelting" {
         store.with_snapshot(Some(&surf),|snap| super::lane_selection::starved_lanes(snap,Some(&product),None).into_iter().next())?
     } else { None };
@@ -2174,6 +2188,10 @@ fn plan_locked(
     };
     if let Some(from_did) = overflow_from {
         out["overflow_from"] = json!(from_did);
+    }
+    if let Some(reason) = form_reason {
+        out["form"] = json!("bus");
+        out["reason"] = json!(reason);
     }
     if let Some(rates) = pack_rates {
         out["packs"] = json!(rates);

@@ -1511,6 +1511,27 @@
      "dict_numeric_only": false
     },
     {
+     "name": "form",
+     "required": false,
+     "default": "auto",
+     "has_factory": false,
+     "factory": null,
+     "type": {
+      "kind": "literal",
+      "values": [
+       "auto",
+       "compact",
+       "bus"
+      ]
+     },
+     "constraints": {},
+     "alias": null,
+     "numeric": false,
+     "allows_bool": false,
+     "list_numeric_only": false,
+     "dict_numeric_only": false
+    },
+    {
      "name": "allow_duplicate",
      "required": false,
      "default": false,
@@ -7473,6 +7494,22 @@
      "dict_numeric_only": false
     },
     {
+     "name": "retire_starter",
+     "required": false,
+     "default": false,
+     "has_factory": false,
+     "factory": null,
+     "type": {
+      "kind": "bool"
+     },
+     "constraints": {},
+     "alias": null,
+     "numeric": false,
+     "allows_bool": true,
+     "list_numeric_only": false,
+     "dict_numeric_only": false
+    },
+    {
      "name": "wait_character",
      "required": false,
      "default": false,
@@ -8130,6 +8167,22 @@
      "alias": null,
      "numeric": true,
      "allows_bool": false,
+     "list_numeric_only": false,
+     "dict_numeric_only": false
+    },
+    {
+     "name": "prepare_only",
+     "required": false,
+     "default": false,
+     "has_factory": false,
+     "factory": null,
+     "type": {
+      "kind": "bool"
+     },
+     "constraints": {},
+     "alias": null,
+     "numeric": false,
+     "allows_bool": true,
      "list_numeric_only": false,
      "dict_numeric_only": false
     },

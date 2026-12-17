@@ -81,6 +81,9 @@ pub(crate) fn run_locked(
         .mode
         .unwrap_or_else(|| ctx.perception.build_policy().0)
         .as_str();
+    if plan.product == super::starter_line::START && mode == "ghost" {
+        return Err(Error::Command("红瓶小产线需要实体和工程师，请用 character 或 instant".into()));
+    }
     let instant_research = mode == "instant" && ctx.settings().instant_research;
     if !instant_research && !replay_existing {
         super::terrain::validate_science_terrain(ctx, &plan)?;
@@ -478,6 +481,10 @@ pub(crate) fn run_locked(
         }
     }
     let mut result = output(&plan, results, None);
+    if plan.product == super::starter_line::START && result["left"].as_array().is_some_and(Vec::is_empty) {
+        result["supplies"] = super::starter_line::supply(ctx, &plan, options.timeout)?;
+        return Ok(result);
+    }
     if !stone_overflows.is_empty() {
         result["stone_lava_sinks"] = json!(stone_overflows);
     }
