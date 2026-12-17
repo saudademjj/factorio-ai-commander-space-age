@@ -1,4 +1,4 @@
-//! Read-only search over charted chunks and compiled production goals.
+//! Read-only search over surveyed chunks and compiled production goals.
 use crate::core::{Error, Json, Result, Tile};
 use crate::geometry::solver::{solve_cargo, SolveRequest};
 use crate::logistics::fluid::{WELL_FULL, WELL_RATE};
@@ -10,13 +10,8 @@ type Rates = BTreeMap<String, f64>;
 fn dist(a: Tile, b: Tile) -> i64 {
     (a.0 - b.0).abs() + (a.1 - b.1).abs()
 }
-// The same Manhattan diameter for both historic and proposed endpoints.
-fn span(v: &[Tile]) -> i64 {
-    v.iter()
-        .flat_map(|&a| v.iter().map(move |&b| dist(a, b)))
-        .max()
-        .unwrap_or(0)
-}
+mod routes;
+use routes::{tree, Intake, Node};
 fn number(v: &Json) -> i64 {
     v.as_i64().unwrap_or_default()
 }
@@ -169,6 +164,7 @@ impl Lot {
 struct Feed {
     id: String,
     offset: i64,
+    original: Tile,
     rates: Rates,
     power: bool,
 }
@@ -176,6 +172,7 @@ struct Feed {
 struct Group {
     width: i64,
     feeds: Vec<Feed>,
+    plans: Vec<String>,
 }
 struct Demand {
     groups: Vec<Group>,
@@ -184,6 +181,24 @@ struct Demand {
     stages: Vec<Json>,
     baseline: Vec<Json>,
     oil: f64,
+    intakes: Vec<Intake>,
+    pumps: BTreeMap<String, Vec<Tile>>,
+    links: Vec<routes::Link>,
+    historic_pipes: Vec<Json>,
+    abandoned: Vec<Json>,
+    district_count: usize,
+    limit: i64,
+}
+
+fn reserve(groups: &mut Vec<Group>, pid: &str, width: i64, limit: i64) -> Result<usize> {
+    if width + 16 > limit {
+        return Err(error("整条产线超过分区上限"));
+    }
+    if groups.last().unwrap().width + width + 16 > limit {
+        groups.push(Group::default())
+    }
+    groups.last_mut().unwrap().plans.push(pid.to_owned());
+    Ok(groups.len() - 1)
 }
 
 fn demand(d: &Json, data: &GameData, max_width: i64) -> Result<Demand> {
@@ -222,8 +237,20 @@ fn demand(d: &Json, data: &GameData, max_width: i64) -> Result<Demand> {
             .unwrap_or(u64::MAX)
     });
     let mut destinations = BTreeMap::new();
+    let mut nodes = BTreeMap::new();
+    let mut intakes = vec![];
     for (pid, p) in ordered {
         let plan = &p["plan"];
+        let line_width: i64 = rows(&plan["steps"])
+            .iter()
+            .filter_map(|s| {
+                modules
+                    .get(format!("{pid}:{}", s["id"].as_str()?).as_str())
+                    .map(|m| m.0)
+            })
+            .sum();
+        let group = reserve(&mut groups, pid, line_width, max_width)?;
+        let begin = groups[group].width;
         kw += plan["power_kw"].as_f64().unwrap_or_default();
         for s in rows(&plan["steps"]) {
             let id = s["id"].as_str().ok_or_else(|| error("缺少计划步骤编号"))?;
@@ -231,11 +258,18 @@ fn demand(d: &Json, data: &GameData, max_width: i64) -> Result<Demand> {
                 .get(format!("{pid}:{id}").as_str())
                 .copied()
                 .unwrap_or_default();
-            if groups.last().unwrap().width != 0 && groups.last().unwrap().width + w > max_width {
-                groups.push(Group::default());
-            }
             let g = groups.last_mut().unwrap();
             let offset = g.width;
+            let y = number(
+                &d["district_data"][plan["district_id"].as_str().unwrap_or_default()]["bus_state"]
+                    ["B"],
+            );
+            let node = Node {
+                group,
+                offset: (offset + w / 2, 0),
+                original: (x + w / 2, y),
+            };
+            nodes.insert(format!("{pid}:{id}"), node);
             width += w;
             g.width += w;
             let is_power = s["kind"] == "power";
@@ -256,6 +290,30 @@ fn demand(d: &Json, data: &GameData, max_width: i64) -> Result<Demand> {
                         .as_f64()
                         .or_else(|| port["rate"].as_f64())
                         .unwrap_or_default();
+                    if matches!(
+                        item,
+                        "water" | "crude-oil" | "light-oil" | "heavy-oil" | "petroleum-gas"
+                    ) {
+                        let dx = if w > 0 {
+                            offset + (dest.0 - x).clamp(0, w - 1)
+                        } else {
+                            begin
+                        };
+                        let dy = (dest.1 - y).clamp(-35, 58);
+                        intakes.push(Intake {
+                            id: key.clone(),
+                            node: Node {
+                                original: dest,
+                                group,
+                                offset: (dx, dy),
+                            },
+                            plan: pid.clone(),
+                            fluid: item.into(),
+                            rate: q,
+                            refining: s["kind"] == "chemical_cell"
+                                && s["inputs"].get("crude-oil").is_some(),
+                        });
+                    }
                     if matches!(item, "water" | "crude-oil") {
                         *rates.entry(item.into()).or_default() += q;
                     }
@@ -275,6 +333,7 @@ fn demand(d: &Json, data: &GameData, max_width: i64) -> Result<Demand> {
                 }
                 let f = Feed {
                     id: key,
+                    original: dest,
                     offset: offset + (dest.0 - x).clamp(0, w),
                     rates: solids,
                     power: is_power,
@@ -302,20 +361,20 @@ fn demand(d: &Json, data: &GameData, max_width: i64) -> Result<Demand> {
             ));
         }
     }
+    let mut historic_pipes = vec![];
+    let mut abandoned = vec![];
     for (key, c) in d["spatial"]["corridors"]
         .as_object()
         .ok_or_else(|| error("缺少走廊"))?
     {
-        let Some(id) = key.strip_prefix("cor:belt:") else {
+        let pipe = key.starts_with("cor:pipe:");
+        let Some(id) = key
+            .strip_prefix("cor:belt:")
+            .or_else(|| key.strip_prefix("cor:pipe:"))
+        else {
             continue;
         };
         let parent = id.split(":ext:").next().unwrap();
-        if plans
-            .get(id.split(':').next().unwrap())
-            .is_some_and(|p| p["status"] == "abandoned")
-        {
-            continue;
-        }
         let mut ends = vec![];
         let mut actual = 0;
         for b in rows(&c["boxes"]) {
@@ -324,11 +383,27 @@ fn demand(d: &Json, data: &GameData, max_width: i64) -> Result<Demand> {
             actual += (z.0 - a.0).max(z.1 - a.1) + 1;
             ends.extend([a, z]);
         }
+        let row = json!({"id":id,"pipe":pipe,"actual":actual});
+        if plans
+            .get(id.split(':').next().unwrap())
+            .is_some_and(|p| p["status"] == "abandoned")
+        {
+            abandoned.push(row);
+            continue;
+        }
+        if pipe {
+            let mut row = row;
+            if let Some(&t) = destinations.get(id) {
+                row["tail"] = json!(ends.iter().max_by_key(|&&p| dist(p, t)));
+            }
+            historic_pipes.push(row);
+            continue;
+        }
         // The ledger stores unordered segments. Use their outer endpoints for extensions.
         let dest = *destinations
             .get(parent)
             .ok_or_else(|| error("找不到供料口"))?;
-        let mut terminals = mines.get(id).cloned().unwrap_or_default();
+        let mut terminals = routes::banks(mines.get(id).cloned().unwrap_or_default());
         let inferred = terminals.is_empty();
         let src = ends
             .iter()
@@ -344,7 +419,24 @@ fn demand(d: &Json, data: &GameData, max_width: i64) -> Result<Demand> {
             terminals.push(src);
         }
         terminals.push(target);
-        baseline.push(json!({"id":id,"terminals":terminals,"inferred":inferred,"actual":actual,"estimate":span(&terminals)}));
+        baseline.push(json!({"id":id,"terminals":terminals,"inferred":inferred,"actual":actual,"estimate":tree(&terminals)}));
+    }
+    // Drills added by a later extension can already be recorded against the parent.
+    let mut seen = BTreeMap::<String, Vec<Tile>>::new();
+    baseline.sort_by_key(|r| r["id"].as_str().unwrap_or_default().contains(":ext:"));
+    for r in &mut baseline {
+        let parent = r["id"]
+            .as_str()
+            .unwrap()
+            .split(":ext:")
+            .next()
+            .unwrap()
+            .to_owned();
+        let terminals = seen.entry(parent).or_default();
+        let before = tree(terminals);
+        terminals.extend(serde_json::from_value::<Vec<Tile>>(r["terminals"].clone())?);
+        r["standalone"] = r["estimate"].clone();
+        r["estimate"] = json!(tree(terminals) - before);
     }
     let oil = rates.get("crude-oil").copied().unwrap_or_default();
     Ok(Demand {
@@ -354,6 +446,18 @@ fn demand(d: &Json, data: &GameData, max_width: i64) -> Result<Demand> {
         stages,
         baseline,
         oil,
+        intakes,
+        pumps: routes::pump_sites(d),
+        links: routes::dependencies(d, &nodes),
+        historic_pipes,
+        abandoned,
+        district_count: d["district_data"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|v| v["bus_state"].is_object())
+            .count(),
+        limit: max_width,
     })
 }
 
@@ -364,6 +468,31 @@ fn near(m: &Map, name: &str, t: Tile) -> i64 {
         .map(|p| dist(t, p.at))
         .min()
         .unwrap_or(10000)
+}
+fn separation(used: &[Lot], candidate: Lot, links: &[&routes::Link], i: usize) -> i64 {
+    let center = |l: Lot| (l.at.0 + l.width / 2, l.at.1 + 36);
+    let near = used
+        .iter()
+        .map(|&l| dist(center(l), center(candidate)))
+        .min()
+        .unwrap_or(0);
+    let mut cost = near;
+    let pos = |node: Node| {
+        if node.group == i {
+            (
+                candidate.at.0 + 12 + node.offset.0,
+                candidate.at.1 + 36 + node.offset.1,
+            )
+        } else {
+            node.at(used)
+        }
+    };
+    for link in links {
+        if link.source.group != link.target.group && link.source.group.max(link.target.group) == i {
+            cost += dist(pos(link.source), pos(link.target)) * (link.rate.ceil() as i64);
+        }
+    }
+    cost
 }
 fn candidates(m: &Map, d: &Demand) -> Vec<Vec<Lot>> {
     let mut beam = vec![(0, Vec::<Lot>::new())];
@@ -391,12 +520,25 @@ fn candidates(m: &Map, d: &Demand) -> Vec<Vec<Lot>> {
         }
         lots.sort_by_key(|v| v.0);
         let mut next = vec![];
+        let links: Vec<_> = d
+            .links
+            .iter()
+            .filter(|l| l.source.group != l.target.group && l.source.group.max(l.target.group) == i)
+            .collect();
         for (score, used) in beam {
-            for &(price, l) in lots
-                .iter()
-                .filter(|(_, l)| used.iter().all(|a| !a.overlaps(l)))
-                .take(64)
-            {
+            let mut local = Vec::with_capacity(lots.len());
+            for &(price, l) in &lots {
+                if used.iter().any(|a| a.overlaps(&l)) {
+                    continue;
+                }
+                let cost = separation(&used, l, &links, i);
+                local.push((price + cost, l));
+            }
+            if local.len() > 48 {
+                local.select_nth_unstable_by_key(48, |(p, l)| (*p, l.at));
+                local.truncate(48);
+            }
+            for (price, l) in local {
                 let mut choices = used.clone();
                 choices.push(l);
                 next.push((score + price, choices));
@@ -418,7 +560,15 @@ fn candidates(m: &Map, d: &Demand) -> Vec<Vec<Lot>> {
 }
 
 // Rank oil and water access once. Each bus candidate adds its own trunk distance.
-fn refineries(m: &Map, oil: f64) -> Vec<(Lot, i64, Vec<usize>, f64)> {
+struct Refinery {
+    lot: Lot,
+    center: Tile,
+    water: Tile,
+    fields: Vec<usize>,
+    missing: f64,
+    raw: i64,
+}
+fn refineries(m: &Map, oil: f64) -> Vec<Refinery> {
     let mut out = vec![];
     if oil <= 0. {
         return out;
@@ -433,20 +583,30 @@ fn refineries(m: &Map, oil: f64) -> Vec<(Lot, i64, Vec<usize>, f64)> {
             .filter(|(_, p)| p.name == "crude-oil")
             .collect();
         fields.sort_by_key(|(_, p)| dist(p.at, center));
-        let Some(mut cost) = m.shore.iter().map(|&p| dist(p, center)).min() else {
+        let Some(&water) = m.shore.iter().min_by_key(|&&p| dist(p, center)) else {
             continue;
         };
         let mut need = oil;
         let mut selected = vec![];
         for (i, p) in fields {
-            cost += dist(center, p.at);
             selected.push(i);
             need -= p.capacity;
             if need <= 0. {
                 break;
             }
         }
-        out.push((l, cost, selected, need));
+        let mut points = vec![center];
+        for &idx in &selected {
+            points.extend_from_slice(&m.patches[idx].sites);
+        }
+        out.push(Refinery {
+            lot: l,
+            center,
+            water,
+            fields: selected,
+            missing: need.max(0.),
+            raw: tree(&points) + dist(center, water),
+        });
     }
     out
 }
@@ -455,9 +615,10 @@ fn evaluate(
     m: &Map,
     d: &Demand,
     mut lots: Vec<Lot>,
-    sites: &[(Lot, i64, Vec<usize>, f64)],
+    sites: &[Refinery],
+    fixed: bool,
 ) -> Option<Json> {
-    let origin = (lots[0].at.0 + 12, lots[0].at.1 + 36);
+    let origin = lots.first().map_or((0, 0), |l| (l.at.0 + 12, l.at.1 + 36));
     let mut route = vec![];
     let mut plants = vec![];
     let mut missing = Rates::new();
@@ -473,24 +634,30 @@ fn evaluate(
             jobs.push((f, (l.at.0 + 12 + f.offset, l.at.1 + 36)));
         }
     }
-    for f in &d.power {
-        let (score, plant, pt) = m
-            .shore
-            .iter()
-            .filter_map(|&pt| {
-                let base = (pt.0.div_euclid(32) * 32, pt.1.div_euclid(32) * 32);
-                let l = m.lot(base, 64, 32)?;
-                if lots.iter().any(|b| l.overlaps(b)) {
-                    return None;
-                }
-                let price = near(m, "coal", pt) * 5 + dist(pt, origin) / 7 + l.work() / 16;
-                Some((price, l, pt))
-            })
-            .min_by_key(|v| v.0)?;
-        wire += (dist(pt, origin) + 6) / 7;
-        plants.push(json!({"feed":f.id,"water_edge":pt,"score":score}));
-        lots.push(plant);
-        jobs.push((f, pt));
+    if fixed {
+        for f in d.groups.iter().flat_map(|g| &g.feeds).chain(&d.power) {
+            jobs.push((f, f.original));
+        }
+    } else {
+        for f in &d.power {
+            let (score, plant, pt) = m
+                .shore
+                .iter()
+                .filter_map(|&pt| {
+                    let base = (pt.0.div_euclid(32) * 32, pt.1.div_euclid(32) * 32);
+                    let l = m.lot(base, 64, 32)?;
+                    if lots.iter().any(|b| l.overlaps(b)) {
+                        return None;
+                    }
+                    let price = near(m, "coal", pt) * 5 + dist(pt, origin) / 7 + l.work() / 16;
+                    Some((price, l, pt))
+                })
+                .min_by_key(|v| v.0)?;
+            wire += (dist(pt, origin) + 6) / 7;
+            plants.push(json!({"feed":f.id,"water_edge":pt,"score":score}));
+            lots.push(plant);
+            jobs.push((f, pt));
+        }
     }
     for (f, target) in jobs {
         let mut ends = vec![target];
@@ -521,35 +688,64 @@ fn evaluate(
                 *missing.entry(name.clone()).or_default() += rest;
             }
         }
-        let length = span(&ends);
+        let lines = routes::belts(&f.rates);
+        let length = tree(&ends) * lines;
         total += length;
         if f.id.split(':').next() == Some(first_plan) {
             first += length;
         }
         route.push(
-            json!({"feed":f.id,"power":f.power,"to":target,"sources":supplies,"unserved":unserved,"estimate":length}),
+            json!({"feed":f.id,"power":f.power,"to":target,"sources":supplies,"unserved":unserved,"estimate":length,"lines":lines,"terminals":ends}),
+        );
+    }
+    let mut net = routes::water(d, m, (!fixed).then_some(lots.as_slice()));
+    if net.deficit > 0. {
+        missing.insert("water".into(), net.deficit);
+        net.deficit = 0.;
+    }
+    if fixed {
+        routes::fixed_oil(d, m, false, &mut net);
+        if net.deficit > 1e-6 {
+            missing.insert("crude-oil".into(), net.deficit);
+        }
+        return Some(
+            json!({"belts":total,"ore":total,"cross":0,"pipes":net.total,"estimate":total+net.total,
+            "districts":d.district_count,"field_count":net.fields,"shortfall":missing,"allocations":route,"pipe_routes":net.rows}),
         );
     }
     let mut oil = vec![];
-    let mut pipe = 0;
     let mut refinery = None;
     if d.oil > 0. {
-        let trunk = |l: &Lot| dist((l.at.0 + 48, l.at.1 + 32), origin);
-        let (l, cost, selected, need) = sites
+        let mut consumers = BTreeMap::new();
+        for p in &d.intakes {
+            if p.fluid != "water" && !p.refining {
+                consumers
+                    .entry((p.node.group, &p.fluid))
+                    .or_insert_with(|| p.node.at(&lots));
+            }
+        }
+        let site = sites
             .iter()
-            .filter(|(l, ..)| lots.iter().all(|b| !b.overlaps(l)))
-            .min_by_key(|(l, cost, ..)| trunk(l) + cost + l.work())?;
-        refinery = Some(l.at);
-        pipe = cost + trunk(l);
-        for &i in selected {
+            .filter(|s| lots.iter().all(|b| !b.overlaps(&s.lot)))
+            .min_by_key(|s| {
+                s.raw + s.lot.work() + consumers.values().map(|&t| dist(t, s.center)).sum::<i64>()
+            })?;
+        refinery = Some(site.lot.at);
+        for &i in &site.fields {
             let p = &m.patches[i];
             oil.push(json!({"at":p.at,"wells":p.sites,"rate":p.capacity}));
         }
-        lots.push(*l);
-        if *need > 0. {
-            missing.insert("crude-oil".into(), *need);
+        routes::hub(&mut net, d, &lots, site, m);
+        lots.push(site.lot);
+        if site.missing > 1e-6 {
+            missing.insert("crude-oil".into(), site.missing);
         }
     }
+    let pipe = net.total;
+    let (cross, added, transfers) = routes::transfers(&d.links, &lots);
+    flow += added;
+    let ore = total;
+    total += cross;
     let terrain = lots.iter().map(Lot::work).sum::<i64>();
     let startup = first as f64 * 1.5 / 1.25 + dist(origin, (0, 0)) as f64 / 8.9;
     let work = lots.iter().map(|l| l.cost.wet).sum::<i64>();
@@ -568,7 +764,8 @@ fn evaluate(
         .collect();
     Some(
         json!({"origin":origin,"score":score,"feasible":missing.is_empty(),"shortfall":missing,
-     "estimate":total,"districts":d.groups.len(),"fields":oil,"refinery":refinery,"power_sites":plants,"allocations":route,"lots":bounds,
+     "estimate":total+pipe,"ore":ore,"cross":cross,"belts":total,"pipes":pipe,"pipe_routes":net.rows,"transfers":transfers,
+     "districts":d.groups.len(),"width_limit":d.limit,"groups":d.groups.iter().map(|g|json!({"plans":g.plans,"width":g.width})).collect::<Vec<_>>(),"field_count":net.fields,"fields":oil,"refinery":refinery,"power_sites":plants,"allocations":route,"lots":bounds,
      "components":{"flow_distance":flow,"terrain":terrain,"landfill":work,"cliffs":cliffs,"unused_width":extra,"startup_seconds":startup,
       "wire_poles":wire,"pipe_distance":pipe,"deficit_penalty":100000.*deficit}}),
     )
@@ -583,7 +780,7 @@ fn clears_gate(v: &Json, reference: i64) -> bool {
 
 pub fn analyze(ledger: &Json, chunks: &[Json], data: &GameData) -> Result<Json> {
     let map = Map::read(chunks)?;
-    let d = demand(ledger, data, 352)?;
+    let d = demand(ledger, data, 1152)?;
     let sites = refineries(&map, d.oil);
     // Re-solve cumulative item targets independently of the installed module capacities.
     let mut targets = indexmap::IndexMap::new();
@@ -612,15 +809,21 @@ pub fn analyze(ledger: &Json, chunks: &[Json], data: &GameData) -> Result<Json> 
     }
     let mut ranked: Vec<_> = candidates(&map, &d)
         .into_iter()
-        .filter_map(|v| evaluate(&map, &d, v, &sites))
+        .filter_map(|v| evaluate(&map, &d, v, &sites, false))
         .collect();
-    for width in [256, 480, 640] {
+    for width in [576, 768, 960, 1344] {
         let alternative = demand(ledger, data, width)?;
         ranked.extend(
             candidates(&map, &alternative)
                 .into_iter()
-                .filter_map(|v| evaluate(&map, &alternative, v, &sites)),
+                .filter_map(|v| evaluate(&map, &alternative, v, &sites, false)),
         );
+    }
+    let mut by_width = BTreeMap::new();
+    for r in &ranked {
+        let len = number(&r["estimate"]);
+        let best = by_width.entry(number(&r["width_limit"])).or_insert(len);
+        *best = (*best).min(len);
     }
     ranked.sort_by(|a, b| {
         a["score"]
@@ -631,12 +834,23 @@ pub fn analyze(ledger: &Json, chunks: &[Json], data: &GameData) -> Result<Json> 
     let mut seen = BTreeSet::new();
     ranked.retain(|v| seen.insert(v["origin"].to_string()));
     ranked.truncate(3);
-    let actual = d.baseline.iter().map(|v| number(&v["actual"])).sum::<i64>();
+    let mut live = routes::water(&d, &map, None);
+    routes::fixed_oil(&d, &map, true, &mut live);
+    let live_belts = d.baseline.iter().map(|v| number(&v["actual"])).sum::<i64>();
+    let live_pipes = d
+        .historic_pipes
+        .iter()
+        .map(|v| number(&v["actual"]))
+        .sum::<i64>();
+    let actual = live_belts + live_pipes;
+    let fixed = evaluate(&map, &d, vec![], &sites, true).ok_or_else(|| error("不能重新分配"))?;
     let reference = d
         .baseline
         .iter()
         .map(|v| number(&v["estimate"]))
         .sum::<i64>();
+    let live_estimated_belts = reference;
+    let reference = reference + live.total;
     let pass = ranked.first().is_some_and(|v| clears_gate(v, reference));
     let patches: Vec<_> = map
         .patches
@@ -644,13 +858,68 @@ pub fn analyze(ledger: &Json, chunks: &[Json], data: &GameData) -> Result<Json> 
         .map(|p| json!({"at":p.at,"name":p.name,"tiles":p.sites.len(),"capacity":p.capacity}))
         .collect();
     Ok(
-        json!({"lp":projections,"surveyed_chunks":map.cells.len(),"patches":patches,"stages":d.stages,"required":d.rates,"baseline":d.baseline,"actual":actual,"reference":reference,"top":ranked,"pass":pass}),
+        json!({"lp":projections,"surveyed_chunks":map.cells.len(),"patches":patches,"stages":d.stages,"required":d.rates,"baseline":d.baseline,"pipe_corridors":d.historic_pipes,"abandoned":d.abandoned,
+        "actual":actual,"live":{"belts":live_belts,"pipes":live_pipes,"districts":d.district_count,"field_count":live.fields,
+        "estimated_belts":live_estimated_belts,"estimated_pipes":live.total,"pipe_routes":live.rows},"reallocated":fixed,"best_length_by_width":by_width,
+        "dependencies":d.links.iter().map(|l|json!({"from":l.from,"to":l.to,"item":l.item,"rate":l.rate,"inferred":l.inferred})).collect::<Vec<_>>(),"reference":reference,"top":ranked,"pass":pass}),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keep_whole_plans_inside_the_margin() {
+        let mut groups = vec![Group {
+            width: 88,
+            ..Group::default()
+        }];
+        assert_eq!(reserve(&mut groups, "p21", 530, 576).unwrap(), 1);
+        assert!(reserve(&mut groups, "p21", 530, 544).is_err());
+        let d = json!({"plans":{"p1":{"plan":{"steps":[{"id":"a"}]}},"p21":{"plan":{"steps":[{"id":"b"},{"id":"c"}]}}},"district_data":{"d":{"bus_state":{"modules":[{"id":"p1:a","width":88},{"id":"p21:b","width":300},{"id":"p21:c","width":230}]}}},"spatial":{"corridors":{}}});
+        let demand = demand(&d, &crate::rules::gamedata::bundled_space_age(), 576).unwrap();
+        assert_eq!(
+            demand.groups.iter().map(|g| g.width).collect::<Vec<_>>(),
+            vec![88, 530]
+        );
+    }
+    #[test]
+    fn history_and_reassignment_charge_identical_branches() {
+        let d = json!({"plans":{"p1":{"status":"done","plan":{"steps":[{"id":"s1","params":{"_ports":[{"kind":"in","port":"in","items":["coal","iron-ore"],"at":[0,0],"rate":0.5}]}}]}}},
+        "district_data":{},"spatial":{"corridors":{"cor:belt:p1:s1:in":{"boxes":[{"x0":1,"x1":4,"y0":2,"y1":3}]}}},
+        "assets":{"assets":{"a":{"name":"electric-mining-drill","module_id":"p1:s1:in","x":0,"y":20},"b":{"name":"electric-mining-drill","module_id":"p1:s1:in","x":20,"y":0},"c":{"name":"electric-mining-drill","module_id":"p1:s1:in","x":-20,"y":0}}}});
+        let d = demand(&d, &crate::rules::gamedata::bundled_space_age(), 576).unwrap();
+        let mut m = Map::default();
+        for (name, at) in [
+            ("coal", (0, 20)),
+            ("iron-ore", (20, 0)),
+            ("iron-ore", (-20, 0)),
+        ] {
+            m.patches.push(Patch {
+                name: name.to_string(),
+                at,
+                capacity: if name == "coal" { 0.5 } else { 0.25 },
+                sites: vec![at],
+            });
+        }
+        let fixed = evaluate(&m, &d, vec![], &[], true).unwrap();
+        let new = evaluate(
+            &m,
+            &d,
+            vec![Lot {
+                at: (-12, -36),
+                width: 96,
+                height: 96,
+                cost: Cell::default(),
+            }],
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(d.baseline[0]["estimate"], 60);
+        assert_eq!(fixed["belts"], d.baseline[0]["estimate"]);
+        assert_eq!(new["belts"], fixed["belts"]);
+    }
     #[test]
     fn incomplete_or_twenty_percent_is_not_a_pass() {
         assert!(!clears_gate(&json!({"feasible":false,"estimate":65}), 100));
