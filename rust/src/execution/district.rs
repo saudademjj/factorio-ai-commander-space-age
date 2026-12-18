@@ -981,7 +981,8 @@ mod tests {
         assert!(-483 + width - 12 >= 206);
         assert_eq!(pick(width, &[main]), None);
         assert_eq!(pick(width, &[BoxI::new(202,-180,205,-177)]), None);
-        assert_eq!(pick(width, &[BoxI::new(230,-180,240,-177)]), Some((-483,-154)));
+        assert_eq!(pick(width, &[BoxI::new(230,-180,240,-177)]), None);
+        assert_eq!(pick(width, &[BoxI::new(245,-180,255,-177)]), Some((-483,-154)));
     }
 
     #[test]

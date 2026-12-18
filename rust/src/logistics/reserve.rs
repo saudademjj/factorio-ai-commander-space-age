@@ -9,11 +9,11 @@ const KEY: &str = "east_reserve";
 // 实测各组 549、398、358、599 格，最大值向上对齐半个区块。
 const WIDTH: i64 = 608;
 
-// Silo and platform together used 689 and 696 tiles. Include the lease's
-// eight-tile growth margin and align to a full chunk.
+// End-to-end leases measured 713 and 721 tiles (including the west apron).
+// Round the larger footprint up to a full chunk, then subtract the apron.
 pub(crate) fn width(id: &str) -> i64 {
     match id.strip_prefix("bus-").unwrap_or(id) {
-        "nauvis-orbit" => (696 + 8 + 31) / 32 * 32,
+        "nauvis-orbit" => (721 + 31) / 32 * 32 - 12,
         _ => WIDTH,
     }
 }
@@ -53,7 +53,7 @@ pub(crate) fn update(meta: &mut Map, new: bool, bounds: BoxI, origin: i64, obsta
     } else if end < origin + planned {
         "东侧有障碍，缩短预留"
     } else if planned > WIDTH {
-        "发射井和平台共用 696 格，加 8 格扩建余量"
+        "实测最大总宽 721 格，按区块取整至 736 格，含原点以西 12 格"
     } else {
         "按实测最大组宽度向上取整"
     };
@@ -210,6 +210,13 @@ fn choose(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn orbit_reserves_the_entire_larger_lease_including_its_apron() {
+        let origin = 130;
+        let end = origin + width("bus-nauvis-orbit");
+        assert_eq!(end - (origin - 12), 736);
+        assert_eq!(end - 839, 15);
+    }
     #[test]
     fn east_reserve_releases_only_an_idle_district() {
         let mut s = crate::world::WorldSnapshot::default();
