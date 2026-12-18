@@ -6266,8 +6266,13 @@ mod research_bottleneck_guard_tests {
         );
         let orbit = IndexMap::from([("iron-plate".into(), 3.0), ("copper-plate".into(), 3.0)]);
         let late = IndexMap::from([("iron-plate".into(), 3.0)]);
-        for (id, origin, lanes) in [("bus-orbit", (0, 0), &orbit), ("bus-late", (400, 0), &late)] {
+        for (id, origin, lanes) in [("bus-orbit", (0, 0), &orbit), ("bus-late", (800, 0), &late)] {
             let items: Vec<String> = lanes.keys().cloned().collect();
+            if id == "bus-late" {
+                // The original site occupies the first district's east reserve.
+                let err = district::init(&ctx.with_district(id), Some((400, 0)), &items, lanes, None).unwrap_err();
+                assert!(err.to_string().contains("向东扩到"), "{err}");
+            }
             district::init(&ctx.with_district(id), Some(origin), &items, lanes, None).unwrap();
         }
         assert_eq!(ctx.active_district_id(), "bus-late");
