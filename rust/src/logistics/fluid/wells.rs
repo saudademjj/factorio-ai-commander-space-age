@@ -1,25 +1,106 @@
 //! 只调整母星新油井的候选，不改变已建管口或跨区接入权限。
 use super::*;
 
-// 同等需求下，用需要几条独立干管近似拆分油田的代价。
-pub(crate) fn field_cost(distance: f64, capacity: f64, remaining: f64) -> f64 {
-    distance * (remaining / capacity.max(0.01)).ceil().max(1.)
+type Well = (i64, i64, f64);
+type Pump = (Entity, Tile, f64);
+
+// Try every field as the first trunk. Charge each additional branch to the same tree.
+pub(crate) fn field_order(
+    groups: &[Vec<(Tile, f64)>],
+    target: Tile,
+    need: f64,
+    pending: f64,
+) -> Vec<usize> {
+    let enough = |g: &Vec<(Tile, f64)>, rate| g.iter().map(|w| w.1).sum::<f64>() + 1e-9 >= rate;
+    let budget = if groups.iter().any(|g| enough(g, pending)) {
+        pending
+    } else {
+        need
+    };
+    let single = groups.iter().any(|g| enough(g, budget));
+    let mut best = None;
+    for (start, g) in groups.iter().enumerate() {
+        if g.is_empty() || single && !enough(g, budget) {
+            continue;
+        }
+        let mut points = vec![target];
+        let mut demand = budget;
+        let mut order = vec![];
+        let mut length = 0;
+        while demand > 1e-9 {
+            let next = groups
+                .iter()
+                .enumerate()
+                .filter(|(j, g)| {
+                    !g.is_empty() && !order.contains(j) && (!order.is_empty() || *j == start)
+                })
+                .map(|(j, g)| {
+                    let mut tree = points.clone();
+                    let mut left = demand;
+                    for &(tile, rate) in g {
+                        if rate <= 0. {
+                            continue;
+                        }
+                        tree.push(tile);
+                        left -= rate;
+                        if left <= 1e-9 {
+                            break;
+                        }
+                    }
+                    (crate::geometry::rectilinear_tree(&tree), j, tree, left)
+                })
+                .min_by_key(|v| v.0);
+            let Some((cost, j, tree, left)) = next else {
+                break;
+            };
+            length = cost;
+            order.push(j);
+            points = tree;
+            demand = left;
+        }
+        let key = (length, order.len());
+        if best.as_ref().is_none_or(|(k, _)| key < *k) {
+            best = Some((key, order));
+        }
+    }
+    best.map(|(_, order)| order).unwrap_or_default()
 }
 
-type Well = (i64, i64, f64);
-fn rank(ws: &mut Vec<Well>, target: Tile, remaining: f64) {
-    let mut groups = group_wells_by_proximity(ws, 64);
-    groups.sort_by(|a, b| {
-        let cost = |g: &[Well]| {
-            let cap = g
-                .iter()
-                .map(|v| 2f64.max(v.2 * WELL_RATE / WELL_FULL))
-                .sum();
-            field_cost(dist_i((g[0].0, g[0].1), target), cap, remaining)
-        };
-        cost(a).total_cmp(&cost(b))
-    });
-    *ws = groups.into_iter().flatten().collect()
+pub(super) fn select(
+    groups: Vec<Vec<Pump>>,
+    target: Tile,
+    need: f64,
+    remaining: f64,
+) -> (Vec<Pump>, f64) {
+    let ports: Vec<_> = groups
+        .iter()
+        .map(|g| g.iter().map(|p| (p.1, p.2)).collect())
+        .collect();
+    let order = field_order(&ports, target, need, remaining);
+    let mut chosen = vec![];
+    let mut total = 0.;
+    for &j in &order {
+        for p in &groups[j] {
+            chosen.push(p.clone());
+            total += p.2;
+            if total + 1e-9 >= need {
+                break;
+            }
+        }
+        if total + 1e-9 >= need {
+            break;
+        }
+    }
+    if order.len() > 1 {
+        let mut points = vec![target];
+        points.extend(chosen.iter().map(|p| p.1));
+        eprintln!(
+            "原油口 {target:?} 单个可建井群不足 {need:.2}/s，合并 {} 群，含连接管估长 {} 格",
+            order.len(),
+            crate::geometry::rectilinear_tree(&points)
+        );
+    }
+    (chosen, total)
 }
 
 fn pending<'a>(plans: impl Iterator<Item = &'a crate::world::PlanRecord>) -> f64 {
@@ -68,15 +149,6 @@ impl FluidSupplier<'_> {
         list.retain(|&(x, y, _)| !occupied.contains(&(x, y)));
         Ok(list)
     }
-
-    pub(super) fn prioritize(&self, ws: &mut Vec<Well>, target: Tile, remaining: f64) {
-        rank(ws, target, remaining);
-        eprintln!(
-            "原油口 {target:?} 待供含余量 {remaining:.2}/s，可选 {} 口，首选 {:?}",
-            ws.len(),
-            ws.first()
-        );
-    }
 }
 
 // 2.1.24 core/prototypes/utility-constants.lua 为 320，按项目的 300 格设计限值留余量。
@@ -121,11 +193,27 @@ mod tests {
     }
     #[test]
     fn well_budget_can_prefer_a_shared_field() {
-        let mut wells = vec![(110, 0, 300000.), (190, 0, 600000.), (205, 0, 600000.)];
-        rank(&mut wells, (0, 0), 9.);
-        assert_eq!(wells[0].0, 110);
-        rank(&mut wells, (0, 0), 32.);
-        assert_eq!(wells[0].0, 190);
+        let groups = vec![
+            vec![((110, 0), 10.)],
+            vec![((190, 0), 20.), ((205, 0), 20.)],
+        ];
+        assert_eq!(field_order(&groups, (0, 0), 9., 9.), [0]);
+        assert_eq!(field_order(&groups, (0, 0), 9., 32.), [1]);
+        let actual = vec![vec![((-190, -194), 9.)], vec![((-720, -239), 32.)]];
+        assert_eq!(field_order(&actual, (-290, -200), 30., 50.), [1]);
+    }
+    #[test]
+    fn well_budget_counts_branches_and_interfield_links() {
+        let groups = vec![vec![((10, 0), 5.), ((10, 60), 5.)], vec![((40, 0), 10.)]];
+        assert_eq!(field_order(&groups, (0, 0), 10., 10.), [1]);
+        let groups = vec![
+            vec![((-40, 0), 5.)],
+            vec![((60, 0), 5.)],
+            vec![((130, 0), 5.)],
+        ];
+        let picked = field_order(&groups, (0, 0), 10., 10.);
+        assert_eq!(picked.len(), 2);
+        assert!(picked.contains(&0) && picked.contains(&1));
     }
     #[test]
     fn well_budget_checks_the_joined_network() {

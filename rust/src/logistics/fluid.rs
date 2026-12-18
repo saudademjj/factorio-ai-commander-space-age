@@ -799,7 +799,7 @@ impl<'a> FluidSupplier<'a> {
         let data = self.data();
         let shared = lease.is_none() && fluid == CRUDE && resource == CRUDE && canonical_planet(&self.c.surface()) == "nauvis";
         let remaining = if shared { self.demand(need) } else { need };
-        let mut ws = if shared && remaining > need + CAP_SLACK { self.survey(target)? } else { self.wells(target,resource)? };
+        let mut ws = if shared { self.survey(target)? } else { self.wells(target,resource)? };
         if !skip_wells.is_empty() || !skip_clusters.is_empty() {
             ws.retain(|&(x, y, _)| {
                 !skip_wells.contains(&(x, y))
@@ -830,7 +830,6 @@ impl<'a> FluidSupplier<'a> {
         }
         let wd = |w: &(i64, i64, f64)| dist_f((w.0 as f64, w.1 as f64), tf);
         safe.sort_by(|a, b| wd(a).total_cmp(&wd(b)));
-        if shared && remaining > need + CAP_SLACK { self.prioritize(&mut safe,target,remaining); }
         unsafe_.sort_by(|a, b| (-a.0).total_cmp(&-b.0).then(wd(&a.1).total_cmp(&wd(&b.1))));
         let mut taken: HashSet<Tile> = HashSet::new();
         let mut outs: HashSet<Tile> = HashSet::new();
@@ -840,11 +839,14 @@ impl<'a> FluidSupplier<'a> {
             if batch.is_empty() || *total >= need - 1e-9 {
                 return Ok(());
             }
-            let sub = &batch[..batch.len().min(40)];
+            let sub = if shared { batch } else { &batch[..batch.len().min(40)] };
+            let mut fields = vec![];
+            let missing = need - *total;
             for group in group_wells_by_proximity(sub, 64) {
                 if *total >= need - 1e-9 {
                     break;
                 }
+                let mut field = vec![];
                 let xs: Vec<i64> = group.iter().map(|w| w.0).collect();
                 let ys: Vec<i64> = group.iter().map(|w| w.1).collect();
                 let bx = (xs.iter().min().unwrap() - 6, ys.iter().min().unwrap() - 6, xs.iter().max().unwrap() + 7, ys.iter().max().unwrap() + 7);
@@ -872,14 +874,20 @@ impl<'a> FluidSupplier<'a> {
                     }
                     let Some((_, d, o)) = best else { continue };
                     let y = 2f64.max(WELL_RATE * w.2 / WELL_FULL);
-                    chosen.push((make(&data, "pumpjack", cx - 1, cy - 1, d)?.role(&fluid_role(fluid)), o, y));
+                    let pump = (make(&data, "pumpjack", cx - 1, cy - 1, d)?.role(&fluid_role(fluid)), o, y);
+                    if shared { field.push(pump); } else { chosen.push(pump); *total += y; }
                     taken.extend(foot);
                     outs.insert(o);
-                    *total += y;
                     if *total >= need - 1e-9 {
                         break;
                     }
                 }
+                if !field.is_empty() { fields.push(field); }
+            }
+            if shared {
+                let (pumps, capacity) = wells::select(fields, target, missing, remaining - *total);
+                chosen.extend(pumps);
+                *total += capacity;
             }
             Ok(())
         };
@@ -1445,6 +1453,10 @@ impl<'a> FluidSupplier<'a> {
         let mut av = avoid.clone();
         av.extend(tiles_of(world));
         let (chosen, total) = self.pick_pumpjacks((py_round0(cx), py_round0(cy)), need, &av, fluid, resource)?;
+        if fluid == CRUDE && canonical_planet(&self.c.surface()) == "nauvis"
+            && chosen.iter().any(|(pj,_,_)| !pjs.iter().any(|e| (e.x-pj.x).abs().max((e.y-pj.y).abs()) <= 64)) {
+            return Err(supply_err("原井群余量不足，改为独立选井，避免跨油田接管"));
+        }
         let mut planned: Vec<Entity> = Vec::new();
         let mut branches: Vec<Vec<Entity>> = Vec::new();
         for (pj, o, _) in &chosen {

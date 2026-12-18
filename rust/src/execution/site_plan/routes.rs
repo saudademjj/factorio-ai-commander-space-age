@@ -1,29 +1,7 @@
 //! All estimates use rectilinear terminal trees, independent of corridor tiling.
 use super::*;
 
-pub(super) fn tree(points: &[Tile]) -> i64 {
-    if points.is_empty() {
-        return 0;
-    }
-    let mut best = vec![i64::MAX; points.len()];
-    best[0] = 0;
-    let mut total = 0;
-    for _ in points {
-        let (i, w) = best
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, n)| *n >= 0)
-            .min_by_key(|(_, n)| *n)
-            .unwrap();
-        total += w;
-        best[i] = -1;
-        for (j, d) in best.iter_mut().enumerate() {
-            *d = (*d).min(dist(points[i], points[j]));
-        }
-    }
-    total
-}
+pub(super) use crate::geometry::rectilinear_tree as tree;
 
 // One terminal per local drill bank, just as the allocator uses one per patch.
 pub(super) fn banks(drills: Vec<Tile>) -> Vec<Tile> {
@@ -320,15 +298,16 @@ pub(super) fn fixed_oil(d: &Demand, m: &Map, live: bool, net: &mut Pipes) {
             }
         } else {
             let mut need = i.rate;
-            let mut rank: Vec<_> = m
+            let rank: Vec<_> = m
                 .patches
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| p.name == "crude-oil")
                 .collect();
-            let cost = |k:usize,p:&Patch| crate::logistics::fluid::wells::field_cost(
-                dist(i.node.original,p.at) as f64, available[k], remaining * crate::logistics::fluid::MARGIN);
-            rank.sort_by(|(j,a),(k,b)| cost(*j,a).total_cmp(&cost(*k,b)));
+            let groups: Vec<_> = rank.iter().map(|(k,p)| vec![(p.at,available[*k])]).collect();
+            let order = crate::logistics::fluid::wells::field_order(
+                &groups, i.node.original, need, remaining * crate::logistics::fluid::MARGIN);
+            let rank = order.into_iter().map(|j| rank[j]);
             remaining -= i.rate;
             for (k, p) in rank {
                 if available[k] <= 0. {
