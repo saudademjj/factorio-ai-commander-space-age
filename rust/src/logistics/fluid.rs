@@ -815,12 +815,17 @@ impl<'a> FluidSupplier<'a> {
         let shared = lease.is_none() && fluid == CRUDE && resource == CRUDE && canonical_planet(&self.c.surface()) == "nauvis";
         let remaining = if shared { self.demand(need) } else { need };
         let mut ws = if shared { self.survey(target)? } else { self.wells(target,resource)? };
+        let policy = if resource == CRUDE && canonical_planet(&self.c.surface()) == "nauvis" {
+            self.oil_policy()
+        } else { wells::WellPolicy::default() };
+        self.add_assigned(&policy, &mut ws)?;
+        ws.retain(|&(x,y,_)| policy.permitted((x,y)));
         if !skip_wells.is_empty() || !skip_clusters.is_empty() {
             ws.retain(|&(x, y, _)| {
                 !skip_wells.contains(&(x, y))
-                    && !skip_clusters
+                    && (policy.assigned() || !skip_clusters
                         .iter()
-                        .any(|&(cx, cy)| (x - cx).abs() <= 48 && (y - cy).abs() <= 48)
+                        .any(|&(cx, cy)| (x - cx).abs() <= 48 && (y - cy).abs() <= 48))
             });
         }
         if let Some(b) = lease {
@@ -846,7 +851,6 @@ impl<'a> FluidSupplier<'a> {
         let wd = |w: &(i64, i64, f64)| dist_f((w.0 as f64, w.1 as f64), tf);
         safe.sort_by(|a, b| wd(a).total_cmp(&wd(b)));
         unsafe_.sort_by(|a, b| (-a.0).total_cmp(&-b.0).then(wd(&a.1).total_cmp(&wd(&b.1))));
-        let future = super::reserve::planned(&self.c);
         let mut taken: HashSet<Tile> = HashSet::new();
         let mut outs: HashSet<Tile> = HashSet::new();
         let mut chosen: Vec<(Entity, Tile, f64)> = Vec::new();
@@ -907,16 +911,14 @@ impl<'a> FluidSupplier<'a> {
             }
             Ok(())
         };
-        let (free,reserved):(Vec<_>,Vec<_>)=safe.into_iter().partition(|&(x,y,_)|
-            !future.iter().any(|b|b.expanded(2).contains_tile((x,y))));
-        try_batch(&free, &mut taken, &mut outs, &mut chosen, &mut total)?;
-        if total < need - 1e-9 && !reserved.is_empty() {
-            eprintln!("待建区外安全油井供给 {total:.2}/s 不足 {need:.2}/s，尝试预留地内油井");
-            try_batch(&reserved,&mut taken,&mut outs,&mut chosen,&mut total)?;
-        }
-        if lease.is_none() && total < need - 1e-9 && !unsafe_.is_empty() {
-            let b: Vec<(i64, i64, f64)> = unsafe_.iter().map(|x| x.1).collect();
-            try_batch(&b, &mut taken, &mut outs, &mut chosen, &mut total)?;
+        // Reserve the assigned field first. Only the shortage after terrain,
+        // existing pumps, unreachable outlets and earlier attempts may spill over.
+        let (primary, other) = policy.batches(safe);
+        let (risk_primary, risk_other) = policy.batches(unsafe_.into_iter().map(|v| v.1).collect());
+        for (batch, risky) in [(&primary, false), (&risk_primary, true), (&other, false), (&risk_other, true)] {
+            if total + 1e-9 >= need { break; }
+            if risky && lease.is_some() { continue; }
+            try_batch(batch, &mut taken, &mut outs, &mut chosen, &mut total)?;
         }
         if chosen.is_empty() {
             return Err(supply_err(format!("{} 井上放不下抽油机（地形或建筑挡着）", resource)));
@@ -1789,6 +1791,11 @@ impl<'a> FluidSupplier<'a> {
                 }
                 let mut ddu = IndexMap::new();
                 ddu.insert(self.sup.store_key(), Value::Object(recs));
+                if fluid == CRUDE {
+                    if let Some(record) = self.oil_policy().record(&planned) {
+                        ddu.insert(format!("_oil_supply:{sid}"), record);
+                    }
+                }
                 self.c.commit_logistics_artifacts(CommitArgs {
                     description: format!("fluid_supply:{}", sid),
                     corridor_id: Some(format!("cor:pipe:{}", sid)),

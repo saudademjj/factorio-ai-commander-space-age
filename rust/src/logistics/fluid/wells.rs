@@ -119,7 +119,129 @@ fn pending<'a>(plans: impl Iterator<Item = &'a crate::world::PlanRecord>) -> f64
         .sum()
 }
 
+#[derive(Default)]
+pub(super) struct WellPolicy {
+    field: Option<Tile>,
+    members: HashSet<Tile>,
+    blocked: Vec<crate::core::BoxI>,
+}
+impl WellPolicy {
+    fn from_snapshot(s: &crate::world::WorldSnapshot, id: &str) -> Self {
+        use crate::logistics::reserve;
+        let mut blocked = reserve::leases(s, Some(id));
+        blocked.extend(reserve::pending(s, Some(id)));
+        let plan = s.district_data.get(reserve::PLAN);
+        let site = plan.and_then(|p| {
+            p["sites"].get(id).or_else(|| {
+                // Replanning only lists future districts. Keep the original assignment
+                // for a district that has already been built.
+                if !s.spatial.districts.contains_key(id) {
+                    return None;
+                }
+                p["history"]
+                    .as_array()?
+                    .iter()
+                    .rev()
+                    .find_map(|h| h["sites"].get(id))
+            })
+        });
+        let oil = site.map(|v| &v["oil"]).unwrap_or(&Value::Null);
+        let field = serde_json::from_value(oil["field"].clone()).ok();
+        let members = serde_json::from_value(oil["positions"].clone()).unwrap_or_default();
+        Self {
+            field,
+            members,
+            blocked,
+        }
+    }
+    pub(super) fn assigned(&self) -> bool {
+        self.field.is_some()
+    }
+    fn belongs(&self, p: Tile) -> bool {
+        if self.members.is_empty() {
+            // Legacy plans recorded the first well, but no membership list.
+            return self
+                .field
+                .is_some_and(|(x, y)| (x - p.0).abs().max((y - p.1).abs()) <= 64);
+        }
+        self.members.contains(&p)
+    }
+    pub(super) fn permitted(&self, p: Tile) -> bool {
+        !self.blocked.iter().any(|b| b.contains_tile(p))
+    }
+    pub(super) fn batches(&self, ws: Vec<Well>) -> (Vec<Well>, Vec<Well>) {
+        ws.into_iter()
+            .filter(|&(x, y, _)| self.permitted((x, y)))
+            .partition(|&(x, y, _)| self.belongs((x, y)))
+    }
+    pub(super) fn record(&self, entities: &[Entity]) -> Option<Json> {
+        let wells: Vec<_> = entities
+            .iter()
+            .filter(|p| p.name == "pumpjack")
+            .map(|p| (p.x + 1, p.y + 1))
+            .collect();
+        if wells.is_empty() {
+            return None;
+        }
+        let off: Vec<_> = wells
+            .iter()
+            .filter(|&&pt| self.assigned() && !self.belongs(pt))
+            .collect();
+        let reason = (!off.is_empty()).then_some(
+            "指定油田当前可接入的空井产能不足，已排除占用、禁建和接管失败的井，按原规则补选",
+        );
+        Some(json!({"field":self.field,"selected":wells,"outside":off,"fallback_reason":reason}))
+    }
+}
+
 impl FluidSupplier<'_> {
+    pub(super) fn oil_policy(&self) -> WellPolicy {
+        let id = self.c.active_district_id();
+        self.c
+            .with_snap(|s| WellPolicy::from_snapshot(s, &id))
+            .unwrap_or_default()
+    }
+
+    // The district inlet may be beyond the normal local survey, especially
+    // when the platform extends east. Query the exact assigned field as well.
+    pub(super) fn add_assigned(&self, policy: &WellPolicy, ws: &mut Vec<Well>) -> Result<()> {
+        let Some((x, y)) = policy.field else {
+            return Ok(());
+        };
+        let walls = self.well_walls()?;
+        let mut seen: HashSet<_> = ws.iter().map(|w| (w.0, w.1)).collect();
+        self.c.with_snap(|s| {
+            seen.extend(
+                s.assets
+                    .assets
+                    .values()
+                    .filter(|e| e.name == "pumpjack")
+                    .map(|e| (e.x + 1, e.y + 1)),
+            )
+        });
+        let r = self.c.bridge().call(
+            "resource_entities",
+            json!({"area":[[x-65,y-65],[x+66,y+66]],"name":CRUDE,"surface":self.c.surface()}),
+        )?;
+        for w in lua_list(&r["entities"]) {
+            let (Some(x), Some(y), Some(amount)) =
+                (as_f64(&w["x"]), as_f64(&w["y"]), as_f64(&w["amount"]))
+            else {
+                continue;
+            };
+            let (x, y) = (x.floor() as i64, y.floor() as i64);
+            if policy.belongs((x, y))
+                && seen.insert((x, y))
+                && !walls
+                    .iter()
+                    .any(|b| b.0 <= x + 1 && x - 1 < b.2 && b.1 <= y + 1 && y - 1 < b.3)
+            {
+                ws.push((x, y, amount));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn demand(&self, need: f64) -> f64 {
         let unmet = self
             .c
@@ -170,6 +292,50 @@ pub(super) fn added_extent(before: &FluidReport, after: &FluidReport) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assigned_southeast_field_precedes_a_closer_well() {
+        use crate::logistics::reserve;
+        let mut s = crate::world::WorldSnapshot::default();
+        let id = "bus-nauvis-blue";
+        s.district_data.insert(
+            reserve::PLAN.into(),
+            json!({"sites":{(id):{"oil":{"field":[365,166],"positions":[[365,166],[362,168]]}}}}),
+        );
+        let policy = WellPolicy::from_snapshot(&s, id);
+        let (primary, fallback) = policy.batches(vec![(-189, -193, 322737.), (362, 168, 300000.)]);
+        assert_eq!(primary, [(362, 168, 300000.)]);
+        assert_eq!(fallback, [(-189, -193, 322737.)]);
+        let pj = make(
+            &crate::rules::gamedata::bundled(),
+            "pumpjack",
+            -190,
+            -194,
+            0,
+        )
+        .unwrap();
+        assert!(policy.record(&[pj]).unwrap()["fallback_reason"].is_string());
+    }
+
+    #[test]
+    fn another_lease_rejects_wells_with_or_without_assignment() {
+        use crate::logistics::reserve;
+        for assigned in [true, false] {
+            let mut s = crate::world::WorldSnapshot::default();
+            let id = "bus-nauvis-blue";
+            let mut sites =
+                json!({"bus-nauvis-orbit":{"area":{"x0":-915,"y0":-207,"x1":-179,"y1":-111}}});
+            if assigned {
+                sites[id] = json!({"oil":{"field":[-189,-193],"positions":[[-189,-193]]}});
+            }
+            s.district_data
+                .insert(reserve::PLAN.into(), json!({"sites":sites}));
+            let policy = WellPolicy::from_snapshot(&s, id);
+            let (a, b) = policy.batches(vec![(-189, -193, 322737.), (362, 168, 300000.)]);
+            assert!(a.is_empty());
+            assert_eq!(b, [(362, 168, 300000.)]);
+        }
+    }
+
     #[test]
     fn well_budget_uses_open_requests_only() {
         let mut p = crate::world::Plan::new("p1", "plastic-bar", 1.);
