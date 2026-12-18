@@ -474,7 +474,7 @@ fn invalid(
 ) -> Result<Option<String>> {
     if let Some(b) = obstacles
         .iter()
-        .find(|b| b.overlaps(&site.area.expanded(4)))
+        .find(|b| b.overlaps(&site.area))
     {
         return Ok(Some(format!("预留地有新增占用 {b:?}")));
     }
@@ -633,7 +633,9 @@ fn select_or_replan(
     } else {
         "首次统一规划未建工业区".into()
     };
+    let started = std::time::Instant::now();
     let mut plan = replan()?;
+    plan["elapsed_s"] = json!(started.elapsed().as_secs_f64());
     let mut history = previous
         .and_then(|p| p["history"].as_array())
         .cloned()
@@ -641,7 +643,7 @@ fn select_or_replan(
     if let Some(changes) = plan["transitions"].as_array() {
         history.extend(changes.iter().cloned());
     }
-    history.push(json!({"trigger":id,"reason":reason,"level":plan["level"],"sites":plan["sites"],"cost":plan["cost"],"rates":plan["rates"]}));
+    history.push(json!({"trigger":id,"reason":reason,"level":plan["level"],"sites":plan["sites"],"cost":plan["cost"],"rates":plan["rates"],"elapsed_s":plan["elapsed_s"],"rank":plan["rank"],"attempts":plan["attempts"]}));
     plan["history"] = Json::Array(history);
     let at = if known && plan["level"] != 3 {
         Some(serde_json::from_value(plan["sites"][id]["origin"].clone())?)
@@ -986,6 +988,25 @@ mod tests {
         .unwrap();
         assert_eq!(at, Some(picks[0].origin));
         assert!(update.is_none());
+    }
+
+    #[test]
+    fn coal_belt_touching_the_north_edge_keeps_the_military_site() {
+        let planned=site(MILITARY,(169,-475),300,(87,-77),&Rates::new(),&Sources::default());
+        let plan=json!({"sites":{(MILITARY):planned}});
+        let belt=BoxI::new(328,-512,370,-511);
+        let (at,update)=select_or_replan(Some(&plan),MILITARY,&[belt],|b|{
+            let mut grid=Grid::new(b.x0,b.y0,b.x1,b.y1);
+            grid.cells.fill(b'.');
+            Ok(grid)
+        },||panic!("outside the half-open lease")).unwrap();
+        assert_eq!(at,Some((169,-475)));
+        assert!(update.is_none());
+        let (_,update)=select_or_replan(Some(&plan),MILITARY,&[BoxI::new(328,-511,370,-510)],
+            |_|panic!("inside lease"),||Ok(plan.clone())).unwrap();
+        let updated=update.unwrap();
+        assert!(updated["history"][0]["reason"].as_str().unwrap().contains("328"));
+        assert!(updated["history"][0]["elapsed_s"].is_number());
     }
 
     #[test]
