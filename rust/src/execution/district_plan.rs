@@ -228,11 +228,13 @@ fn candidates(
     if grid.h < 96 || grid.w < width {
         return Ok(vec![]);
     }
-    for j in (0..=grid.h - 96).step_by(4) {
+    // A strip can end exactly at a cliff. Sampling just one residue modulo
+    // four misses legal origins, including both sites in the old blue save.
+    for j in 0..=grid.h - 96 {
         if j % 64 == 0 {
             crate::core::taskctl::checkpoint()?;
         }
-        for i in (0..=grid.w - width).step_by(4) {
+        for i in 0..=grid.w - width {
             if !plain.free(i, j, width) {
                 continue;
             }
@@ -304,16 +306,38 @@ fn invalid(
     }))
 }
 
-fn solve(ctx: &LogisticsContext, main: Tile, ids: &[&str], obstacles: &[BoxI]) -> Result<Json> {
-    let (x, y) = main;
-    let grid = ctx.scan_grid(x - 1024, y - 1024, x + 1024, y + 1024)?;
-    let sources = sources(ctx, main, &grid)?;
-    let plain = Plain::new(&grid);
+struct Survey {
+    grid: Grid,
+    plain: Plain,
+    sources: Sources,
+}
+
+impl Survey {
+    fn scan(ctx: &LogisticsContext, main: Tile) -> Result<Self> {
+        let (x, y) = main;
+        let grid = ctx.scan_grid(x - 1024, y - 1024, x + 1024, y + 1024)?;
+        let sources = sources(ctx, main, &grid)?;
+        let plain = Plain::new(&grid);
+        Ok(Self {
+            grid,
+            plain,
+            sources,
+        })
+    }
+}
+
+fn solve(
+    ctx: &LogisticsContext,
+    main: Tile,
+    ids: &[&str],
+    obstacles: &[BoxI],
+    survey: &Survey,
+) -> Result<Json> {
     let mut rates = BTreeMap::new();
     for &id in ids {
         let r = requirements(id, &ctx.data(), &ctx.tech())?;
         for (item, rate) in &r {
-            if *rate > 0. && sources[item].is_empty() {
+            if *rate > 0. && survey.sources[item].is_empty() {
                 return Err(Error::Command(format!(
                     "无法规划 {id}，扫描范围内没有 {item} 供应点"
                 )));
@@ -321,31 +345,58 @@ fn solve(ctx: &LogisticsContext, main: Tile, ids: &[&str], obstacles: &[BoxI]) -
         }
         rates.insert(id, r);
     }
-    // Relax only the initial dry strip, never the lease or its east reservation.
-    for rank in 0..3 {
+    pick_sites(main, ids, obstacles, survey, &rates)
+}
+
+fn pick_sites(
+    main: Tile,
+    ids: &[&str],
+    obstacles: &[BoxI],
+    survey: &Survey,
+    rates: &BTreeMap<&str, Rates>,
+) -> Result<Json> {
+    let mut attempts = vec![];
+    // Retain the 300 and 160 tile dry-strip options of auto_origin.
+    // Only the initial dry strip gets shorter, never the full east reserve.
+    for rank in 0..5 {
         let mut groups = vec![];
+        let mut counts = BTreeMap::new();
         for &id in ids {
             let width = match id {
-                ORBIT => [696, 640, 420],
-                BLUE => [368, 300, 300],
-                _ => [340, 300, 300],
+                ORBIT => [696, 640, 420, 300, 160],
+                BLUE => [368, 300, 300, 300, 160],
+                _ => [340, 300, 300, 300, 160],
             }[rank];
-            groups.push(candidates(
-                id, &grid, &plain, obstacles, main, &rates[id], &sources, width,
-            )?);
+            let options = candidates(
+                id,
+                &survey.grid,
+                &survey.plain,
+                obstacles,
+                main,
+                &rates[id],
+                &survey.sources,
+                width,
+            )?;
+            counts.insert(id, options.len());
+            groups.push(options);
+            if groups.last().is_some_and(Vec::is_empty) {
+                break;
+            }
         }
-        if groups.iter().any(Vec::is_empty) {
+        attempts.push(json!({"rank":rank,"candidates":counts}));
+        if groups.len() != ids.len() || groups.iter().any(Vec::is_empty) {
             continue;
         }
         if let Some(picks) = choose(&groups) {
             let total: f64 = picks.iter().map(|s| s.cost).sum();
             let sites: BTreeMap<_, _> = ids.iter().copied().zip(picks).collect();
             return Ok(json!({"main":main,"rates":rates,"sites":sites,"cost":total,
-                "candidate_counts":ids.iter().zip(&groups).map(|(&id,c)|(id,c.len())).collect::<BTreeMap<_,_>>(),"rank":rank}));
+                "candidate_counts":counts,"rank":rank,"attempts":attempts}));
         }
     }
     Err(Error::Command(format!(
-        "没有能同时容纳 {ids:?} 及东扩范围的母星区域"
+        "没有能同时容纳 {ids:?} 及东扩范围的母星区域，逐档候选 {}",
+        Json::Array(attempts)
     )))
 }
 
@@ -428,7 +479,10 @@ pub(super) fn origin(
         id,
         &obstacles,
         |b| ctx.scan_grid(b.x0, b.y0, b.x1, b.y1),
-        || solve(ctx, main, &remaining, &obstacles),
+        || {
+            let survey = Survey::scan(ctx, main)?;
+            solve(ctx, main, &remaining, &obstacles, &survey)
+        },
     )?;
     if let Some(plan) = update {
         let mut tx = WorldTransaction::new(format!("plan_districts:{id}"));
@@ -443,6 +497,35 @@ pub(super) fn origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_blue_joint_plan_finds_both_300_tile_strips_off_the_sample_grid() {
+        let mut grid = Grid::new(43, -901, 843, -597);
+        grid.cells.fill(b'X');
+        for (x, y) in [(84, -721), (130, -833)] {
+            for yy in y - 36..y + 60 {
+                let i = (yy - grid.y0) as usize * grid.w + (x - grid.x0) as usize;
+                grid.cells[i..i + 300].fill(b'.');
+            }
+        }
+        let survey = Survey {
+            plain: Plain::new(&grid),
+            grid,
+            sources: Sources::from([
+                ("crude-oil".into(), vec![(130, -900)]),
+                ("stone".into(), vec![(234, -721)]),
+            ]),
+        };
+        let rates = BTreeMap::from([
+            (ORBIT, Rates::from([("crude-oil".into(), 10.)])),
+            (MILITARY, Rates::from([("stone".into(), 1.)])),
+        ]);
+        let p = pick_sites((87, -77), &[ORBIT, MILITARY], &[], &survey, &rates).unwrap();
+        assert_eq!(p["rank"], 3);
+        assert_eq!(p["sites"][ORBIT]["origin"], json!([130, -833]));
+        assert_eq!(p["sites"][MILITARY]["origin"], json!([84, -721]));
+        assert_eq!(p["sites"][ORBIT]["area"]["x1"], 854);
+    }
     fn fixture() -> (Site, Site, Site, Site) {
         let main = (87, -77);
         let oil = Sources::from([(
