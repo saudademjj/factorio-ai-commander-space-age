@@ -9,7 +9,7 @@ use crate::geometry::{
     },
 };
 use crate::logistics::{
-    base::pump_tile_ok, fluid::FluidSupplier, reserve, LogisticsContext, Supplier,
+    base::pump_tile_ok, fluid::{self, FluidSupplier, MARGIN, CRUDE}, reserve, LogisticsContext, Supplier,
 };
 use crate::perception::scanner::{is_free_ch, Grid};
 use crate::rules::{gamedata::GameData, TechState};
@@ -33,7 +33,55 @@ const RAW: [&str; 6] = [
     "water",
 ];
 type Rates = BTreeMap<String, f64>;
-type Sources = BTreeMap<String, Vec<Tile>>;
+#[derive(Default)]
+struct Sources {
+    points: BTreeMap<String, Vec<Tile>>,
+    fields: Vec<Field>,
+}
+
+struct Field {
+    wells: Vec<Tile>,
+    capacity: f64,
+}
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+struct OilSupply {
+    field: Tile,
+    wells: usize,
+    nearest: Tile,
+    capacity: f64,
+    reserved: f64,
+}
+
+fn oil_fields(wells: &[(i64,i64,f64)]) -> Vec<Field> {
+    fluid::group_wells_by_proximity(wells,64).into_iter().map(|group| Field {
+        capacity: group.iter().map(|w|fluid::well_capacity(w.2)).sum(),
+        wells: group.into_iter().map(|(x,y,_)|(x,y)).collect(),
+    }).collect()
+}
+
+impl Sources {
+    fn oil(&self, inlet: Tile, rate: f64) -> impl Iterator<Item=OilSupply> + '_ {
+        let reserved = rate * MARGIN;
+        self.fields.iter().filter(move |f| f.capacity + 1e-9 >= reserved).map(move |f| OilSupply {
+            field: f.wells[0],
+            wells: f.wells.len(),
+            nearest: *f.wells.iter().min_by_key(|&&p|distance(p,inlet)).unwrap(),
+            capacity: f.capacity,
+            reserved,
+        })
+    }
+}
+
+#[cfg(test)]
+impl<const N:usize> From<[(String,Vec<Tile>);N]> for Sources {
+    fn from(v:[(String,Vec<Tile>);N])->Self {
+        let mut points=BTreeMap::from(v);
+        let wells=points.remove(CRUDE).unwrap_or_default().into_iter()
+            .map(|(x,y)|(x,y,600_000.)).collect::<Vec<_>>();
+        Self{points,fields:oil_fields(&wells)}
+    }
+}
 
 fn requirements(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<Rates> {
     use super::planning::forecast_inputs;
@@ -68,7 +116,7 @@ fn requirements(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<Rate
 
 fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources> {
     let mut sup = Supplier::new(ctx.clone())?;
-    let mut out = Sources::new();
+    let mut out = Sources::default();
     for item in RAW {
         let sites = match item {
             "water" => {
@@ -95,11 +143,11 @@ fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources>
                 }
                 shore.into_values().collect()
             }
-            "crude-oil" => FluidSupplier::new(ctx.clone(), &mut sup)
-                .survey(center)?
-                .into_iter()
-                .map(|(x, y, _)| (x, y))
-                .collect(),
+            CRUDE => {
+                let wells=FluidSupplier::new(ctx.clone(), &mut sup).survey(center)?;
+                out.fields=oil_fields(&wells);
+                continue;
+            },
             _ => sup
                 .clusters(item, center, 768)?
                 .iter()
@@ -111,7 +159,7 @@ fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources>
                 })
                 .collect(),
         };
-        out.insert(item.into(), sites);
+        out.points.insert(item.into(), sites);
     }
     Ok(out)
 }
@@ -123,6 +171,8 @@ struct Site {
     dry_width: i64,
     cost: f64,
     distances: BTreeMap<String, i64>,
+    #[serde(default)]
+    oil: Option<OilSupply>,
 }
 
 fn distance(a: Tile, b: Tile) -> i64 {
@@ -136,6 +186,7 @@ fn site(id: &str, at: Tile, width: i64, main: Tile, rates: &Rates, sources: &Sou
     let bus = distance(middle, main);
     let mut distances = BTreeMap::from([("bus-main".into(), bus)]);
     let mut cost = 0.;
+    let mut oil = None;
     for (item, rate) in rates {
         if *rate <= 0. {
             continue;
@@ -146,11 +197,16 @@ fn site(id: &str, at: Tile, width: i64, main: Tile, rates: &Rates, sources: &Sou
         } else {
             middle
         };
-        let d = sources[item]
-            .iter()
-            .map(|&p| distance(p, inlet))
-            .min()
-            .expect("positive demands have a surveyed source");
+        let source=if item==CRUDE {
+            let selected=sources.oil(inlet,*rate).min_by_key(|f|distance(f.nearest,inlet))
+                .expect("oil capacity checked before enumerating origins");
+            let tile=selected.nearest;
+            oil=Some(selected);
+            tile
+        } else {
+            *sources.points[item].iter().min_by_key(|&&p|distance(p,inlet)).expect("surveyed source")
+        };
+        let d=distance(source,inlet);
         distances.insert(item.clone(), d);
         cost += rate * (d + bus) as f64;
     }
@@ -160,6 +216,7 @@ fn site(id: &str, at: Tile, width: i64, main: Tile, rates: &Rates, sources: &Sou
         dry_width: width,
         cost,
         distances,
+        oil,
     }
 }
 
@@ -226,7 +283,22 @@ fn candidates(
             }
         }
     }
-    let mut options: Vec<_> = best.into_values().collect();
+    let mut options=vec![];
+    for s in best.into_values() {
+        // Retain alternate fields: the nearest two reservations may not fit together.
+        if let Some(first)=&s.oil {
+            let inlet=if id==ORBIT {s.origin} else {(s.origin.0+s.dry_width/2,s.origin.1)};
+            for alt in sources.oil(inlet,rates[CRUDE]).filter(|f|f.field!=first.field) {
+                let mut other=s.clone();
+                let d=distance(inlet,alt.nearest);
+                other.cost+=rates[CRUDE]*(d-s.distances[CRUDE]) as f64;
+                other.distances.insert(CRUDE.into(),d);
+                other.oil=Some(alt);
+                options.push(other);
+            }
+        }
+        options.push(s);
+    }
     options.sort_by(|a, b| a.cost.total_cmp(&b.cost).then(a.origin.cmp(&b.origin)));
     Ok(options)
 }
@@ -248,6 +320,10 @@ fn choose(groups: &[Vec<Site>]) -> Option<Vec<Site>> {
             }
             if picked.iter().any(|p| p.area.expanded(4).overlaps(&s.area)) {
                 continue;
+            }
+            if let Some(oil)=&s.oil {
+                let used:f64=picked.iter().filter_map(|p|p.oil.as_ref()).filter(|p|p.field==oil.field).map(|p|p.reserved).sum();
+                if used+oil.reserved>oil.capacity+1e-9 { continue; }
             }
             picked.push(s);
             visit(rest, picked, cost + s.cost, best);
@@ -312,7 +388,12 @@ fn solve(
     for &id in ids {
         let r = requirements(id, &ctx.data(), &ctx.tech())?;
         for (item, rate) in &r {
-            if *rate > 0. && survey.sources[item].is_empty() {
+            if *rate<=0. {continue;}
+            if item==CRUDE {
+                if survey.sources.oil(main,*rate).next().is_none() {
+                    return Err(Error::Command(format!("没有可用油田满足 {id} 的 {:.2}/s 预留量",rate*MARGIN)));
+                }
+            } else if survey.sources.points[item].is_empty() {
                 return Err(Error::Command(format!(
                     "无法规划 {id}，扫描范围内没有 {item} 供应点"
                 )));
@@ -352,7 +433,7 @@ fn pick_sites(
                 &survey.sources,
                 width,
             )?;
-            counts.insert(id, options.len());
+            counts.insert(id, options.iter().map(|s|s.origin).collect::<std::collections::BTreeSet<_>>().len());
             groups.push(options);
             if groups.last().is_some_and(Vec::is_empty) {
                 break;
@@ -599,6 +680,31 @@ mod tests {
         assert_eq!(p["sites"][MILITARY]["origin"], json!([84, -721]));
         assert_eq!(p["sites"][ORBIT]["area"]["x1"], 854);
     }
+    #[test]
+    fn orbital_demand_excludes_the_nearest_single_well() {
+        // The scanner recorded the other eight wells as one aggregate.
+        // Its nearest known built well is (1090,-688).
+        let src=Sources{fields:oil_fields(&[(-189,-193,322737.),(1077,-685,392076.),(1079,-706,407741.),(1090,-688,5072938.)]),..Sources::default()};
+        let rates=Rates::from([(CRUDE.into(),46.794872)]);
+        let s=site(ORBIT,(33,-708),300,(87,-77),&rates,&src);
+        let oil=s.oil.unwrap();
+        assert_eq!(oil.field,(1077,-685));
+        assert!(oil.capacity>=oil.reserved);
+        assert_eq!(s.distances[CRUDE],1048);
+    }
+
+    #[test]
+    fn shared_field_must_cover_both_reservations() {
+        let src=Sources{fields:oil_fields(&[(0,0,1_800_000.),(500,0,600_000.)]),..Sources::default()};
+        let orbit=site(ORBIT,(0,0),300,(0,0),&Rates::from([(CRUDE.into(),48.)]),&src);
+        let blue=|x|site(BLUE,(x,200),300,(0,0),&Rates::from([(CRUDE.into(),5.)]),&src);
+        let a=blue(-150);
+        let b=blue(350);
+        assert!(choose(&[vec![orbit.clone()],vec![a.clone()]]).is_none());
+        let p=choose(&[vec![orbit],vec![a,b]]).unwrap();
+        assert_eq!(p[1].oil.as_ref().unwrap().field,(500,0));
+    }
+
     fn fixture() -> (Site, Site, Site, Site) {
         let main = (87, -77);
         let oil = Sources::from([(

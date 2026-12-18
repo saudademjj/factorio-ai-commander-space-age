@@ -889,7 +889,7 @@ impl<'a> FluidSupplier<'a> {
                         }
                     }
                     let Some((_, d, o)) = best else { continue };
-                    let y = 2f64.max(WELL_RATE * w.2 / WELL_FULL);
+                    let y = well_capacity(w.2);
                     let pump = (make(&data, "pumpjack", cx - 1, cy - 1, d)?.role(&fluid_role(fluid)), o, y);
                     if shared { field.push(pump); } else { chosen.push(pump); *total += y; }
                     taken.extend(foot);
@@ -2121,7 +2121,11 @@ fn pole_covers_entity(spot: Tile, pole: &crate::rules::gamedata::Pole, entity: &
         && cy + sd > entity.y as f64 + 0.25
 }
 
-fn group_wells_by_proximity(wells: &[(i64, i64, f64)], max_span: i64) -> Vec<Vec<(i64, i64, f64)>> {
+pub(crate) fn well_capacity(amount: f64) -> f64 {
+    2f64.max(WELL_RATE * amount / WELL_FULL)
+}
+
+pub(crate) fn group_wells_by_proximity(wells: &[(i64, i64, f64)], max_span: i64) -> Vec<Vec<(i64, i64, f64)>> {
     let mut groups: Vec<Vec<(i64, i64, f64)>> = Vec::new();
     for &w in wells {
         if let Some(group) = groups
