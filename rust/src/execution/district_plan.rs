@@ -2,7 +2,7 @@
 //! Only sites are reserved. A district becomes real through the usual bus transaction.
 use crate::core::{BoxI, Error, Json, Result, Tile};
 use crate::geometry::{
-    solver::{self, SolveRequest},
+
     templates::{
         base::{E, N, S, W},
         platform::{prepare_ground_supply, prepare_starter_ground_supply},
@@ -18,6 +18,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const BLUE: &str = "bus-nauvis-blue";
 const MILITARY: &str = "bus-nauvis-military";
@@ -34,61 +35,35 @@ const RAW: [&str; 6] = [
 type Rates = BTreeMap<String, f64>;
 type Sources = BTreeMap<String, Vec<Tile>>;
 
-fn requirements(id: &str, data: &GameData, tech: &TechState) -> Result<Rates> {
-    // Target rates follow the two research orders and the first science platform.
-    // The recipe solver accounts for co-products, cracking and furnace fuel.
-    let mut goals = IndexMap::new();
-    if id == ORBIT {
-        let platform =
-            if tech.techs.contains_key("space-platform") && !tech.researched("space-platform") {
-                prepare_starter_ground_supply("science", 900., 10, "nauvis")?
-            } else {
-                prepare_ground_supply("science", 900., 10, "nauvis", data)?
-            };
-        goals = platform.depot.rates;
-        goals.insert("rocket-part".into(), 0.15);
-    } else {
-        let (pack, research, labs) = if id == BLUE {
-            ("chemical-science-pack", "advanced-oil-processing", 2.)
+fn requirements(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<Rates> {
+    use super::planning::forecast_inputs;
+    let inputs = if id == ORBIT {
+        let rocket = IndexMap::from([("rocket-part".into(), 0.15)]);
+        let mut ports = forecast_inputs(data,tech,"electric-furnace",&rocket,None,false)?;
+        let platform = if tech.techs.contains_key("space-platform") && tech.researched("space-platform") {
+            prepare_ground_supply("science", 900., 10, "nauvis", data)?
         } else {
-            ("military-science-pack", "rocketry", 3.)
+            prepare_starter_ground_supply("science", 900., 10, "nauvis")?
         };
-        let lab = data
-            .machine_of("lab")
-            .map_or(1., |m| m.speed * m.science_drain);
-        let rate = tech
-            .techs
-            .get(research)
-            .filter(|t| t.seconds > 0.)
-            .and_then(|t| Some(labs * lab * t.ingredients.get(pack)? / t.seconds))
-            .ok_or_else(|| Error::Command(format!("缺少 {research} 的 {pack} 研究消耗数据")))?;
-        goals.insert(pack.into(), rate);
+        ports.extend(forecast_inputs(data,tech,"steel-furnace",&IndexMap::new(),Some(&platform),false)?);
+        ports
+    } else {
+        let (research, labs, furnace) = if id == BLUE {
+            ("advanced-oil-processing", 2., "stone-furnace")
+        } else {
+            ("rocketry", 3., "electric-furnace")
+        };
+        let t = tech.techs.get(research).filter(|t| t.seconds > 0. && !t.ingredients.is_empty())
+            .ok_or_else(|| Error::Command(format!("缺少 {research} 研究消耗数据")))?;
+        let lab = data.machine_of("lab").map_or(1., |m| m.speed * m.science_drain);
+        let goals = t.ingredients.iter().map(|(pack,n)| (pack.clone(),labs*lab*n/t.seconds)).collect();
+        forecast_inputs(data,tech,furnace,&goals,None,id==BLUE)?
+    };
+    let mut rates: Rates = RAW.into_iter().map(|k|(k.into(),0.)).collect();
+    for (item,rate) in inputs {
+        if let Some(total) = rates.get_mut(&item) { *total += rate; }
     }
-    let (product, rate) = goals
-        .first()
-        .ok_or_else(|| Error::Command(format!("工业区 {id} 没有目标产品")))?;
-    let mut request = SolveRequest::new(product, *rate);
-    request.surface = Some("nauvis".into());
-    request.use_sa_machines = false;
-    // These lines must work before coal liquefaction, and blue unlocks advanced oil.
-    request.exclude_recipes.extend([
-        "coal-liquefaction".into(),
-        "simple-coal-liquefaction".into(),
-    ]);
-    if id == BLUE {
-        request
-            .exclude_recipes
-            .push("advanced-oil-processing".into());
-    }
-    let result = solver::solve_cargo(&request, &goals, data)?;
-    Ok(RAW
-        .into_iter()
-        .map(|item| {
-            let n = result.raw_inputs.get(item).copied().unwrap_or_default()
-                + result.fuel.get(item).copied().unwrap_or_default();
-            (item.into(), n)
-        })
-        .collect())
+    Ok(rates)
 }
 
 fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources> {
@@ -536,6 +511,7 @@ fn with_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::solver::{self,SolveRequest};
 
     #[test]
     fn fallback_keeps_only_current_site_and_records_joint_failure() {
@@ -726,8 +702,8 @@ mod tests {
         let data = crate::rules::gamedata::bundled_space_age();
         let tech = TechState::from_export(
             &json!({
-                "advanced-oil-processing":{"s":30,"i":[["chemical-science-pack",1]]},
-                "rocketry":{"s":30,"i":[["military-science-pack",1]]},
+                "advanced-oil-processing":{"s":30,"i":[["automation-science-pack",1],["logistic-science-pack",1],["chemical-science-pack",1]]},
+                "rocketry":{"s":15,"i":[["automation-science-pack",1],["logistic-science-pack",1],["military-science-pack",1]]},
                 "space-platform":{"r":false}
             }),
             &json!({}),
@@ -735,6 +711,18 @@ mod tests {
         let orbit = requirements(ORBIT, &data, &tech).unwrap();
         let blue = requirements(BLUE, &data, &tech).unwrap();
         let military = requirements(MILITARY, &data, &tech).unwrap();
+        for (key,rates) in [("blue",&blue),("military",&military),("orbit",&orbit)] {
+            println!("forecast {key} {rates:?}");
+        }
+        for (rates, actual) in [
+            (&blue, [1.875,1.25,0.37,0.,5.555556,0.5]),
+            (&military, [3.125,1.875,1.,2.5,0.,0.]),
+            (&orbit, [13.125,11.25,1.31,0.,48.183761,65.683761]),
+        ] {
+            for (key, expected) in RAW.into_iter().zip(actual) {
+                assert!((rates[key]-expected).abs()<1e-5, "{key}: {rates:?}");
+            }
+        }
         assert!(orbit["crude-oil"] > blue["crude-oil"] && blue["crude-oil"] > 0.);
         assert!(military["stone"] > 0. && military["iron-ore"] > 0.);
         let mut rocket = SolveRequest::new("rocket-part", 0.15);

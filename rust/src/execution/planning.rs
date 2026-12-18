@@ -2374,6 +2374,68 @@ struct Compiler {
     has_landing_pad: bool,
 }
 
+/// Forecast the actual external input ports without constructing or committing a world plan.
+/// Research packs share a compiler, while silo parts and platform cargo are separate orders.
+pub(super) fn forecast_inputs(
+    data: &Arc<GameData>,
+    tech: &TechState,
+    furnace: &str,
+    goals: &IndexMap<String, f64>,
+    platform: Option<&PlatformSupply>,
+    basic_oil: bool,
+) -> Result<Vec<(String, f64)>> {
+    let mut future = tech.clone();
+    // Project the equipment available at the corresponding scenario stage.
+    for item in ["assembling-machine-2", furnace, "long-handed-inserter", "oil-refinery",
+        "chemical-plant", "rocket-silo", "transport-belt", "underground-belt", "splitter"] {
+        future.enabled.insert(item.into());
+    }
+    let mut excluded = vec!["coal-liquefaction".into(), "simple-coal-liquefaction".into()];
+    if basic_oil {
+        excluded.push("advanced-oil-processing".into());
+    }
+    let mut c = Compiler {
+        data: data.clone(), tech: Arc::new(future), bus: None,
+        plan: Plan::new("forecast", "nauvis", 0.), tier: Tiers::default(),
+        available: IndexMap::new(), mine: true, modules: "none".into(),
+        meters: true, beacons: false, assembler: "assembling-machine-2".into(),
+        furnace: furnace.into(), surface: "nauvis".into(), recipe_overrides: IndexMap::new(),
+        exclude_recipes: excluded, instant_research: false, has_landing_pad: false,
+    };
+    // The first silo in both campaign ledgers uses gas-based solid fuel.
+    // Do not let bundled recipe ordering substitute a light-oil line here.
+    if goals.contains_key("rocket-part") && data.recipes.contains_key("solid-fuel-from-petroleum-gas") {
+        c.recipe_overrides.insert("solid-fuel".into(), "solid-fuel-from-petroleum-gas".into());
+    }
+    for (product, rate) in goals {
+        c.production(product, *rate, product == "rocket-part")?;
+    }
+    if let Some(cargo) = platform {
+        c.platform_depot(cargo, false)?;
+    }
+    let mut inputs = vec![];
+    for step in &c.plan.steps {
+        for port in &step.external {
+            let Some(name) = port["port"].as_str().filter(|s| s.starts_with("in")) else {
+                continue;
+            };
+            let items = port.list_of("items");
+            if items.len() == 1 {
+                if let (Some(item), Some(rate)) = (items[0].as_str(), port["rate"].as_f64()) {
+                    inputs.push((item.into(), rate));
+                }
+            } else {
+                // The compact plan omits the per-item split of a mixed ore/fuel belt.
+                let layout = production::layout(&step.kind, &json!(step.params), data)?;
+                let p = layout.ports.into_iter().find(|p| p.name == name)
+                    .ok_or_else(|| Error::Command(format!("找不到供料端口 {name}")))?;
+                inputs.extend(p.split);
+            }
+        }
+    }
+    Ok(inputs)
+}
+
 impl Compiler {
     fn configure(&mut self, spec: &Json, owner: &LogisticsContext, reuse: bool) -> Result<()> {
         if let Some(rate) = spec["belt_tier"].as_f64() {
