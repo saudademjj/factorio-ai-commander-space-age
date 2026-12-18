@@ -933,7 +933,13 @@ mod tests {
         let r = Rates::from([(CRUDE.into(), 48.183761)]);
         let main = (87, -77);
         let wide = candidates(ORBIT, &survey, false, &[], main, &r, 640).unwrap();
-        assert_eq!(wide.iter().map(|s| s.origin).collect::<std::collections::BTreeSet<_>>().len(), 2);
+        assert_eq!(
+            wide.iter()
+                .map(|s| s.origin)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            2
+        );
         let rates = BTreeMap::from([(ORBIT, r)]);
         let plan = pick_sites(main, &[ORBIT], &[], &survey, &rates).unwrap();
         assert_eq!(plan["rank"], 3);
