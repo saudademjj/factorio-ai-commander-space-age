@@ -142,7 +142,7 @@ pub(crate) fn areas(ctx: &LogisticsContext, ignore: Option<&str>) -> Vec<BoxI> {
     .unwrap_or_default()
 }
 
-fn span(v: &[Entity]) -> i64 {
+pub(super) fn span(v: &[Entity]) -> i64 {
     v.windows(2)
         .map(|p| (p[1].x - p[0].x).abs() + (p[1].y - p[0].y).abs())
         .sum::<i64>()

@@ -61,6 +61,17 @@ fn is_pipe_err(e: &Error) -> bool {
     matches!(e, Error::Named(n, _) if n == "PipeRouteError")
 }
 
+fn water_detour(start: Tile, end: Tile, length: i64) -> bool {
+    let direct = (start.0-end.0).abs() + (start.1-end.1).abs() + 1;
+    length > direct + 24.max(direct / 2)
+}
+
+#[test]
+fn water_detour_reconsiders_a_short_but_obstructed_crossing() {
+    assert!(water_detour((22,108),(86,38),584));
+    assert!(!water_detour((66,124),(155,281),250));
+}
+
 fn tile_repr(t: Tile) -> String {
     format!("({}, {})", t.0, t.1)
 }
@@ -922,6 +933,10 @@ impl<'a> FluidSupplier<'a> {
     }
 
     pub fn pump_sites(&self, target: Tile, fluid: &str) -> Result<Vec<(Entity, Tile)>> {
+        self.shore_candidates(target, fluid, None)
+    }
+
+    fn shore_candidates(&self, target: Tile, fluid: &str, bus_y: Option<i64>) -> Result<Vec<(Entity, Tile)>> {
         let data = self.data();
         let (_, no_ai) = self.c.zones()?;
         let (clear, nests, demo) = self.hazard_info(target, 256.0);
@@ -1001,7 +1016,8 @@ impl<'a> FluidSupplier<'a> {
         let mut last_near: Vec<Json> = Vec::new();
         for radius in [64, 128, 256] {
             let (shores, near) = self.shores_in_radius(target, fluid, radius)?;
-            let near_safe: Vec<Json> = near.iter().filter(|s| maybe_safe(s)).cloned().collect();
+            let near_safe: Vec<Json> = near.iter().filter(|s| maybe_safe(s) &&
+                bus_y.is_none_or(|y| (sp(s).1 >= y as f64) == (target.1 >= y))).cloned().collect();
             let safe_near = scan_group(&near_safe, Some(true))?;
             if !safe_near.is_empty() {
                 return Ok(safe_near);
@@ -1011,6 +1027,7 @@ impl<'a> FluidSupplier<'a> {
                 last_near = near;
             }
         }
+        if bus_y.is_some() { return Ok(vec![]); }
         if last_near.is_empty() {
             let r = self.c.bridge().call("generate_chunks", json!({"center": {"x": target.0, "y": target.1}, "chunks": GEN_CHUNKS, "surface": self.c.surface()}))?;
             if r.get("missing").filter(|v| truthy(v)).and_then(as_i64).unwrap_or(0) > 0 {
@@ -1395,7 +1412,10 @@ impl<'a> FluidSupplier<'a> {
             let mut last = String::new();
             match self.pump_sites(target, fluid) {
                 Ok(sites) => {
-                    for (pump, o) in sites {
+                    let mut sites = std::collections::VecDeque::from(sites);
+                    let mut best = None;
+                    let mut compare = fluid == WATER && canonical_planet(&self.c.surface()) == "nauvis";
+                    while let Some((pump, o)) = sites.pop_front() {
                         let goals: HashSet<Tile> = [o].into_iter().collect();
                         for first in [None, Some(FIRST_WATER)] {
                             let res: Result<(Vec<Entity>, Vec<Entity>)> = (|| {
@@ -1416,13 +1436,29 @@ impl<'a> FluidSupplier<'a> {
                                     out.extend(path.iter().cloned());
                                     let np = pp.len() as i64;
                                     out.extend(pp);
-                                    return Ok((out, PlanInfo { source: if fluid == WATER { "water".into() } else { format!("offshore:{}", fluid) }, cap: Some(PUMP_WATER), path, poles: np, ..Default::default() }));
+                                    let length = super::reserve::span(&path);
+                                    let result = (out, PlanInfo { source: if fluid == WATER { "water".into() } else { format!("offshore:{}", fluid) }, cap: Some(PUMP_WATER), path, poles: np, ..Default::default() });
+                                    if compare && water_detour(target, o, length) {
+                                        compare = false;
+                                        if let Some(bus) = self.c.bus_state(None) {
+                                            for alt in self.shore_candidates(target, fluid, Some(bus.b))? {
+                                                if alt.1 != o && !sites.iter().any(|p|p.1==alt.1) {
+                                                    sites.push_back(alt);
+                                                }
+                                            }
+                                        }
+                                    } else if best.is_none() { return Ok(result); }
+                                    if best.as_ref().is_none_or(|(n,_)| length < *n) {
+                                        best = Some((length,result));
+                                    }
+                                    break;
                                 }
                                 Err(ex) if is_supply_err(&ex) => last = ex.to_string(),
                                 Err(ex) => return Err(ex),
                             }
                         }
                     }
+                    if let Some((_,result)) = best { return Ok(result); }
                     let tail = if errs.is_empty() { String::new() } else { format!("；{}", errs.join("；")) };
                     natural_err = Some(supply_err(format!("几处 {} 岸边都铺不过来：{}{}", fluid, last, tail)));
                 }
