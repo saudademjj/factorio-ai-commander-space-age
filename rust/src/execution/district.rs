@@ -202,11 +202,20 @@ pub(crate) fn projected_end(bus: &BusState, widths: &[i64]) -> i64 {
 
 /// `projected_end` with the spans in `standing` also off limits to new modules.
 fn projected_end_around(bus: &BusState, widths: &[i64], standing: &[(i64, i64)]) -> i64 {
+    let mut occupied: Vec<_> = bus.modules.iter().map(|m| (m.x, m.x + m.width)).collect();
+    occupied.extend(bus.reserved.iter().copied());
+    project_batch(bus, &mut occupied, widths, standing)
+}
+
+/// Retain the projected modules for the next batch, but not temporary terrain spans.
+pub(super) fn project_batch(
+    bus: &BusState, occupied: &mut Vec<(i64, i64)>, widths: &[i64], standing: &[(i64, i64)],
+) -> i64 {
     let gap = bus.slot_gap;
-    let mut taken: Vec<(i64, i64)> = bus.modules.iter().map(|m| (m.x, m.x + m.width)).collect();
-    taken.extend(bus.reserved.iter().copied());
-    let mut end = taken.iter().map(|&(_, b)| b).max().unwrap_or(bus.x0 + 4);
-    taken.extend(standing.iter().copied());
+    let mut end = occupied.iter().map(|&(_, b)| b).max().unwrap_or(bus.x0 + 4);
+    let mut taken = Vec::with_capacity(occupied.len() + standing.len() + widths.len());
+    taken.extend_from_slice(occupied);
+    taken.extend_from_slice(standing);
     for &width in widths {
         taken.sort_unstable();
         let mut start = bus.x0 + 4;
@@ -220,6 +229,7 @@ fn projected_end_around(bus: &BusState, widths: &[i64], standing: &[(i64, i64)])
         }
         let x = hole.unwrap_or(start);
         taken.push((x, x + width));
+        occupied.push((x, x + width));
         end = end.max(x + width);
     }
     end
