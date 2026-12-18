@@ -27,6 +27,14 @@ pub(crate) fn width(id: &str) -> i64 {
     }
 }
 
+/// Full built leases plus their recorded extensions. Pending plans are
+/// checked separately so a fresh plan never excludes its own candidates.
+pub(crate) fn leases(s: &crate::world::WorldSnapshot, ignore: Option<&str>) -> Vec<BoxI> {
+    s.spatial.districts.iter().filter(|(id,_)| Some(id.as_str()) != ignore)
+        .flat_map(|(id,d)| std::iter::once(d.bounds).chain(read(&d.metadata,id,ignore)))
+        .collect()
+}
+
 pub(crate) fn creation_obstacles(s: &crate::world::WorldSnapshot, id: &str) -> Vec<BoxI> {
     let mut obstacles=fixed_obstacles(s,id);
     obstacles.extend(pending(s,Some(id)));

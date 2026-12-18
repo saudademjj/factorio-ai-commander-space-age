@@ -46,6 +46,8 @@ struct Field {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct OilSupply {
     field: Tile,
+    #[serde(default)]
+    positions: Vec<Tile>,
     wells: usize,
     nearest: Tile,
     capacity: f64,
@@ -70,6 +72,7 @@ impl Sources {
             .filter(move |f| f.capacity + 1e-9 >= reserved)
             .map(move |f| OilSupply {
                 field: f.wells[0],
+                positions: f.wells.clone(),
                 wells: f.wells.len(),
                 nearest: *f.wells.iter().min_by_key(|&&p| distance(p, inlet)).unwrap(),
                 capacity: f.capacity,
@@ -251,6 +254,16 @@ struct Site {
 }
 
 impl Site {
+    fn source_inside(&self, area: BoxI) -> bool {
+        self.feeds
+            .iter()
+            .any(|(item, f)| item != "water" && item != CRUDE && area.contains_tile(f.source))
+            || self
+                .oil
+                .as_ref()
+                .is_some_and(|o| o.positions.iter().any(|&p| area.contains_tile(p)))
+    }
+
     fn surcharge(&self, other: &Site) -> f64 {
         self.feeds
             .values()
@@ -348,14 +361,23 @@ impl Plain {
 
 fn candidates(
     id: &str,
-    grid: &Grid,
-    plain: &Plain,
+    survey: &Survey,
+    cap_oil: bool,
     obstacles: &[BoxI],
     main: Tile,
     rates: &Rates,
-    sources: &Sources,
     width: usize,
 ) -> Result<Vec<Site>> {
+    let Survey {
+        grid,
+        plain,
+        sources,
+        existing,
+    } = survey;
+    let eligible = |s: &Site| {
+        (!cap_oil || s.distances.get(CRUDE).is_none_or(|&d| d <= 400))
+            && !existing.iter().any(|&b| s.source_inside(b))
+    };
     let mut best: BTreeMap<Tile, Site> = BTreeMap::new();
     if grid.h < 96 || grid.w < width {
         return Ok(vec![]);
@@ -378,6 +400,9 @@ fn candidates(
             }
             let key = (x.div_euclid(32), y.div_euclid(32));
             let trial = site(id, (x, y), width as i64, main, rates, sources);
+            if !eligible(&trial) {
+                continue;
+            }
             if best.get(&key).is_none_or(|s| trial.cost < s.cost) {
                 best.insert(key, trial);
             }
@@ -402,7 +427,9 @@ fn candidates(
                 other.distances.insert(CRUDE.into(), d);
                 other.feeds.get_mut(CRUDE).unwrap().source = alt.nearest;
                 other.oil = Some(alt);
-                options.push(other);
+                if eligible(&other) {
+                    options.push(other);
+                }
             }
         }
         options.push(s);
@@ -426,7 +453,11 @@ fn choose(groups: &[Vec<Site>]) -> Option<Vec<Site>> {
             if best.as_ref().is_some_and(|v| cost + s.cost >= v.0) {
                 break;
             }
-            if picked.iter().any(|p| p.area.expanded(4).overlaps(&s.area)) {
+            if picked.iter().any(|p| {
+                p.area.expanded(4).overlaps(&s.area)
+                    || p.source_inside(s.area)
+                    || s.source_inside(p.area)
+            }) {
                 continue;
             }
             if let Some(oil) = &s.oil {
@@ -472,10 +503,7 @@ fn invalid(
     obstacles: &[BoxI],
     scan: impl FnOnce(BoxI) -> Result<Grid>,
 ) -> Result<Option<String>> {
-    if let Some(b) = obstacles
-        .iter()
-        .find(|b| b.overlaps(&site.area))
-    {
+    if let Some(b) = obstacles.iter().find(|b| b.overlaps(&site.area)) {
         return Ok(Some(format!("预留地有新增占用 {b:?}")));
     }
     let (x, y) = site.origin;
@@ -490,6 +518,7 @@ fn invalid(
 }
 
 struct Survey {
+    existing: Vec<BoxI>,
     grid: Grid,
     plain: Plain,
     sources: Sources,
@@ -502,6 +531,9 @@ impl Survey {
         let sources = sources(ctx, main, &grid)?;
         let plain = Plain::new(&grid);
         Ok(Self {
+            existing: ctx
+                .with_snap(|s| reserve::leases(s, None))
+                .unwrap_or_default(),
             grid,
             plain,
             sources,
@@ -541,6 +573,10 @@ fn solve(
     pick_sites(main, ids, obstacles, survey, &rates)
 }
 
+fn dry_penalty(widest: usize, width: usize) -> f64 {
+    (widest - width) as f64 * 10.
+}
+
 fn pick_sites(
     main: Tile,
     ids: &[&str],
@@ -548,51 +584,77 @@ fn pick_sites(
     survey: &Survey,
     rates: &BTreeMap<&str, Rates>,
 ) -> Result<Json> {
+    let widths = |id: &str| match id {
+        ORBIT => [696, 640, 420, 300, 160],
+        BLUE => [368, 300, 300, 300, 160],
+        _ => [340, 300, 300, 300, 160],
+    };
+    let mut bins = BTreeMap::new();
+    let mut oil_limit = false;
+    for &id in ids {
+        let tiers = widths(id);
+        let mut capped = id == ORBIT && rates[id].get(CRUDE).is_some_and(|&v| v > 0.);
+        loop {
+            let mut any = false;
+            for (index, &width) in tiers.iter().enumerate() {
+                if tiers[..index].contains(&width) {
+                    continue;
+                }
+                let mut options =
+                    candidates(id, survey, capped, obstacles, main, &rates[id], width)?;
+                any |= !options.is_empty();
+                for s in &mut options {
+                    s.cost += dry_penalty(tiers[0], width);
+                }
+                bins.insert((id, width), options);
+            }
+            if capped && !any {
+                capped = false;
+                continue;
+            }
+            oil_limit |= capped;
+            break;
+        }
+    }
     let mut attempts = vec![];
-    // Retain the 300 and 160 tile dry-strip options of auto_origin.
-    // Only the initial dry strip gets shorter, never the full east reserve.
+    let mut best: Option<(f64, usize, Vec<Site>)> = None;
     for rank in 0..5 {
-        let mut groups = vec![];
-        let mut counts = BTreeMap::new();
-        for &id in ids {
-            let width = match id {
-                ORBIT => [696, 640, 420, 300, 160],
-                BLUE => [368, 300, 300, 300, 160],
-                _ => [340, 300, 300, 300, 160],
-            }[rank];
-            let options = candidates(
-                id,
-                &survey.grid,
-                &survey.plain,
-                obstacles,
-                main,
-                &rates[id],
-                &survey.sources,
-                width,
-            )?;
-            counts.insert(
-                id,
-                options
+        let groups: Vec<_> = ids
+            .iter()
+            .map(|&id| bins[&(id, widths(id)[rank])].clone())
+            .collect();
+        let counts: BTreeMap<_, _> = ids
+            .iter()
+            .zip(&groups)
+            .map(|(&id, options)| {
+                let n = options
                     .iter()
                     .map(|s| s.origin)
                     .collect::<std::collections::BTreeSet<_>>()
-                    .len(),
-            );
-            groups.push(options);
-            if groups.last().is_some_and(Vec::is_empty) {
-                break;
+                    .len();
+                (id, n)
+            })
+            .collect();
+        let picks = if groups.iter().any(Vec::is_empty) {
+            None
+        } else {
+            choose(&groups)
+        };
+        let total = picks
+            .as_ref()
+            .map(|v| v.iter().map(|s| s.cost).sum::<f64>());
+        attempts.push(json!({"rank":rank,"candidates":counts,"cost":total}));
+        if let (Some(cost), Some(sites)) = (total, picks) {
+            if best.as_ref().is_none_or(|b| cost < b.0) {
+                best = Some((cost, rank, sites));
             }
         }
-        attempts.push(json!({"rank":rank,"candidates":counts}));
-        if groups.len() != ids.len() || groups.iter().any(Vec::is_empty) {
-            continue;
-        }
-        if let Some(picks) = choose(&groups) {
-            let total: f64 = picks.iter().map(|s| s.cost).sum();
-            let sites: BTreeMap<_, _> = ids.iter().copied().zip(picks).collect();
-            return Ok(json!({"main":main,"rates":rates,"sites":sites,"cost":total,
-                "candidate_counts":counts,"rank":rank,"attempts":attempts}));
-        }
+    }
+    if let Some((total, rank, picks)) = best {
+        let sites: BTreeMap<_, _> = ids.iter().copied().zip(picks).collect();
+        return Ok(json!({"main":main,"rates":rates,"sites":sites,"cost":total,
+            "candidate_counts":attempts[rank]["candidates"],"rank":rank,"attempts":attempts,
+            "orbit_oil_limit":oil_limit.then_some(400)}));
     }
     Err(Error::Command(format!(
         "没有能同时容纳 {ids:?} 及东扩范围的母星区域，逐档候选 {}",
@@ -809,6 +871,7 @@ mod tests {
             }
         }
         let survey = Survey {
+            existing: vec![],
             plain: Plain::new(&grid),
             grid,
             sources: Sources::from([
@@ -848,9 +911,92 @@ mod tests {
     }
 
     #[test]
+    fn orbital_short_trunk_beats_two_wide_sites() {
+        let mut grid = Grid::new(-940, -220, 321, 244);
+        grid.cells.fill(b'X');
+        // A 666-wide strip spans exactly two origin buckets at width 640.
+        for (x, y, w) in [(-345, 184, 666), (-903, -171, 300)] {
+            for yy in y - 36..y + 60 {
+                let i = (yy - grid.y0) as usize * grid.w + (x - grid.x0) as usize;
+                grid.cells[i..i + w].fill(b'.');
+            }
+        }
+        let mut survey = Survey {
+            plain: Plain::new(&grid),
+            grid,
+            existing: vec![],
+            sources: Sources {
+                fields: oil_fields(&[(-903, -403, 5_400_000.), (-345, 585, 5_400_000.)]),
+                ..Default::default()
+            },
+        };
+        let r = Rates::from([(CRUDE.into(), 48.183761)]);
+        let main = (87, -77);
+        let wide = candidates(ORBIT, &survey, false, &[], main, &r, 640).unwrap();
+        assert_eq!(wide.iter().map(|s| s.origin).collect::<std::collections::BTreeSet<_>>().len(), 2);
+        let rates = BTreeMap::from([(ORBIT, r)]);
+        let plan = pick_sites(main, &[ORBIT], &[], &survey, &rates).unwrap();
+        assert_eq!(plan["rank"], 3);
+        assert_eq!(plan["sites"][ORBIT]["distances"][CRUDE], 232);
+        assert_eq!(plan["attempts"].as_array().unwrap().len(), 5);
+        survey.sources.fields = oil_fields(&[(800, 184, 5_400_000.)]);
+        let far = pick_sites(main, &[ORBIT], &[], &survey, &rates).unwrap();
+        assert!(far["orbit_oil_limit"].is_null());
+    }
+
+    #[test]
+    fn dry_strip_penalty_keeps_the_wider_near_tie() {
+        let mut grid = Grid::new(0, 0, 640, 96);
+        grid.cells.fill(b'.');
+        let survey = Survey {
+            plain: Plain::new(&grid),
+            grid,
+            existing: vec![],
+            sources: Sources::from([("iron-ore".into(), vec![(150, 36)])]),
+        };
+        let rates = BTreeMap::from([(ORBIT, Rates::from([("iron-ore".into(), 1.)]))]);
+        let p = pick_sites((150, 36), &[ORBIT], &[], &survey, &rates).unwrap();
+        assert_eq!(p["rank"], 1);
+        assert_eq!(p["cost"], 900.);
+    }
+
+    #[test]
+    fn another_district_cannot_cover_even_the_unused_well_or_mine() {
+        let mut src = Sources::from([(CRUDE.into(), vec![(0, 0), (2, 10)])]);
+        src.fields = oil_fields(&[(0, 0, 500000.), (2, 10, 300000.)]);
+        let a = site(
+            BLUE,
+            (-150, -200),
+            300,
+            (0, 0),
+            &Rates::from([(CRUDE.into(), 5.)]),
+            &src,
+        );
+        let b = site(
+            MILITARY,
+            (0, 46),
+            300,
+            (0, 0),
+            &Rates::new(),
+            &Sources::default(),
+        );
+        assert!(!b.area.contains_tile(a.oil.as_ref().unwrap().nearest));
+        assert!(choose(&[vec![a], vec![b.clone()]]).is_none());
+        let mine = site(
+            BLUE,
+            (-150, -200),
+            300,
+            (0, 0),
+            &Rates::from([("coal".into(), 1.)]),
+            &Sources::from([("coal".into(), vec![(2, 10)])]),
+        );
+        assert!(choose(&[vec![b], vec![mine]]).is_none());
+    }
+
+    #[test]
     fn shared_field_must_cover_both_reservations() {
         let src = Sources {
-            fields: oil_fields(&[(0, 0, 1_800_000.), (500, 0, 600_000.)]),
+            fields: oil_fields(&[(0, -100, 1_800_000.), (500, 200, 600_000.)]),
             ..Sources::default()
         };
         let orbit = site(
@@ -875,7 +1021,7 @@ mod tests {
         let b = blue(350);
         assert!(choose(&[vec![orbit.clone()], vec![a.clone()]]).is_none());
         let p = choose(&[vec![orbit], vec![a, b]]).unwrap();
-        assert_eq!(p[1].oil.as_ref().unwrap().field, (500, 0));
+        assert_eq!(p[1].oil.as_ref().unwrap().field, (500, 200));
     }
 
     #[test]
@@ -992,20 +1138,43 @@ mod tests {
 
     #[test]
     fn coal_belt_touching_the_north_edge_keeps_the_military_site() {
-        let planned=site(MILITARY,(169,-475),300,(87,-77),&Rates::new(),&Sources::default());
-        let plan=json!({"sites":{(MILITARY):planned}});
-        let belt=BoxI::new(328,-512,370,-511);
-        let (at,update)=select_or_replan(Some(&plan),MILITARY,&[belt],|b|{
-            let mut grid=Grid::new(b.x0,b.y0,b.x1,b.y1);
-            grid.cells.fill(b'.');
-            Ok(grid)
-        },||panic!("outside the half-open lease")).unwrap();
-        assert_eq!(at,Some((169,-475)));
+        let planned = site(
+            MILITARY,
+            (169, -475),
+            300,
+            (87, -77),
+            &Rates::new(),
+            &Sources::default(),
+        );
+        let plan = json!({"sites":{(MILITARY):planned}});
+        let belt = BoxI::new(328, -512, 370, -511);
+        let (at, update) = select_or_replan(
+            Some(&plan),
+            MILITARY,
+            &[belt],
+            |b| {
+                let mut grid = Grid::new(b.x0, b.y0, b.x1, b.y1);
+                grid.cells.fill(b'.');
+                Ok(grid)
+            },
+            || panic!("outside the half-open lease"),
+        )
+        .unwrap();
+        assert_eq!(at, Some((169, -475)));
         assert!(update.is_none());
-        let (_,update)=select_or_replan(Some(&plan),MILITARY,&[BoxI::new(328,-511,370,-510)],
-            |_|panic!("inside lease"),||Ok(plan.clone())).unwrap();
-        let updated=update.unwrap();
-        assert!(updated["history"][0]["reason"].as_str().unwrap().contains("328"));
+        let (_, update) = select_or_replan(
+            Some(&plan),
+            MILITARY,
+            &[BoxI::new(328, -511, 370, -510)],
+            |_| panic!("inside lease"),
+            || Ok(plan.clone()),
+        )
+        .unwrap();
+        let updated = update.unwrap();
+        assert!(updated["history"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("328"));
         assert!(updated["history"][0]["elapsed_s"].is_number());
     }
 
