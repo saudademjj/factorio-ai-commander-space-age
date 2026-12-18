@@ -6,6 +6,15 @@ use crate::perception::scanner::{is_free_ch, is_site_free_ch, Grid};
 use serde_json::json;
 
 const KEY: &str = "east_reserve";
+pub(crate) const PLAN: &str = "_nauvis_district_plan";
+
+pub(crate) fn pending(s:&crate::world::WorldSnapshot, ignore:Option<&str>) -> Vec<BoxI> {
+    let Some(sites)=s.district_data.get(PLAN).and_then(|p|p["sites"].as_object()) else {
+        return Vec::new();
+    };
+    sites.iter().filter(|(id,_)|Some(id.as_str())!=ignore && !s.spatial.districts.contains_key(*id))
+        .filter_map(|(_,site)| serde_json::from_value(site["area"].clone()).ok()).collect()
+}
 // 实测各组 549、398、358、599 格，最大值向上对齐半个区块。
 const WIDTH: i64 = 608;
 
@@ -19,6 +28,12 @@ pub(crate) fn width(id: &str) -> i64 {
 }
 
 pub(crate) fn creation_obstacles(s: &crate::world::WorldSnapshot, id: &str) -> Vec<BoxI> {
+    let mut obstacles=fixed_obstacles(s,id);
+    obstacles.extend(pending(s,Some(id)));
+    obstacles
+}
+
+pub(crate) fn fixed_obstacles(s: &crate::world::WorldSnapshot, id: &str) -> Vec<BoxI> {
     let mut obstacles = s.spatial_registry().query_obstacles(None, &[id.into()], &[], true, true);
     obstacles.extend(s.spatial.districts.iter().filter_map(|(owner,d)|read(&d.metadata,owner,Some(id))));
     obstacles.extend(s.assets.assets.values().filter(|a|matches!(a.name.as_str(),

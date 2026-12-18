@@ -121,7 +121,9 @@ fn east_obstacles(snapshot: &crate::world::WorldSnapshot, id: &str) -> Vec<BoxI>
         .filter(|corridor| is_managed_belt(corridor) || (traversable && is_managed_pipe(corridor)))
         .map(|corridor| corridor.corridor_id.clone())
         .collect::<Vec<_>>();
-    snapshot.spatial_registry().query_obstacles(None, &[id.to_string()], &passable_corridors, true, true)
+    let mut obstacles=snapshot.spatial_registry().query_obstacles(None, &[id.to_string()], &passable_corridors, true, true);
+    obstacles.extend(crate::logistics::reserve::pending(snapshot, Some(id)));
+    obstacles
 }
 
 /// A pipeline this program laid for any of its districts. The bus bridges it and
@@ -369,7 +371,13 @@ pub(crate) fn init(
     let belt = belt
         .map(str::to_owned)
         .unwrap_or_else(|| tech.best("belt", &data, None));
-    let (x, y) = match origin {
+    let planned = if id != "bus-main" && canonical_planet(&surface) == "nauvis" {
+        super::district_plan::origin(ctx,store,&surface,&id)?
+    } else { None };
+    if origin.is_some() && planned.is_some() && origin != planned {
+        return Err(Error::Command(format!("工业区 {id} 已规划在 {planned:?}，指定位置与规划不符")));
+    }
+    let (x, y) = match origin.or(planned) {
         Some(origin) => origin,
         None => auto_origin(ctx, store, &surface, &id)?,
     };
@@ -566,7 +574,9 @@ pub(super) fn stage_mall_bus(ctx: &LogisticsContext) -> Result<(BusManager, Worl
         .unwrap_or_else(|| ctx.perception.agent_center(Some(&surface), (0.0, 0.0)));
     let center = (x.round() as i64, y.round() as i64);
     let mut obstacles = store.with_snapshot(Some(&surface), |snapshot| {
-        snapshot.spatial_registry().query_obstacles(None, &[], &[], true, true)
+        let mut obstacles=snapshot.spatial_registry().query_obstacles(None, &[], &[], true, true);
+        obstacles.extend(crate::logistics::reserve::pending(snapshot,None));
+        obstacles
     })?;
     obstacles.extend(banned.into_iter().map(|(x0, y0, x1, y1)| {
         BoxI::new(x0.floor() as i64, y0.floor() as i64, x1.ceil() as i64, y1.ceil() as i64)

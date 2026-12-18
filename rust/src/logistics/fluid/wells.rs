@@ -128,7 +128,7 @@ impl FluidSupplier<'_> {
         need.max(unmet * MARGIN)
     }
 
-    pub(super) fn survey(&self, target: Tile) -> Result<Vec<Well>> {
+    pub(crate) fn survey(&self, target: Tile) -> Result<Vec<Well>> {
         // 先生成再扫描，避免旧的空簇缓存掩盖新生成的井。
         let (x, y) = target;
         if self.c.ensure_chunks(x - 768, y - 768, x + 768, y + 768) > 0 {

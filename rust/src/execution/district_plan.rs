@@ -1,0 +1,566 @@
+//! Joint siting for the first Nauvis science and orbital districts.
+//! Only sites are reserved. A district becomes real through the usual bus transaction.
+use crate::core::{BoxI, Error, Json, Result, Tile};
+use crate::geometry::{
+    solver::{self, SolveRequest},
+    templates::{
+        base::{E, N, S, W},
+        platform::{prepare_ground_supply, prepare_starter_ground_supply},
+    },
+};
+use crate::logistics::{
+    base::pump_tile_ok, fluid::FluidSupplier, reserve, LogisticsContext, Supplier,
+};
+use crate::perception::scanner::{is_free_ch, Grid};
+use crate::rules::{gamedata::GameData, TechState};
+use crate::world::{WorldStore, WorldTransaction};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+const BLUE: &str = "bus-nauvis-blue";
+const MILITARY: &str = "bus-nauvis-military";
+const ORBIT: &str = "bus-nauvis-orbit";
+const IDS: [&str; 3] = [ORBIT, BLUE, MILITARY];
+const RAW: [&str; 6] = [
+    "iron-ore",
+    "copper-ore",
+    "coal",
+    "stone",
+    "crude-oil",
+    "water",
+];
+type Rates = BTreeMap<String, f64>;
+type Sources = BTreeMap<String, Vec<Tile>>;
+
+fn requirements(id: &str, data: &GameData, tech: &TechState) -> Result<Rates> {
+    // Target rates follow the two research orders and the first science platform.
+    // The recipe solver accounts for co-products, cracking and furnace fuel.
+    let mut goals = IndexMap::new();
+    if id == ORBIT {
+        let platform =
+            if tech.techs.contains_key("space-platform") && !tech.researched("space-platform") {
+                prepare_starter_ground_supply("science", 900., 10, "nauvis")?
+            } else {
+                prepare_ground_supply("science", 900., 10, "nauvis", data)?
+            };
+        goals = platform.depot.rates;
+        goals.insert("rocket-part".into(), 0.15);
+    } else {
+        let (pack, research, labs) = if id == BLUE {
+            ("chemical-science-pack", "advanced-oil-processing", 2.)
+        } else {
+            ("military-science-pack", "rocketry", 3.)
+        };
+        let lab = data
+            .machine_of("lab")
+            .map_or(1., |m| m.speed * m.science_drain);
+        let rate = tech
+            .techs
+            .get(research)
+            .filter(|t| t.seconds > 0.)
+            .and_then(|t| Some(labs * lab * t.ingredients.get(pack)? / t.seconds))
+            .ok_or_else(|| Error::Command(format!("缺少 {research} 的 {pack} 研究消耗数据")))?;
+        goals.insert(pack.into(), rate);
+    }
+    let (product, rate) = goals
+        .first()
+        .ok_or_else(|| Error::Command(format!("工业区 {id} 没有目标产品")))?;
+    let mut request = SolveRequest::new(product, *rate);
+    request.surface = Some("nauvis".into());
+    request.use_sa_machines = false;
+    // These lines must work before coal liquefaction, and blue unlocks advanced oil.
+    request.exclude_recipes.extend([
+        "coal-liquefaction".into(),
+        "simple-coal-liquefaction".into(),
+    ]);
+    if id == BLUE {
+        request
+            .exclude_recipes
+            .push("advanced-oil-processing".into());
+    }
+    let result = solver::solve_cargo(&request, &goals, data)?;
+    Ok(RAW
+        .into_iter()
+        .map(|item| {
+            let n = result.raw_inputs.get(item).copied().unwrap_or_default()
+                + result.fuel.get(item).copied().unwrap_or_default();
+            (item.into(), n)
+        })
+        .collect())
+}
+
+fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources> {
+    let mut sup = Supplier::new(ctx.clone())?;
+    let mut out = Sources::new();
+    for item in RAW {
+        let sites = match item {
+            "water" => {
+                // Keep one pump-compatible shore per half chunk.
+                let mut shore = BTreeMap::new();
+                for (i, &c) in grid.cells.iter().enumerate() {
+                    if c != b'~' {
+                        continue;
+                    }
+                    let x = grid.x0 + (i % grid.w) as i64;
+                    let y = grid.y0 + (i / grid.w) as i64;
+                    for (t, d) in [
+                        ((x - 1, y), E),
+                        ((x + 1, y), W),
+                        ((x, y - 1), S),
+                        ((x, y + 1), N),
+                    ] {
+                        if pump_tile_ok(grid, t, d) {
+                            shore
+                                .entry((x.div_euclid(16), y.div_euclid(16)))
+                                .or_insert(t);
+                        }
+                    }
+                }
+                shore.into_values().collect()
+            }
+            "crude-oil" => FluidSupplier::new(ctx.clone(), &mut sup)
+                .survey(center)?
+                .into_iter()
+                .map(|(x, y, _)| (x, y))
+                .collect(),
+            _ => sup
+                .clusters(item, center, 768)?
+                .iter()
+                .filter_map(|c| {
+                    Some((
+                        c["center"]["x"].as_f64()?.round() as i64,
+                        c["center"]["y"].as_f64()?.round() as i64,
+                    ))
+                })
+                .collect(),
+        };
+        out.insert(item.into(), sites);
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Site {
+    origin: Tile,
+    area: BoxI,
+    dry_width: i64,
+    cost: f64,
+    distances: BTreeMap<String, i64>,
+}
+
+fn distance(a: Tile, b: Tile) -> i64 {
+    (a.0 - b.0).abs() + (a.1 - b.1).abs()
+}
+
+fn site(id: &str, at: Tile, width: i64, main: Tile, rates: &Rates, sources: &Sources) -> Site {
+    let (x, y) = at;
+    let area = BoxI::new(x - 12, y - 36, x + reserve::width(id), y + 60);
+    let middle = (x + width / 2, y);
+    let bus = distance(middle, main);
+    let mut distances = BTreeMap::from([("bus-main".into(), bus)]);
+    let mut cost = 0.;
+    for (item, rate) in rates {
+        if *rate <= 0. {
+            continue;
+        }
+        // The orbital refinery is the first module. Other lines draw along the bus.
+        let inlet = if id == ORBIT && item == "crude-oil" {
+            at
+        } else {
+            middle
+        };
+        let d = sources[item]
+            .iter()
+            .map(|&p| distance(p, inlet))
+            .min()
+            .expect("positive demands have a surveyed source");
+        distances.insert(item.clone(), d);
+        cost += rate * (d + bus) as f64;
+    }
+    Site {
+        origin: at,
+        area,
+        dry_width: width,
+        cost,
+        distances,
+    }
+}
+
+// A summed-area table makes testing a full strip independent of its length.
+struct Plain {
+    stride: usize,
+    blocked: Vec<u32>,
+}
+
+impl Plain {
+    fn new(g: &Grid) -> Self {
+        let stride = g.w + 1;
+        let mut blocked = vec![0; stride * (g.h + 1)];
+        for (j, row) in g.cells.chunks_exact(g.w).enumerate() {
+            let mut count = 0;
+            for (i, &cell) in row.iter().enumerate() {
+                count += u32::from(!is_free_ch(cell));
+                blocked[(j + 1) * stride + i + 1] = blocked[j * stride + i + 1] + count;
+            }
+        }
+        Self { stride, blocked }
+    }
+    fn free(&self, x: usize, y: usize, w: usize) -> bool {
+        let i = y * self.stride + x;
+        let j = i + 96 * self.stride;
+        self.blocked[j + w] + self.blocked[i] == self.blocked[i + w] + self.blocked[j]
+    }
+}
+
+fn candidates(
+    id: &str,
+    grid: &Grid,
+    plain: &Plain,
+    obstacles: &[BoxI],
+    main: Tile,
+    rates: &Rates,
+    sources: &Sources,
+    width: usize,
+) -> Result<Vec<Site>> {
+    let mut best: BTreeMap<Tile, Site> = BTreeMap::new();
+    if grid.h < 96 || grid.w < width {
+        return Ok(vec![]);
+    }
+    for j in (0..=grid.h - 96).step_by(4) {
+        if j % 64 == 0 {
+            crate::core::taskctl::checkpoint()?;
+        }
+        for i in (0..=grid.w - width).step_by(4) {
+            if !plain.free(i, j, width) {
+                continue;
+            }
+            let x = grid.x0 + i as i64;
+            let y = grid.y0 + j as i64 + 36;
+            let lease = BoxI::new(x - 12, y - 36, x + reserve::width(id), y + 60).expanded(4);
+            if obstacles.iter().any(|b| b.overlaps(&lease)) {
+                continue;
+            }
+            let key = (x.div_euclid(32), y.div_euclid(32));
+            let trial = site(id, (x, y), width as i64, main, rates, sources);
+            if best.get(&key).is_none_or(|s| trial.cost < s.cost) {
+                best.insert(key, trial);
+            }
+        }
+    }
+    let mut options: Vec<_> = best.into_values().collect();
+    options.sort_by(|a, b| a.cost.total_cmp(&b.cost).then(a.origin.cmp(&b.origin)));
+    Ok(options)
+}
+
+fn choose(groups: &[Vec<Site>]) -> Option<Vec<Site>> {
+    fn visit<'a>(
+        groups: &'a [Vec<Site>],
+        picked: &mut Vec<&'a Site>,
+        cost: f64,
+        best: &mut Option<(f64, Vec<Site>)>,
+    ) {
+        let Some((group, rest)) = groups.split_first() else {
+            *best = Some((cost, picked.iter().map(|s| (*s).clone()).collect()));
+            return;
+        };
+        for s in group {
+            if best.as_ref().is_some_and(|v| cost + s.cost >= v.0) {
+                break;
+            }
+            if picked.iter().any(|p| p.area.expanded(4).overlaps(&s.area)) {
+                continue;
+            }
+            picked.push(s);
+            visit(rest, picked, cost + s.cost, best);
+            picked.pop();
+        }
+    }
+    let mut best = None;
+    visit(groups, &mut vec![], 0., &mut best);
+    best.map(|v| v.1)
+}
+
+fn invalid(
+    site: &Site,
+    obstacles: &[BoxI],
+    scan: impl FnOnce(BoxI) -> Result<Grid>,
+) -> Result<Option<String>> {
+    if let Some(b) = obstacles
+        .iter()
+        .find(|b| b.overlaps(&site.area.expanded(4)))
+    {
+        return Ok(Some(format!("预留地有新增占用 {b:?}")));
+    }
+    let (x, y) = site.origin;
+    let g = scan(BoxI::new(x, y - 36, x + site.dry_width, y + 60))?;
+    Ok(g.cells.iter().position(|&c| !is_free_ch(c)).map(|i| {
+        format!(
+            "预留地 ({},{}) 出现建筑或不可用地形",
+            g.x0 + (i % g.w) as i64,
+            g.y0 + (i / g.w) as i64
+        )
+    }))
+}
+
+fn solve(ctx: &LogisticsContext, main: Tile, ids: &[&str], obstacles: &[BoxI]) -> Result<Json> {
+    let (x, y) = main;
+    let grid = ctx.scan_grid(x - 1024, y - 1024, x + 1024, y + 1024)?;
+    let sources = sources(ctx, main, &grid)?;
+    let plain = Plain::new(&grid);
+    let mut rates = BTreeMap::new();
+    for &id in ids {
+        let r = requirements(id, &ctx.data(), &ctx.tech())?;
+        for (item, rate) in &r {
+            if *rate > 0. && sources[item].is_empty() {
+                return Err(Error::Command(format!(
+                    "无法规划 {id}，扫描范围内没有 {item} 供应点"
+                )));
+            }
+        }
+        rates.insert(id, r);
+    }
+    // Relax only the initial dry strip, never the lease or its east reservation.
+    for rank in 0..3 {
+        let mut groups = vec![];
+        for &id in ids {
+            let width = match id {
+                ORBIT => [696, 640, 420],
+                BLUE => [368, 300, 300],
+                _ => [340, 300, 300],
+            }[rank];
+            groups.push(candidates(
+                id, &grid, &plain, obstacles, main, &rates[id], &sources, width,
+            )?);
+        }
+        if groups.iter().any(Vec::is_empty) {
+            continue;
+        }
+        if let Some(picks) = choose(&groups) {
+            let total: f64 = picks.iter().map(|s| s.cost).sum();
+            let sites: BTreeMap<_, _> = ids.iter().copied().zip(picks).collect();
+            return Ok(json!({"main":main,"rates":rates,"sites":sites,"cost":total,
+                "candidate_counts":ids.iter().zip(&groups).map(|(&id,c)|(id,c.len())).collect::<BTreeMap<_,_>>(),"rank":rank}));
+        }
+    }
+    Err(Error::Command(format!(
+        "没有能同时容纳 {ids:?} 及东扩范围的母星区域"
+    )))
+}
+
+fn select_or_replan(
+    previous: Option<&Json>,
+    id: &str,
+    obstacles: &[BoxI],
+    scan: impl FnOnce(BoxI) -> Result<Grid>,
+    replan: impl FnOnce() -> Result<Json>,
+) -> Result<(Option<Tile>, Option<Json>)> {
+    let known = IDS.contains(&id);
+    let reason = if let Some(p) = previous {
+        if !known {
+            return Ok((None, None));
+        }
+        match serde_json::from_value::<Site>(p["sites"][id].clone()) {
+            Ok(s)
+                if s.area
+                    == BoxI::new(
+                        s.origin.0 - 12,
+                        s.origin.1 - 36,
+                        s.origin.0 + reserve::width(id),
+                        s.origin.1 + 60,
+                    )
+                    && (1..=reserve::width(id)).contains(&s.dry_width) =>
+            {
+                match invalid(&s, obstacles, scan)? {
+                    None => return Ok((Some(s.origin), None)),
+                    Some(why) => why,
+                }
+            }
+            _ => format!("{id} 规划缺失或范围已失效"),
+        }
+    } else {
+        "首次统一规划未建工业区".into()
+    };
+    let mut plan = replan()?;
+    let mut history = previous
+        .and_then(|p| p["history"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    history.push(json!({"trigger":id,"reason":reason,"sites":plan["sites"],"cost":plan["cost"],"rates":plan["rates"]}));
+    plan["history"] = Json::Array(history);
+    let at = if known {
+        Some(serde_json::from_value(plan["sites"][id]["origin"].clone())?)
+    } else {
+        None
+    };
+    Ok((at, Some(plan)))
+}
+
+pub(super) fn origin(
+    ctx: &LogisticsContext,
+    store: &WorldStore,
+    surface: &str,
+    id: &str,
+) -> Result<Option<Tile>> {
+    let (main, remaining, previous, obstacles) = store.with_snapshot(Some(surface), |s| {
+        let main = s.spatial.districts.get("bus-main").map(|d| {
+            let (x, y) = d.bounds.center();
+            (x.round() as i64, y.round() as i64)
+        });
+        let remaining: Vec<_> = IDS
+            .into_iter()
+            .filter(|&key| !s.spatial.districts.contains_key(key))
+            .collect();
+        (
+            main,
+            remaining,
+            s.district_data.get(reserve::PLAN).cloned(),
+            reserve::fixed_obstacles(s, id),
+        )
+    })?;
+    let Some(main) = main else { return Ok(None) };
+    if remaining.is_empty() || (IDS.contains(&id) && !remaining.contains(&id)) {
+        return Ok(None);
+    }
+    let (at, update) = select_or_replan(
+        previous.as_ref(),
+        id,
+        &obstacles,
+        |b| ctx.scan_grid(b.x0, b.y0, b.x1, b.y1),
+        || solve(ctx, main, &remaining, &obstacles),
+    )?;
+    if let Some(plan) = update {
+        let mut tx = WorldTransaction::new(format!("plan_districts:{id}"));
+        tx.expected_district_data
+            .insert(reserve::PLAN.into(), previous);
+        tx.district_data_updates.insert(reserve::PLAN.into(), plan);
+        store.commit_tx(&tx, Some(surface))?;
+    }
+    Ok(at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (Site, Site, Site, Site) {
+        let main = (87, -77);
+        let oil = Sources::from([(
+            "crude-oil".into(),
+            vec![(-190, -194), (-720, -239), (-1308, 762)],
+        )]);
+        let orbit = |at| {
+            site(
+                ORBIT,
+                at,
+                696,
+                main,
+                &Rates::from([("crude-oil".into(), 10.)]),
+                &oil,
+            )
+        };
+        let military = |at| {
+            site(
+                MILITARY,
+                at,
+                340,
+                main,
+                &Rates::from([("iron-ore".into(), 1.)]),
+                &Sources::from([("iron-ore".into(), vec![(0, -150)])]),
+            )
+        };
+        (
+            orbit((-257, -248)),
+            orbit((-992, 405)),
+            military((-258, -255)),
+            military((-989, -228)),
+        )
+    }
+
+    #[test]
+    fn earlier_military_cannot_take_the_orbital_strip() {
+        let (near, far, first, west) = fixture();
+        let picks = choose(&[vec![first.clone(), west.clone()], vec![near.clone(), far]]).unwrap();
+        assert_eq!(picks[0].origin, west.origin);
+        let mut snapshot = crate::world::WorldSnapshot::default();
+        snapshot.district_data.insert(
+            reserve::PLAN.into(),
+            json!({"sites":{(MILITARY):picks[0],(ORBIT):picks[1]}}),
+        );
+        let blockers = reserve::creation_obstacles(&snapshot, MILITARY);
+        assert!(blockers.contains(&near.area));
+        assert!(blockers
+            .iter()
+            .any(|b| b.overlaps(&BoxI::new(-270, -291, 81, -195))));
+        assert!(!blockers.contains(&west.area));
+        assert!(reserve::creation_obstacles(&snapshot, "bus-unknown").contains(&west.area));
+    }
+
+    #[test]
+    fn joint_plan_shortens_the_first_come_oil_distance() {
+        let (near, far, first, west) = fixture();
+        let picks = choose(&[vec![first.clone(), west], vec![near, far.clone()]]).unwrap();
+        assert!(picks[1].distances["crude-oil"] < far.distances["crude-oil"]);
+        assert!(picks[0].cost > first.cost);
+        let plan = json!({"sites":{(MILITARY):picks[0],(ORBIT):picks[1]}});
+        let (at, update) = select_or_replan(
+            Some(&plan),
+            MILITARY,
+            &[],
+            |b| {
+                let mut g = Grid::new(b.x0, b.y0, b.x1, b.y1);
+                g.cells.fill(b'.');
+                Ok(g)
+            },
+            || panic!("valid plan must not move"),
+        )
+        .unwrap();
+        assert_eq!(at, Some(picks[0].origin));
+        assert!(update.is_none());
+    }
+
+    #[test]
+    fn occupied_site_replans_only_remaining_districts_and_records_why() {
+        let (near, far, _, _) = fixture();
+        let plan = json!({"sites":{(ORBIT):near},"history":[{"reason":"初始"}]});
+        let occupied = BoxI::new(350, -260, 354, -255);
+        let (at, update) = select_or_replan(
+            Some(&plan),
+            ORBIT,
+            &[occupied],
+            |_| panic!("known obstruction"),
+            || Ok(json!({"sites":{(ORBIT):far}})),
+        )
+        .unwrap();
+        assert_eq!(at, Some(far.origin));
+        let record = update.unwrap();
+        assert!(record["history"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("350"));
+        assert_eq!(record["sites"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn plan_uses_recipe_flows_including_platform_cargo() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let tech = TechState::from_export(
+            &json!({
+                "advanced-oil-processing":{"s":30,"i":[["chemical-science-pack",1]]},
+                "rocketry":{"s":30,"i":[["military-science-pack",1]]},
+                "space-platform":{"r":false}
+            }),
+            &json!({}),
+        );
+        let orbit = requirements(ORBIT, &data, &tech).unwrap();
+        let blue = requirements(BLUE, &data, &tech).unwrap();
+        let military = requirements(MILITARY, &data, &tech).unwrap();
+        assert!(orbit["crude-oil"] > blue["crude-oil"] && blue["crude-oil"] > 0.);
+        assert!(military["stone"] > 0. && military["iron-ore"] > 0.);
+        let mut rocket = SolveRequest::new("rocket-part", 0.15);
+        rocket.surface = Some("nauvis".into());
+        rocket.use_sa_machines = false;
+        let bare = solver::solve_closed_oil(&rocket, &data).unwrap();
+        assert!(orbit["copper-ore"] > bare.raw_inputs["copper-ore"]);
+    }
+}
