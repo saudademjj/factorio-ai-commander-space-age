@@ -842,6 +842,7 @@ impl<'a> FluidSupplier<'a> {
         let wd = |w: &(i64, i64, f64)| dist_f((w.0 as f64, w.1 as f64), tf);
         safe.sort_by(|a, b| wd(a).total_cmp(&wd(b)));
         unsafe_.sort_by(|a, b| (-a.0).total_cmp(&-b.0).then(wd(&a.1).total_cmp(&wd(&b.1))));
+        let future = super::reserve::planned(&self.c);
         let mut taken: HashSet<Tile> = HashSet::new();
         let mut outs: HashSet<Tile> = HashSet::new();
         let mut chosen: Vec<(Entity, Tile, f64)> = Vec::new();
@@ -902,7 +903,13 @@ impl<'a> FluidSupplier<'a> {
             }
             Ok(())
         };
-        try_batch(&safe, &mut taken, &mut outs, &mut chosen, &mut total)?;
+        let (free,reserved):(Vec<_>,Vec<_>)=safe.into_iter().partition(|&(x,y,_)|
+            !future.iter().any(|b|b.expanded(2).contains_tile((x,y))));
+        try_batch(&free, &mut taken, &mut outs, &mut chosen, &mut total)?;
+        if total < need - 1e-9 && !reserved.is_empty() {
+            eprintln!("待建区外安全油井供给 {total:.2}/s 不足 {need:.2}/s，尝试预留地内油井");
+            try_batch(&reserved,&mut taken,&mut outs,&mut chosen,&mut total)?;
+        }
         if lease.is_none() && total < need - 1e-9 && !unsafe_.is_empty() {
             let b: Vec<(i64, i64, f64)> = unsafe_.iter().map(|x| x.1).collect();
             try_batch(&b, &mut taken, &mut outs, &mut chosen, &mut total)?;
@@ -937,6 +944,19 @@ impl<'a> FluidSupplier<'a> {
     }
 
     fn shore_candidates(&self, target: Tile, fluid: &str, bus_y: Option<i64>) -> Result<Vec<(Entity, Tile)>> {
+        let future=super::reserve::planned(&self.c);
+        if !future.is_empty() {
+            match self.shore_options(target,fluid,bus_y,&future) {
+                Ok(sites) if !sites.is_empty()=>return Ok(sites),
+                Err(e) if !is_supply_err(&e)=>return Err(e),
+                _=>{}
+            }
+            eprintln!("取水点 {target:?} 在待建区外未找到可用岸线，允许在预留地内搜索");
+        }
+        self.shore_options(target,fluid,bus_y,&[])
+    }
+
+    fn shore_options(&self, target: Tile, fluid: &str, bus_y: Option<i64>, future:&[crate::core::BoxI]) -> Result<Vec<(Entity, Tile)>> {
         let data = self.data();
         let (_, no_ai) = self.c.zones()?;
         let (clear, nests, demo) = self.hazard_info(target, 256.0);
@@ -974,7 +994,8 @@ impl<'a> FluidSupplier<'a> {
                 for dy in -11..12 {
                     for dx in -11..12 {
                         let p = (sx + dx, sy + dy);
-                        if !is_free_ch(g.at(p)) || forb.contains(&p) || is_tile_in_boxes(p, &no_ai) {
+                        if !is_free_ch(g.at(p)) || forb.contains(&p) || is_tile_in_boxes(p, &no_ai)
+                            || future.iter().any(|b| b.expanded(1).contains_tile(p)) {
                             continue;
                         }
                         let (is_safe, nd) = Self::point_safe(p.0 as f64, p.1 as f64, clear, &nests, &demo, 1.0);

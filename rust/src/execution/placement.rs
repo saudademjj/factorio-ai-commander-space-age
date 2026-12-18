@@ -2410,7 +2410,7 @@ fn place_power(
     })?;
     if let Some(link) = moved.info.get("grid_link") {
         if moved.entities.iter().any(|e|soft.iter().any(|b|b.contains_tile(e.tile()))) {
-            next.warnings.push("无可用的区外优先位置或接线需经过东侧预留，保留已通过接网预检的方案".into());
+            next.warnings.push("区外布局或绕开待建区及东侧预留的接线不可用，暂用已通过接网预检的方案".into());
         }
         next.params.insert("_grid_link".into(),link.clone());
     }

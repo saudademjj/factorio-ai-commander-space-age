@@ -183,13 +183,23 @@ impl<'a> GridLink<'a> {
             clear,
         })
     }
-    pub fn connected(&self, mut layout: Layout, mode: &str) -> Result<Option<Layout>> {
+    pub fn connected(&self, layout: Layout, mode: &str) -> Result<Option<Layout>> {
+        let future=self.ctx.with_snap(|s|crate::logistics::reserve::pending(s,None)).unwrap_or_default();
+        if !future.is_empty() && !crate::logistics::reserve::touches(&future,&layout.entities) {
+            if let Some(connected)=self.try_link(layout.clone(),mode,&future)? {
+                return Ok(Some(connected));
+            }
+        }
+        self.try_link(layout,mode,&[])
+    }
+    fn try_link(&self, mut layout: Layout, mode:&str, future:&[BoxI]) -> Result<Option<Layout>> {
         let (a, b, c, d) = layout.bbox();
         if !safe(BoxI::new(a, b, c, d), &self.nests, self.clear) {
             return Ok(None);
         }
         let mut avoid: HashSet<_> = layout.entities.iter().flat_map(Entity::tiles).collect();
         avoid.extend(layout.ports.iter().map(|p| p.outside()));
+        crate::logistics::reserve::block(future,&mut avoid);
         let mut pairs = vec![];
         for p in layout.entities.iter().filter(|e| e.name == self.pole) {
             let end = (p.x as f64 + p.w as f64 / 2., p.y as f64 + p.h as f64 / 2.);

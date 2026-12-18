@@ -1626,6 +1626,21 @@ impl Supplier {
 
     /// 有多处安全矿时，在储量和送料距离之间按 0.2.7 的选址规则取舍。
     pub fn find_mine(&self, spec: &MineSpec, near: Tile, avoid: &TS) -> Result<Layout> {
+        let direct=self.cached_mine(spec,near,avoid)?;
+        let future=super::reserve::planned(&self.c);
+        if !super::reserve::touches(&future,&direct.entities) {return Ok(direct);}
+        let mut blocked=avoid.clone();
+        super::reserve::block(&future,&mut blocked);
+        match self.cached_mine(spec,near,&blocked) {
+            Ok(layout) if !super::reserve::touches(&future,&layout.entities)=>return Ok(layout),
+            Err(e) if !is_supply_err(&e)=>return Err(e),
+            _=>{}
+        }
+        eprintln!("{} 矿区在待建区 {future:?} 外无可行布局，临时占用预留地",spec.resource);
+        Ok(direct)
+    }
+
+    fn cached_mine(&self, spec: &MineSpec, near: Tile, avoid: &TS) -> Result<Layout> {
         let root = self.c.store.as_ref().map(|s| s.state_root.to_string_lossy().to_string()).unwrap_or_default();
         let (alen, ahash) = avoid_fingerprint(avoid);
         let strict = !self.relax_east_bus_reserve && !self.skip_full_footprint_first;

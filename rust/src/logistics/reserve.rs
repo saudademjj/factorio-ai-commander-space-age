@@ -152,6 +152,7 @@ pub(crate) fn areas(ctx: &LogisticsContext, ignore: Option<&str>) -> Vec<BoxI> {
             .districts
             .iter()
             .filter_map(|(id, d)| read(&d.metadata, id, ignore))
+            .chain(pending(s, ignore))
             .collect()
     })
     .unwrap_or_default()
@@ -168,14 +169,50 @@ fn lane(b: BoxI, t: Tile) -> bool {
     (t.0 - b.x0).rem_euclid(128) < 4 || t.1 < b.y0 + 3 || t.1 >= b.y1 - 3
 }
 type Tiles = FxSet<Tile>;
+
+pub(super) fn planned(ctx:&LogisticsContext) -> Vec<BoxI> {
+    ctx.with_snap(|s| pending(s,None)).unwrap_or_default()
+}
+
+pub(crate) fn block(areas:&[BoxI], avoid:&mut impl Extend<Tile>) {
+    for b in areas {
+        avoid.extend((b.x0..b.x1).flat_map(|x| (b.y0..b.y1).map(move |y| (x,y))));
+    }
+}
+
+pub(crate) fn touches(areas:&[BoxI], entities:&[Entity])->bool {
+    !areas.is_empty() && entities.iter().flat_map(Entity::tiles).any(|t|areas.iter().any(|b|b.contains_tile(t)))
+}
+
+// Future districts get a strict first pass, even if a bypass exceeds the
+// normal detour budget for east extensions of existing districts.
+fn outside(direct:Vec<Entity>, future:&[BoxI], avoid:&Tiles, solve:impl Fn(&Tiles)->Result<Vec<Entity>>)->Result<Vec<Entity>> {
+    if !touches(future,&direct) {return Ok(direct);}
+    let mut blocked=avoid.clone();
+    block(future,&mut blocked);
+    match solve(&blocked) {
+        Ok(path) if !touches(future,&path)=>return Ok(path),
+        Err(e) if !super::mining::is_supply_err(&e)=>return Err(e),
+        _=>{}
+    }
+    eprintln!("供料线找不到避开待建区 {future:?} 的可行路线，临时穿过预留地，起终点 {:?} {:?}",direct.first().map(Entity::tile),direct.last().map(Entity::tile));
+    Ok(direct)
+}
 pub(crate) fn route(
     ctx: &LogisticsContext,
     avoid: &Tiles,
     solve: impl Fn(&Tiles) -> Result<Vec<Entity>>,
 ) -> Result<Vec<Entity>> {
     let direct = solve(avoid)?;
-    let regions = areas(ctx, Some(&ctx.active_district_id()));
-    choose(direct, &regions, avoid, solve)
+    let active=ctx.active_district_id();
+    let (east,future)=ctx.with_snap(|s| {
+        let east:Vec<_>=s.spatial.districts.iter().filter_map(|(id,d)|read(&d.metadata,id,Some(&active))).collect();
+        (east,pending(s,None))
+    }).unwrap_or_default();
+    let initial=(!future.is_empty()&&!touches(&future,&direct)).then(||direct.clone());
+    let path=choose(direct, &east, avoid, &solve)?;
+    if let Some(clear)=initial.filter(|_|touches(&future,&path)) {return Ok(clear);}
+    outside(path,&future,avoid,solve)
 }
 fn choose(
     direct: Vec<Entity>,
@@ -309,5 +346,16 @@ mod tests {
             6
         );
         assert_eq!(choose(line(6), &[], &empty, |_| panic!()).unwrap()[1].x, 6);
+    }
+    #[test]
+    fn pending_site_prefers_a_long_bypass_before_crossing() {
+        let future = [BoxI::new(0,0,10,10)];
+        let picked=outside(line(6), &future,&Tiles::default(),|avoid| {
+            assert!(avoid.contains(&(6,5)));
+            Ok(line(99))
+        }).unwrap();
+        assert_eq!(picked[1].x,99);
+        let fallback=outside(line(6),&future,&Tiles::default(),|_|Ok(line(4))).unwrap();
+        assert_eq!(fallback[1].x,6);
     }
 }
