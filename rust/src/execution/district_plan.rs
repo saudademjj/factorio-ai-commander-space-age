@@ -438,9 +438,12 @@ fn select_or_replan(
         .and_then(|p| p["history"].as_array())
         .cloned()
         .unwrap_or_default();
-    history.push(json!({"trigger":id,"reason":reason,"sites":plan["sites"],"cost":plan["cost"],"rates":plan["rates"]}));
+    if let Some(changes) = plan["transitions"].as_array() {
+        history.extend(changes.iter().cloned());
+    }
+    history.push(json!({"trigger":id,"reason":reason,"level":plan["level"],"sites":plan["sites"],"cost":plan["cost"],"rates":plan["rates"]}));
     plan["history"] = Json::Array(history);
-    let at = if known {
+    let at = if known && plan["level"] != 3 {
         Some(serde_json::from_value(plan["sites"][id]["origin"].clone())?)
     } else {
         None
@@ -481,7 +484,9 @@ pub(super) fn origin(
         |b| ctx.scan_grid(b.x0, b.y0, b.x1, b.y1),
         || {
             let survey = Survey::scan(ctx, main)?;
-            solve(ctx, main, &remaining, &obstacles, &survey)
+            with_fallback(id, &remaining, |ids| {
+                solve(ctx, main, ids, &obstacles, &survey)
+            })
         },
     )?;
     if let Some(plan) = update {
@@ -494,9 +499,101 @@ pub(super) fn origin(
     Ok(at)
 }
 
+fn with_fallback(
+    id: &str,
+    remaining: &[&str],
+    mut attempt: impl FnMut(&[&str]) -> Result<Json>,
+) -> Result<Json> {
+    let mut transitions = Vec::new();
+    for (level, ids) in [(1, remaining), (2, std::slice::from_ref(&id))] {
+        match attempt(ids) {
+            Ok(mut plan) => {
+                plan["level"] = json!(level);
+                plan["transitions"] = Json::Array(transitions);
+                return Ok(plan);
+            }
+            Err(err)
+                if err.is_command()
+                    || err.is_named("SolverError")
+                    || matches!(err, Error::Value(_)) =>
+            {
+                crate::core::taskctl::checkpoint()?;
+                transitions
+                    .push(json!({"trigger":id,"from":level,"to":level+1,"reason":err.to_string()}));
+                if level == 1 && !IDS.contains(&id) {
+                    transitions.push(json!({"trigger":id,"from":2,"to":3,"reason":"未知工业区没有配方目标，采用就近选址"}));
+                    break;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    // Clear stale soft sites before district::init calls auto_origin. Fixed
+    // leases and east extensions are still checked by creation_obstacles.
+    Ok(json!({"level":3,"transitions":transitions,"sites":{},"rates":{}}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_keeps_only_current_site_and_records_joint_failure() {
+        let (_, _, current, _) = fixture();
+        let (at, plan) = select_or_replan(
+            None,
+            MILITARY,
+            &[],
+            |_| unreachable!(),
+            || {
+                with_fallback(MILITARY, &[ORBIT, MILITARY], |ids| {
+                    if ids.len() > 1 {
+                        return Err(Error::Command("待建区互相重叠".into()));
+                    }
+                    assert_eq!(ids, [MILITARY]);
+                    Ok(json!({"sites":{(MILITARY):current}}))
+                })
+            },
+        )
+        .unwrap();
+        let plan = plan.unwrap();
+        assert_eq!(plan["level"], 2);
+        assert_eq!(at, Some(current.origin));
+        assert_eq!(plan["sites"].as_object().unwrap().len(), 1);
+        assert_eq!(plan["history"][0]["to"], 2);
+        assert_eq!(plan["history"][0]["reason"], "待建区互相重叠");
+    }
+
+    #[test]
+    fn fallback_releases_stale_sites_before_nearest_with_both_reasons() {
+        let (near, _, _, _) = fixture();
+        let previous = json!({"sites":{(ORBIT):near},"history":[{"reason":"旧规划"}]});
+        let (at, plan) = select_or_replan(
+            Some(&previous),
+            MILITARY,
+            &[],
+            |_| unreachable!(),
+            || {
+                with_fallback(MILITARY, &[ORBIT, MILITARY], |ids| {
+                    Err(Error::Command(if ids.len() == 2 {
+                        "组合不可用".into()
+                    } else {
+                        "当前区缺少资源数据".into()
+                    }))
+                })
+            },
+        )
+        .unwrap();
+        let plan = plan.unwrap();
+        assert_eq!(at, None);
+        assert_eq!(plan["level"], 3);
+        assert_eq!(plan["sites"], json!({}));
+        assert_eq!(plan["history"][1]["to"], 2);
+        assert_eq!(plan["history"][1]["reason"], "组合不可用");
+        assert_eq!(plan["history"][2]["to"], 3);
+        assert_eq!(plan["history"][2]["reason"], "当前区缺少资源数据");
+        assert!(with_fallback(ORBIT, &[ORBIT], |_| Err(Error::Rcon("断线".into()))).is_err());
+    }
 
     #[test]
     fn old_blue_joint_plan_finds_both_300_tile_strips_off_the_sample_grid() {
