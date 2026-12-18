@@ -1,15 +1,14 @@
 //! Joint siting for the first Nauvis science and orbital districts.
 //! Only sites are reserved. A district becomes real through the usual bus transaction.
 use crate::core::{BoxI, Error, Json, Result, Tile};
-use crate::geometry::{
-
-    templates::{
-        base::{E, N, S, W},
-        platform::{prepare_ground_supply, prepare_starter_ground_supply},
-    },
+use crate::geometry::templates::{
+    base::{E, N, S, W},
+    platform::{prepare_ground_supply, prepare_starter_ground_supply},
 };
 use crate::logistics::{
-    base::pump_tile_ok, fluid::{self, FluidSupplier, MARGIN, CRUDE}, reserve, LogisticsContext, Supplier,
+    base::pump_tile_ok,
+    fluid::{self, FluidSupplier, CRUDE, MARGIN},
+    reserve, LogisticsContext, Supplier,
 };
 use crate::perception::scanner::{is_free_ch, Grid};
 use crate::rules::{gamedata::GameData, TechState};
@@ -44,7 +43,7 @@ struct Field {
     capacity: f64,
 }
 
-#[derive(Clone,Debug,Serialize,Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct OilSupply {
     field: Tile,
     wells: usize,
@@ -53,33 +52,46 @@ struct OilSupply {
     reserved: f64,
 }
 
-fn oil_fields(wells: &[(i64,i64,f64)]) -> Vec<Field> {
-    fluid::group_wells_by_proximity(wells,64).into_iter().map(|group| Field {
-        capacity: group.iter().map(|w|fluid::well_capacity(w.2)).sum(),
-        wells: group.into_iter().map(|(x,y,_)|(x,y)).collect(),
-    }).collect()
+fn oil_fields(wells: &[(i64, i64, f64)]) -> Vec<Field> {
+    fluid::group_wells_by_proximity(wells, 64)
+        .into_iter()
+        .map(|group| Field {
+            capacity: group.iter().map(|w| fluid::well_capacity(w.2)).sum(),
+            wells: group.into_iter().map(|(x, y, _)| (x, y)).collect(),
+        })
+        .collect()
 }
 
 impl Sources {
-    fn oil(&self, inlet: Tile, rate: f64) -> impl Iterator<Item=OilSupply> + '_ {
+    fn oil(&self, inlet: Tile, rate: f64) -> impl Iterator<Item = OilSupply> + '_ {
         let reserved = rate * MARGIN;
-        self.fields.iter().filter(move |f| f.capacity + 1e-9 >= reserved).map(move |f| OilSupply {
-            field: f.wells[0],
-            wells: f.wells.len(),
-            nearest: *f.wells.iter().min_by_key(|&&p|distance(p,inlet)).unwrap(),
-            capacity: f.capacity,
-            reserved,
-        })
+        self.fields
+            .iter()
+            .filter(move |f| f.capacity + 1e-9 >= reserved)
+            .map(move |f| OilSupply {
+                field: f.wells[0],
+                wells: f.wells.len(),
+                nearest: *f.wells.iter().min_by_key(|&&p| distance(p, inlet)).unwrap(),
+                capacity: f.capacity,
+                reserved,
+            })
     }
 }
 
 #[cfg(test)]
-impl<const N:usize> From<[(String,Vec<Tile>);N]> for Sources {
-    fn from(v:[(String,Vec<Tile>);N])->Self {
-        let mut points=BTreeMap::from(v);
-        let wells=points.remove(CRUDE).unwrap_or_default().into_iter()
-            .map(|(x,y)|(x,y,600_000.)).collect::<Vec<_>>();
-        Self{points,fields:oil_fields(&wells)}
+impl<const N: usize> From<[(String, Vec<Tile>); N]> for Sources {
+    fn from(v: [(String, Vec<Tile>); N]) -> Self {
+        let mut points = BTreeMap::from(v);
+        let wells = points
+            .remove(CRUDE)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(x, y)| (x, y, 600_000.))
+            .collect::<Vec<_>>();
+        Self {
+            points,
+            fields: oil_fields(&wells),
+        }
     }
 }
 
@@ -87,13 +99,21 @@ fn requirements(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<Rate
     use super::planning::forecast_inputs;
     let inputs = if id == ORBIT {
         let rocket = IndexMap::from([("rocket-part".into(), 0.15)]);
-        let mut ports = forecast_inputs(data,tech,"electric-furnace",&rocket,None,false)?;
-        let platform = if tech.techs.contains_key("space-platform") && tech.researched("space-platform") {
-            prepare_ground_supply("science", 900., 10, "nauvis", data)?
-        } else {
-            prepare_starter_ground_supply("science", 900., 10, "nauvis")?
-        };
-        ports.extend(forecast_inputs(data,tech,"steel-furnace",&IndexMap::new(),Some(&platform),false)?);
+        let mut ports = forecast_inputs(data, tech, "electric-furnace", &rocket, None, false)?;
+        let platform =
+            if tech.techs.contains_key("space-platform") && tech.researched("space-platform") {
+                prepare_ground_supply("science", 900., 10, "nauvis", data)?
+            } else {
+                prepare_starter_ground_supply("science", 900., 10, "nauvis")?
+            };
+        ports.extend(forecast_inputs(
+            data,
+            tech,
+            "steel-furnace",
+            &IndexMap::new(),
+            Some(&platform),
+            false,
+        )?);
         ports
     } else {
         let (research, labs, furnace) = if id == BLUE {
@@ -101,15 +121,26 @@ fn requirements(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<Rate
         } else {
             ("rocketry", 3., "electric-furnace")
         };
-        let t = tech.techs.get(research).filter(|t| t.seconds > 0. && !t.ingredients.is_empty())
+        let t = tech
+            .techs
+            .get(research)
+            .filter(|t| t.seconds > 0. && !t.ingredients.is_empty())
             .ok_or_else(|| Error::Command(format!("缺少 {research} 研究消耗数据")))?;
-        let lab = data.machine_of("lab").map_or(1., |m| m.speed * m.science_drain);
-        let goals = t.ingredients.iter().map(|(pack,n)| (pack.clone(),labs*lab*n/t.seconds)).collect();
-        forecast_inputs(data,tech,furnace,&goals,None,id==BLUE)?
+        let lab = data
+            .machine_of("lab")
+            .map_or(1., |m| m.speed * m.science_drain);
+        let goals = t
+            .ingredients
+            .iter()
+            .map(|(pack, n)| (pack.clone(), labs * lab * n / t.seconds))
+            .collect();
+        forecast_inputs(data, tech, furnace, &goals, None, id == BLUE)?
     };
-    let mut rates: Rates = RAW.into_iter().map(|k|(k.into(),0.)).collect();
-    for (item,rate) in inputs {
-        if let Some(total) = rates.get_mut(&item) { *total += rate; }
+    let mut rates: Rates = RAW.into_iter().map(|k| (k.into(), 0.)).collect();
+    for (item, rate) in inputs {
+        if let Some(total) = rates.get_mut(&item) {
+            *total += rate;
+        }
     }
     Ok(rates)
 }
@@ -144,10 +175,10 @@ fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources>
                 shore.into_values().collect()
             }
             CRUDE => {
-                let wells=FluidSupplier::new(ctx.clone(), &mut sup).survey(center)?;
-                out.fields=oil_fields(&wells);
+                let wells = FluidSupplier::new(ctx.clone(), &mut sup).survey(center)?;
+                out.fields = oil_fields(&wells);
                 continue;
-            },
+            }
             _ => sup
                 .clusters(item, center, 768)?
                 .iter()
@@ -165,6 +196,46 @@ fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources>
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct Feed {
+    source: Tile,
+    inlet: Tile,
+    rate: f64,
+}
+
+fn detour(a: Tile, b: Tile, rect: BoxI) -> i64 {
+    // Coordinates of the rectangle are half-open; belt tiles are inclusive.
+    let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
+    let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
+    let horizontal = |y| rect.y0 <= y && y < rect.y1 && x0 < rect.x1 && rect.x0 <= x1;
+    let vertical = |x| rect.x0 <= x && x < rect.x1 && y0 < rect.y1 && rect.y0 <= y1;
+    let xy = horizontal(a.1) || vertical(b.0);
+    let yx = vertical(a.0) || horizontal(b.1);
+    if !xy || !yx {
+        return 0;
+    }
+    let around_x = 2 * (x0 - rect.x0 + 1).min(rect.x1 - x1).max(0);
+    let around_y = 2 * (y0 - rect.y0 + 1).min(rect.y1 - y1).max(0);
+    if y0 < rect.y0 && y1 >= rect.y1 {
+        around_x
+    } else if x0 < rect.x0 && x1 >= rect.x1 {
+        around_y
+    } else {
+        // A source inside another lease must be approached from an edge.
+        // Use the closest edge as a lower bound, not an infinite penalty.
+        [a, b]
+            .into_iter()
+            .filter(|&p| rect.contains_tile(p))
+            .map(|(x, y)| {
+                (x - rect.x0 + 1)
+                    .min(rect.x1 - x)
+                    .min(y - rect.y0 + 1)
+                    .min(rect.y1 - y)
+            })
+            .sum()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Site {
     origin: Tile,
     area: BoxI,
@@ -173,6 +244,19 @@ struct Site {
     distances: BTreeMap<String, i64>,
     #[serde(default)]
     oil: Option<OilSupply>,
+    #[serde(default)]
+    feeds: BTreeMap<String, Feed>,
+    #[serde(default)]
+    detour_cost: f64,
+}
+
+impl Site {
+    fn surcharge(&self, other: &Site) -> f64 {
+        self.feeds
+            .values()
+            .map(|f| f.rate * detour(f.source, f.inlet, other.area) as f64)
+            .sum()
+    }
 }
 
 fn distance(a: Tile, b: Tile) -> i64 {
@@ -187,6 +271,7 @@ fn site(id: &str, at: Tile, width: i64, main: Tile, rates: &Rates, sources: &Sou
     let mut distances = BTreeMap::from([("bus-main".into(), bus)]);
     let mut cost = 0.;
     let mut oil = None;
+    let mut feeds = BTreeMap::new();
     for (item, rate) in rates {
         if *rate <= 0. {
             continue;
@@ -197,16 +282,29 @@ fn site(id: &str, at: Tile, width: i64, main: Tile, rates: &Rates, sources: &Sou
         } else {
             middle
         };
-        let source=if item==CRUDE {
-            let selected=sources.oil(inlet,*rate).min_by_key(|f|distance(f.nearest,inlet))
+        let source = if item == CRUDE {
+            let selected = sources
+                .oil(inlet, *rate)
+                .min_by_key(|f| distance(f.nearest, inlet))
                 .expect("oil capacity checked before enumerating origins");
-            let tile=selected.nearest;
-            oil=Some(selected);
+            let tile = selected.nearest;
+            oil = Some(selected);
             tile
         } else {
-            *sources.points[item].iter().min_by_key(|&&p|distance(p,inlet)).expect("surveyed source")
+            *sources.points[item]
+                .iter()
+                .min_by_key(|&&p| distance(p, inlet))
+                .expect("surveyed source")
         };
-        let d=distance(source,inlet);
+        feeds.insert(
+            item.clone(),
+            Feed {
+                source,
+                inlet,
+                rate: *rate,
+            },
+        );
+        let d = distance(source, inlet);
         distances.insert(item.clone(), d);
         cost += rate * (d + bus) as f64;
     }
@@ -217,6 +315,8 @@ fn site(id: &str, at: Tile, width: i64, main: Tile, rates: &Rates, sources: &Sou
         cost,
         distances,
         oil,
+        feeds,
+        detour_cost: 0.,
     }
 }
 
@@ -283,17 +383,25 @@ fn candidates(
             }
         }
     }
-    let mut options=vec![];
+    let mut options = vec![];
     for s in best.into_values() {
         // Retain alternate fields: the nearest two reservations may not fit together.
-        if let Some(first)=&s.oil {
-            let inlet=if id==ORBIT {s.origin} else {(s.origin.0+s.dry_width/2,s.origin.1)};
-            for alt in sources.oil(inlet,rates[CRUDE]).filter(|f|f.field!=first.field) {
-                let mut other=s.clone();
-                let d=distance(inlet,alt.nearest);
-                other.cost+=rates[CRUDE]*(d-s.distances[CRUDE]) as f64;
-                other.distances.insert(CRUDE.into(),d);
-                other.oil=Some(alt);
+        if let Some(first) = &s.oil {
+            let inlet = if id == ORBIT {
+                s.origin
+            } else {
+                (s.origin.0 + s.dry_width / 2, s.origin.1)
+            };
+            for alt in sources
+                .oil(inlet, rates[CRUDE])
+                .filter(|f| f.field != first.field)
+            {
+                let mut other = s.clone();
+                let d = distance(inlet, alt.nearest);
+                other.cost += rates[CRUDE] * (d - s.distances[CRUDE]) as f64;
+                other.distances.insert(CRUDE.into(), d);
+                other.feeds.get_mut(CRUDE).unwrap().source = alt.nearest;
+                other.oil = Some(alt);
                 options.push(other);
             }
         }
@@ -321,18 +429,42 @@ fn choose(groups: &[Vec<Site>]) -> Option<Vec<Site>> {
             if picked.iter().any(|p| p.area.expanded(4).overlaps(&s.area)) {
                 continue;
             }
-            if let Some(oil)=&s.oil {
-                let used:f64=picked.iter().filter_map(|p|p.oil.as_ref()).filter(|p|p.field==oil.field).map(|p|p.reserved).sum();
-                if used+oil.reserved>oil.capacity+1e-9 { continue; }
+            if let Some(oil) = &s.oil {
+                let used: f64 = picked
+                    .iter()
+                    .filter_map(|p| p.oil.as_ref())
+                    .filter(|p| p.field == oil.field)
+                    .map(|p| p.reserved)
+                    .sum();
+                if used + oil.reserved > oil.capacity + 1e-9 {
+                    continue;
+                }
+            }
+            let extra: f64 = picked.iter().map(|p| p.surcharge(s) + s.surcharge(p)).sum();
+            let next = cost + s.cost + extra;
+            if best.as_ref().is_some_and(|v| next >= v.0) {
+                continue;
             }
             picked.push(s);
-            visit(rest, picked, cost + s.cost, best);
+            visit(rest, picked, next, best);
             picked.pop();
         }
     }
     let mut best = None;
     visit(groups, &mut vec![], 0., &mut best);
-    best.map(|v| v.1)
+    best.map(|(_, mut sites)| {
+        for i in 0..sites.len() {
+            let extra = sites
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| i != *j)
+                .map(|(_, other)| sites[i].surcharge(other))
+                .sum::<f64>();
+            sites[i].detour_cost = extra;
+            sites[i].cost += extra;
+        }
+        sites
+    })
 }
 
 fn invalid(
@@ -388,10 +520,15 @@ fn solve(
     for &id in ids {
         let r = requirements(id, &ctx.data(), &ctx.tech())?;
         for (item, rate) in &r {
-            if *rate<=0. {continue;}
-            if item==CRUDE {
-                if survey.sources.oil(main,*rate).next().is_none() {
-                    return Err(Error::Command(format!("没有可用油田满足 {id} 的 {:.2}/s 预留量",rate*MARGIN)));
+            if *rate <= 0. {
+                continue;
+            }
+            if item == CRUDE {
+                if survey.sources.oil(main, *rate).next().is_none() {
+                    return Err(Error::Command(format!(
+                        "没有可用油田满足 {id} 的 {:.2}/s 预留量",
+                        rate * MARGIN
+                    )));
                 }
             } else if survey.sources.points[item].is_empty() {
                 return Err(Error::Command(format!(
@@ -433,7 +570,14 @@ fn pick_sites(
                 &survey.sources,
                 width,
             )?;
-            counts.insert(id, options.iter().map(|s|s.origin).collect::<std::collections::BTreeSet<_>>().len());
+            counts.insert(
+                id,
+                options
+                    .iter()
+                    .map(|s| s.origin)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+            );
             groups.push(options);
             if groups.last().is_some_and(Vec::is_empty) {
                 break;
@@ -592,7 +736,7 @@ fn with_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::solver::{self,SolveRequest};
+    use crate::geometry::solver::{self, SolveRequest};
 
     #[test]
     fn fallback_keeps_only_current_site_and_records_joint_failure() {
@@ -684,25 +828,88 @@ mod tests {
     fn orbital_demand_excludes_the_nearest_single_well() {
         // The scanner recorded the other eight wells as one aggregate.
         // Its nearest known built well is (1090,-688).
-        let src=Sources{fields:oil_fields(&[(-189,-193,322737.),(1077,-685,392076.),(1079,-706,407741.),(1090,-688,5072938.)]),..Sources::default()};
-        let rates=Rates::from([(CRUDE.into(),46.794872)]);
-        let s=site(ORBIT,(33,-708),300,(87,-77),&rates,&src);
-        let oil=s.oil.unwrap();
-        assert_eq!(oil.field,(1077,-685));
-        assert!(oil.capacity>=oil.reserved);
-        assert_eq!(s.distances[CRUDE],1048);
+        let src = Sources {
+            fields: oil_fields(&[
+                (-189, -193, 322737.),
+                (1077, -685, 392076.),
+                (1079, -706, 407741.),
+                (1090, -688, 5072938.),
+            ]),
+            ..Sources::default()
+        };
+        let rates = Rates::from([(CRUDE.into(), 46.794872)]);
+        let s = site(ORBIT, (33, -708), 300, (87, -77), &rates, &src);
+        let oil = s.oil.unwrap();
+        assert_eq!(oil.field, (1077, -685));
+        assert!(oil.capacity >= oil.reserved);
+        assert_eq!(s.distances[CRUDE], 1048);
     }
 
     #[test]
     fn shared_field_must_cover_both_reservations() {
-        let src=Sources{fields:oil_fields(&[(0,0,1_800_000.),(500,0,600_000.)]),..Sources::default()};
-        let orbit=site(ORBIT,(0,0),300,(0,0),&Rates::from([(CRUDE.into(),48.)]),&src);
-        let blue=|x|site(BLUE,(x,200),300,(0,0),&Rates::from([(CRUDE.into(),5.)]),&src);
-        let a=blue(-150);
-        let b=blue(350);
-        assert!(choose(&[vec![orbit.clone()],vec![a.clone()]]).is_none());
-        let p=choose(&[vec![orbit],vec![a,b]]).unwrap();
-        assert_eq!(p[1].oil.as_ref().unwrap().field,(500,0));
+        let src = Sources {
+            fields: oil_fields(&[(0, 0, 1_800_000.), (500, 0, 600_000.)]),
+            ..Sources::default()
+        };
+        let orbit = site(
+            ORBIT,
+            (0, 0),
+            300,
+            (0, 0),
+            &Rates::from([(CRUDE.into(), 48.)]),
+            &src,
+        );
+        let blue = |x| {
+            site(
+                BLUE,
+                (x, 200),
+                300,
+                (0, 0),
+                &Rates::from([(CRUDE.into(), 5.)]),
+                &src,
+            )
+        };
+        let a = blue(-150);
+        let b = blue(350);
+        assert!(choose(&[vec![orbit.clone()], vec![a.clone()]]).is_none());
+        let p = choose(&[vec![orbit], vec![a, b]]).unwrap();
+        assert_eq!(p[1].oil.as_ref().unwrap().field, (500, 0));
+    }
+
+    #[test]
+    fn stone_source_south_of_orbit_requires_a_detour_charge() {
+        let orbit = site(
+            ORBIT,
+            (-129, 99),
+            420,
+            (87, -77),
+            &Rates::new(),
+            &Sources::default(),
+        );
+        let src = Sources::from([("stone".into(), vec![(387, 2)])]);
+        let military = |y| {
+            site(
+                MILITARY,
+                (-153, y),
+                300,
+                (87, -77),
+                &Rates::from([("stone".into(), 2.5)]),
+                &src,
+            )
+        };
+        let south = military(227);
+        assert_eq!(detour((387, 2), (117, 242), orbit.area), 416);
+        assert_eq!(detour((387, 2), (595, 242), orbit.area), 0);
+        assert_eq!(detour((117, 242), (387, 2), orbit.area), 416);
+        let only = choose(&[vec![orbit.clone()], vec![south.clone()]]).unwrap();
+        // The dry strip midpoint (-3,227) can skirt the west edge in
+        // 278 extra steps. The actual stone port above needs 416 via the east.
+        assert_eq!(only[1].detour_cost, 278. * 2.5);
+        let north = military(-351);
+        assert!(south.cost < north.cost && north.cost < only[1].cost);
+        let best = choose(&[vec![south, north], vec![orbit]]).unwrap();
+        assert_eq!(best[0].origin, (-153, -351));
+        assert_eq!(best[0].detour_cost, 0.);
     }
 
     fn fixture() -> (Site, Site, Site, Site) {
@@ -817,16 +1024,16 @@ mod tests {
         let orbit = requirements(ORBIT, &data, &tech).unwrap();
         let blue = requirements(BLUE, &data, &tech).unwrap();
         let military = requirements(MILITARY, &data, &tech).unwrap();
-        for (key,rates) in [("blue",&blue),("military",&military),("orbit",&orbit)] {
+        for (key, rates) in [("blue", &blue), ("military", &military), ("orbit", &orbit)] {
             println!("forecast {key} {rates:?}");
         }
         for (rates, actual) in [
-            (&blue, [1.875,1.25,0.37,0.,5.555556,0.5]),
-            (&military, [3.125,1.875,1.,2.5,0.,0.]),
-            (&orbit, [13.125,11.25,1.31,0.,48.183761,65.683761]),
+            (&blue, [1.875, 1.25, 0.37, 0., 5.555556, 0.5]),
+            (&military, [3.125, 1.875, 1., 2.5, 0., 0.]),
+            (&orbit, [13.125, 11.25, 1.31, 0., 48.183761, 65.683761]),
         ] {
             for (key, expected) in RAW.into_iter().zip(actual) {
-                assert!((rates[key]-expected).abs()<1e-5, "{key}: {rates:?}");
+                assert!((rates[key] - expected).abs() < 1e-5, "{key}: {rates:?}");
             }
         }
         assert!(orbit["crude-oil"] > blue["crude-oil"] && blue["crude-oil"] > 0.);
