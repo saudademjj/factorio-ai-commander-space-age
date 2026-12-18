@@ -243,6 +243,8 @@ struct Site {
     origin: Tile,
     area: BoxI,
     dry_width: i64,
+    #[serde(default)]
+    checked_x_tiles: u32,
     cost: f64,
     distances: BTreeMap<String, i64>,
     #[serde(default)]
@@ -325,6 +327,7 @@ fn site(id: &str, at: Tile, width: i64, main: Tile, rates: &Rates, sources: &Sou
         origin: at,
         area,
         dry_width: width,
+        checked_x_tiles: 0,
         cost,
         distances,
         oil,
@@ -333,24 +336,58 @@ fn site(id: &str, at: Tile, width: i64, main: Tile, rates: &Rates, sources: &Sou
     }
 }
 
+// Across the three completed Nauvis ledgers the maximum eastern boundary
+// minus origin was 368 / 339 / 709. Check another 8 tiles, but leave the
+// rest of the soft reserve available for later expansion with landfill.
+fn checked_east(id: &str) -> usize {
+    (match id {
+        BLUE => 368,
+        MILITARY => 339,
+        ORBIT => 709,
+        _ => 0,
+    }) + 8
+}
+
 // A summed-area table makes testing a full strip independent of its length.
 struct Plain {
     stride: usize,
     blocked: Vec<u32>,
+    water: Vec<u32>,
+    unknown: Vec<u32>,
 }
 
 impl Plain {
     fn new(g: &Grid) -> Self {
         let stride = g.w + 1;
         let mut blocked = vec![0; stride * (g.h + 1)];
+        let mut water = vec![0; blocked.len()];
+        let mut unknown = vec![0; blocked.len()];
         for (j, row) in g.cells.chunks_exact(g.w).enumerate() {
+            let (mut wet, mut xs) = (0, 0);
             let mut count = 0;
             for (i, &cell) in row.iter().enumerate() {
+                wet += u32::from(cell == b'~');
+                xs += u32::from(cell == b'X');
+                let k = (j + 1) * stride + i + 1;
+                water[k] = water[k - stride] + wet;
+                unknown[k] = unknown[k - stride] + xs;
                 count += u32::from(!is_free_ch(cell));
                 blocked[(j + 1) * stride + i + 1] = blocked[j * stride + i + 1] + count;
             }
         }
-        Self { stride, blocked }
+        Self {
+            stride,
+            blocked,
+            water,
+            unknown,
+        }
+    }
+    fn count(&self, table: &[u32], x: usize, y: usize, east: usize) -> u32 {
+        let left = x.saturating_sub(12);
+        let right = (x + east).min(self.stride - 1);
+        let i = y * self.stride;
+        let j = i + 96 * self.stride;
+        table[j + right] + table[i + left] - table[i + right] - table[j + left]
     }
     fn free(&self, x: usize, y: usize, w: usize) -> bool {
         let i = y * self.stride + x;
@@ -382,14 +419,22 @@ fn candidates(
     if grid.h < 96 || grid.w < width {
         return Ok(vec![]);
     }
+    let east = checked_east(id);
+    // The extra scan is for the water check only. Preserve the original
+    // search range for the origin and the initial dry strip.
+    let lo = (main.0 - 1024 - grid.x0).max(0) as usize;
+    let hi = (main.0 + 1024 - grid.x0).max(0) as usize;
+    if hi.min(grid.w) < width + lo {
+        return Ok(vec![]);
+    }
     // A strip can end exactly at a cliff. Sampling just one residue modulo
     // four misses legal origins, including both sites in the old blue save.
     for j in 0..=grid.h - 96 {
         if j % 64 == 0 {
             crate::core::taskctl::checkpoint()?;
         }
-        for i in 0..=grid.w - width {
-            if !plain.free(i, j, width) {
+        for i in lo..=hi.min(grid.w) - width {
+            if !plain.free(i, j, width) || plain.count(&plain.water, i, j, east) > 0 {
                 continue;
             }
             let x = grid.x0 + i as i64;
@@ -404,6 +449,8 @@ fn candidates(
                 continue;
             }
             if best.get(&key).is_none_or(|s| trial.cost < s.cost) {
+                let mut trial = trial;
+                trial.checked_x_tiles = plain.count(&plain.unknown, i, j, east);
                 best.insert(key, trial);
             }
         }
@@ -499,6 +546,7 @@ fn choose(groups: &[Vec<Site>]) -> Option<Vec<Site>> {
 }
 
 fn invalid(
+    id: &str,
     site: &Site,
     obstacles: &[BoxI],
     scan: impl FnOnce(BoxI) -> Result<Grid>,
@@ -507,14 +555,22 @@ fn invalid(
         return Ok(Some(format!("预留地有新增占用 {b:?}")));
     }
     let (x, y) = site.origin;
-    let g = scan(BoxI::new(x, y - 36, x + site.dry_width, y + 60))?;
-    Ok(g.cells.iter().position(|&c| !is_free_ch(c)).map(|i| {
-        format!(
-            "预留地 ({},{}) 出现建筑或不可用地形",
-            g.x0 + (i % g.w) as i64,
-            g.y0 + (i / g.w) as i64
-        )
-    }))
+    let east = (checked_east(id) as i64).max(site.dry_width);
+    let g = scan(BoxI::new(x - 12, y - 36, x + east, y + 60))?;
+    Ok(g.cells
+        .iter()
+        .enumerate()
+        .position(|(i, &c)| {
+            let dx = g.x0 + (i % g.w) as i64 - x;
+            c == b'~' || ((0..site.dry_width).contains(&dx) && !is_free_ch(c))
+        })
+        .map(|i| {
+            format!(
+                "预留地 ({},{}) 出现建筑或不可用地形",
+                g.x0 + (i % g.w) as i64,
+                g.y0 + (i / g.w) as i64
+            )
+        }))
 }
 
 struct Survey {
@@ -527,8 +583,23 @@ struct Survey {
 impl Survey {
     fn scan(ctx: &LogisticsContext, main: Tile) -> Result<Self> {
         let (x, y) = main;
-        let grid = ctx.scan_grid(x - 1024, y - 1024, x + 1024, y + 1024)?;
-        let sources = sources(ctx, main, &grid)?;
+        // Include the western apron and enough eastern padding for the
+        // narrowest (160 tile) strip, even at the last searchable origin.
+        let grid = ctx.scan_grid(
+            x - 1024 - 12,
+            y - 1024,
+            x + 1024 + checked_east(ORBIT) as i64 - 160,
+            y + 1024,
+        )?;
+        let mut inner = Grid::new(x - 1024, y - 1024, x + 1024, y + 1024);
+        for (row, src) in inner
+            .cells
+            .chunks_exact_mut(2048)
+            .zip(grid.cells.chunks_exact(grid.w))
+        {
+            row.copy_from_slice(&src[12..2060]);
+        }
+        let sources = sources(ctx, main, &inner)?;
         let plain = Plain::new(&grid);
         Ok(Self {
             existing: ctx
@@ -685,7 +756,7 @@ fn select_or_replan(
                     )
                     && (1..=reserve::width(id)).contains(&s.dry_width) =>
             {
-                match invalid(&s, obstacles, scan)? {
+                match invalid(id, &s, obstacles, scan)? {
                     None => return Ok((Some(s.origin), None)),
                     Some(why) => why,
                 }
@@ -908,6 +979,73 @@ mod tests {
         assert_eq!(oil.field, (1077, -685));
         assert!(oil.capacity >= oil.reserved);
         assert_eq!(s.distances[CRUDE], 1048);
+    }
+
+    #[test]
+    fn water_beyond_the_starting_strip_blocks_creation_and_reuse() {
+        let mut g = Grid::new(-301, 16, 319, 112);
+        g.cells.fill(b'X');
+        for row in g.cells.chunks_exact_mut(g.w) {
+            row[12..312].fill(b'.');
+        }
+        let place = site(
+            BLUE,
+            (-289, 52),
+            300,
+            (87, -77),
+            &Rates::new(),
+            &Sources::default(),
+        );
+        for x in [-301, 61, 86] {
+            let mut grid = g.clone();
+            grid.cells[11 * g.w + (x + 301) as usize] = b'~';
+            let survey = Survey {
+                plain: Plain::new(&grid),
+                grid: grid.clone(),
+                sources: Sources::default(),
+                existing: vec![],
+            };
+            assert!(
+                candidates(BLUE, &survey, false, &[], (87, -77), &Rates::new(), 300)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(invalid(BLUE, &place, &[], |_| Ok(grid)).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn cliffs_and_buildings_in_the_extension_do_not_require_landfill() {
+        let mut grid = Grid::new(-301, 16, 319, 112);
+        grid.cells.fill(b'X');
+        for row in grid.cells.chunks_exact_mut(grid.w) {
+            row[12..312].fill(b'.');
+            row[388] = b'~';
+        }
+        grid.cells[312] = b'B';
+        let survey = Survey {
+            plain: Plain::new(&grid),
+            grid: grid.clone(),
+            existing: vec![],
+            sources: Sources::default(),
+        };
+        let v = candidates(BLUE, &survey, false, &[], (87, -77), &Rates::new(), 300).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].checked_x_tiles, 88 * 96 - 1);
+        assert!(invalid(BLUE, &v[0], &[], |b| {
+            assert_eq!(b, BoxI::new(-301, 16, 87, 112));
+            let mut sub = Grid::new(b.x0, b.y0, b.x1, b.y1);
+            for (r, s) in sub
+                .cells
+                .chunks_exact_mut(388)
+                .zip(grid.cells.chunks_exact(grid.w))
+            {
+                r.copy_from_slice(&s[..388]);
+            }
+            Ok(sub)
+        })
+        .unwrap()
+        .is_none());
     }
 
     #[test]
