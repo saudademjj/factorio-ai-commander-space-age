@@ -9,6 +9,25 @@ const KEY: &str = "east_reserve";
 // 实测各组 549、398、358、599 格，最大值向上对齐半个区块。
 const WIDTH: i64 = 608;
 
+// Silo and platform together used 689 and 696 tiles. Include the lease's
+// eight-tile growth margin and align to a full chunk.
+pub(crate) fn width(id: &str) -> i64 {
+    match id.strip_prefix("bus-").unwrap_or(id) {
+        "nauvis-orbit" => (696 + 8 + 31) / 32 * 32,
+        _ => WIDTH,
+    }
+}
+
+pub(crate) fn creation_obstacles(s: &crate::world::WorldSnapshot, id: &str) -> Vec<BoxI> {
+    let mut obstacles = s.spatial_registry().query_obstacles(None, &[id.into()], &[], true, true);
+    obstacles.extend(s.spatial.districts.iter().filter_map(|(owner,d)|read(&d.metadata,owner,Some(id))));
+    obstacles.extend(s.assets.assets.values().filter(|a|matches!(a.name.as_str(),
+        "boiler" | "steam-engine" | "steam-turbine" | "nuclear-reactor" | "heat-exchanger"
+        | "rocket-silo" | "oil-refinery" | "offshore-pump" | "pumpjack" | "electric-mining-drill"))
+        .map(|a|BoxI::new(a.x,a.y,a.x+a.w,a.y+a.h)));
+    obstacles
+}
+
 fn available(bounds: BoxI, end: i64, obstacles: &[BoxI]) -> i64 {
     let strip = BoxI::new(bounds.x1, bounds.y0, end, bounds.y1);
     obstacles
@@ -20,8 +39,9 @@ fn available(bounds: BoxI, end: i64, obstacles: &[BoxI]) -> i64 {
         .max(bounds.x1)
 }
 pub(crate) fn update(meta: &mut Map, new: bool, bounds: BoxI, origin: i64, obstacles: &[BoxI]) {
+    let planned = width(meta.get("bus_id").and_then(|v| v.as_str()).unwrap_or(""));
     let want = if new {
-        origin + WIDTH
+        origin + planned
     } else if let Some(end) = meta.get(KEY).and_then(|v| v["end"].as_i64()) {
         end
     } else {
@@ -30,12 +50,14 @@ pub(crate) fn update(meta: &mut Map, new: bool, bounds: BoxI, origin: i64, obsta
     let end = available(bounds, want, obstacles);
     let reason = if end <= bounds.x1 {
         "已用完或没有东侧空间"
-    } else if end < origin + WIDTH {
+    } else if end < origin + planned {
         "东侧有障碍，缩短预留"
+    } else if planned > WIDTH {
+        "发射井和平台共用 696 格，加 8 格扩建余量"
     } else {
         "按实测最大组宽度向上取整"
     };
-    meta.insert(KEY.into(),json!({"end":end,"area":(end>bounds.x1).then(||BoxI::new(bounds.x1,bounds.y0,end,bounds.y1)),"reason":reason}));
+    meta.insert(KEY.into(),json!({"width":planned,"end":end,"area":(end>bounds.x1).then(||BoxI::new(bounds.x1,bounds.y0,end,bounds.y1)),"reason":reason}));
 }
 
 pub(crate) fn release_if_idle(
