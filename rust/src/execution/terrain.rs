@@ -17,7 +17,7 @@ use crate::world::{CorridorLease, Plan, PlanStep};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-fn ground(ch: char) -> bool {
+pub(super) fn ground(ch: char) -> bool {
     is_liquid_char(ch) || is_meltable_char(ch) || ch == 'X'
 }
 

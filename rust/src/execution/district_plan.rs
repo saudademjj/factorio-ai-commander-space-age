@@ -348,11 +348,115 @@ fn checked_east(id: &str) -> usize {
     }) + 8
 }
 
+// Completed C1 old_end ledger, checked against C1 new_end, C2 new,
+// C3 old and both B3 endings. Use the widest sequence (p6 starts
+// with 9 instead of 6); depths are the maximum module heights.
+const P6: &[i64] = &[
+    9, 6, 8, 11, 6, 8, 11, 11, 8, 11, 11, 11, 6, 11, 15, 11, 11, 8, 8, 2, 7, 11, 15, 11, 5, 15, 8,
+];
+const P10: &[i64] = &[
+    7, 7, 8, 15, 7, 8, 13, 11, 8, 11, 11, 15, 7, 13, 8, 2, 15, 7, 11, 13, 15, 15, 12,
+];
+const P11: &[i64] = &[
+    6, 6, 6, 13, 15, 4, 13, 15, 8, 8, 2, 7, 7, 15, 5, 5, 7, 7, 7, 13, 15, 5, 8, 9, 9, 9, 9, 13,
+];
+const P12: &[i64] = &[
+    6, 11, 15, 8, 11, 15, 8, 4, 4, 8, 2, 7, 11, 15, 11, 9, 15, 5, 8, 9, 11, 11, 9, 11, 6,
+];
+
+struct Expansion {
+    bus: crate::geometry::bus_layout::BusState,
+    widths: &'static [i64],
+    depth: usize,
+    clean: usize,
+    rows: Vec<i64>,
+    lease: i64,
+}
+
+impl Expansion {
+    fn new(id: &str) -> Self {
+        let (widths, depth, lanes) = match id {
+            BLUE => (P6, 10, 21),
+            MILITARY => (P10, 9, 18),
+            ORBIT => (P11, 30, 30),
+            _ => unreachable!(),
+        };
+        let bus = crate::geometry::bus_layout::BusState::new(0, 0);
+        let geom = bus.geom();
+        let clean = super::district::projected_end(&bus, widths) as usize;
+        Self {
+            bus,
+            widths,
+            depth,
+            clean,
+            rows: (0..lanes).map(|k| geom.lane_row(k)).collect(),
+            lease: reserve::width(id),
+        }
+    }
+    // Only the initial batch carries these lanes. A yellow underground
+    // belt bridges four water tiles. Cliff detours are handled per lane.
+    fn crosses_water(&self, plain: &Plain, x: usize, y: usize) -> bool {
+        let right = (x + self.clean).min(plain.stride - 1);
+        self.rows.iter().any(|&dy| {
+            let Some(row) = y.checked_add_signed(dy as isize) else {
+                return true;
+            };
+            let offset = (row + 1) * plain.stride;
+            right > x + 4 && plain.long_water[offset + right] != plain.long_water[offset + x + 4]
+        })
+    }
+    fn fits(&self, plain: &Plain, x: usize, y: usize) -> bool {
+        use super::district::{project_batch, MAX_DETOUR};
+        if self.crosses_water(plain, x, y) {
+            return false;
+        }
+        let top = y + self.bus.geom().slot_y() as usize;
+        let end = (x + self.clean + MAX_DETOUR as usize + 1).min(plain.stride - 1);
+        let start = x + 4;
+        // With both technologies locked, ground() is exactly the union
+        // of unfillable_spans and cliff_spans. Use vertical prefix counts
+        // to group consecutive blocked columns without building tile BOMs.
+        let mut spans = Vec::new();
+        let mut left = None;
+        let a = top * plain.stride;
+        let b = (top + self.depth) * plain.stride;
+        if plain.ground[b + end] + plain.ground[a + start]
+            == plain.ground[b + start] + plain.ground[a + end]
+        {
+            return true; // even the two clean orbital batches fit in 724
+        }
+        for i in start..=end {
+            let blocked = i < end
+                && plain.ground[b + i + 1] + plain.ground[a + i]
+                    != plain.ground[b + i] + plain.ground[a + i + 1];
+            if blocked {
+                left.get_or_insert(i);
+            } else if let Some(l) = left.take() {
+                spans.push(((l - x) as i64, (i - x) as i64));
+            }
+        }
+        let mut occupied = Vec::with_capacity(self.widths.len() + P12.len());
+        let right = project_batch(&self.bus, &mut occupied, self.widths, &spans);
+        if right > self.clean as i64 + MAX_DETOUR {
+            return false;
+        }
+        // planning::check_room uses lease_east for platform supply. All
+        // six histories completed the landfill prerequisite before p12.
+        let finish = if self.widths == P11 {
+            project_batch(&self.bus, &mut occupied, P12, &[])
+        } else {
+            right
+        };
+        finish <= self.lease
+    }
+}
+
 // A summed-area table makes testing a full strip independent of its length.
 struct Plain {
     stride: usize,
     blocked: Vec<u32>,
-    water: Vec<u32>,
+    ground: Vec<u32>,
+    long_water: Vec<u32>,
     unknown: Vec<u32>,
 }
 
@@ -360,16 +464,19 @@ impl Plain {
     fn new(g: &Grid) -> Self {
         let stride = g.w + 1;
         let mut blocked = vec![0; stride * (g.h + 1)];
-        let mut water = vec![0; blocked.len()];
+        let mut ground = vec![0; blocked.len()];
+        let mut long_water = vec![0; blocked.len()];
         let mut unknown = vec![0; blocked.len()];
         for (j, row) in g.cells.chunks_exact(g.w).enumerate() {
-            let (mut wet, mut xs) = (0, 0);
+            let (mut locked, mut xs, mut run) = (0, 0, 0);
             let mut count = 0;
             for (i, &cell) in row.iter().enumerate() {
-                wet += u32::from(cell == b'~');
+                locked += u32::from(super::terrain::ground(cell as char));
+                run = if cell == b'~' { run + 1 } else { 0 };
                 xs += u32::from(cell == b'X');
                 let k = (j + 1) * stride + i + 1;
-                water[k] = water[k - stride] + wet;
+                ground[k] = ground[k - stride] + locked;
+                long_water[k] = long_water[k - 1] + u32::from(run > 4);
                 unknown[k] = unknown[k - stride] + xs;
                 count += u32::from(!is_free_ch(cell));
                 blocked[(j + 1) * stride + i + 1] = blocked[j * stride + i + 1] + count;
@@ -378,7 +485,8 @@ impl Plain {
         Self {
             stride,
             blocked,
-            water,
+            ground,
+            long_water,
             unknown,
         }
     }
@@ -420,7 +528,8 @@ fn candidates(
         return Ok(vec![]);
     }
     let east = checked_east(id);
-    // The extra scan is for the water check only. Preserve the original
+    let expansion = Expansion::new(id);
+    // The extra scan is for the expansion check only. Preserve the original
     // search range for the origin and the initial dry strip.
     let lo = (main.0 - 1024 - grid.x0).max(0) as usize;
     let hi = (main.0 + 1024 - grid.x0).max(0) as usize;
@@ -434,7 +543,7 @@ fn candidates(
             crate::core::taskctl::checkpoint()?;
         }
         for i in lo..=hi.min(grid.w) - width {
-            if !plain.free(i, j, width) || plain.count(&plain.water, i, j, east) > 0 {
+            if !plain.free(i, j, width) {
                 continue;
             }
             let x = grid.x0 + i as i64;
@@ -449,6 +558,9 @@ fn candidates(
                 continue;
             }
             if best.get(&key).is_none_or(|s| trial.cost < s.cost) {
+                if !expansion.fits(plain, i, j + 36) {
+                    continue;
+                }
                 let mut trial = trial;
                 trial.checked_x_tiles = plain.count(&plain.unknown, i, j, east);
                 best.insert(key, trial);
@@ -555,22 +667,17 @@ fn invalid(
         return Ok(Some(format!("预留地有新增占用 {b:?}")));
     }
     let (x, y) = site.origin;
-    let east = (checked_east(id) as i64).max(site.dry_width);
-    let g = scan(BoxI::new(x - 12, y - 36, x + east, y + 60))?;
-    Ok(g.cells
-        .iter()
-        .enumerate()
-        .position(|(i, &c)| {
-            let dx = g.x0 + (i % g.w) as i64 - x;
-            c == b'~' || ((0..site.dry_width).contains(&dx) && !is_free_ch(c))
-        })
-        .map(|i| {
-            format!(
-                "预留地 ({},{}) 出现建筑或不可用地形",
-                g.x0 + (i % g.w) as i64,
-                g.y0 + (i / g.w) as i64
-            )
-        }))
+    let expansion = Expansion::new(id);
+    let east = (expansion.clean as i64 + super::district::MAX_DETOUR + 1).max(site.dry_width);
+    let north = expansion.rows.last().copied().unwrap_or_default().min(-36);
+    let g = scan(BoxI::new(x - 12, y + north, x + east, y + 60))?;
+    let plain = Plain::new(&g);
+    let i = (x - g.x0) as usize;
+    let j = (y - g.y0) as usize;
+    if !plain.free(i, j - 36, site.dry_width as usize) {
+        return Ok(Some("起步地带出现建筑或不可用地形".into()));
+    }
+    Ok((!expansion.fits(&plain, i, j)).then(|| "模块绕行、总线跨水或东扩超出可用范围".into()))
 }
 
 struct Survey {
@@ -934,7 +1041,8 @@ mod tests {
     #[test]
     fn old_blue_joint_plan_finds_both_300_tile_strips_off_the_sample_grid() {
         let mut grid = Grid::new(43, -901, 843, -597);
-        grid.cells.fill(b'X');
+        // Buildings bound each initial strip; the module band beyond it has no cliffs.
+        grid.cells.fill(b'B');
         for (x, y) in [(84, -721), (130, -833)] {
             for yy in y - 36..y + 60 {
                 let i = (yy - grid.y0) as usize * grid.w + (x - grid.x0) as usize;
@@ -981,77 +1089,65 @@ mod tests {
         assert_eq!(s.distances[CRUDE], 1048);
     }
 
-    #[test]
-    fn water_beyond_the_starting_strip_blocks_creation_and_reuse() {
-        let mut g = Grid::new(-301, 16, 319, 112);
-        g.cells.fill(b'X');
-        for row in g.cells.chunks_exact_mut(g.w) {
+    fn extension_grid() -> Grid {
+        let mut grid = Grid::new(-12, -36, 450, 60);
+        grid.cells.fill(b'B');
+        for row in grid.cells.chunks_exact_mut(grid.w) {
             row[12..312].fill(b'.');
         }
-        let place = site(
-            BLUE,
-            (-289, 52),
-            300,
-            (87, -77),
-            &Rates::new(),
-            &Sources::default(),
-        );
-        for x in [-301, 61, 86] {
-            let mut grid = g.clone();
-            grid.cells[11 * g.w + (x + 301) as usize] = b'~';
-            let survey = Survey {
-                plain: Plain::new(&grid),
-                grid: grid.clone(),
-                sources: Sources::default(),
-                existing: vec![],
-            };
-            assert!(
-                candidates(BLUE, &survey, false, &[], (87, -77), &Rates::new(), 300)
-                    .unwrap()
-                    .is_empty()
-            );
-            assert!(invalid(BLUE, &place, &[], |_| Ok(grid)).unwrap().is_some());
-        }
+        grid
+    }
+
+    fn blue_candidates(grid: Grid) -> Vec<Site> {
+        let survey = Survey {
+            plain: Plain::new(&grid),
+            grid,
+            sources: Sources::default(),
+            existing: vec![],
+        };
+        candidates(BLUE, &survey, false, &[], (0, 0), &Rates::new(), 300).unwrap()
     }
 
     #[test]
-    fn cliffs_and_buildings_in_the_extension_do_not_require_landfill() {
-        let mut grid = Grid::new(-301, 16, 319, 112);
-        grid.cells.fill(b'X');
-        for row in grid.cells.chunks_exact_mut(grid.w) {
-            row[12..312].fill(b'.');
-            row[388] = b'~';
-        }
-        grid.cells[312] = b'B';
-        let survey = Survey {
-            plain: Plain::new(&grid),
-            grid: grid.clone(),
-            existing: vec![],
-            sources: Sources::default(),
-        };
-        let v = candidates(BLUE, &survey, false, &[], (87, -77), &Rates::new(), 300).unwrap();
-        assert_eq!(v.len(), 1);
-        assert_eq!(v[0].checked_x_tiles, 88 * 96 - 1);
-        assert!(invalid(BLUE, &v[0], &[], |b| {
-            assert_eq!(b, BoxI::new(-301, 16, 87, 112));
-            let mut sub = Grid::new(b.x0, b.y0, b.x1, b.y1);
-            for (r, s) in sub
-                .cells
-                .chunks_exact_mut(388)
-                .zip(grid.cells.chunks_exact(grid.w))
-            {
-                r.copy_from_slice(&s[..388]);
-            }
-            Ok(sub)
-        })
-        .unwrap()
-        .is_none());
+    fn long_module_cliff_excludes_site() {
+        let mut g = extension_grid();
+        let row = 42 * g.w;
+        g.cells[row + 312..row + 386].fill(b'X');
+        assert!(blue_candidates(g).is_empty());
+    }
+
+    #[test]
+    fn off_slot_water_and_short_detours_are_allowed() {
+        let mut g = extension_grid();
+        let row = 60 * g.w;
+        g.cells[row + 312..row + 412].fill(b'~');
+        g.cells[42 * g.w + 328] = b'~';
+        assert_eq!(blue_candidates(g.clone()).len(), 1);
+        let row = 35 * g.w;
+        g.cells[row + 312..row + 316].fill(b'~');
+        assert_eq!(blue_candidates(g.clone()).len(), 1);
+        g.cells[row + 316] = b'~';
+        assert!(blue_candidates(g).is_empty());
+    }
+
+    #[test]
+    fn reuse_projects_the_same_modules() {
+        let mut g = extension_grid();
+        let place = blue_candidates(g.clone()).pop().unwrap();
+        let row = 60 * g.w;
+        g.cells[row + 312..row + 412].fill(b'~');
+        assert!(invalid(BLUE, &place, &[], |_| Ok(g.clone()))
+            .unwrap()
+            .is_none());
+        let row = 51 * g.w;
+        g.cells[row + 312..row + 386].fill(b'X');
+        assert!(invalid(BLUE, &place, &[], |_| Ok(g)).unwrap().is_some());
     }
 
     #[test]
     fn orbital_short_trunk_beats_two_wide_sites() {
         let mut grid = Grid::new(-940, -220, 321, 244);
-        grid.cells.fill(b'X');
+        grid.cells.fill(b'B');
         // A 666-wide strip spans exactly two origin buckets at width 640.
         for (x, y, w) in [(-345, 184, 666), (-903, -171, 300)] {
             for yy in y - 36..y + 60 {
@@ -1090,7 +1186,7 @@ mod tests {
 
     #[test]
     fn dry_strip_penalty_keeps_the_wider_near_tie() {
-        let mut grid = Grid::new(0, 0, 640, 96);
+        let mut grid = Grid::new(0, -8, 640, 96);
         grid.cells.fill(b'.');
         let survey = Survey {
             plain: Plain::new(&grid),
