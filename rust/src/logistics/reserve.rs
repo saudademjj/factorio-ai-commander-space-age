@@ -198,21 +198,35 @@ fn outside(direct:Vec<Entity>, future:&[BoxI], avoid:&Tiles, solve:impl Fn(&Tile
     eprintln!("供料线找不到避开待建区 {future:?} 的可行路线，临时穿过预留地，起终点 {:?} {:?}",direct.first().map(Entity::tile),direct.last().map(Entity::tile));
     Ok(direct)
 }
+/// Any route at most twice as long as the direct path stays inside this
+/// envelope: every step beyond the endpoint rectangle also costs a step back.
+pub(super) fn bypass_bounds(a: Tile, b: Tile, direct: i64) -> (i64, i64, i64, i64) {
+    let distance = (a.0 - b.0).abs() + (a.1 - b.1).abs();
+    let pad = direct.max(distance) - (distance + 1) / 2;
+    (
+        a.0.min(b.0) - pad,
+        a.1.min(b.1) - pad,
+        a.0.max(b.0) + pad + 1,
+        a.1.max(b.1) + pad + 1,
+    )
+}
+
 pub(crate) fn route(
     ctx: &LogisticsContext,
     avoid: &Tiles,
-    solve: impl Fn(&Tiles) -> Result<Vec<Entity>>,
+    solve: impl Fn(&Tiles, Option<i64>) -> Result<Vec<Entity>>,
 ) -> Result<Vec<Entity>> {
-    let direct = solve(avoid)?;
+    let direct = solve(avoid, None)?;
+    let distance = span(&direct) - 1;
     let active=ctx.active_district_id();
     let (east,future)=ctx.with_snap(|s| {
         let east:Vec<_>=s.spatial.districts.iter().filter_map(|(id,d)|read(&d.metadata,id,Some(&active))).collect();
         (east,pending(s,None))
     }).unwrap_or_default();
     let initial=(!future.is_empty()&&!touches(&future,&direct)).then(||direct.clone());
-    let path=choose(direct, &east, avoid, &solve)?;
+    let path=choose(direct, &east, avoid, |av| solve(av, None))?;
     if let Some(clear)=initial.filter(|_|touches(&future,&path)) {return Ok(clear);}
-    outside(path,&future,avoid,solve)
+    outside(path, &future, avoid, |av| solve(av, Some(distance)))
 }
 fn choose(
     direct: Vec<Entity>,
@@ -347,6 +361,38 @@ mod tests {
         );
         assert_eq!(choose(line(6), &[], &empty, |_| panic!()).unwrap()[1].x, 6);
     }
+    #[test]
+    fn stone_belt_bypasses_the_full_future_orbit_lease() {
+        use crate::geometry::routers::belt_router::Router;
+        use crate::geometry::templates::base::{S, N};
+        let data = crate::rules::gamedata::bundled_space_age();
+        let start = (387, 2);
+        let goal = (117, 242);
+        let future = [BoxI::new(-141, 63, 595, 159)];
+        let direct = vec![
+            Entity::new("transport-belt", 387, 2, 1, 1, S),
+            Entity::new("transport-belt", 387, 80, 1, 1, S),
+            Entity::new("transport-belt", 387, 287, 1, 1, S),
+            Entity::new("transport-belt", 117, 287, 1, 1, N),
+            Entity::new("transport-belt", 117, 242, 1, 1, N),
+        ];
+        let length = span(&direct) - 1;
+        assert_eq!(length, 600);
+        let path = outside(direct, &future, &Tiles::default(), |blocked| {
+            let search = |(x0,y0,x1,y1)| {
+                let mut r = Router::new(&data,"transport-belt",&[],(x0,y0,x1-1,y1-1),blocked,true).unwrap();
+                r.route(start, S, goal, S, super::super::mining::MAX_EXPAND)
+            };
+            // Even a clear map is disconnected in the previous 64-tile box.
+            assert!(search((53,-62,452,307)).is_err());
+            let result = search(bypass_bounds(start, goal, length))
+                .map_err(|_| super::super::mining::supply_err("no bypass"))?;
+            Ok(result.entities)
+        }).unwrap();
+        assert!(!touches(&future, &path));
+        assert_eq!(span(&path) - 1, 926);
+    }
+
     #[test]
     fn pending_site_prefers_a_long_bypass_before_crossing() {
         let future = [BoxI::new(0,0,10,10)];

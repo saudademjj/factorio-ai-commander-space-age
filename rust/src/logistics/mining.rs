@@ -2376,7 +2376,16 @@ impl Supplier {
         port_access: Option<&TS>,
         allow_ocean: bool,
     ) -> Result<Vec<Entity>> {
-        super::reserve::route(&self.c,avoid,|av| self.route_with_ocean_inner(belt,start,d_in,goal,goal_dir,planned,av,wide,narrow,relax_tiles,ignore_west_keepout,allow_tiles,port_access,allow_ocean))
+        super::reserve::route(&self.c,avoid,|av, bypass| {
+            let search = |water| self.route_with_ocean_inner(belt, start, d_in, goal, goal_dir,
+                planned, av, wide, narrow, relax_tiles, ignore_west_keepout, allow_tiles,
+                port_access, water, bypass);
+            match search(allow_ocean) {
+                Err(e) if bypass.is_some() && !allow_ocean && is_supply_err(&e)
+                    && self.can_water_route() => search(true),
+                other => other,
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2396,12 +2405,13 @@ impl Supplier {
         allow_tiles: Option<&HashSet<Tile>>,
         port_access: Option<&TS>,
         allow_ocean: bool,
+        bypass: Option<i64>,
     ) -> Result<Vec<Entity>> {
         let data = self.data();
         let mut reason = "没有可试的寻路范围".to_string();
         let boxes = self.route_boxes(start, goal);
         let distance = start.0.abs_diff(goal.0).saturating_add(start.1.abs_diff(goal.1));
-        let expansion_budget = if distance > 512 { MAX_EXPAND * 2 } else { MAX_EXPAND };
+        let expansion_budget = if distance > 512 || bypass.is_some() { MAX_EXPAND * 2 } else { MAX_EXPAND };
         let n = ROUTE_PADS.len();
         let mut use_: Vec<(i64, i64, i64, i64)> = Vec::new();
         if narrow {
@@ -2409,6 +2419,14 @@ impl Supplier {
         }
         if wide {
             use_.extend(boxes.iter().skip(n).copied());
+        }
+        if let Some(length) = bypass {
+            // The successful direct pass may have been narrow-only. Its
+            // failure to avoid a future district must not skip the wide pass.
+            let bounds = super::reserve::bypass_bounds(start, goal, length);
+            if !use_.contains(&bounds) {
+                use_.push(bounds);
+            }
         }
         let planet = crate::rules::surface_ctx::canonical_planet(&self.c.surface());
         let is_aquilo = planet == "aquilo";
