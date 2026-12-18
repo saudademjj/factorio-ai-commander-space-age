@@ -6,7 +6,7 @@ use crate::geometry::templates::{
 };
 use crate::logistics::{
     base::{dist_f, pump_tile_ok, Box4},
-    mining::{Supplier, MINE_LIFE_H},
+    mining::Supplier,
     LogisticsContext,
 };
 use crate::world::PlanStep;
@@ -23,8 +23,83 @@ fn safe(b: BoxI, nests: &[Point], clear: f64) -> bool {
             >= clear
     })
 }
+const POWER_LIFE_H: f64 = 50.;
+const LOCAL: f64 = 128.;
+
+fn balanced(existing: i64, total: i64, adding: i64) -> bool {
+    // A first indivisible bank can exceed half by itself. Never add to it
+    // again until another field has caught up.
+    existing == 0 || 2 * (existing + adding) <= total + adding
+}
+
+fn requires_backup(distance: f64, nearby: i64, total: i64, adding: i64) -> bool {
+    distance > LOCAL && 2 * (nearby + adding) > total + adding
+}
+
+#[derive(Default)]
+struct Load {
+    drills: i64,
+    boilers: i64,
+}
+
+fn load(s: &crate::world::WorldSnapshot, patch: BoxI) -> Load {
+    let mut load = Load::default();
+    let mut supplied = HashSet::new();
+    let mut installed = std::collections::HashMap::new();
+    for e in s.assets.assets.values().filter(|e| {
+        e.name.ends_with("mining-drill") && patch.expanded(2).contains_tile((e.x + 1, e.y + 1))
+    }) {
+        load.drills += 1;
+        *installed.entry(e.module_id.as_str()).or_insert(0i64) += 1;
+        if let Some(owner) = e.module_id.strip_suffix(":fuel") {
+            supplied.insert(owner.to_string());
+        } else if e.module_id == "coal-loop" {
+            supplied.insert("steam".into());
+        }
+    }
+    // Count unfulfilled reservations as well as installed drills, including
+    // unrelated mines. A depleted edge can move the scanner's bounding box.
+    for p in s
+        .plans
+        .values()
+        .filter(|p| !matches!(p.status.as_str(), "abandoned" | "cancelled"))
+    {
+        for st in &p.plan.steps {
+            let Some(site) = st
+                .params
+                .get("_coal_site")
+                .and_then(|v| serde_json::from_value::<BoxI>(v.clone()).ok())
+            else {
+                continue;
+            };
+            if !site.overlaps(&patch) {
+                continue;
+            }
+            let owner = format!("{}:{}", p.plan_id, st.id);
+            let built = installed
+                .get(format!("{owner}:fuel").as_str())
+                .copied()
+                .unwrap_or(0);
+            let promised = st
+                .params
+                .get("_coal_drills")
+                .and_then(Json::as_i64)
+                .unwrap_or(0);
+            load.drills += (promised - built).max(0);
+            supplied.insert(owner);
+        }
+    }
+    load.boilers = s
+        .assets
+        .assets
+        .values()
+        .filter(|e| e.name == "boiler" && supplied.contains(&e.module_id))
+        .count() as i64;
+    load
+}
+
 fn capacity(tiles: i64, amount: f64, occupied: i64, need: i64, rate: f64) -> bool {
-    tiles / 9 >= need + occupied && amount >= (need + occupied) as f64 * rate * MINE_LIFE_H * 3600.
+    tiles / 9 >= need + occupied && amount >= (need + occupied) as f64 * rate * POWER_LIFE_H * 3600.
 }
 pub(super) fn score(belt: i64, water: i64, poles: i64, terrain: i64, walk: i64, trips: i64) -> i64 {
     // 以铺设件数比较。步行按每秒约 9 格、每秒一件折算往返。
@@ -60,6 +135,8 @@ fn anchors(view: &Json, bus: &HashSet<Tile>) -> Vec<Point> {
 pub(super) struct GridLink<'a> {
     ctx: &'a LogisticsContext,
     points: Vec<Point>,
+    core: Vec<Point>,
+    boilers: Vec<Tile>,
     pole: String,
     nests: Vec<Point>,
     clear: f64,
@@ -69,12 +146,31 @@ impl<'a> GridLink<'a> {
         let view = ctx
             .bridge()
             .call("pole_networks", json!({"surface":ctx.surface()}))?;
-        let points = anchors(
-            &view,
-            &super::power::district_pole_anchors(ctx)
-                .into_iter()
-                .collect(),
-        );
+        let bus = super::power::district_pole_anchors(ctx)
+            .into_iter()
+            .collect();
+        let points = anchors(&view, &bus);
+        let boilers = ctx
+            .with_snap(|s| {
+                s.assets
+                    .assets
+                    .values()
+                    .filter(|e| e.name == "boiler")
+                    .map(|e| (e.x, e.y))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let main = ctx
+            .with_snap(|s| s.spatial.districts.get("bus-main").map(|d| d.bounds))
+            .flatten();
+        let core = points
+            .iter()
+            .copied()
+            .filter(|p| {
+                let at = (p.0.floor() as i64, p.1.floor() as i64);
+                bus.contains(&at) && main.is_none_or(|b| b.contains_tile(at))
+            })
+            .collect();
         if points.is_empty() {
             return Err(Error::Command(
                 "主网没有正在发电且可接线的电杆，暂停煤电施工".into(),
@@ -95,6 +191,8 @@ impl<'a> GridLink<'a> {
         Ok(Self {
             ctx,
             points,
+            core,
+            boilers,
             pole,
             nests,
             clear,
@@ -107,17 +205,35 @@ impl<'a> GridLink<'a> {
         }
         let mut avoid: HashSet<_> = layout.entities.iter().flat_map(Entity::tiles).collect();
         avoid.extend(layout.ports.iter().map(|p| p.outside()));
+        let center = ((a + c) / 2, (b + d) / 2);
+        let added = layout
+            .entities
+            .iter()
+            .filter(|e| e.name == "boiler")
+            .count() as i64;
+        let nearby = self
+            .boilers
+            .iter()
+            .filter(|&&t| distance(center, t) <= 192)
+            .count() as i64;
+        let gap = self
+            .core
+            .iter()
+            .map(|&p| dist_f(p, (center.0 as f64, center.1 as f64)))
+            .fold(f64::INFINITY, f64::min);
+        let dual = requires_backup(gap, nearby, self.boilers.len() as i64, added);
+        let starts = if dual { &self.core } else { &self.points };
         let mut pairs = vec![];
         for p in layout.entities.iter().filter(|e| e.name == self.pole) {
             let end = (p.x as f64 + p.w as f64 / 2., p.y as f64 + p.h as f64 / 2.);
-            for &start in &self.points {
+            for &start in starts {
                 pairs.push((dist_f(start, end), start, end));
             }
         }
         pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
         let wire = self.ctx.data().poles[&self.pole].wire_distance.min(7.5);
         let n = layout.entities.len();
-        for (dist, start, end) in pairs.into_iter().take(5) {
+        for (dist, start, end) in pairs.iter().copied().take(5) {
             crate::core::taskctl::checkpoint()?;
             layout.entities.truncate(n);
             if dist > wire {
@@ -145,6 +261,52 @@ impl<'a> GridLink<'a> {
                 }
                 layout.entities.extend(line);
             }
+            let mut backup = None;
+            if dual {
+                let mut exclude = avoid.clone();
+                for e in &layout.entities[n..] {
+                    for dx in -2..=2 {
+                        for dy in -2..=2 {
+                            exclude.insert((e.x + dx, e.y + dy));
+                        }
+                    }
+                }
+                for &(_, src, dst) in pairs
+                    .iter()
+                    .filter(|(_, src, dst)| dist_f(*src, start) > wire && dist_f(*dst, end) > wire)
+                    .take(5)
+                {
+                    crate::core::taskctl::checkpoint()?;
+                    let Ok(line) = self.ctx.isolated_grid_link_between(
+                        src,
+                        dst,
+                        &self.pole,
+                        40,
+                        &exclude,
+                        Some(wire),
+                        Some(wire),
+                    ) else {
+                        continue;
+                    };
+                    if line.is_empty()
+                        || line.iter().any(|e| {
+                            !safe(
+                                BoxI::new(e.x, e.y, e.x + e.w, e.y + e.h),
+                                &self.nests,
+                                self.clear,
+                            )
+                        })
+                    {
+                        continue;
+                    }
+                    backup = Some(src);
+                    layout.entities.extend(line);
+                    break;
+                }
+                if backup.is_none() {
+                    continue;
+                }
+            }
             let res=self.ctx.bridge().call("check_placement",json!({"surface":self.ctx.surface(),"mode":mode,"atomic":true,"entities":self.ctx.to_specs(&layout.entities)}))?;
             let p = &res["preflight"];
             if p.i64_or("ok", 0) + p.i64_or("clearable", 0) == layout.entities.len() as i64
@@ -152,7 +314,7 @@ impl<'a> GridLink<'a> {
             {
                 layout.info.insert(
                     "grid_link".into(),
-                    json!({"anchor":start,"poles":layout.entities.len()-n}),
+                    json!({"anchor":start,"backup":backup,"poles":layout.entities.len()-n}),
                 );
                 return Ok(Some(layout));
             }
@@ -180,9 +342,22 @@ impl<'a> GridLink<'a> {
             .agent_center(Some(&ctx.surface()), (origin.0 as f64, origin.1 as f64));
         let worker = (worker.0.floor() as i64, worker.1.floor() as i64);
         let sup = Supplier::new(ctx.clone())?;
+        ctx.ensure_chunks(
+            origin.0 - 768,
+            origin.1 - 768,
+            origin.0 + 768,
+            origin.1 + 768,
+        );
         let fields = sup.clusters("coal", origin, 768)?;
+        let adding = layouts[0]
+            .entities
+            .iter()
+            .filter(|e| e.name == "boiler")
+            .count() as i64;
+        let total = self.boilers.len() as i64;
+        let mut fallback = None;
         let mut heap = BinaryHeap::new();
-        let reserved=crate::logistics::reserve::areas(ctx,None);
+        let reserved = crate::logistics::reserve::areas(ctx, None);
         let mut eligible = 0;
         for field in fields {
             let Some([a, b, c, d]) = serde_json::from_value::<[i64; 4]>(field["box"].clone()).ok()
@@ -190,43 +365,20 @@ impl<'a> GridLink<'a> {
                 continue;
             };
             let patch = BoxI::new(a, b, c, d);
-            let occupied = ctx
-                .with_snap(|s| {
-                    let installed = s
-                        .assets
-                        .assets
-                        .values()
-                        .filter(|e| {
-                            e.name.ends_with("mining-drill")
-                                && patch.contains_tile((e.x + 1, e.y + 1))
-                        })
-                        .count() as i64;
-                    let reserved: i64 = s
-                        .plans
-                        .values()
-                        .filter(|p| p.status != "abandoned")
-                        .flat_map(|p| &p.plan.steps)
-                        .filter(|st| st.params.get("_coal_site") == Some(&json!(patch)))
-                        .map(|st| {
-                            st.params
-                                .get("_coal_drills")
-                                .and_then(Json::as_i64)
-                                .unwrap_or_default()
-                        })
-                        .sum();
-                    installed.max(reserved)
-                })
-                .unwrap_or_default();
-            if !capacity(
-                field.i64_or("tiles", 0),
-                field["amount"].as_f64().unwrap_or(0.),
-                occupied,
-                need,
-                rate,
-            ) || !safe(patch, &self.nests, self.clear)
+            let used = ctx.with_snap(|s| load(s, patch)).unwrap_or_default();
+            if !balanced(used.boilers, total, adding)
+                || !capacity(
+                    field.i64_or("tiles", 0),
+                    field["amount"].as_f64().unwrap_or(0.),
+                    used.drills,
+                    need,
+                    rate,
+                )
+                || !safe(patch, &self.nests, self.clear)
             {
                 continue;
             }
+            fallback.get_or_insert(patch);
             eligible += 1;
             crate::core::taskctl::checkpoint()?;
             let center = ((a + c) / 2, (b + d) / 2);
@@ -295,8 +447,11 @@ impl<'a> GridLink<'a> {
                         distance(worker, at),
                         trips,
                     );
-                    let overlap=reserved.iter().any(|b|b.overlaps(&area));
-                    heap.push((overlap,cost, at, idx, [a, b, c, d]));
+                    let overlap = reserved.iter().any(|b| b.overlaps(&area));
+                    if overlap {
+                        continue;
+                    }
+                    heap.push((overlap, cost, at, idx, [a, b, c, d]));
                     if heap.len() > 48 {
                         heap.pop();
                     }
@@ -311,11 +466,23 @@ impl<'a> GridLink<'a> {
                 next.params
                     .insert("_coal_site".into(), json!(BoxI::new(a, b, c, d)));
                 next.params.insert("_coal_drills".into(), json!(need));
+                if adding > total {
+                    next.warnings.push(
+                        "首组锅炉单独已过半，后续组必须换煤田，远端首组要求双线接回主网".into(),
+                    );
+                }
                 next.params.insert("_site_cost".into(), json!(cost));
                 return Ok(Some(l));
             }
         }
-        next.warnings.push(format!("煤水联合选址有 {eligible} 片安全且余量足够的煤田，岸边没有通过布局与主网预检的位置，退回总线附近搜索"));
+        let site = fallback.ok_or_else(|| {
+            Error::Command(
+                "附近没有满足 50 小时、煤电份额与安全要求的煤田，无法为近处电厂保证燃料".into(),
+            )
+        })?;
+        next.params.insert("_coal_site".into(), json!(site));
+        next.params.insert("_coal_drills".into(), json!(need));
+        next.warnings.push(format!("{eligible} 片煤田符合 50 小时及份额要求，岸边布局或主网线路预检失败，保留煤田退回总线附近搜索"));
         Ok(None)
     }
 }
@@ -325,10 +492,24 @@ mod tests {
     use super::*;
     #[test]
     fn power_site_budget_and_hazards() {
-        assert!(capacity(180, 500000., 5, 5, 0.5));
+        assert!(capacity(180, 900000., 5, 5, 0.5));
+        assert!(!capacity(180, 899999., 5, 5, 0.5));
+        assert!(capacity(732, 3083273., 25, 9, 0.5));
+        assert!(!capacity(732, 3083273., 26, 9, 0.5));
         assert!(!capacity(180, 500000., 16, 5, 0.5));
         assert!(!capacity(180, 80000., 5, 5, 0.5));
         assert!(!safe(BoxI::new(1, 1, 9, 9), &[(10., 9.)], 10.));
+    }
+    #[test]
+    fn power_site_spreads_fuel_and_protects_remote_majorities() {
+        assert!(balanced(0, 4, 10));
+        assert!(!balanced(10, 14, 7));
+        assert!(balanced(10, 27, 7));
+        assert!(!balanced(10, 26, 7));
+        assert!(requires_backup(400., 0, 4, 10));
+        assert!(requires_backup(400., 10, 26, 7));
+        assert!(!requires_backup(100., 10, 26, 7));
+        assert!(!requires_backup(400., 10, 27, 7));
     }
     #[test]
     fn power_site_cost_counts_hauling() {
