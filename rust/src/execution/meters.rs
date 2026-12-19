@@ -2,7 +2,7 @@ use super::{district, placement::Proposal, plan_run, planning};
 use crate::core::{BuildMode, Error, Json, JsonExt, Result, Tile};
 use crate::geometry::{
     bus_layout::{BusManager, ModuleRec},
-    templates::base::Layout,
+    templates::base::{Entity, Layout},
 };
 use crate::logistics::{base::entlikes, LogisticsContext};
 use crate::rules::GameData;
@@ -280,6 +280,19 @@ fn occupied_tiles(ledger: &AssetLedgerState) -> HashSet<Tile> {
         .collect()
 }
 
+fn reserve_blocked(extra: &mut HashSet<Tile>, added: &[Entity], check: &Json) -> bool {
+    let before = extra.len();
+    let conflicts = check.list_of("conflicts").iter().map(|v| &v["i"]);
+    for index in conflicts.chain(check.list_of("exists_indices")) {
+        if let Some(i) = index.as_u64().and_then(|n| n.checked_sub(1)) {
+            if let Some(entity) = added.get(i as usize) {
+                extra.extend(entity.tiles());
+            }
+        }
+    }
+    extra.len() > before
+}
+
 pub(super) fn placement(
     ctx: &LogisticsContext,
     step: &PlanStep,
@@ -346,17 +359,11 @@ pub(super) fn placement(
         let rate = target.info["meter"]["rate"].as_f64().unwrap();
         let request = json!({"entities":ctx.to_specs(added),"surface":surface,
             "mode":mode,"label":label,"atomic":true});
-        let preflight = ctx.bridge().call("check_placement", request.clone())?;
+        let mut check = request.clone();
+        check["report_exists"] = json!(true);
+        let preflight = ctx.bridge().call("check_placement", check)?;
         if preflight["preflight"]["conflict"] != 0 || preflight["preflight"]["exists"] != 0 {
-            let count = extra.len();
-            for conflict in preflight.list_of("conflicts") {
-                if let Some(index) = conflict["i"].as_u64().and_then(|num| num.checked_sub(1)) {
-                    if let Some(entity) = added.get(index as usize) {
-                        extra.extend(entity.tiles());
-                    }
-                }
-            }
-            if extra.len() == count {
+            if !reserve_blocked(&mut extra, added, &preflight) {
                 return Err(Error::Command(format!("{id} 的限速器位置已被占用")));
             }
             continue;
@@ -412,6 +419,24 @@ mod tests {
     use super::*;
     use crate::geometry::templates::{base::make, meter::place_meter};
     use crate::rules::gamedata::bundled_space_age;
+
+    #[test]
+    fn untracked_matching_pole_blocks_only_its_own_candidate() {
+        let data = bundled_space_age();
+        let added = [
+            make(&data, "decider-combinator", 3, 4, 0).unwrap(),
+            make(&data, "small-electric-pole", 5, 8, 0).unwrap(),
+        ];
+        let mut extra = HashSet::new();
+        let check = json!({"preflight":{"exists":1,"conflict":0},"exists_indices":[2]});
+        assert!(reserve_blocked(&mut extra, &added, &check));
+        assert_eq!(extra, HashSet::from([(5, 8)]));
+        assert!(!reserve_blocked(&mut extra, &added, &check));
+        let both = json!({"exists_indices":[2],"conflicts":[{"i":1}]});
+        assert!(reserve_blocked(&mut extra, &added, &both));
+        assert_eq!(extra.len(), 3);
+        assert!(added[0].tiles().all(|t| extra.contains(&t)));
+    }
 
     #[test]
     fn retrofit_avoids_supply_pole_even_without_conflict_index() {
