@@ -3653,7 +3653,7 @@ impl Supplier {
                         taken2.extend(avoid.iter().copied());
                         taken2.extend(leg_goals.iter().copied().filter(|g| g != goal));
                         taken2.extend(f_keep.iter().copied());
-                        match self.new_mine_leg(mode == "instant", belt, port.outside(), port.d, *goal, *gdir, &here, &taken2, opt.port_access.as_ref()) {
+                        match self.new_mine_leg(belt, port.outside(), port.d, *goal, *gdir, &here, &taken2, opt.port_access.as_ref()) {
                             Ok(path) => {
                                 chosen = Some((mine, path, fport, f_keep));
                                 break;

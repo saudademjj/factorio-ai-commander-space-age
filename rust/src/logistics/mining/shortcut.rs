@@ -6,7 +6,6 @@ impl Supplier {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new_mine_leg(
         &self,
-        instant: bool,
         belt: &str,
         start: Tile,
         d_in: i64,
@@ -22,8 +21,7 @@ impl Supplier {
         const MIN_SAVING: i64 = 64;
         let length = span(&direct);
         let lower = (goal.0 - start.0).abs() + (goal.1 - start.1).abs() + 1;
-        if !instant
-            || length - lower < MIN_SAVING
+        if length - lower < MIN_SAVING
             || length < lower + lower / 2
             || start.1 >= goal.1
             || direct.iter().any(|e| e.role == "bus-cross")
@@ -185,9 +183,8 @@ mod tests {
         ))
         .unwrap()
     }
-    #[test]
-    fn gap_beats_reachable_west_detour_without_occupying_lane_rows() {
-        let dir = std::env::temp_dir().join(format!("fai-gap-{}", std::process::id()));
+    fn fixture(label: &str) -> (Supplier, BusState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("fai-gap-{label}-{}", std::process::id()));
         let store = WorldStore::new(&dir, "nauvis");
         let mut tx = crate::world::WorldTransaction::new("gap");
         let mut st = BusState::new(0, 0);
@@ -203,10 +200,44 @@ mod tests {
             .insert("bus-nauvis-orbit".into(), json!({"bus_state":st}));
         tx.lease_districts.push(serde_json::from_value(json!({"district_id":"bus-nauvis-orbit","kind":"bus","bounds":{"x0":-12,"x1":228,"y0":-36,"y1":60}})).unwrap());
         store.commit(&tx, None).unwrap();
-        let mut s = supplier(store);
-        let leg = |new| {
-            s.new_mine_leg(
-                new,
+        (supplier(store), st, dir)
+    }
+
+    fn route_in_mode(s: &Supplier, mode: crate::core::BuildMode) -> Vec<Entity> {
+        s.c.s.write().unwrap().build_mode = mode;
+        s.new_mine_leg(
+            "transport-belt",
+            (90, -80),
+            S,
+            (90, 14),
+            S,
+            &[],
+            &TS::default(),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ghost_and_character_compare_the_same_dry_crossing_as_instant() {
+        use crate::core::BuildMode::{Character, Ghost, Instant};
+        let (s, _, dir) = fixture("modes");
+        let instant = route_in_mode(&s, Instant);
+        let ghost = route_in_mode(&s, Ghost);
+        let character = route_in_mode(&s, Character);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(span(&instant), 95);
+        assert_eq!(span(&ghost), span(&instant));
+        assert_eq!(span(&character), span(&instant));
+        assert_eq!(ghost, instant);
+        assert_eq!(character, instant);
+    }
+
+    #[test]
+    fn gap_beats_reachable_west_detour_without_occupying_lane_rows() {
+        let (mut s, st, dir) = fixture("lanes");
+        let outer = s
+            .mine_leg(
                 "transport-belt",
                 (90, -80),
                 S,
@@ -216,10 +247,8 @@ mod tests {
                 &TS::default(),
                 None,
             )
-            .unwrap()
-        };
-        let outer = leg(false);
-        let cross = leg(true);
+            .unwrap();
+        let cross = route_in_mode(&s, crate::core::BuildMode::Instant);
         assert!(span(&outer) > 280);
         assert_eq!(span(&cross), 95);
         assert!(cross.iter().any(|e| e.role == "bus-cross"));
