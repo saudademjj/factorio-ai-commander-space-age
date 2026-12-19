@@ -18,6 +18,11 @@ All notable changes to this project are documented here. The format follows
 - The `plan_upgrade` / `upgrade_factory` report lists smelting lines that still burn coal once electric furnaces are researched (`electrify`).
 - Dashboard: `unfed` lists built lines whose ore or coal inlets have no supply; `blocked` lists lines whose output nobody takes. `pwr` reports `spare_mw` at full load, dry boilers (`nofuel`, `nofuel_at`), and a `pwr_fix` hint naming the tool calls that fix them.
 - `set_research` no longer fails when a prerequisite chain does not fit the queue. It queues what fits, keeps the target as a research goal, and tops up the queue as research finishes. Techs that a `front` request pushes out of the queue become goals too. `research_status` reports `goals`.
+- A red-science request on Nauvis of at most 0.5 packs per second, with no bus yet, builds a compact starter line next to the ore (`plan_factory` production `form="auto"`; `compact` or `bus` forces a form). Between jobs the agent refills it with coal and copper plate taken from real stock. `world_events` `cancel_task` with `refill:<plan>` stops the refills and `resume_refill` starts them again. `bootstrap_starter(stage="red_science", options={"prepare_only":true})` stops after power, research and the mall. `execute_plan` with `retire_starter` takes the starter down once the bus labs receive red packs.
+- Nauvis blue-science, military and orbital districts are now planned together before the first of them is leased. Demand is forecast from the research, silo and depot inputs. Sites are ranked by material flow times distance, including detours around other planned districts, by the capacity of the oil field each district is assigned, and by width. The plan is kept in the ledger and checked again before each district is built. If it no longer holds, the planner tries a single-district plan, then the nearest valid origin, and records why.
+- Before a district is reserved, its expansion is simulated with the same rule construction uses: the modules of every later batch must fit within the 64-tile detour limit around water and cliffs, and the bus lanes must not cross more than 4 tiles of open water before landfill.
+- Nauvis districts keep a soft reserve to the east. Supply belts and pipes route around planned districts, and a reserve is released when nothing needs it any more.
+- `cargo run --example site_plan` scores Nauvis sites offline from a ledger and a chunk survey, without connecting to the game.
 
 ### Changed
 
@@ -26,6 +31,9 @@ All notable changes to this project are documented here. The format follows
 - Mining supply keeps a pocket in front of every unfed external inlet, so poles, belts and drills no longer block the inlets of neighbouring lines.
 - While cliff explosives are locked, columns with cliffs count as taken when checking bus room.
 - The research lab guard lets a plan through, with a warning, when an untapped science-pack lane already has enough spare for the new labs.
+- New Nauvis steam plants are placed next to a coal field that lasts at least 50 hours at full load, or share an existing field that does, near the shore. Their link to the main grid is checked first, and their mining area is locked.
+- Crude oil wells are picked by unmet demand and field capacity, from the field the district plan assigned. Wells inside another district's lease or reserve are never taken. When the assigned field runs short, the extra wells and the reason are recorded in the ledger.
+- In character mode, the engineer checks the full recipe chain again after gathering construction materials, so wood burned as fuel no longer leaves it short.
 
 ### Fixed
 
@@ -34,6 +42,7 @@ All notable changes to this project are documented here. The format follows
 - Silo logistic coverage goes by the silo's center, as the game does. A finished depot link that stops short of the silo is now continued instead of being reported as done.
 - Demolishing a chemical cell also clears the manifold pipes that led only to it. A fluid port is no longer placed against a pipe that already stands there.
 - `evolve_factory` belt upgrades include belts that only the ledger records, such as the coal feeds of power stations. Repair accepts the upgraded tier.
+- The mod's demolition step for character-mode jobs no longer calls `table.deepcopy`, which the mod does not load at runtime, and keeps the job's area list intact for retries.
 
 ## [0.2.1] - 2026-12-06
 

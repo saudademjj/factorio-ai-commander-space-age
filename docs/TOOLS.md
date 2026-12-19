@@ -31,7 +31,7 @@ Pull the debounced event queue (chat, build progress, shortages, attacks, resear
 
 | Parameter | Type | Required | Values |
 |---|---|---|---|
-| `action` | string |  | `poll`, `summary`, `tasks`, `cancel_task`, `prioritize_task` |
+| `action` | string |  | `poll`, `summary`, `tasks`, `cancel_task`, `resume_refill`, `prioritize_task` |
 | `max_events` | integer |  |  |
 | `task_id` | null / string |  |  |
 
