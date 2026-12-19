@@ -398,8 +398,13 @@ pub(super) fn upstream(
             .iter()
             .filter(|m| m["tap"] == rec.id.as_str() && m["item"] == item)
         {
-            for key in ["at", "gate"] {
-                if let Ok(t) = serde_json::from_value::<Tile>(m[key].clone()) {
+            if let Ok(t) = serde_json::from_value::<Tile>(m["at"].clone()) {
+                taps.insert(t);
+            }
+            // Only splitter branches have a gate tile on the root's own entity;
+            // arm taps store the downstream circuit-monitor tile (often rec.target) in `gate`.
+            if !m["splitter"].is_null() {
+                if let Ok(t) = serde_json::from_value::<Tile>(m["gate"].clone()) {
                     taps.insert(t);
                 }
             }
@@ -411,7 +416,13 @@ pub(super) fn upstream(
     let mut r = rec.clone();
     let mut before = HashSet::new();
     let mut inlet = None;
+    let mixed = rec.items.len() > 1;
     for e in &rec.entities {
+        // Mixed supply records prepend the downstream merge belt at `rec.target` as entities[0];
+        // it sits downstream of both single-item legs and must never cut off an item leg early.
+        if mixed && e.tiles().any(|t| t == rec.target) && !is_splitter(&e.name) {
+            continue;
+        }
         if e.tiles().any(|t| taps.contains(&t)) {
             if is_splitter(&e.name) {
                 let back = opposite(e.d);
@@ -544,6 +555,52 @@ mod tests {
         forget(&mut recs, "s").unwrap();
         assert_eq!(recs["renamed"].feeds["iron-ore"].load, 1.);
         assert_eq!(recs["renamed"].entities[6].name, "splitter");
+    }
+
+    #[test]
+    fn upstream_keeps_mixed_root_leg_before_arm_tap() {
+        // Mixed root stores downstream merge belt rec.target=(0,0) at entities[0],
+        // followed by copper leg (10..14,0) and coal leg (20..30,0).
+        let mut entities = vec![Entity::new("transport-belt", 0, 0, 1, 1, W)];
+        entities.extend((10..14).map(|x| Entity::new("transport-belt", x, 0, 1, 1, W)));
+        let coal_ents: Vec<_> = (20..30)
+            .map(|x| Entity::new("transport-belt", x, 0, 1, 1, W))
+            .collect();
+        let coal_tiles: Vec<Tile> = coal_ents.iter().map(Entity::tile).collect();
+        entities.extend(coal_ents);
+        let r = SupplyRec {
+            id: "p6:s1".into(),
+            items: vec!["copper-ore".into(), "coal".into()],
+            target: (0, 0),
+            d: W,
+            entities,
+            job: None,
+            mines: vec![],
+            feeds: IndexMap::from([(
+                "coal".into(),
+                Feed {
+                    tiles: coal_tiles,
+                    load: 0.1125,
+                    cap: 0.5,
+                    parent: None,
+                    tappable: true,
+                },
+            )]),
+            fluid: None,
+        };
+        let mut child = root();
+        child.id = "p6:s3".into();
+        child.entities.clear();
+        // Arm tap grabs from (28,0) with circuit-monitor gate at rec.target=(0,0).
+        child
+            .mines
+            .push(json!({"tap":"p6:s1","item":"coal","at":[28,0],"gate":[0,0]}));
+        let recs = IndexMap::from([("p6:s1".into(), r), ("p6:s3".into(), child)]);
+        let (up, join) = upstream(&recs, &recs["p6:s1"], "coal").unwrap();
+        assert_eq!(join, None);
+        let kept = &up.feeds["coal"].tiles;
+        assert_eq!(kept.len(), 8, "expected coal tiles 20..28 upstream of arm tap, got {kept:?}");
+        assert!(kept.iter().all(|t| (20..28).contains(&t.0)));
     }
 }
 pub(super) fn repair_rate(load: f64, rate: Option<f64>, adding: bool) -> f64 {

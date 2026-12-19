@@ -1825,7 +1825,7 @@ impl Supplier {
         let mut rejected_mixed = false;
         for k in 0..RESERVE_TRIES + 2 {
             if k == RESERVE_TRIES + 1 {
-                if seen_boxes.is_empty() {
+                if seen_boxes.is_empty() || preferred {
                     break;
                 }
                 for b in &seen_boxes {
@@ -1871,6 +1871,7 @@ impl Supplier {
                 info_f(&l.info, "site_score") >= UNREACHABLE_BELT_EST,
                 info_b(&l.info, "demolisher_warn"),
                 info_b(&l.info, "nest_warn"),
+                info_f(&l.info, "rate") + 1e-6 < needed_rate,
                 -info_i(&l.info, "reserve"),
             );
             if best.as_ref().map(|b| key(b) > key(&m)).unwrap_or(true) {
@@ -1880,8 +1881,7 @@ impl Supplier {
                 && !info_b(&m.info, "nest_warn")
                 && !info_b(&m.info, "demolisher_warn");
             let rate_ok = info_f(&m.info, "rate") + 1e-6 >= needed_rate;
-            if self.planned_sources.contains_key(&spec.resource) && safe && rate_ok {
-                // The field, not the first row of drills, is reserved for 50 hours.
+            if self.planned_sources.contains_key(&spec.resource) && safe && rate_ok && reserve as f64 + 1e-6 >= need {
                 return Ok(m);
             }
             if safe && reserve as f64 + 1e-6 >= need && rate_ok {
@@ -1929,6 +1929,12 @@ impl Supplier {
             let safe = score(&best) < UNREACHABLE_BELT_EST
                 && !info_b(&best.info, "nest_warn")
                 && !info_b(&best.info, "demolisher_warn");
+            let rate_ok = info_f(&best.info, "rate") + 1e-6 >= needed_rate;
+            if safe && rate_ok {
+                // The field itself is already reserved for 50 hours; if no single drill
+                // placement reaches 8 hours, keep the richest safe placement on this field.
+                return Ok(best);
+            }
             let kind = if !safe { FallbackKind::Route } else { FallbackKind::Space };
             return Err(MineSearchErr::new(
                 kind,
@@ -6841,6 +6847,45 @@ mod fulgora_scrap_lifetime_tests {
         assert!(m2["tap"].is_null(), "expected direct win over tap, got {m2}");
         assert_eq!(m2["drills"], 2, "direct root must include extra_r reserve when comparing=true: {m2}");
         assert!(s.recs["p12:s2:in"].feeds[ore].cap >= 1.0 - 1e-6);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn planned_source_avoids_short_lived_edge_when_richer_spot_exists_on_same_patch() {
+        let mut scans = ScrapScans::iron();
+        // Planned patch [10,0,34,24]: thin west edge (x<16, ~2500 under 1 drill < 8h need)
+        // and rich interior (x>=16, ~125000 under 1 drill >= 8h need).
+        for x in 10..34 {
+            for y in 0..24 {
+                let amt = if x < 16 { 100 } else { 5000 };
+                scans.ore.insert((x, y), amt);
+            }
+        }
+        scans.clusters = vec![cluster("iron-ore", [10, 0, 34, 24], 5_000_000, (22., 12.))];
+        let dir = std::env::temp_dir().join(format!("fai-plan-8h-{}", std::process::id()));
+        let store = crate::world::WorldStore::new(&dir, "nauvis");
+        let mut tx = crate::world::WorldTransaction::new("planned patch with thin edge");
+        tx.district_data_updates.insert(
+            "_nauvis_district_plan".into(),
+            json!({
+                "sites":{"bus-blue":{"feeds":{"iron-ore":{
+                    "source":[22,12],"cluster_box":[10,0,34,24],"rate":0.5
+                }}}}
+            }),
+        );
+        store.commit_tx(&tx, None).unwrap();
+        let ctx = scans.context_with_store(Some(store)).with_district("bus-blue");
+        let mut s = Supplier::new(ctx).unwrap();
+        s.use_district_sources(None);
+        let m = s.find_mine(&MineSpec::new("iron-ore", 1), (0, 12), &TS::default()).unwrap();
+        assert!(m.info.get("source_fallback").is_none(), "must stay on planned patch");
+        assert_eq!(m.info["cluster_box"], json!([10, 0, 34, 24]));
+        assert!(!info_b(&m.info, "short_lived"), "must not pick short-lived edge sliver: {:?}", m.info);
+        assert!(
+            info_i(&m.info, "reserve") as f64 + 1e-6 >= info_f(&m.info, "required_reserve"),
+            "reserve must meet 8h need on rich interior: {:?}",
+            m.info
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
