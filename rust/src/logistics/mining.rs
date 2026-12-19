@@ -6,7 +6,7 @@
 //! - 选址只在最近几个矿簇里找；所有新实体离线算好再整体 check_placement，冲突就封格重算，最后原子施工；
 //! - 同一个口失败后短时间内复查冲突仍在就直接返回上次结果（_FAILED 缓存）。
 
-use super::base::{dist_f, dist_i, host_capability, is_tile_in_boxes, read_store_blob, write_store_blob, Box4, CommitArgs, LogisticsContext};
+use super::base::{dist_f, dist_i, host_capability, is_tile_in_boxes, read_store_blob, Box4, CommitArgs, LogisticsContext};
 use crate::core::timing;
 use crate::core::utils::{as_f64, as_i64, as_str_lossy, lua_list, py_repr, py_round, py_round0, py_str_repr, py_tuple_repr, truthy, Error, Json, Map, Result, Tile};
 use crate::geometry::bus_layout::{BusManager, BusState};
@@ -1006,8 +1006,10 @@ impl Supplier {
     }
 
     pub fn save(&self) -> Result<()> {
-        if self.c.store.is_some() {
-            write_store_blob(self.c.store.as_ref(), &self.c.surface(), &self.store_key(), self.recs_json(), "save_mining_supply")?;
+        if let Some(store) = &self.c.store {
+            let mut tx = crate::world::WorldTransaction::new("save_mining_supply");
+            self.stage_records(&mut tx.district_data_updates)?;
+            store.commit_tx(&tx, Some(&self.c.surface()))?;
         }
         Ok(())
     }
@@ -2648,7 +2650,8 @@ impl Supplier {
         }
         let data = self.data();
         let bm = BusManager::new(st.clone(), data.clone());
-        let mut bus_y0 = g.north_edge(st.rows() + 4) - 2;
+        let rows = shortcut::crossing_rows(&self.c.active_district_id(), st.rows());
+        let mut bus_y0 = g.north_edge(rows) - 2;
         if let Some(pend) = self.pending_bus_area {
             bus_y0 = bus_y0.min(pend.y0);
         }
@@ -3816,10 +3819,9 @@ impl Supplier {
                 for (key, r) in &taps {
                     self.add_load(key, *r);
                 }
-                self.save()?;
                 let cor_ents: Vec<Entity> = planned.iter().filter(|e| is_belt(&e.name) || is_ug(&e.name)).cloned().collect();
                 let mut ddu = IndexMap::new();
-                ddu.insert(self.store_key(), self.recs_json());
+                self.stage_records(&mut ddu)?;
                 self.c.commit_logistics_artifacts(CommitArgs {
                     description: format!("mining_supply:{}", sid),
                     corridor_id: Some(format!("cor:belt:{}", sid)),
@@ -4762,7 +4764,7 @@ impl Supplier {
                 }
                 let cor_ents: Vec<Entity> = planned.iter().filter(|e| is_belt(&e.name) || is_ug(&e.name)).cloned().collect();
                 let mut ddu = IndexMap::new();
-                ddu.insert(self.store_key(), self.recs_json());
+                self.stage_records(&mut ddu)?;
                 self.c.commit_logistics_artifacts(CommitArgs {
                     description: format!("mining_extend:{}:{}", sid, item),
                     corridor_id: Some(format!("cor:belt:{}:ext:{}", sid, n_mines)),

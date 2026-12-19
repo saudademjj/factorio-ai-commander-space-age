@@ -335,7 +335,7 @@ pub(crate) fn run_locked(ctx: &LogisticsContext, spec: &Json, wait: bool) -> Res
     delta.upsert_assets = entities_to_asset_records(&entlikes(&diff.add), "ai", &did, mid, &label, false);
     delta.release_corridors = torn.iter().map(|s| format!("cor:belt:{s}")).collect();
     delta.lease_corridors = leases;
-    delta.district_data_updates.insert(supplier.store_key(), supplier.recs_json());
+    supplier.stage_records(&mut delta.district_data_updates)?;
 
     let mut plan = record.plan.clone();
     if let Some(s) = plan.step_mut(step_id) {
