@@ -58,6 +58,7 @@ fn offsets(id: &str, item: &str, platform: bool) -> &'static [Tile] {
 pub(super) struct Port {
     pub at: Tile,
     pub platform: bool,
+    join_previous: bool,
 }
 pub(super) type Ports = BTreeMap<String, Vec<Port>>;
 pub(super) fn add_ports(ports: &mut Ports, id: &str, item: &str, rate: f64, platform: bool) {
@@ -73,10 +74,22 @@ pub(super) fn add_ports(ports: &mut Ports, id: &str, item: &str, rate: f64, plat
     } else {
         15.
     };
-    group.extend(std::iter::repeat_n(
-        Port { at, platform },
-        (rate / throughput).ceil() as usize,
-    ));
+    // The two paired construction ledgers agree on the supply roots:
+    // blue fuel splits 4+3, platform fuel has its own belt, and the
+    // platform branches from the orbital water and crude roots.
+    let join_previous = match (id, item) {
+        (BLUE, "coal") => matches!(seq,1..=3 | 5..=6),
+        (ORBIT, "coal") => platform && seq > 0,
+        (ORBIT, CRUDE | "water") => !group.is_empty(),
+        _ => false,
+    };
+    for line in 0..(rate / throughput).ceil() as usize {
+        group.push(Port {
+            at,
+            platform,
+            join_previous: line == 0 && join_previous,
+        });
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,6 +108,46 @@ impl Choice {
     pub fn fits(&self, used: f64) -> bool {
         self.amount.is_none_or(|amount| amount >= reserve_for(used))
     }
+}
+
+// One terrain-priced trunk per root, plus the rectilinear bus run
+// between adjacent taps. Landing connectors are charged once per port.
+fn price_routes(
+    choice: &mut Choice,
+    ports: &[Port],
+    targets: &[(usize, u16)],
+    d: &[u16],
+    span: u32,
+) -> bool {
+    let mut nearest: Option<u32> = Some(0);
+    for (n, (&p, &(i, fill))) in ports.iter().zip(targets).enumerate() {
+        if p.join_previous {
+            choice.length += distance(ports[n - 1].at, p.at) as u32;
+        } else {
+            choice.length += nearest.unwrap_or(span);
+            nearest = None;
+            choice.lines += 1;
+            choice.platform_lines += u32::from(p.platform);
+        }
+        if fill == INF || d[i] == INF {
+            if !p.platform {
+                return false;
+            }
+            // A future entrance may shift. Keep a finite soft penalty,
+            // including when another tap already reaches the shared root.
+            if p.join_previous || ports.get(n + 1).is_some_and(|next| next.join_previous) {
+                choice.length += span;
+            }
+            continue;
+        }
+        nearest = Some(nearest.unwrap_or(u32::MAX).min(u32::from(d[i]) + 1));
+        choice.length += u32::from(fill);
+        if p.platform {
+            choice.fill += u32::from(fill)
+        }
+    }
+    choice.length += nearest.unwrap_or(span);
+    true
 }
 
 struct Map {
@@ -277,7 +330,7 @@ impl Book {
     ) -> Vec<Choice> {
         let targets: Vec<_> = ports
             .iter()
-            .map(|p| (self.terrain.port(shifted(at, p.at)), p.platform))
+            .map(|p| self.terrain.port(shifted(at, p.at)))
             .collect();
         let mut choices = vec![];
         for map in &self.maps[item] {
@@ -293,29 +346,13 @@ impl Book {
                 amount: map.amount,
                 length: 0,
                 fill: 0,
-                lines: ports.len() as u32,
-                platform_lines: ports.iter().filter(|p| p.platform).count() as u32,
+                lines: 0,
+                platform_lines: 0,
             };
             if !choice.fits(rate) {
                 continue;
             }
-            let mut ok = true;
-            for &((i, fill), platform) in &targets {
-                if map.d[i] == INF || fill == INF {
-                    if !platform {
-                        ok = false;
-                        break;
-                    }
-                    // A platform projection can shift during expansion. Do not
-                    // turn an unavailable future inlet into a hard rejection.
-                    choice.length += self.terrain.span();
-                    continue;
-                }
-                choice.length += map.d[i] as u32 + 1 + fill as u32;
-                if platform {
-                    choice.fill += fill as u32
-                }
-            }
+            let ok = price_routes(&mut choice, ports, &targets, &map.d, self.terrain.span());
             if ok {
                 choices.push(choice)
             }
@@ -328,6 +365,36 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn estimate(id: &str, item: &str, main: usize, platform: usize, ds: &[u16]) -> Choice {
+        let mut ports = Ports::new();
+        for i in 0..main + platform {
+            add_ports(&mut ports, id, item, 1., i >= main);
+        }
+        let mut q = Choice {
+            source: (0, 0),
+            length: 0,
+            fill: 0,
+            amount: None,
+            lines: 0,
+            platform_lines: 0,
+        };
+        let targets = (0..ds.len()).map(|i| (i, 0)).collect::<Vec<_>>();
+        assert!(price_routes(&mut q, &ports[item], &targets, ds, 2000));
+        q
+    }
+    #[test]
+    fn material_roots_pay_for_one_trunk_each() {
+        let coal = estimate(BLUE, "coal", 7, 0, &[200, 100, 250, 400, 70, 50, 100]);
+        assert_eq!((coal.lines, coal.length), (2, 101 + 78 + 51 + 91));
+        let iron = estimate(BLUE, "iron-ore", 3, 0, &[200, 100, 150]);
+        assert_eq!((iron.lines, iron.length), (3, 453));
+        let oil = estimate(ORBIT, CRUDE, 3, 1, &[500, 400, 300, 20]);
+        assert_eq!((oil.lines, oil.length), (1, 21 + 359));
+        let water = estimate(ORBIT, "water", 8, 5, &[30; 13]);
+        assert_eq!(water.lines, 1);
+        let fuel = estimate(ORBIT, "coal", 1, 3, &[10, 15, 20, 30]);
+        assert_eq!((fuel.lines, fuel.platform_lines), (2, 1));
+    }
     #[test]
     fn pole_distance_is_euclidean_and_inclusive() {
         assert!(reaches(&[(240, 320)], &[(0, 0)]));

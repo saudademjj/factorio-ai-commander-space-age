@@ -124,7 +124,7 @@ end
 function S.resources(args)
   local surf = util.surface(args.surface)
   local center = util.pos(args.center or { 0, 0 })
-  local radius = clamp_radius(args.radius, 128, MAX_RESOURCE_RADIUS)
+  local radius = clamp_radius(args.radius, 128, args.district_survey == true and 1024 or MAX_RESOURCE_RADIUS)
   local cell = math.max(2, math.floor(tonumber(args.cell) or 8))
   local origin = args.origin and util.pos(args.origin) or center
   local ents = surf.find_entities_filtered { area = util.area_around(center, radius), type = "resource", name = args.names }

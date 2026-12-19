@@ -242,22 +242,29 @@ fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources>
                 out.fields = oil_fields(&wells);
                 continue;
             }
-            _ => sup
-                .clusters(item, center, 768)?
-                .iter()
-                .filter_map(|c| {
-                    let center = (
-                        c["center"]["x"].as_f64()?.round() as i64,
-                        c["center"]["y"].as_f64()?.round() as i64,
-                    );
-                    let amount = c["amount"].as_u64()?;
-                    let [l, t, r, b]: [i64; 4] = serde_json::from_value(c["box"].clone()).ok()?;
-                    let key = (item.to_owned(), center);
-                    out.amounts.insert(key.clone(), amount);
-                    out.bounds.insert(key, BoxI::new(l, t, r, b));
-                    Some(center)
-                })
-                .collect(),
+            _ => crate::core::utils::lua_list(
+                &ctx.bridge().call(
+                    "scan_resources",
+                    json!({
+                     "surface":ctx.surface(), "center":{"x":center.0,"y":center.1},
+                     "radius":1024, "district_survey":true, "names":[item], "limit":64
+                    }),
+                )?["clusters"],
+            )
+            .iter()
+            .filter_map(|c| {
+                let center = (
+                    c["center"]["x"].as_f64()?.round() as i64,
+                    c["center"]["y"].as_f64()?.round() as i64,
+                );
+                let amount = c["amount"].as_u64()?;
+                let [l, t, r, b]: [i64; 4] = serde_json::from_value(c["box"].clone()).ok()?;
+                let key = (item.to_owned(), center);
+                out.amounts.insert(key.clone(), amount);
+                out.bounds.insert(key, BoxI::new(l, t, r, b));
+                Some(center)
+            })
+            .collect(),
         };
         out.points.insert(item.into(), sites);
     }
@@ -653,7 +660,6 @@ impl Plain {
 fn candidates(
     id: &str,
     survey: &Survey,
-    cap_oil: bool,
     obstacles: &[BoxI],
     main: Tile,
     rates: &Rates,
@@ -665,11 +671,8 @@ fn candidates(
         sources,
         existing,
     } = survey;
-    let eligible = |s: &Site| {
-        (!cap_oil || s.distances.get(CRUDE).is_none_or(|&d| d <= 400))
-            && !existing.iter().any(|&b| s.source_inside(b))
-    };
-    let mut best: BTreeMap<Tile, Site> = BTreeMap::new();
+    let eligible = |s: &Site| !existing.iter().any(|&b| s.source_inside(b));
+    let mut best: BTreeMap<(Tile, bool), Site> = BTreeMap::new();
     if grid.h < 96 || grid.w < width {
         return Ok(vec![]);
     }
@@ -713,15 +716,17 @@ fn candidates(
             if !eligible(&trial) {
                 continue;
             }
+            // Keep both a direct connection and a potentially cheaper relay.
+            if let Some(book) = &sources.book {
+                trial.direct = book.direct(&trial);
+                if id == BLUE && !trial.direct {
+                    continue;
+                }
+            }
+            let key = (key, trial.direct);
             if best.get(&key).is_none_or(|s| trial.cost < s.cost) {
                 if !expansion.fits(plain, i, j + 36) {
                     continue;
-                }
-                if let Some(book) = &sources.book {
-                    trial.direct = book.direct(&trial);
-                    if id == BLUE && !trial.direct {
-                        continue;
-                    }
                 }
                 trial.checked_x_tiles = plain.count(&plain.unknown, i, j, east);
                 best.insert(key, trial);
@@ -958,26 +963,14 @@ fn pick_sites(
         _ => [340, 300, 300, 300, 160],
     };
     let mut bins = BTreeMap::new();
-    let mut oil_limit = false;
     for &id in ids {
         let tiers = widths(id);
-        let mut capped = id == ORBIT && rates[id].get(CRUDE).is_some_and(|&v| v > 0.);
-        loop {
-            let mut any = false;
-            for (index, &width) in tiers.iter().enumerate() {
-                if tiers[..index].contains(&width) {
-                    continue;
-                }
-                let options = candidates(id, survey, capped, obstacles, main, &rates[id], width)?;
-                any |= !options.is_empty();
-                bins.insert((id, width), options);
-            }
-            if capped && !any {
-                capped = false;
+        for (index, &width) in tiers.iter().enumerate() {
+            if tiers[..index].contains(&width) {
                 continue;
             }
-            oil_limit |= capped;
-            break;
+            let options = candidates(id, survey, obstacles, main, &rates[id], width)?;
+            bins.insert((id, width), options);
         }
     }
     let mut attempts = vec![];
@@ -1018,7 +1011,7 @@ fn pick_sites(
         let sites: BTreeMap<_, _> = ids.iter().copied().zip(picks).collect();
         return Ok(json!({"main":main,"rates":rates,"sites":sites,"cost":total,
             "candidate_counts":attempts[rank]["candidates"],"rank":rank,"attempts":attempts,
-            "orbit_oil_limit":oil_limit.then_some(400)}));
+            "orbit_oil_limit":null}));
     }
     Err(Error::Command(format!(
         "没有能同时容纳 {ids:?} 及东扩范围的母星区域，逐档候选 {}",
@@ -1316,7 +1309,7 @@ mod tests {
             sources: Sources::default(),
             existing: vec![],
         };
-        candidates(BLUE, &survey, false, &[], (0, 0), &Rates::new(), 300).unwrap()
+        candidates(BLUE, &survey, &[], (0, 0), &Rates::new(), 300).unwrap()
     }
 
     #[test]
@@ -1377,7 +1370,7 @@ mod tests {
         };
         let r = Rates::from([(CRUDE.into(), 48.183761)]);
         let main = (87, -77);
-        let wide = candidates(ORBIT, &survey, false, &[], main, &r, 640).unwrap();
+        let wide = candidates(ORBIT, &survey, &[], main, &r, 640).unwrap();
         assert_eq!(
             wide.iter()
                 .map(|s| s.origin)
