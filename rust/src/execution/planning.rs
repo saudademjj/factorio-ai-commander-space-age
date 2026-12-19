@@ -4537,7 +4537,14 @@ impl Compiler {
             .ports
             .iter()
             .filter(|p| p.external)
-            .map(|p| json!({"port":p.name,"items":p.items,"rate":p.rate}))
+            .map(|p| {
+                let mut input=json!({"port":p.name,"items":p.items,"rate":p.rate});
+                // The aggregate rate of a burner inlet includes both ore and fuel.
+                if !p.split.is_empty() {
+                    input["split"]=json!(p.split);
+                }
+                input
+            })
             .collect();
         step.warnings = lay.warnings;
         for (name, count) in &step.bom {

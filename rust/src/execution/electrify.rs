@@ -419,6 +419,17 @@ mod tests {
     }
 
     #[test]
+    fn clipping_only_the_side_of_a_live_splitter_stops_electrification() {
+        let mut recs = IndexMap::new();
+        let feed = Feed {tiles:vec![],cap:2.,load:1.,parent:None,tappable:true};
+        let tap = Feed {parent:Some(("a:in".into(),"coal".into())),..feed.clone()};
+        recs.insert("a:in".into(),rec("a:in",vec![Entity::new("splitter",10,10,2,1,0)],vec![("coal",feed)],vec![]));
+        recs.insert("b:in".into(),rec("b:in",vec![],vec![("coal",tap)],vec![json!({"tap":"a:in","at":[10,10],"gate":[11,10]})]));
+        assert!(split_supply(&recs,"a:",&HashSet::from([(13,10)])).is_err());
+        assert!(split_supply(&recs,"a:",&HashSet::from([(14,10)])).is_ok());
+    }
+
+    #[test]
     fn untapped_supply_comes_down_and_a_tapped_line_keeps_all_but_its_end() {
         let trunk = Feed { tiles: (0..20).map(|y| (5, y)).collect(), cap: 15.0, load: 3.0, parent: None, tappable: true };
         let tap = Feed { tiles: vec![(7, 15)], cap: 0.8, load: 0.5, parent: Some(("p1:s1:in_b".into(), "coal".into())), tappable: true };

@@ -95,6 +95,8 @@ pub(super) fn add_ports(ports: &mut Ports, id: &str, item: &str, rate: f64, plat
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Choice {
     pub source: Tile,
+    #[serde(skip)]
+    pub cluster_box: Option<BoxI>,
     pub length: u32,
     pub fill: u32,
     pub amount: Option<u64>,
@@ -343,6 +345,7 @@ impl Book {
             }
             let mut choice = Choice {
                 source: map.source,
+                cluster_box: s.bounds.get(&(item.to_owned(), map.source)).copied(),
                 amount: map.amount,
                 length: 0,
                 fill: 0,
@@ -372,6 +375,7 @@ mod tests {
         }
         let mut q = Choice {
             source: (0, 0),
+            cluster_box: None,
             length: 0,
             fill: 0,
             amount: None,

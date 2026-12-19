@@ -286,7 +286,12 @@ impl<'a> GridLink<'a> {
             if !safe(patch, &self.nests, self.clear) {
                 return None;
             }
-            let used = ctx.with_snap(|s| load(s, patch)).unwrap_or_default();
+            let used = ctx.with_snap(|s| {
+                let mut used = load(s, patch);
+                let demand = crate::logistics::ore::future_coal(s, patch);
+                used.drills += (demand / rate - 1e-9).ceil() as i64;
+                used
+            }).unwrap_or_default();
             Some((patch, used, field.i64_or("tiles", 0), field["amount"].as_f64()?))
         });
         let mut fallback = None;

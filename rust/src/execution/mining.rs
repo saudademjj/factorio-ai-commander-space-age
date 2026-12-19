@@ -534,6 +534,7 @@ fn extend_line_row(
     let id = row["id"].as_str().unwrap().to_owned();
     let item = row["item"].as_str().unwrap().to_owned();
     let did = row["district"].as_str().unwrap_or(active).to_owned();
+    supplier.use_district_sources(Some(&id));
     let scoped = supplier.c.clone();
     let (belt, mut anchors) = belt_and_anchors(&scoped)?;
     let pole = scoped.tech().best("pole", &scoped.data(), None);

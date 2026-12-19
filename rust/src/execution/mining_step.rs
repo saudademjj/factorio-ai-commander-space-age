@@ -151,7 +151,7 @@ pub fn prepare(
             let reserve = if prepared.power {
                 IndexMap::new()
             } else {
-                fuel_reserve(plan, &sid, existing_supply)?
+                ore_reserve(plan, &sid, existing_supply)?
             };
             prepared.ports.push(MiningPort {
                 name: name.into(),
@@ -168,7 +168,7 @@ pub fn prepare(
     Ok(prepared)
 }
 
-fn fuel_reserve(
+fn ore_reserve(
     plan: &Plan,
     exclude: &str,
     existing: &HashSet<String>,
@@ -176,7 +176,7 @@ fn fuel_reserve(
     let mut result = IndexMap::new();
     for step in plan.steps.iter().filter(|s| s.kind == "mining") {
         let target = parent(plan, step)?;
-        if matches!(target.kind.as_str(), "power" | "raw_lane") {
+        if target.kind == "power" {
             continue;
         }
         let wanted = step.params.get("ports").and_then(words).unwrap_or_default();
@@ -191,16 +191,22 @@ fn fuel_reserve(
             if sid == exclude || existing.contains(&sid) {
                 continue;
             }
-            let split = split(&e["split"], target)?;
+            // Plans saved before per-item forecasts can have the exact split
+            // only on the constructed port.
+            let actual = target.params.get("_ports").and_then(Json::as_array)
+                .and_then(|ports| ports.iter().find(|p|p["port"]==name))
+                .and_then(|p|p.get("split")).filter(|m|m.as_object().is_some_and(|m|!m.is_empty()));
+            let split = split(actual.unwrap_or(&e["split"]), target)?;
             let rate = e.get("rate").and_then(number).unwrap_or_default();
-            for item in e
-                .list_of("items")
-                .iter()
-                .filter_map(Json::as_str)
-                .filter(|s| FUEL_ITEMS.contains(s))
-            {
+            let items = e.list_of("items");
+            for item in items.iter().filter_map(Json::as_str) {
+                let default = if items.len() == 2 && FUEL_ITEMS.contains(&item) {
+                    rate * 0.1
+                } else {
+                    rate
+                };
                 *result.entry(item.into()).or_default() +=
-                    split.get(item).copied().unwrap_or(rate * 0.1);
+                    split.get(item).copied().unwrap_or(default);
             }
         }
     }
@@ -232,6 +238,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn reserve_includes_single_material_raw_lanes_but_excludes_power() {
+        let mut plan = Plan::new("p1", "coal", 1.);
+        for (id, kind) in [("a", "raw_lane"), ("b", "power")] {
+            let mut target = PlanStep::new(id, kind, "coal");
+            target.external.push(json!({"port":"in","items":["coal"],"rate":2.5}));
+            plan.steps.push(target);
+            let mut step = PlanStep::new(&format!("mine-{id}"), "mining", "mining");
+            step.params.insert("for".into(), json!(id));
+            step.params.insert("ports".into(), json!(["in"]));
+            plan.steps.push(step);
+        }
+        assert_eq!(ore_reserve(&plan, "", &HashSet::new()).unwrap()["coal"], 2.5);
+    }
+
+    #[test]
     fn uses_the_real_target_port_and_reserves_other_fuel() {
         let mut plan = Plan::new("p9", "iron-plate", 1.0);
         let mut target = PlanStep::new("s1", "smelt", "smelt");
@@ -260,6 +281,7 @@ mod tests {
         assert_eq!(both.ports[0].direction, N);
         assert_eq!(both.ports[0].split["coal"], 2.0);
         assert_eq!(both.ports[0].reserve["coal"], 1.25);
+        assert_eq!(both.ports[0].reserve["iron-ore"], 10.);
         assert_eq!(both.anchors, [(289, -154)]);
         let supplied = p(&HashSet::from(["p9:s1:in_b".into()]));
         assert!(supplied.ports[0].reserve.is_empty());

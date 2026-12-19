@@ -6,6 +6,7 @@ pub mod mining;
 pub mod rail_direct;
 pub mod rail_network;
 pub mod robonet;
+pub(crate) mod ore;
 pub(crate) mod reserve;
 
 pub use base::{host_capability, CommitArgs, LogisticsContext, LogisticsPlan};

@@ -191,6 +191,34 @@ pub fn upgrade_items(current: &[Entity], m: &IndexMap<String, String>) -> Vec<(E
     rest.into_iter().chain(ugs).collect()
 }
 
+/// Keep each shared trunk (including underground pairs) in one atomic request.
+/// Moving a whole group across the batch boundary preserves order within it.
+pub(crate) fn upgrade_batches(
+    pairs: &[(Entity, Entity)],
+    owners: &std::collections::HashMap<(i64,i64), usize>,
+    limit: usize,
+) -> Vec<Vec<usize>> {
+    let mut groups: IndexMap<usize, Vec<usize>> = IndexMap::new();
+    let mut free=vec![];
+    for (i,(old,_)) in pairs.iter().enumerate() {
+        if let Some(id) = owners.get(&old.tile()) {
+            groups.entry(*id).or_default().push(i);
+        } else {
+            free.push(i);
+        }
+    }
+    let mut batches=vec![];
+    let mut batch=vec![];
+    for group in groups.into_values().chain(free.into_iter().map(|i|vec![i])) {
+        if !batch.is_empty() && batch.len()+group.len()>limit {
+            batches.push(std::mem::take(&mut batch));
+        }
+        batch.extend(group);
+    }
+    if !batch.is_empty(){ batches.push(batch); }
+    batches
+}
+
 pub fn summarize(pairs: &[(Entity, Entity)], data: &GameData) -> Json {
     let mut groups: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut kw = 0.0;

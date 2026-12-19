@@ -86,25 +86,23 @@ impl Sources {
                 let Some(mines) = row["mines"].as_array() else {
                     continue;
                 };
-                for mine in mines {
-                    let Some(item) = mine["item"].as_str() else {
-                        continue;
-                    };
-                    let feed = &row["feeds"][item];
+                let Some(feeds) = row["feeds"].as_object() else { continue; };
+                for (item, feed) in feeds {
+                    let Some(mine) = crate::logistics::ore::current(mines, item) else { continue; };
                     if !feed["parent"].is_null() {
                         continue;
                     }
                     let Some(load) = feed["load"].as_f64() else {
                         continue;
                     };
-                    let Ok(at) = serde_json::from_value::<Tile>(mine["at"].clone()) else {
+                    let Some(source) = crate::logistics::ore::Source::mine(mine, load) else {
                         continue;
                     };
                     let nearest = self
                         .bounds
                         .iter()
-                        .filter(|((name, _), b)| name == item && b.expanded(4).contains_tile(at))
-                        .min_by_key(|((_, p), _)| distance(*p, at));
+                        .filter(|((name, _), b)| name == item && source.matches(**b, 16, 64.))
+                        .min_by_key(|((_, p), _)| distance(*p, source.point));
                     if let Some((key, _)) = nearest {
                         *used.entry(key.clone()).or_insert(0.) += load;
                     }
@@ -274,6 +272,8 @@ fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources>
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Feed {
     source: Tile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cluster_box: Option<BoxI>,
     inlet: Tile,
     rate: f64,
     #[serde(default)]
@@ -448,6 +448,7 @@ fn priced(
             item.clone(),
             Feed {
                 source,
+                cluster_box: sources.bounds.get(&(item.clone(), source)).copied(),
                 inlet,
                 rate,
                 quote,
@@ -481,6 +482,7 @@ impl Site {
             };
             self.cost += alt.price() - q.price();
             f.source = alt.source;
+            f.cluster_box = alt.cluster_box;
             self.distances
                 .insert(item.clone(), distance(f.inlet, f.source));
             f.quote = Some(alt.clone());
@@ -1106,7 +1108,19 @@ pub(super) fn origin(
             let t = std::time::Instant::now();
             let mut survey = Survey::scan(ctx, main)?;
             let roots = super::power::ready_poles_near(ctx, main, 2048.)?;
-            ctx.with_snap(|s| survey.sources.account_for_existing(&s.district_data));
+            let data = ctx.data();
+            ctx.with_snap(|s| {
+                let src = &mut survey.sources;
+                src.account_for_existing(&s.district_data);
+                for (k, b) in &src.bounds {
+                    if k.0 == "coal" {
+                        let rate = crate::logistics::ore::power_claims(s, *b, &data);
+                        if let Some(n) = src.amounts.get_mut(k) {
+                            *n = n.saturating_sub(cost::reserve_for(rate));
+                        }
+                    }
+                }
+            });
             let radius = cost::radius(
                 ctx.capability_profile(None, None)
                     .requires_walkable_corridor,
@@ -1669,6 +1683,7 @@ mod tests {
     fn shared_ore_is_reserved_for_fifty_hours_and_reassigned() {
         let mk = |x| cost::Choice {
             source: (x, -1000),
+            cluster_box: Some(BoxI::new(x, -1000, x+8, -992)),
             amount: Some(360_000),
             length: x as u32,
             fill: 0,
@@ -1693,6 +1708,7 @@ mod tests {
         let price = b.cost;
         assert!(b.allocate(&[a]));
         assert_eq!(b.feeds["coal"].source, (132, -1000));
+        assert_eq!(b.feeds["coal"].cluster_box, mk(132).cluster_box);
         assert_eq!(b.cost - price, 90.);
     }
 

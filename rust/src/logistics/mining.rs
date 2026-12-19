@@ -2,7 +2,7 @@
 //!
 //! - 单一原料口：一座矿场，一条带直接送到口外那一格；
 //! - 矿 + 煤混合口：口外一格放朝口的直带 M，矿/煤从两侧侧插；
-//! - 共用煤线：燃料腿先找已建纯煤带分接（电力机械臂抓到新支线），沿上游核对余量；找不到才新开煤矿；
+//! - 同区同簇的纯料段用分流器分接。燃料还可通过机械臂旁挂，均按根线累计负荷验算。
 //! - 选址只在最近几个矿簇里找；所有新实体离线算好再整体 check_placement，冲突就封格重算，最后原子施工；
 //! - 同一个口失败后短时间内复查冲突仍在就直接返回上次结果（_FAILED 缓存）。
 
@@ -25,6 +25,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 mod shortcut;
+mod trunk;
+use super::ore;
 
 pub const FUEL_ITEMS: [&str; 3] = ["coal", "wood", "solid-fuel"];
 pub const SITE_WINDOW: i64 = 96;
@@ -571,6 +573,9 @@ fn info_b(m: &Map, k: &str) -> bool {
 
 fn add_mine_life_fields(obj: &mut Map, mine: &Layout) {
     for key in [
+        "cluster_box",
+        "planned_source",
+        "source_fallback",
         "short_lived",
         "reserve",
         "required_reserve",
@@ -715,6 +720,8 @@ pub struct Supplier {
     pub c: LogisticsContext,
     pub recs: IndexMap<String, SupplyRec>,
     pub notes: Vec<String>,
+    planned_sources: ore::Sources,
+    replacing: Option<String>,
     pub(crate) coal_site: Option<crate::core::BoxI>,
     pub(crate) pending_bus_area: Option<crate::core::BoxI>,
     relax_east_bus_reserve: bool,
@@ -893,11 +900,24 @@ fn power_site_keeps_the_promised_patch() {
 }
 
 impl Supplier {
+    pub(crate) fn use_district_sources(&mut self, replacing: Option<&str>) {
+        self.replacing = replacing.map(String::from);
+        if replacing.is_some_and(|sid| sid.ends_with(":fuel")) {
+            self.planned_sources.clear();
+            return;
+        }
+        let id = self.c.active_district_id();
+        self.planned_sources = self.c.with_snap(|s| ore::planned(s, &id)).unwrap_or_default();
+    }
+
+
     pub fn new(c: LogisticsContext) -> Result<Supplier> {
         let mut s = Supplier {
             c,
             recs: IndexMap::new(),
             notes: vec![],
+            planned_sources: Default::default(),
+            replacing: None,
             coal_site: None,
             pending_bus_area: None,
             relax_east_bus_reserve: false,
@@ -1215,12 +1235,16 @@ impl Supplier {
 
     pub fn clusters(&self, resource: &str, near: Tile, radius: i64) -> Result<Vec<Json>> {
         let surface = self.c.surface();
-        let key = (format!("{surface}|{resource}"), near.0, near.1, radius);
+        let key = (format!("{surface}|{resource}|{}", self.planned_sources.contains_key(resource)), near.0, near.1, radius);
         if let Some(hit) = self.clusters_cache.lock().unwrap().get(&key) {
             return Ok((**hit).clone());
         }
         let is_fulgora = crate::rules::surface_ctx::canonical_planet(&self.c.surface()) == "fulgora";
-        let limit = if radius > MINE_RADIUS || is_fulgora { 16 } else { 8 };
+        // Do not truncate a planned field just because several closer patches
+        // were returned first. The Lua scanner has already grouped every field.
+        let limit = if self.planned_sources.contains_key(resource) {
+            i32::MAX
+        } else if radius > MINE_RADIUS || is_fulgora { 16 } else { 8 };
         let res = self.c.bridge().call(
             "scan_resources",
             json!({"center": {"x": near.0, "y": near.1}, "radius": radius, "names": [resource], "limit": limit, "surface": surface}),
@@ -1648,7 +1672,11 @@ impl Supplier {
         let root = self.c.store.as_ref().map(|s| s.state_root.to_string_lossy().to_string()).unwrap_or_default();
         let (alen, ahash) = avoid_fingerprint(avoid);
         let strict = !self.relax_east_bus_reserve && !self.skip_full_footprint_first;
-        let root = format!("{root}|{:?}",self.coal_site);
+        let root = format!("{root}|{:?}|{:?}|{}",self.coal_site,self.planned_sources.get(&spec.resource),spec.belt);
+        // Other districts can commit a claim in the lifetime of a cached hit.
+        if self.planned_sources.contains_key(&spec.resource) {
+            return self.find_mine_uncached(spec,near,avoid);
+        }
         let lookup_key = format!(
             "{root}|{}|{}|{}|{}|{},{}|{:?}|{}|{}",
             self.c.surface(), spec.resource, spec.drill, spec.drills,
@@ -1688,14 +1716,29 @@ impl Supplier {
 
     fn find_mine_uncached(&self, spec: &MineSpec, near: Tile, avoid: &TS) -> Result<Layout> {
         let _tg = timing::stage("site_select");
-        match self.find_mine_in_radius(spec, near, avoid, MINE_RADIUS) {
+        if let Some(q) = self.planned_sources.get(&spec.resource) {
+            let dist = (near.0-q.point.0).abs() + (near.1-q.point.1).abs();
+            let radius = (dist+96).clamp(MINE_RADIUS,WIDE_MINE_RADIUS);
+            let mut m = match self.find_mine_in_radius(spec, near, avoid, radius, true) {
+                Ok(m) => m,
+                Err(e) if is_supply_err(&e) => {
+                    let mut m = self.find_mine_in_radius(spec, near, avoid, WIDE_MINE_RADIUS, false)?;
+                    m.info.insert("source_fallback".into(),json!(e.to_string()));
+                    m
+                }
+                Err(e) => return Err(e),
+            };
+            m.info.insert("planned_source".into(),json!(q.point));
+            return Ok(m);
+        }
+        match self.find_mine_in_radius(spec, near, avoid, MINE_RADIUS, false) {
             Ok(m)
                 if info_f(&m.info, "site_score") >= UNREACHABLE_BELT_EST
                     || info_b(&m.info, "short_lived") =>
             {
                 // Only a short-lived or unreachable patch fit inside MINE_RADIUS; widen to
                 // WIDE_MINE_RADIUS to prefer a lasting, reachable field before falling back.
-                match self.find_mine_in_radius(spec, near, avoid, WIDE_MINE_RADIUS) {
+                match self.find_mine_in_radius(spec, near, avoid, WIDE_MINE_RADIUS, false) {
                     Ok(wide)
                         if !info_b(&wide.info, "short_lived")
                             && info_f(&wide.info, "site_score") < UNREACHABLE_BELT_EST =>
@@ -1714,26 +1757,26 @@ impl Supplier {
             Err(error) if mine_does_not_fit(&error)
                 || (is_supply_err(&error) && error.to_string().contains("格内找不到")) =>
             {
-                self.find_mine_in_radius(spec, near, avoid, WIDE_MINE_RADIUS)
+                self.find_mine_in_radius(spec, near, avoid, WIDE_MINE_RADIUS, false)
             }
             result => result,
         }
     }
 
-    fn find_mine_in_radius(&self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64) -> Result<Layout> {
+    fn find_mine_in_radius(&self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, preferred:bool) -> Result<Layout> {
         if self.skip_full_footprint_first {
-            return self.find_mine_with_coverage(spec, near, avoid, radius, false);
+            return self.find_mine_with_coverage(spec, near, avoid, radius, false, preferred);
         }
-        match self.find_mine_with_coverage(spec, near, avoid, radius, true) {
+        match self.find_mine_with_coverage(spec, near, avoid, radius, true, preferred) {
             Err(error) if mine_does_not_fit(&error) => {
-                self.find_mine_with_coverage(spec, near, avoid, radius, false)
+                self.find_mine_with_coverage(spec, near, avoid, radius, false, preferred)
             }
             result => result,
         }
     }
 
     fn find_mine_with_coverage(
-        &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, require_full_footprint: bool,
+        &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, require_full_footprint: bool, preferred:bool,
     ) -> Result<Layout> {
         let needed_rate = self.target_rate(spec)?;
         let need = self.required_reserve_for(spec)?;
@@ -1754,7 +1797,7 @@ impl Supplier {
             }
             let mut av = avoid.clone();
             av.extend(skip.iter().copied());
-            let mut m = match self.find_mine_once(spec, near, &av, radius, false, require_full_footprint) {
+            let mut m = match self.find_mine_once(spec, near, &av, radius, false, require_full_footprint, preferred) {
                 Ok(m) => m,
                 Err(e) => {
                     if !is_supply_err(&e) || best.is_none() {
@@ -1799,6 +1842,10 @@ impl Supplier {
                 && !info_b(&m.info, "nest_warn")
                 && !info_b(&m.info, "demolisher_warn");
             let rate_ok = info_f(&m.info, "rate") + 1e-6 >= needed_rate;
+            if self.planned_sources.contains_key(&spec.resource) && safe && rate_ok {
+                // The field, not the first row of drills, is reserved for 50 hours.
+                return Ok(m);
+            }
             if safe && reserve as f64 + 1e-6 >= need && rate_ok {
                 // Keep the historical cost rule for ordinary ores (and scrap without
                 // active research): a near 2h-8h field is still kept when the farther
@@ -1840,12 +1887,15 @@ impl Supplier {
                 spec.resource
             )));
         };
+        if self.planned_sources.contains_key(&spec.resource) {
+            return Err(supply_err(format!("{} 放不下安全且产能足够的矿场",spec.resource)));
+        }
         Ok(near_ok.filter(|near| score(near) < score(&best)).unwrap_or(best))
     }
 
     /// 在矿簇里找一处送料带最短（按绕开禁区估的带长）的位置，返回世界坐标布局。
     fn find_mine_once(
-        &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, gen_tried: bool, require_full_footprint: bool,
+        &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, gen_tried: bool, require_full_footprint: bool, preferred:bool,
     ) -> Result<Layout> {
         let mut templates = vec![self.build_mine(spec)?];
         if !require_full_footprint && spec.drills >= 2 && spec.drill != BIG_DRILL
@@ -1864,11 +1914,25 @@ impl Supplier {
         let demo_boxes = self.c.demolisher_boxes(Some((near.0 as f64, near.1 as f64)), (radius + SITE_WINDOW) as f64);
         let mut cl = self.clusters(&spec.resource, near, radius)?;
         restrict_power_coal(&mut cl, &spec.resource, self.coal_site);
+        if let Some(q) = self.planned_sources.get(&spec.resource) {
+            let active=self.c.active_district_id();
+            let data=self.data();
+            let rate=q.rate.max(self.target_rate(spec)?);
+            self.c.with_snap(|s| cl.retain(|c| {
+                let Some(b)=ore::bounds(&c["box"]) else {return false};
+                if q.planned(b) != preferred {return false;}
+                let booked=ore::booked(s,&active,&spec.resource,self.replacing.as_deref(),b,&data);
+                c["amount"].as_f64().unwrap_or(0.) + 1e-6 >= (booked+rate)*ore::HORIZON
+            })).ok_or_else(||supply_err("缺少矿簇储量账本"))?;
+            if cl.is_empty(){
+                return Err(supply_err(format!("{} {} 格内找不到满足 50 小时累计需求的{}矿簇",spec.resource,radius,if preferred {"规划"} else {"备用"})));
+            }
+        }
         let can_generate = !gen_tried;
         let gen_r = (radius - 64).max(448).min(WIDE_MINE_RADIUS);
         if cl.is_empty() {
             if can_generate && self.c.ensure_chunks(near.0 - gen_r, near.1 - gen_r, near.0 + gen_r, near.1 + gen_r) > 0 {
-                return self.find_mine_once(spec, near, avoid, radius, true, require_full_footprint);
+                return self.find_mine_once(spec, near, avoid, radius, true, require_full_footprint, preferred);
             }
             return Err(supply_err(format!("{} 格内找不到 {} 矿", radius, spec.resource)));
         }
@@ -2196,7 +2260,7 @@ impl Supplier {
                 && can_generate
                 && self.c.ensure_chunks(near.0 - gen_r, near.1 - gen_r, near.0 + gen_r, near.1 + gen_r) > 0
             {
-                return self.find_mine_once(spec, near, avoid, radius, true, require_full_footprint);
+                return self.find_mine_once(spec, near, avoid, radius, true, require_full_footprint, preferred);
             }
             lay.info.insert("site_score".into(), json!(score));
             lay.info.insert("cluster_box".into(), json!(bx));
@@ -2229,7 +2293,7 @@ impl Supplier {
             return Ok(m);
         }
         if can_generate && self.c.ensure_chunks(near.0 - gen_r, near.1 - gen_r, near.0 + gen_r, near.1 + gen_r) > 0 {
-            return self.find_mine_once(spec, near, avoid, radius, true, require_full_footprint);
+            return self.find_mine_once(spec, near, avoid, radius, true, require_full_footprint, preferred);
         }
         let tr = if tried.is_empty() { "(无)".to_string() } else { format!("[{}]", tried.iter().map(|s| py_str_repr(s)).collect::<Vec<_>>().join(", ")) };
         Err(supply_err(format!("{} 矿簇 {} 里放不下 {} 台采矿机的矿场（地形/别的矿/建筑）", spec.resource, tr, spec.drills)))
@@ -3190,7 +3254,7 @@ impl Supplier {
 
     /// 找一处已建煤带分接；接不了返回 None。
     #[allow(clippy::too_many_arguments)]
-    fn plan_tap(&self, item: &str, need: f64, goal: Tile, gdir: i64, planned: &[Entity], taken: &TS, belt: &str, pole: &str, inserter: &str, anchors: &[Tile], port_access: Option<&TS>) -> Result<Option<TapPlan>> {
+    fn plan_tap(&self, item: &str, need: f64, goal: Tile, gdir: i64, planned: &[Entity], taken: &TS, belt: &str, pole: &str, inserter: &str, anchors: &[Tile], port_access: Option<&TS>, field: Option<crate::core::BoxI>) -> Result<Option<TapPlan>> {
         let data = self.data();
         let cap = self.tap_cap(inserter);
         if need <= 0.0 || need > cap {
@@ -3199,6 +3263,11 @@ impl Supplier {
         let mut sources: Vec<(i64, (String, String), Tile)> = Vec::new();
         for (rid, rec) in &self.recs {
             let Some(f) = rec.feeds.get(item) else { continue };
+            if let Some(b) = field {
+                let same = ore::current(&rec.mines,item).and_then(|m|ore::Source::mine(m,f.load))
+                    .is_some_and(|q|q.matches(b,16,64.));
+                if !same || f.load + need > data.belts[belt].items_per_s + 1e-9 { continue; }
+            }
             if !f.can_supply_tap(need) {
                 continue;
             }
@@ -3588,6 +3657,7 @@ impl Supplier {
         let mut last_conflicts: Vec<Json> = Vec::new();
         let mut last_specs: Vec<Json> = Vec::new();
         let mut tries = 0;
+        let mut allow_split = trunk::enabled(opt.share, mode, &self.c.surface());
         for attempt in 0..opt.attempts + OBSTACLE_EXTRA_TRIES {
             if attempt >= opt.attempts && !progress {
                 break;
@@ -3602,25 +3672,53 @@ impl Supplier {
             let mut short: IndexMap<String, f64> = IndexMap::new();
             let mut taps: Vec<((String, String), f64)> = Vec::new();
             let mut tap_poles: Vec<Entity> = Vec::new();
+            let mut branches = Vec::new();
+            let mut branch_ranges = Vec::new();
             let plan_res: Result<()> = (|| {
                 for (item, goal, gdir, r) in &legs {
                     let mut taken: TS = planned.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
                     taken.extend(avoid.iter().copied());
                     taken.extend(leg_goals.iter().copied().filter(|g| g != goal));
+                    let solid = ore::SOLIDS.contains(&item.as_str());
+                    let shared = allow_split && solid;
+                    let mut candidate = None;
                     let mut tap = None;
-                    if opt.share && is_fuel(item) {
-                        tap = self.plan_tap(item, *r, *goal, *gdir, &planned, &taken, belt, pole, &opt.inserter, anchors, opt.port_access.as_ref())?;
+                    let mut bound = i64::MAX;
+                    if shared {
+                        for field in self.tap_fields(item, *r, *goal)? {
+                            if let Some(b) = self.branch(item, *r, field, *goal, *gdir, &planned, &taken,
+                                belt, opt.port_access.as_ref(), bound)? {
+                                bound = super::reserve::span(&b.path);
+                                candidate = Some(b);
+                                tap = None;
+                            }
+                            if is_fuel(item) {
+                                if let Some(a) = self.plan_tap(item, *r, *goal, *gdir, &planned, &taken, belt, pole,
+                                    &opt.inserter, anchors, opt.port_access.as_ref(), Some(field))?
+                                    .filter(|a|super::reserve::span(&a.path)<=bound) {
+                                    bound = super::reserve::span(&a.path);
+                                    tap = Some(a);
+                                    candidate = None;
+                                }
+                            }
+                        }
+                    } else if opt.share && is_fuel(item) {
+                        if self.planned_sources.contains_key(item) {
+                            for field in self.tap_fields(item, *r, *goal)? {
+                                tap = self.plan_tap(item, *r, *goal, *gdir, &planned, &taken, belt, pole,
+                                    &opt.inserter, anchors, opt.port_access.as_ref(), Some(field))?;
+                                if tap.is_some() { break; }
+                            }
+                        } else {
+                            tap = self.plan_tap(item, *r, *goal, *gdir, &planned, &taken, belt, pole,
+                                &opt.inserter, anchors, opt.port_access.as_ref(), None)?;
+                        }
                     }
-                    if let Some(tp) = tap {
-                        planned.extend(tp.path.iter().cloned());
-                        planned.extend(tp.extra.iter().cloned());
-                        tap_poles.extend(tp.extra.iter().filter(|e| e.role == "power").cloned());
-                        feeds.insert(item.clone(), Feed { tiles: Self::feed_tiles(&tp.path), cap: self.tap_cap(&opt.inserter), load: *r, parent: Some(tp.src.clone()), tappable: opt.tappable });
-                        taps.push((tp.src.clone(), *r));
-                        mines.push(json!({"item": item, "tap": tp.src.0, "at": [tp.at.0, tp.at.1], "belts": tp.belts, "poles": tp.poles, "gate": [tp.gate.0, tp.gate.1]}));
-                        continue;
-                    }
-                    let extra_r = if is_fuel(item) && opt.tappable { opt.reserve.get(item).copied().unwrap_or(0.0) } else { 0.0 };
+                    let throughput=data.belts[belt].items_per_s;
+                    let comparing = candidate.is_some() || tap.is_some();
+                    let extra_r = if !comparing && opt.tappable && (is_fuel(item) || solid) {
+                        opt.reserve.get(item).copied().unwrap_or(0.).min((throughput-r).max(0.))
+                    } else { 0.0 };
                     let use_drill = self.drill_for(item, &opt.drill);
                     let mut n = self.drills_for(item, r + extra_r, &use_drill)?;
                     let spec = MineSpec {
@@ -3631,61 +3729,112 @@ impl Supplier {
                         pole: pole.into(),
                         target_rate: Some((r + extra_r).max(0.0)),
                     };
-                    let mut tried = TS::default();
-                    let mut rejected_route = None;
-                    let mut route_errs: Vec<String> = Vec::new();
-                    let mut chosen: Option<(Layout, Vec<Entity>, Option<crate::geometry::templates::base::Port>, HashSet<Tile>)> = None;
-                    let max_sites = if crate::rules::surface_ctx::canonical_planet(&self.c.surface()) == "fulgora" { 12 } else { MINE_SITES };
-                    for site in 0..max_sites {
-                        let mut av = taken.clone();
-                        av.extend(tried.iter().copied());
-                        let mine = match self.fit_mine(&spec, *goal, &av) {
-                            Ok(mine) => mine,
-                            Err(error) if is_supply_err(&error) && rejected_route.is_some() =>
-                                return Err(supply_err(format!("{}；备用矿场：{error}", rejected_route.unwrap()))),
-                            Err(error) => return Err(error),
-                        };
-                        let port = mine.ports.iter().find(|p| p.kind == "out").cloned().ok_or_else(|| supply_err("矿场布局缺出口"))?;
-                        let fport = mine.ports.iter().find(|p| p.kind == "in" && p.external).cloned();
-                        let here: Vec<Entity> = planned.iter().cloned().chain(mine.entities.iter().cloned()).collect();
-                        let f_keep: HashSet<Tile> = fport.as_ref().map(|f| [f.outside(), add(f.outside(), opposite(f.d), 1)].into_iter().collect()).unwrap_or_default();
-                        let mut taken2: TS = here.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
-                        taken2.extend(avoid.iter().copied());
-                        taken2.extend(leg_goals.iter().copied().filter(|g| g != goal));
-                        taken2.extend(f_keep.iter().copied());
-                        match self.new_mine_leg(belt, port.outside(), port.d, *goal, *gdir, &here, &taken2, opt.port_access.as_ref()) {
-                            Ok(path) => {
-                                chosen = Some((mine, path, fport, f_keep));
-                                break;
-                            }
-                            Err(ex) => {
-                                if !is_supply_err(&ex) || site == max_sites - 1 {
-                                    return Err(ex);
+                    let lower = if shared && comparing {
+                        self.direct_lower_bound(&spec, *goal)?
+                    } else { 0 };
+                    // Search for new drills only after testing the live trunk.
+                    // If the lower bound cannot settle the comparison, route
+                    // a direct leg for this inlet alone. A failed comparison
+                    // never invalidates a usable existing root.
+                    let mut route_errs = Vec::new();
+                    let mut direct_leg = || -> Result<_> {
+                        let mut tried = TS::default();
+                        let mut rejected_route = None;
+                        let mut chosen: Option<(Layout, Vec<Entity>, Option<crate::geometry::templates::base::Port>, HashSet<Tile>)> = None;
+                        let max_sites = if crate::rules::surface_ctx::canonical_planet(&self.c.surface()) == "fulgora" { 12 } else { MINE_SITES };
+                        for site in 0..max_sites {
+                            let mut av = taken.clone();
+                            av.extend(tried.iter().copied());
+                            let mine = match self.fit_mine(&spec, *goal, &av) {
+                                Ok(mine) => mine,
+                                Err(error) if is_supply_err(&error) && rejected_route.is_some() =>
+                                    return Err(supply_err(format!("{}；备用矿场：{error}", rejected_route.unwrap()))),
+                                Err(error) => return Err(error),
+                            };
+                            let port = mine.ports.iter().find(|p| p.kind == "out").cloned().ok_or_else(|| supply_err("矿场布局缺出口"))?;
+                            let fport = mine.ports.iter().find(|p| p.kind == "in" && p.external).cloned();
+                            let here: Vec<Entity> = planned.iter().cloned().chain(mine.entities.iter().cloned()).collect();
+                            let f_keep: HashSet<Tile> = fport.as_ref().map(|f| [f.outside(), add(f.outside(), opposite(f.d), 1)].into_iter().collect()).unwrap_or_default();
+                            let mut taken2: TS = here.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+                            taken2.extend(avoid.iter().copied());
+                            taken2.extend(leg_goals.iter().copied().filter(|g| g != goal));
+                            taken2.extend(f_keep.iter().copied());
+                            match self.new_mine_leg(belt, port.outside(), port.d, *goal, *gdir, &here, &taken2, opt.port_access.as_ref()) {
+                                Ok(path) => {
+                                    chosen = Some((mine, path, fport, f_keep));
+                                    break;
                                 }
-                                tried.extend(mine.entities.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()));
-                                tried.insert(port.outside());
-                                if should_blacklist_mine_cluster(&ex.to_string()) {
-                                    if let Some(b) = mine.info.get("cluster_box").and_then(|v| v.as_array()) {
-                                        let bx0 = b.first().and_then(as_i64).unwrap_or(0);
-                                        let by0 = b.get(1).and_then(as_i64).unwrap_or(0);
-                                        let bx1 = b.get(2).and_then(as_i64).unwrap_or(0);
-                                        let by1 = b.get(3).and_then(as_i64).unwrap_or(0);
-                                        for x in (bx0 - 4)..=(bx1 + 4) {
-                                            for y in (by0 - 4)..=(by1 + 4) {
+                                Err(ex) => {
+                                    if !is_supply_err(&ex) || site == max_sites - 1 {
+                                        return Err(ex);
+                                    }
+                                    tried.extend(mine.entities.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()));
+                                    tried.insert(port.outside());
+                                    if should_blacklist_mine_cluster(&ex.to_string()) {
+                                        if let Some(b) = mine.info.get("cluster_box").and_then(|v| v.as_array()) {
+                                            let bx0 = b.first().and_then(as_i64).unwrap_or(0);
+                                            let by0 = b.get(1).and_then(as_i64).unwrap_or(0);
+                                            let bx1 = b.get(2).and_then(as_i64).unwrap_or(0);
+                                            let by1 = b.get(3).and_then(as_i64).unwrap_or(0);
+                                            for x in (bx0 - 4)..=(bx1 + 4) {
+                                                for y in (by0 - 4)..=(by1 + 4) {
+                                                    tried.insert((x, y));
+                                                }
+                                            }
+                                        }
+                                        let (ox, oy) = port.outside();
+                                        for x in (ox - TRIED_PAD)..=(ox + TRIED_PAD) {
+                                            for y in (oy - TRIED_PAD)..=(oy + TRIED_PAD) {
                                                 tried.insert((x, y));
                                             }
                                         }
                                     }
-                                    let (ox, oy) = port.outside();
-                                    for x in (ox - TRIED_PAD)..=(ox + TRIED_PAD) {
-                                        for y in (oy - TRIED_PAD)..=(oy + TRIED_PAD) {
-                                            tried.insert((x, y));
-                                        }
-                                    }
+                                    route_errs.push(ex.to_string());
+                                    rejected_route = Some(ex.to_string());
                                 }
-                                route_errs.push(ex.to_string());
-                                rejected_route = Some(ex.to_string());
                             }
+                        }
+                        Ok(chosen.unwrap())
+                    };
+                    let mut direct_error = None;
+                    let chosen = if comparing && (!shared || bound < lower) {
+                        None
+                    } else {
+                        match direct_leg() {
+                            Ok(site) => Some(site),
+                            Err(e) if comparing && is_supply_err(&e) => {
+                                direct_error = Some(e.to_string());
+                                None
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    let direct = chosen.as_ref().map(|(_, path, _, _)| super::reserve::span(path));
+                    if direct.is_none_or(|n| bound < n) {
+                        if let Some(b) = candidate {
+                            let src = (b.root.clone(), item.clone());
+                            feeds.insert(item.clone(), Feed { tiles: Self::feed_tiles(&b.path), cap:b.capacity,
+                                load:*r, parent: Some(src.clone()), tappable:false });
+                            mines.push(json!({"item":item,"tap":b.root,"at":b.old.tile(),"gate":b.outlet,
+                                "splitter":[b.splitter.x,b.splitter.y,b.splitter.d],"belts":b.path.len(),
+                                "direct_span":direct,"direct_lower_bound":lower,"direct_error":direct_error,
+                                "branch_span":bound,"poles":0}));
+                            taps.push((src,*r));
+                            let start = planned.len();
+                            planned.push(b.splitter.clone());
+                            planned.extend(b.path.iter().cloned());
+                            branch_ranges.push(start..planned.len());
+                            branches.push(b);
+                            continue;
+                        }
+                        if let Some(tp) = tap {
+                            planned.extend(tp.path.iter().cloned());
+                            planned.extend(tp.extra.iter().cloned());
+                            tap_poles.extend(tp.extra.iter().filter(|e| e.role == "power").cloned());
+                            feeds.insert(item.clone(), Feed { tiles: Self::feed_tiles(&tp.path), cap: self.tap_cap(&opt.inserter), load: *r, parent: Some(tp.src.clone()), tappable: opt.tappable });
+                            taps.push((tp.src.clone(), *r));
+                            mines.push(json!({"item": item, "tap": tp.src.0, "at": [tp.at.0, tp.at.1], "belts": tp.belts, "poles": tp.poles, "gate": [tp.gate.0, tp.gate.1]}));
+                            continue;
                         }
                     }
                     let (mine, path, fport, f_keep) = chosen.unwrap();
@@ -3705,7 +3854,7 @@ impl Supplier {
                     }
                     let mut fb: Vec<Entity> = mine.entities.iter().filter(|e| e.role == "mine").cloned().collect();
                     fb.extend(path.iter().cloned());
-                    feeds.insert(item.clone(), Feed { tiles: Self::feed_tiles(&fb), cap: info_f(&mine.info, "rate"), load: *r, parent: None, tappable: opt.tappable });
+                    feeds.insert(item.clone(), Feed { tiles: Self::feed_tiles(&fb), cap: info_f(&mine.info, "rate").min(throughput), load: *r, parent: None, tappable: opt.tappable });
                     let mut rec_m = json!({"item": item, "drills": n, "at": [port.outside().0, port.outside().1], "rate": py_round(info_f(&mine.info, "rate"), 3),
                                            "belts": path.iter().filter(|e| is_belt(&e.name) || is_ug(&e.name)).count(), "nest": mine.info.get("nest_dist").cloned().unwrap_or(Value::Null)});
                     if let Some(obj) = rec_m.as_object_mut() {
@@ -3749,6 +3898,11 @@ impl Supplier {
                 Ok(())
             })();
             if let Err(ex) = plan_res {
+                if !branches.is_empty() && is_supply_err(&ex) {
+                    allow_split=false;
+                    progress=true;
+                    continue;
+                }
                 if !is_supply_err(&ex) {
                     return Err(ex);
                 }
@@ -3759,10 +3913,15 @@ impl Supplier {
                 }
                 return Ok(out_err);
             }
+            let mut removals = remove_boxes.clone();
+            removals.extend(branches.iter().map(trunk::Branch::removal));
             let specs = self.c.to_specs(&planned);
             let mut args = json!({"entities": specs, "mode": mode, "surface": self.c.surface()});
-            if !remove_boxes.is_empty() {
-                args["remove_ai"] = json!(remove_boxes);
+            if !removals.is_empty() {
+                args["remove_ai"] = json!(removals);
+            }
+            if !branch_ranges.is_empty() {
+                args["report_exists"] = json!(true);
             }
             let mut pre = self.c.bridge().call("check_placement", args.clone())?;
             let mut conflicts: Vec<Json> = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
@@ -3796,10 +3955,15 @@ impl Supplier {
                         .unwrap_or(0);
                 }
             }
+            if trunk::obstructed(&pre, &branch_ranges) {
+                allow_split = false;
+                progress = true;
+                continue;
+            }
             if conflicts.is_empty() && pf == 0 {
                 let mut bargs = json!({"entities": specs, "mode": mode, "label": format!("supply:{}", sid), "atomic": true, "surface": self.c.surface()});
-                if !remove_boxes.is_empty() {
-                    bargs["remove_ai"] = json!(remove_boxes);
+                if !removals.is_empty() {
+                    bargs["remove_ai"] = json!(removals);
                 }
                 let sub = self.c.bridge().call("build", bargs)?;
                 if !sub.get("accepted").map(truthy).unwrap_or(false) {
@@ -3809,12 +3973,23 @@ impl Supplier {
                 let job = sub.get("job").and_then(as_i64);
                 if !cap.requires_walkable_corridor {
                     if let Some(j) = job {
-                        self.c.wait_job(j, 30.0)?;
+                        let outcome = self.c.wait_job(j, 30.0)?;
+                        if !branches.is_empty() && outcome["state"]!="done" {
+                            return Err(supply_err(format!("{sid} 分流器施工未完成 {:?}",outcome["state"])));
+                        }
                     }
                 }
                 for (it, mn) in &leg_mines {
                     self.note_nest(it, mn);
                 }
+                planned.retain(|e|e.role!="trunk-splitter");
+                for branch in &branches {
+                    branch.install(self.recs.get_mut(&branch.root).unwrap());
+                }
+                let trunk_changes=branches.iter().map(|b|{
+                    let trunk=self.recs[&b.root].entities.iter().filter(|e|is_belt(&e.name)||is_ug(&e.name)||is_splitter(&e.name)).cloned().collect();
+                    (b.root.clone(),b.old.clone(),b.splitter.clone(),trunk)
+                }).collect();
                 self.recs.insert(sid.into(), SupplyRec { id: sid.into(), items: items.to_vec(), target, d, entities: planned.clone(), job, mines: mines.clone(), feeds, fluid: None });
                 for (key, r) in &taps {
                     self.add_load(key, *r);
@@ -3824,6 +3999,7 @@ impl Supplier {
                 self.stage_records(&mut ddu)?;
                 self.c.commit_logistics_artifacts(CommitArgs {
                     description: format!("mining_supply:{}", sid),
+                    trunk_changes,
                     corridor_id: Some(format!("cor:belt:{}", sid)),
                     corridor_kind: Some("belt_trunk".into()),
                     corridor_entities: cor_ents,
@@ -4248,7 +4424,7 @@ impl Supplier {
         let Some(feed_load) = feed_load else {
             return self.extend_inner(sid, item, anchors, mode, belt, pole, drill, rate, attempts, goal_tries, add_, false, true);
         };
-        let need = rate.unwrap_or(feed_load);
+        let need = trunk::repair_rate(feed_load,rate,add_);
         let required = self.required_reserve_for_rate(item, need);
         let root = self.c.store.as_ref().map(|s| s.state_root.to_string_lossy().to_string()).unwrap_or_default();
         let key = format!(
@@ -4389,7 +4565,7 @@ impl Supplier {
         let build_ns = Cell::new(0u64);
         let shield_ns = Cell::new(0u64);
         let data = self.data();
-        let need = rate.unwrap_or(feed.load);
+        let need = trunk::repair_rate(feed.load,rate,add_);
         let use_drill = self.drill_for(item, drill);
         let n = self.drills_for(item, need, &use_drill)?;
         let spec = MineSpec {
@@ -4416,9 +4592,15 @@ impl Supplier {
             )?;
             Ok(raw.into_iter().filter(|g| !fb.contains(&g.0)).collect())
         };
-        let goals = filter_goals(self.join_goals(rec, item))?;
+        let up = trunk::upstream(&self.recs,rec,item);
+        let root = up.as_ref().map_or(rec, |(r,_)|r);
+        let mut joins = self.join_goals(root, item);
+        if let Some((_,Some(g))) = &up {
+            if !self.built_entities().iter().any(|e|e.tiles().any(|t|t==g.0)) {joins.insert(0,*g);}
+        }
+        let goals = filter_goals(joins)?;
         let taken_built: HashSet<Tile> = self.built_entities().iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
-        let bypass_goals: Vec<(Tile, i64)> = filter_goals(bypass_join_goals(rec, item, &taken_built))?
+        let bypass_goals: Vec<(Tile, i64)> = filter_goals(if up.is_none(){bypass_join_goals(rec, item, &taken_built)}else{vec![]})?
             .into_iter()
             .filter(|g| !goals.contains(g))
             .collect();
@@ -4736,7 +4918,7 @@ impl Supplier {
                 self.note_nest(item, &mine);
                 let underground_pairs = path.iter().filter(|e| is_ug(&e.name) && e.ug.as_deref() == Some("input")).count();
                 let mut rec_m = json!({"item": item, "drills": nd, "at": [st.0, st.1], "rate": rate_new, "joins": [goal.0, goal.1],
-                                       "belts": path.iter().filter(|e| is_belt(&e.name) || is_ug(&e.name)).count(), "extends": true,
+                                       "belts": path.iter().filter(|e| is_belt(&e.name) || is_ug(&e.name)).count(), "extends": true, "supplemental": add_,
                                        "belt": used_belt.clone(), "underground_pairs": underground_pairs,
                                        "bypass": used_bypass,
                                        "nest": mine.info.get("nest_dist").cloned().unwrap_or(Value::Null)});
@@ -4759,7 +4941,8 @@ impl Supplier {
                     r.mines.push(rec_m.clone());
                     n_mines = r.mines.len();
                     let f = r.feeds.get_mut(item).unwrap();
-                    f.cap = if add_ { f.cap + info_f(&mine.info, "rate") } else { info_f(&mine.info, "rate") };
+                    let capacity = info_f(&mine.info, "rate") + if add_ { f.cap } else { 0. };
+                    f.cap = capacity.min(data.belts[used_belt.as_str()].items_per_s);
                     f.tiles.extend(new_tiles);
                 }
                 let cor_ents: Vec<Entity> = planned.iter().filter(|e| is_belt(&e.name) || is_ug(&e.name)).cloned().collect();
@@ -5770,8 +5953,15 @@ mod fulgora_scrap_lifetime_tests {
                 "enemy_bases" => Ok(json!({"points": []})),
                 "lightning_coverage" => Ok(json!({"attractors": [{"name": "lightning-collector", "x": 0.0, "y": 0.0, "range": 100000.0}]})),
                 "research_supply" => Ok(self.research.clone()),
+                "check_placement" if args["verify_owned"] == true => {
+                    Ok(json!({"preflight": {"owned_exists": 1}}))
+                }
                 "check_placement" => Ok(json!({"conflicts": [], "preflight": {"conflict": 0, "exists": 0}})),
                 "build" => {
+                    if args["entities"].as_array().is_some_and(|es| es.iter().any(|e| e["name"] == "splitter")) {
+                        assert_eq!(args["atomic"], true);
+                        assert_eq!(args["remove_ai"].as_array().unwrap().len(), 1);
+                    }
                     self.builds.fetch_add(1, Ordering::SeqCst);
                     Ok(json!({"accepted": true, "job": 1}))
                 }
@@ -6276,6 +6466,124 @@ mod fulgora_scrap_lifetime_tests {
                 "electromagnetic-science-pack": {"made": 170.6}
             }
         })
+    }
+
+    fn planned_iron(label: &str, amount: i64) -> (Supplier, std::path::PathBuf) {
+        let mut scans = ScrapScans::iron();
+        for start in [10, 110] {
+            for x in start..start+24 {
+                for y in 0..24 {
+                    scans.ore.insert((x, y), 2500);
+                }
+            }
+        }
+        scans.clusters = vec![
+            cluster("iron-ore", [10, 0, 34, 24], 1440000, (22., 12.)),
+            cluster("iron-ore", [110, 0, 134, 24], amount, (122., 12.)),
+        ];
+        let dir = std::env::temp_dir().join(format!("fai-trunk-{label}-{}", std::process::id()));
+        let store = crate::world::WorldStore::new(&dir, "nauvis");
+        let mut tx = crate::world::WorldTransaction::new("two iron fields");
+        tx.district_data_updates.insert("_nauvis_district_plan".into(), json!({
+            "sites":{"bus-main":{"feeds":{"iron-ore":{"source":[122,12],"rate":1.75}}}}
+        }));
+        store.commit_tx(&tx, None).unwrap();
+        let ctx = scans.context_with_store(Some(store)).with_district("bus-main");
+        let mut s = Supplier::new(ctx).unwrap();
+        s.use_district_sources(None);
+        (s, dir)
+    }
+
+    #[test]
+    fn planned_mine_needs_the_full_fifty_hours_before_sharing() {
+        let (s, dir) = planned_iron("short", 314999);
+        let m = s.find_mine(&MineSpec::new("iron-ore", 1), (0, 12), &TS::default()).unwrap();
+        assert_eq!(m.info["cluster_box"], json!([10, 0, 34, 24]));
+        assert_eq!(m.info["planned_source"], json!([122, 12]));
+        assert!(m.info["source_fallback"].as_str().unwrap().contains("50"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn planned_root_and_branch_commit_one_owned_splitter() {
+        let (mut supplier, dir) = planned_iron("commit", 1440000);
+        let ore = "iron-ore";
+        let root = "p6:s1:in";
+        let child = "p6:s7:in";
+        for (id, target, rate, extra) in [(root, (0, 12), 0.25, 1.5), (child, (0, 26), 1.5, 0.)] {
+            supplier.use_district_sources(None);
+            let opts = SupplyOpts {
+                reserve: IndexMap::from([(ore.into(), extra)]),
+                ..Default::default()
+            };
+            let result = supplier.supply(id, &[ore.into()], target, W, rate, None, &[(0, 0)],
+                "instant", "transport-belt", "small-electric-pole", opts).unwrap();
+            assert_eq!(result["ok"], true, "{result}");
+        }
+        let reloaded = Supplier::new(supplier.c.clone()).unwrap();
+        let r = &reloaded.recs[root];
+        let b = &reloaded.recs[child];
+        assert_eq!(r.mines[0]["cluster_box"], json!([110, 0, 134, 24]));
+        assert_eq!(r.mines[0]["drills"], 4);
+        assert_eq!(r.feeds[ore].load, 1.75);
+        assert!((1.75..=15.).contains(&r.feeds[ore].cap));
+        assert_eq!(b.feeds[ore].parent, Some((root.into(), ore.into())));
+        let at: Tile = serde_json::from_value(b.mines[0]["at"].clone()).unwrap();
+        assert!(!r.feeds[ore].tiles.contains(&at));
+        let m=&b.mines[0];
+        let cmp=m["direct_span"].as_i64().or_else(||m["direct_lower_bound"].as_i64()).unwrap();
+        assert!(m["branch_span"].as_i64().unwrap() < cmp);
+        let snap = reloaded.c.store.as_ref().unwrap().snapshot(None).unwrap();
+        let assets: Vec<_> = snap.assets.assets.values().filter(|e| e.tiles().contains(&at)).collect();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].name, "splitter");
+        assert_eq!(assets[0].module_id, root);
+        assert!(snap.spatial.corridors.contains_key(&format!("cor:belt:{child}")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn full_patch_keeps_its_existing_root_even_with_another_free_field() {
+        let (mut s, dir) = planned_iron("full", 1440000);
+        let item = "iron-ore";
+        for (id, target) in [("root", (0, 12)), ("branch", (66, 20))] {
+            s.use_district_sources(None);
+            let mut opts = SupplyOpts::default();
+            if id == "root" {
+                opts.reserve.insert(item.into(), 1.5);
+            } else {
+                // Simulate the remainder of C becoming unbuildable, leaving C2 free.
+                opts.keep_free.extend(box_tiles((106, -4, 138, 28)));
+            }
+            let out = s.supply(id, &[item.into()], target, W, 0.25, None, &[(0, 0)],
+                "instant", "transport-belt", "small-electric-pole", opts).unwrap();
+            assert_eq!(out["ok"], true, "{out}");
+        }
+        assert_eq!(s.recs["branch"].mines[0]["tap"], "root");
+        assert!(s.recs["branch"].mines[0]["splitter"].is_array());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn next_inlet_follows_a_committed_fallback_and_taps_it() {
+        let (mut s, dir) = planned_iron("follow", 314999);
+        let item = "iron-ore";
+        for (id, target) in [("root", (-90, 12)), ("branch", (-64, 20))] {
+            s.use_district_sources(None);
+            let mut opts = SupplyOpts::default();
+            if id == "root" {
+                opts.reserve.insert(item.into(), 1.5);
+            } else {
+                assert_eq!(s.planned_sources[item].point, (22, 12));
+                assert_eq!(s.planned_sources[item].rate, 1.5);
+            }
+            let out = s.supply(id, &[item.into()], target, W, 0.25, None, &[(0, 0)],
+                "instant", "transport-belt", "small-electric-pole", opts).unwrap();
+            assert_eq!(out["ok"], true, "{out}");
+        }
+        assert_eq!(s.recs["root"].mines[0]["cluster_box"],json!([10,0,34,24]));
+        assert_eq!(s.recs["branch"].mines[0]["tap"], "root");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
