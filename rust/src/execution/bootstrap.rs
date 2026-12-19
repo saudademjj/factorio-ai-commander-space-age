@@ -87,6 +87,9 @@ pub(crate) fn red_science(ctx: &LogisticsContext, spec: &Json) -> Result<Json> {
         starter.early_research()?;
         starter.workshop()?;
     }
+    if spec["prepare_only"] == true {
+        return Ok(json!({"ok":true,"stage":"workshop","phase_a":phase_a}));
+    }
     const RED: &str = "automation-science-pack";
     let rate = spec["target_rate"].as_f64().unwrap();
     let labs = spec["target_labs"].as_i64().unwrap();
@@ -94,7 +97,7 @@ pub(crate) fn red_science(ctx: &LogisticsContext, spec: &Json) -> Result<Json> {
     let plan = match old.values().find(|p| p.product == RED && p.status != "abandoned") {
         Some(p) => p.plan_id.clone(),
         None => super::planning::plan(ctx, "production", &json!({
-            "product":RED,"rate":rate,"labs":labs,"mine":true,"reuse":false,"measure":false,"power":"steam"
+            "product":RED,"form":"bus","rate":rate,"labs":labs,"mine":true,"reuse":false,"measure":false,"power":"steam"
         }))?["id"].as_str().unwrap().into(),
     };
     let owner = ctx.with_district(&super::plan_run::record(ctx, &plan)?.plan.district_id);
@@ -125,8 +128,8 @@ pub(crate) fn red_science(ctx: &LogisticsContext, spec: &Json) -> Result<Json> {
         }
     }
     let _lock = store.lock_game_mutation(Some(&surface))?;
-    let bus = owner.bus_state(None).expect("red science bus");
-    let start = bus.poles[0].tile();
+    let bus = owner.bus_state(None).ok_or_else(|| Error::Command("红瓶总线尚未就绪".into()))?;
+    let start = bus.poles.first().ok_or_else(|| Error::Command("红瓶总线缺少接电点".into()))?.tile();
     starter.connect("wire-bus", start)?;
     let bus_valid = crate::geometry::bus_layout::BusManager::new(bus.clone(), ctx.data()).validate(&bus).ok();
     let bridge = ctx.bridge();
@@ -701,7 +704,7 @@ fn request(ctx: &LogisticsContext, layout: &Layout, label: &str, mode: BuildMode
         "atomic":true,"entities":layout.entities.iter().map(Entity::to_spec).collect::<Vec<_>>()})
 }
 
-fn placeable_mode(ctx: &LogisticsContext, layout: &Layout, mode: BuildMode) -> Result<bool> {
+pub(super) fn placeable_mode(ctx: &LogisticsContext, layout: &Layout, mode: BuildMode) -> Result<bool> {
     Ok(ctx.bridge().call("check_placement", request(ctx, layout, "bootstrap:check", mode))?["preflight"]["conflict"] == 0)
 }
 
@@ -738,11 +741,14 @@ pub(super) fn clear_site_mode(ctx: &LogisticsContext, base: &Layout, near: Point
     Err(Error::Command("附近没有开荒施工空地".into()))
 }
 
-fn ore_site(worker: &Character<'_>, ore: &str, base: &Layout, near: Point, mode: BuildMode) -> Result<Layout> {
+pub(super) fn ore_site(worker: &Character<'_>, ore: &str, base: &Layout, near: Point, mode: BuildMode) -> Result<Layout> {
     let ctx = worker.ctx;
     let scan = worker.cluster(ore, near)?;
     let [x0,y0,x1,y1]: [i64;4] = serde_json::from_value(scan["box"].clone())?;
-    let grid = ctx.scan_grid(x0-16,y0-16,x1+16,y1+16)?;
+    let electric = base.entities.iter().any(|e| e.name == "electric-mining-drill");
+    let drill = if electric { "electric-mining-drill" } else { DRILL };
+    let pad = if electric { 32 } else { 16 };
+    let grid = ctx.scan_grid(x0-pad,y0-pad,x1+pad,y1+pad)?;
     let patch = ctx.bridge().call("resource_entities", json!({
         "area":[[x0-4,y0-4],[x1+4,y1+4]],"limit":2000,"surface":ctx.surface(),
     }))?;
@@ -755,13 +761,14 @@ fn ore_site(worker: &Character<'_>, ore: &str, base: &Layout, near: Point, mode:
     let mut candidates = Vec::new();
     for rot in 0..4 {
         let rotated = base.rotated(rot)?;
-        let first = rotated.entities.iter().find(|e| e.name == DRILL).unwrap();
+        let first = rotated.entities.iter().find(|e| e.name == drill).unwrap();
         for &(x,y) in &good {
             let (dx,dy) = (x-first.x,y-first.y);
             if rotated.entities.iter().all(|e| {
                 let tiles = || e.tiles().map(|(x,y)| (x+dx,y+dy));
                 tiles().all(|t| is_free_ch(grid.at(t)) && !is_tile_in_boxes(t, &banned)) &&
-                    (e.name != DRILL || (tiles().filter(|t| good.contains(t)).count() >= 2 && !tiles().any(|t| other.contains(&t))))
+                    (e.name != drill || (tiles().filter(|t| good.contains(t)).count() >= 2 && !tiles().any(|t| other.contains(&t))
+                        && (!electric || (-1..=3).all(|i| (-1..=3).all(|j| !other.contains(&(e.x+dx+i,e.y+dy+j)))))))
             }) {
                 let score = (x as f64-near.0).powi(2) + (y as f64-near.1).powi(2);
                 candidates.push((score,rot,dx,dy));

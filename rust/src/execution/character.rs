@@ -36,11 +36,19 @@ pub(super) struct Character<'a> {
     pub ctx: &'a LogisticsContext,
     id: String,
     until: Instant,
+    resupplying_job: bool,
 }
 
 impl<'a> Character<'a> {
     pub fn new(ctx: &'a LogisticsContext, id: String, timeout: f64) -> Self {
-        Self { ctx, id, until: Instant::now() + Duration::from_secs_f64(timeout) }
+        Self { ctx, id, resupplying_job: false, until: Instant::now() + Duration::from_secs_f64(timeout) }
+    }
+
+    // Only job restocking runs this checkpoint under the construction lease.
+    pub(super) fn service_starter(&self) {
+        if self.resupplying_job && self.id == self.ctx.settings().agent_id {
+            super::starter_line::refill::tick(self.ctx, true);
+        }
     }
 
     pub fn remaining(&self) -> f64 {
@@ -177,34 +185,24 @@ impl<'a> Character<'a> {
         let mut order: Vec<_> = want.keys().collect();
         order.sort_by_cached_key(|name| std::cmp::Reverse(depth(&data, &tech, name, 0)));
         'materials: loop {
+            self.service_starter();
             self.check_time()?;
-            let mut current = self.command("inventory", json!({}))?;
-            let inv = stock(&current["items"]);
-            let mut pool = inv.clone();
-            let mut raw = Stock::new();
-            for name in &order {
-                ingredients(&data, &tech, name, want[*name], &mut pool, &mut raw, &shops, 0);
-            }
-            let from_mall: Stock = raw.iter().filter(|(name, _)| shops.contains_key(*name))
-                .map(|(name, qty)| {
-                    let target = inv.get(name).copied().unwrap_or_default() + qty;
-                    (name.clone(), target)
-                }).collect();
-            if !from_mall.is_empty() {
-                mall::replenish(self, village, &shops, &from_mall)?;
-                continue;
-            }
-            if !raw.is_empty() {
-                let targets = raw.into_iter().map(|(name, qty)| {
-                    let qty = qty + inv.get(&name).copied().unwrap_or_default();
-                    (name, qty)
-                }).collect();
-                if std::env::var_os("FAI_PARITY_CRAFT_TRACE").is_some() {
-                    eprintln!("restock raw targets {targets:?}");
+            let inventory = self.command("inventory", json!({}))?;
+            let mut current = prepare_materials(&data, &tech, &order, want, &shops, inventory, |targets| {
+                self.check_time()?;
+                let from_mall: Stock = targets.iter().filter(|(name, _)| shops.contains_key(*name))
+                    .map(|(name, &n)| (name.clone(), n)).collect();
+                if from_mall.is_empty() {
+                    if std::env::var_os("FAI_PARITY_CRAFT_TRACE").is_some() {
+                        eprintln!("restock raw targets {targets:?}");
+                    }
+                    self.raw(village, targets)?;
+                } else {
+                    mall::replenish(self, village, &shops, &from_mall)?;
+                    self.service_starter();
                 }
-                self.raw(village, &targets)?;
-                current = self.command("inventory", json!({}))?;
-            }
+                self.command("inventory", json!({}))
+            })?;
             for &name in &order {
                 let target = want[name];
                 while count(&current["items"], name) < target {
@@ -251,6 +249,7 @@ impl<'a> Character<'a> {
         for (item, &target) in targets {
             let need = Stock::from([(item.clone(), target)]);
             while self.inventory()?.get(item).copied().unwrap_or_default() < target {
+                self.service_starter();
                 if item == "coal" { self.coal(village, target)?; break; }
                 if item == "stone" {
                     if let Some(site) = read_point(&village["stone_center"]) {
@@ -325,6 +324,29 @@ impl<'a> Character<'a> {
     }
 }
 
+// Gathering one material can spend another (e.g. wood as furnace fuel).
+// Rebuild the entire recipe budget from the live inventory after each trip.
+fn prepare_materials(
+    data: &GameData, tech: &TechState, order: &[&String], want: &Stock, shops: &mall::Sites,
+    mut current: Json, mut gather: impl FnMut(&Stock) -> Result<Json>,
+) -> Result<Json> {
+    loop {
+        let inv = stock(&current["items"]);
+        let mut pool = inv.clone();
+        let mut targets = Stock::new();
+        for &name in order {
+            ingredients(data, tech, name, want[name], &mut pool, &mut targets, shops, 0);
+        }
+        if targets.is_empty() {
+            return Ok(current);
+        }
+        for (name, qty) in &mut targets {
+            *qty += inv.get(name).copied().unwrap_or_default();
+        }
+        current = gather(&targets)?;
+    }
+}
+
 fn count(inv: &Json, item: &str) -> i64 {
     inv[item].as_i64().unwrap_or_default()
 }
@@ -363,7 +385,8 @@ fn ingredients(data: &GameData, tech: &TechState, name: &str, qty: i64, stock: &
 pub(super) fn resume(ctx: &LogisticsContext, job: Json, timeout: f64, wait: bool) -> Result<Json> {
     let id = job["id"].as_i64().expect("Factorio job ID");
     let agent = job["agent"].as_str().unwrap_or("main").to_owned();
-    let worker = Character::new(ctx, agent, timeout);
+    let mut worker = Character::new(ctx, agent, timeout);
+    worker.resupplying_job = true;
     let settle = |job: Json| {
         if wait && matches!(job["state"].as_str(), Some("running" | "queued")) {
             ctx.wait_job(id, worker.remaining())
@@ -406,5 +429,49 @@ pub(super) fn resume(ctx: &LogisticsContext, job: Json, timeout: f64, wait: bool
         ctx.wait_job(id, worker.remaining())
     } else {
         ctx.job_status(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restock_rechecks_the_recipe_chain_after_furnaces_burn_the_wood() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let want = Stock::from([("small-electric-pole".into(), 12)]);
+        let order: Vec<_> = want.keys().collect();
+        let mut trips = Vec::new();
+        let ready = prepare_materials(&data, &TechState::everything(), &order, &want, &mall::Sites::new(),
+            json!({"items":{"iron-plate":486,"wood":16,"copper-cable":1}}), |targets| {
+                trips.push(targets.clone());
+                match trips.len() {
+                    1 => Ok(json!({"items":{"iron-plate":486,"copper-plate":6,"copper-cable":1}})),
+                    2 => Ok(json!({"items":{"iron-plate":486,"copper-plate":6,"copper-cable":1,"wood":6}})),
+                    _ => panic!("all ingredients are available"),
+                }
+            }).unwrap();
+        assert_eq!(trips, [
+            Stock::from([("copper-plate".into(), 6)]),
+            Stock::from([("wood".into(), 6)]),
+        ]);
+        assert_eq!(ready["items"]["wood"], 6);
+    }
+
+    #[test]
+    fn restock_budgets_existing_raw_stock_and_shared_intermediates() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let want = Stock::from([("electronic-circuit".into(), 2), ("copper-cable".into(), 2)]);
+        let order = vec![want.get_key_value("electronic-circuit").unwrap().0,
+                         want.get_key_value("copper-cable").unwrap().0];
+        let mut trips = 0;
+        prepare_materials(&data, &TechState::everything(), &order, &want, &mall::Sites::new(),
+            json!({"items":{"iron-plate":2,"copper-plate":1,"copper-cable":2}}), |targets| {
+                trips += 1;
+                assert_eq!(trips, 1);
+                assert_eq!(*targets, Stock::from([("copper-plate".into(), 3)]));
+                Ok(json!({"items":{"iron-plate":2,"copper-plate":3,"copper-cable":2}}))
+            }).unwrap();
+        assert_eq!(trips, 1);
     }
 }

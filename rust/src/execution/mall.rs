@@ -187,6 +187,7 @@ pub(super) fn replenish(
     let deadline = tick()? + 600 * 60;
     loop {
         worker.check_time()?;
+        worker.service_starter();
         take(worker, sites, targets)?;
         let inv = worker.inventory()?;
         let short: Stock = targets

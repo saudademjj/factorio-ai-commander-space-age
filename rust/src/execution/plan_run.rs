@@ -57,6 +57,9 @@ pub(crate) fn abandon(ctx: &LogisticsContext, id: &str) -> Result<Json> {
         abandoned.pending_hooks.clear();
         abandoned.plan.pending_hooks.clear();
         tx.expected_plans.insert(id.into(), Some(current));
+        if let Some(lease) = world.with_snapshot(Some(&surface),|s| {
+            crate::logistics::reserve::release_if_idle(s,&abandoned.plan.district_id,id)
+        })? { tx.lease_districts.push(lease); }
         tx.upsert_plans.push(abandoned);
         world.commit_tx(&tx, Some(&surface))?;
     }
@@ -81,6 +84,9 @@ pub(crate) fn run_locked(
         .mode
         .unwrap_or_else(|| ctx.perception.build_policy().0)
         .as_str();
+    if plan.product == super::starter_line::START && mode == "ghost" {
+        return Err(Error::Command("红瓶小产线需要实体和工程师，请用 character 或 instant".into()));
+    }
     let instant_research = mode == "instant" && ctx.settings().instant_research;
     if !instant_research && !replay_existing {
         super::terrain::validate_science_terrain(ctx, &plan)?;
@@ -185,6 +191,9 @@ pub(crate) fn run_locked(
         }) {
             results.push(json!({"step":step.id,"status":"waiting","needs":step.needs}));
             continue;
+        }
+        if plan.product != super::starter_line::START && mode == "character" {
+            super::starter_line::refill::tick(ctx, true);
         }
         let need: Vec<_> = step
             .research
@@ -478,6 +487,10 @@ pub(crate) fn run_locked(
         }
     }
     let mut result = output(&plan, results, None);
+    if plan.product == super::starter_line::START && result["left"].as_array().is_some_and(Vec::is_empty) {
+        result["supplies"] = super::starter_line::supply(ctx, &plan, options.timeout)?;
+        return Ok(result);
+    }
     if !stone_overflows.is_empty() {
         result["stone_lava_sinks"] = json!(stone_overflows);
     }

@@ -40,6 +40,11 @@ pub(super) fn run(rt: &Runtime, a: &Parsed) -> Result<Json> {
         "dashboard" => {
             let mut out = super::dashboard::run(rt)?;
             attach_dashboard_research_bottleneck(rt, &mut out);
+            match crate::execution::starter_line::dashboard(ctx) {
+                Ok(Some(status)) => out["starter"] = status,
+                Err(err) => out["starter"] = json!({"warning":err.to_string()}),
+                _ => {}
+            }
             Ok(out)
         }
         "resources" | "audit" => {

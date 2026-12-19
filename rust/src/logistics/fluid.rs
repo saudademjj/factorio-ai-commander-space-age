@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+pub(crate) mod wells;
 pub const CRUDE: &str = "crude-oil";
 pub const WATER: &str = "water";
 pub const WELL_FULL: f64 = 300000.0;
@@ -58,6 +59,17 @@ pub fn vent_resource_of(fluid: &str) -> Option<&'static str> {
 
 fn is_pipe_err(e: &Error) -> bool {
     matches!(e, Error::Named(n, _) if n == "PipeRouteError")
+}
+
+fn water_detour(start: Tile, end: Tile, length: i64) -> bool {
+    let direct = (start.0-end.0).abs() + (start.1-end.1).abs() + 1;
+    length > direct + 24.max(direct / 2)
+}
+
+#[test]
+fn water_detour_reconsiders_a_short_but_obstructed_crossing() {
+    assert!(water_detour((22,108),(86,38),584));
+    assert!(!water_detour((66,124),(155,281),250));
 }
 
 fn tile_repr(t: Tile) -> String {
@@ -436,6 +448,11 @@ impl<'a> FluidSupplier<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn route_oriented(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>, branch_from_source: bool) -> Result<Vec<Entity>> {
+        super::reserve::route(&self.c,avoid,|av, bypass| self.route_oriented_inner(fluid,start,goals,world,planned,av,first,branch_from_source,bypass))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_oriented_inner(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>, branch_from_source: bool, bypass: Option<i64>) -> Result<Vec<Entity>> {
         let pts: Vec<Tile> = std::iter::once(start).chain(goals.iter().copied()).collect();
         let occ: HashSet<Tile> = world.iter().chain(planned.iter()).filter(|e| is_sa_fluid_entity(&e.name)).flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
         let back: Vec<i64> = [N, E, S, W].into_iter().filter(|d| occ.contains(&add(start, opposite(*d), 1))).collect();
@@ -449,6 +466,10 @@ impl<'a> FluidSupplier<'a> {
         let wide = detour_bounds(bb.last().unwrap().0, (mnx, mny), (mxx, mxy), &self.sup.keepout());
         if wide != bb.last().unwrap().0 {
             bb.push((wide, *ROUTE_BUDGET.last().unwrap()));
+        }
+        if let Some(length) = bypass {
+            let bounds = super::reserve::bypass_bounds((mnx, mny), (mxx, mxy), length);
+            bb.push((bounds, *ROUTE_BUDGET.last().unwrap()));
         }
         let ends: HashSet<Tile> = pts.iter().copied().collect();
         let mut combined_access = self.module_port_exit_access(&ends, fluid);
@@ -535,9 +556,9 @@ impl<'a> FluidSupplier<'a> {
     }
 
     fn extent_issues(&self, world: &[Entity], path: &[Entity]) -> Vec<String> {
-        let before: HashSet<Option<Tile>> = self.check_fluid_net(world, false).issues.iter().filter(|i| i.kind == "fluid_extent").map(|i| i.at).collect();
+        let before = self.check_fluid_net(world, false);
         let all: Vec<Entity> = world.iter().chain(path.iter()).cloned().collect();
-        self.check_fluid_net(&all, false).issues.iter().filter(|i| i.kind == "fluid_extent" && !before.contains(&i.at)).map(|i| i.detail.clone()).collect()
+        wells::added_extent(&before, &self.check_fluid_net(&all, false))
     }
 
     /// 路线自己和自己打架：同一格两个实体、地下管道配错。返回要封掉的格子。
@@ -639,9 +660,13 @@ impl<'a> FluidSupplier<'a> {
     }
 
     fn wells_inner(&self, near: Tile, resource: &str) -> Result<Vec<(i64, i64, f64)>> {
+        self.collect_wells(near, resource, false)
+    }
+
+    fn collect_wells(&self, near: Tile, resource: &str, wide: bool) -> Result<Vec<(i64,i64,f64)>> {
         let walls = self.well_walls()?;
         let clear = self.c.s.read().unwrap().nest_clear as f64;
-        let max_clusters = if clear > 0.0 { 6 } else { 3 };
+        let max_clusters = if wide { 16 } else if clear > 0.0 { 6 } else { 3 };
         let ok = |x: i64, y: i64| !walls.iter().any(|b| b.0 <= x + 1 && x - 1 < b.2 && b.1 <= y + 1 && y - 1 < b.3);
         let mut out = Vec::new();
         let mut seen: HashSet<Tile> = HashSet::new();
@@ -679,7 +704,7 @@ impl<'a> FluidSupplier<'a> {
             }
             Ok(())
         };
-        let inner = Self::sort_dedup_clusters(self.sup.clusters(resource, near, 512)?, near, &mut seen_keys);
+        let inner = Self::sort_dedup_clusters(self.sup.clusters(resource, near, if wide {768} else {512})?, near, &mut seen_keys);
         collect(inner, &mut used, &mut out)?;
         // Expand to the outer ring when inner clusters are inside keepout or fewer than
         // max_clusters usable fields exist nearby.
@@ -787,13 +812,20 @@ impl<'a> FluidSupplier<'a> {
         skip_clusters: &[Tile],
     ) -> Result<(Vec<(Entity, Tile, f64)>, f64)> {
         let data = self.data();
-        let mut ws = self.wells(target, resource)?;
+        let shared = lease.is_none() && fluid == CRUDE && resource == CRUDE && canonical_planet(&self.c.surface()) == "nauvis";
+        let remaining = if shared { self.demand(need) } else { need };
+        let mut ws = if shared { self.survey(target)? } else { self.wells(target,resource)? };
+        let policy = if resource == CRUDE && canonical_planet(&self.c.surface()) == "nauvis" {
+            self.oil_policy()
+        } else { wells::WellPolicy::default() };
+        self.add_assigned(&policy, &mut ws)?;
+        ws.retain(|&(x,y,_)| policy.permitted((x,y)));
         if !skip_wells.is_empty() || !skip_clusters.is_empty() {
             ws.retain(|&(x, y, _)| {
                 !skip_wells.contains(&(x, y))
-                    && !skip_clusters
+                    && (policy.assigned() || !skip_clusters
                         .iter()
-                        .any(|&(cx, cy)| (x - cx).abs() <= 48 && (y - cy).abs() <= 48)
+                        .any(|&(cx, cy)| (x - cx).abs() <= 48 && (y - cy).abs() <= 48))
             });
         }
         if let Some(b) = lease {
@@ -827,11 +859,14 @@ impl<'a> FluidSupplier<'a> {
             if batch.is_empty() || *total >= need - 1e-9 {
                 return Ok(());
             }
-            let sub = &batch[..batch.len().min(40)];
+            let sub = if shared { batch } else { &batch[..batch.len().min(40)] };
+            let mut fields = vec![];
+            let missing = need - *total;
             for group in group_wells_by_proximity(sub, 64) {
                 if *total >= need - 1e-9 {
                     break;
                 }
+                let mut field = vec![];
                 let xs: Vec<i64> = group.iter().map(|w| w.0).collect();
                 let ys: Vec<i64> = group.iter().map(|w| w.1).collect();
                 let bx = (xs.iter().min().unwrap() - 6, ys.iter().min().unwrap() - 6, xs.iter().max().unwrap() + 7, ys.iter().max().unwrap() + 7);
@@ -858,22 +893,32 @@ impl<'a> FluidSupplier<'a> {
                         }
                     }
                     let Some((_, d, o)) = best else { continue };
-                    let y = 2f64.max(WELL_RATE * w.2 / WELL_FULL);
-                    chosen.push((make(&data, "pumpjack", cx - 1, cy - 1, d)?.role(&fluid_role(fluid)), o, y));
+                    let y = well_capacity(w.2);
+                    let pump = (make(&data, "pumpjack", cx - 1, cy - 1, d)?.role(&fluid_role(fluid)), o, y);
+                    if shared { field.push(pump); } else { chosen.push(pump); *total += y; }
                     taken.extend(foot);
                     outs.insert(o);
-                    *total += y;
                     if *total >= need - 1e-9 {
                         break;
                     }
                 }
+                if !field.is_empty() { fields.push(field); }
+            }
+            if shared {
+                let (pumps, capacity) = wells::select(fields, target, missing, remaining - *total);
+                chosen.extend(pumps);
+                *total += capacity;
             }
             Ok(())
         };
-        try_batch(&safe, &mut taken, &mut outs, &mut chosen, &mut total)?;
-        if lease.is_none() && total < need - 1e-9 && !unsafe_.is_empty() {
-            let b: Vec<(i64, i64, f64)> = unsafe_.iter().map(|x| x.1).collect();
-            try_batch(&b, &mut taken, &mut outs, &mut chosen, &mut total)?;
+        // Reserve the assigned field first. Only the shortage after terrain,
+        // existing pumps, unreachable outlets and earlier attempts may spill over.
+        let (primary, other) = policy.batches(safe);
+        let (risk_primary, risk_other) = policy.batches(unsafe_.into_iter().map(|v| v.1).collect());
+        for (batch, risky) in [(&primary, false), (&risk_primary, true), (&other, false), (&risk_other, true)] {
+            if total + 1e-9 >= need { break; }
+            if risky && lease.is_some() { continue; }
+            try_batch(batch, &mut taken, &mut outs, &mut chosen, &mut total)?;
         }
         if chosen.is_empty() {
             return Err(supply_err(format!("{} 井上放不下抽油机（地形或建筑挡着）", resource)));
@@ -901,6 +946,23 @@ impl<'a> FluidSupplier<'a> {
     }
 
     pub fn pump_sites(&self, target: Tile, fluid: &str) -> Result<Vec<(Entity, Tile)>> {
+        self.shore_candidates(target, fluid, None)
+    }
+
+    fn shore_candidates(&self, target: Tile, fluid: &str, bus_y: Option<i64>) -> Result<Vec<(Entity, Tile)>> {
+        let future=super::reserve::planned(&self.c);
+        if !future.is_empty() {
+            match self.shore_options(target,fluid,bus_y,&future) {
+                Ok(sites) if !sites.is_empty()=>return Ok(sites),
+                Err(e) if !is_supply_err(&e)=>return Err(e),
+                _=>{}
+            }
+            eprintln!("取水点 {target:?} 在待建区外未找到可用岸线，允许在预留地内搜索");
+        }
+        self.shore_options(target,fluid,bus_y,&[])
+    }
+
+    fn shore_options(&self, target: Tile, fluid: &str, bus_y: Option<i64>, future:&[crate::core::BoxI]) -> Result<Vec<(Entity, Tile)>> {
         let data = self.data();
         let (_, no_ai) = self.c.zones()?;
         let (clear, nests, demo) = self.hazard_info(target, 256.0);
@@ -938,7 +1000,8 @@ impl<'a> FluidSupplier<'a> {
                 for dy in -11..12 {
                     for dx in -11..12 {
                         let p = (sx + dx, sy + dy);
-                        if !is_free_ch(g.at(p)) || forb.contains(&p) || is_tile_in_boxes(p, &no_ai) {
+                        if !is_free_ch(g.at(p)) || forb.contains(&p) || is_tile_in_boxes(p, &no_ai)
+                            || future.iter().any(|b| b.expanded(1).contains_tile(p)) {
                             continue;
                         }
                         let (is_safe, nd) = Self::point_safe(p.0 as f64, p.1 as f64, clear, &nests, &demo, 1.0);
@@ -980,7 +1043,8 @@ impl<'a> FluidSupplier<'a> {
         let mut last_near: Vec<Json> = Vec::new();
         for radius in [64, 128, 256] {
             let (shores, near) = self.shores_in_radius(target, fluid, radius)?;
-            let near_safe: Vec<Json> = near.iter().filter(|s| maybe_safe(s)).cloned().collect();
+            let near_safe: Vec<Json> = near.iter().filter(|s| maybe_safe(s) &&
+                bus_y.is_none_or(|y| (sp(s).1 >= y as f64) == (target.1 >= y))).cloned().collect();
             let safe_near = scan_group(&near_safe, Some(true))?;
             if !safe_near.is_empty() {
                 return Ok(safe_near);
@@ -990,6 +1054,7 @@ impl<'a> FluidSupplier<'a> {
                 last_near = near;
             }
         }
+        if bus_y.is_some() { return Ok(vec![]); }
         if last_near.is_empty() {
             let r = self.c.bridge().call("generate_chunks", json!({"center": {"x": target.0, "y": target.1}, "chunks": GEN_CHUNKS, "surface": self.c.surface()}))?;
             if r.get("missing").filter(|v| truthy(v)).and_then(as_i64).unwrap_or(0) > 0 {
@@ -1249,6 +1314,15 @@ impl<'a> FluidSupplier<'a> {
                 let g0: HashSet<Tile> = [pjs[0].1].into_iter().collect();
                 match self.route_leg(fluid, target, &g0, world, &planned_pjs, avoid, Some(FIRST_CRUDE)) {
                     Ok(main) => {
+                        if fluid == CRUDE {
+                            let mut joined = planned_pjs.clone();
+                            joined.extend_from_slice(&main);
+                            if let Some(reason) = self.extent_issues(world,&joined).into_iter().next() {
+                                skip_wells.push((pjs[0].0.x+1,pjs[0].0.y+1));
+                                last_err = Some(supply_err(reason));
+                                continue;
+                            }
+                        }
                         picked = Some((pjs, total, main));
                         break;
                     }
@@ -1365,7 +1439,10 @@ impl<'a> FluidSupplier<'a> {
             let mut last = String::new();
             match self.pump_sites(target, fluid) {
                 Ok(sites) => {
-                    for (pump, o) in sites {
+                    let mut sites = std::collections::VecDeque::from(sites);
+                    let mut best = None;
+                    let mut compare = fluid == WATER && canonical_planet(&self.c.surface()) == "nauvis";
+                    while let Some((pump, o)) = sites.pop_front() {
                         let goals: HashSet<Tile> = [o].into_iter().collect();
                         for first in [None, Some(FIRST_WATER)] {
                             let res: Result<(Vec<Entity>, Vec<Entity>)> = (|| {
@@ -1386,13 +1463,29 @@ impl<'a> FluidSupplier<'a> {
                                     out.extend(path.iter().cloned());
                                     let np = pp.len() as i64;
                                     out.extend(pp);
-                                    return Ok((out, PlanInfo { source: if fluid == WATER { "water".into() } else { format!("offshore:{}", fluid) }, cap: Some(PUMP_WATER), path, poles: np, ..Default::default() }));
+                                    let length = super::reserve::span(&path);
+                                    let result = (out, PlanInfo { source: if fluid == WATER { "water".into() } else { format!("offshore:{}", fluid) }, cap: Some(PUMP_WATER), path, poles: np, ..Default::default() });
+                                    if compare && water_detour(target, o, length) {
+                                        compare = false;
+                                        if let Some(bus) = self.c.bus_state(None) {
+                                            for alt in self.shore_candidates(target, fluid, Some(bus.b))? {
+                                                if alt.1 != o && !sites.iter().any(|p|p.1==alt.1) {
+                                                    sites.push_back(alt);
+                                                }
+                                            }
+                                        }
+                                    } else if best.is_none() { return Ok(result); }
+                                    if best.as_ref().is_none_or(|(n,_)| length < *n) {
+                                        best = Some((length,result));
+                                    }
+                                    break;
                                 }
                                 Err(ex) if is_supply_err(&ex) => last = ex.to_string(),
                                 Err(ex) => return Err(ex),
                             }
                         }
                     }
+                    if let Some((_,result)) = best { return Ok(result); }
                     let tail = if errs.is_empty() { String::new() } else { format!("；{}", errs.join("；")) };
                     natural_err = Some(supply_err(format!("几处 {} 岸边都铺不过来：{}{}", fluid, last, tail)));
                 }
@@ -1423,6 +1516,10 @@ impl<'a> FluidSupplier<'a> {
         let mut av = avoid.clone();
         av.extend(tiles_of(world));
         let (chosen, total) = self.pick_pumpjacks((py_round0(cx), py_round0(cy)), need, &av, fluid, resource)?;
+        if fluid == CRUDE && canonical_planet(&self.c.surface()) == "nauvis"
+            && chosen.iter().any(|(pj,_,_)| !pjs.iter().any(|e| (e.x-pj.x).abs().max((e.y-pj.y).abs()) <= 64)) {
+            return Err(supply_err("原井群余量不足，改为独立选井，避免跨油田接管"));
+        }
         let mut planned: Vec<Entity> = Vec::new();
         let mut branches: Vec<Vec<Entity>> = Vec::new();
         for (pj, o, _) in &chosen {
@@ -1640,6 +1737,11 @@ impl<'a> FluidSupplier<'a> {
                 Err(ex) if is_supply_err(&ex) => return Ok(json!({"ok": false, "id": sid, "reason": ex.to_string(), "attempt": attempt + 1})),
                 Err(ex) => return Err(ex),
             };
+            if fluid == CRUDE {
+                if let Some(reason) = self.extent_issues(&world,&planned).into_iter().next() {
+                    return Ok(json!({"ok":false,"id":sid,"reason":reason}));
+                }
+            }
             let before: HashSet<(String, Option<Tile>)> = self.check_fluid_net(&world, true).issues.iter().map(|i| (i.kind.clone(), i.at)).collect();
             let all: Vec<Entity> = world.iter().chain(planned.iter()).cloned().collect();
             let after = self.check_fluid_net(&all, true);
@@ -1689,6 +1791,11 @@ impl<'a> FluidSupplier<'a> {
                 }
                 let mut ddu = IndexMap::new();
                 ddu.insert(self.sup.store_key(), Value::Object(recs));
+                if fluid == CRUDE {
+                    if let Some(record) = self.oil_policy().record(&planned) {
+                        ddu.insert(format!("_oil_supply:{sid}"), record);
+                    }
+                }
                 self.c.commit_logistics_artifacts(CommitArgs {
                     description: format!("fluid_supply:{}", sid),
                     corridor_id: Some(format!("cor:pipe:{}", sid)),
@@ -2021,7 +2128,11 @@ fn pole_covers_entity(spot: Tile, pole: &crate::rules::gamedata::Pole, entity: &
         && cy + sd > entity.y as f64 + 0.25
 }
 
-fn group_wells_by_proximity(wells: &[(i64, i64, f64)], max_span: i64) -> Vec<Vec<(i64, i64, f64)>> {
+pub(crate) fn well_capacity(amount: f64) -> f64 {
+    2f64.max(WELL_RATE * amount / WELL_FULL)
+}
+
+pub(crate) fn group_wells_by_proximity(wells: &[(i64, i64, f64)], max_span: i64) -> Vec<Vec<(i64, i64, f64)>> {
     let mut groups: Vec<Vec<(i64, i64, f64)>> = Vec::new();
     for &w in wells {
         if let Some(group) = groups

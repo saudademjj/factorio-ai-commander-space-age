@@ -713,6 +713,7 @@ pub struct Supplier {
     pub c: LogisticsContext,
     pub recs: IndexMap<String, SupplyRec>,
     pub notes: Vec<String>,
+    pub(crate) coal_site: Option<crate::core::BoxI>,
     pub(crate) pending_bus_area: Option<crate::core::BoxI>,
     relax_east_bus_reserve: bool,
     skip_full_footprint_first: bool,
@@ -868,12 +869,34 @@ fn probe_failures() -> &'static Mutex<HashMap<String, CachedProbe>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn restrict_power_coal(clusters: &mut Vec<Json>, item: &str, patch: Option<crate::core::BoxI>) {
+    if let Some(patch) = patch.filter(|_| item == "coal") {
+        clusters.retain(|c| {
+            let (a,b,c,d) = Supplier::box_of(c);
+            patch.overlaps(&crate::core::BoxI::new(a,b,c,d))
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn power_site_keeps_the_promised_patch() {
+    let mut list = vec![json!({"box":[0,0,24,24]}),json!({"box":[60,20,80,60]})];
+    let site = Some(crate::core::BoxI::new(60,20,80,60));
+    restrict_power_coal(&mut list,"iron-ore",site);
+    restrict_power_coal(&mut list,"coal",None);
+    assert_eq!(list.len(),2);
+    restrict_power_coal(&mut list,"coal",site);
+    assert_eq!(list,vec![json!({"box":[60,20,80,60]})]);
+}
+
 impl Supplier {
     pub fn new(c: LogisticsContext) -> Result<Supplier> {
         let mut s = Supplier {
             c,
             recs: IndexMap::new(),
             notes: vec![],
+            coal_site: None,
             pending_bus_area: None,
             relax_east_bus_reserve: false,
             skip_full_footprint_first: false,
@@ -1603,9 +1626,25 @@ impl Supplier {
 
     /// 有多处安全矿时，在储量和送料距离之间按 0.2.7 的选址规则取舍。
     pub fn find_mine(&self, spec: &MineSpec, near: Tile, avoid: &TS) -> Result<Layout> {
+        let direct=self.cached_mine(spec,near,avoid)?;
+        let future=super::reserve::planned(&self.c);
+        if !super::reserve::touches(&future,&direct.entities) {return Ok(direct);}
+        let mut blocked=avoid.clone();
+        super::reserve::block(&future,&mut blocked);
+        match self.cached_mine(spec,near,&blocked) {
+            Ok(layout) if !super::reserve::touches(&future,&layout.entities)=>return Ok(layout),
+            Err(e) if !is_supply_err(&e)=>return Err(e),
+            _=>{}
+        }
+        eprintln!("{} 矿区在待建区 {future:?} 外无可行布局，临时占用预留地",spec.resource);
+        Ok(direct)
+    }
+
+    fn cached_mine(&self, spec: &MineSpec, near: Tile, avoid: &TS) -> Result<Layout> {
         let root = self.c.store.as_ref().map(|s| s.state_root.to_string_lossy().to_string()).unwrap_or_default();
         let (alen, ahash) = avoid_fingerprint(avoid);
         let strict = !self.relax_east_bus_reserve && !self.skip_full_footprint_first;
+        let root = format!("{root}|{:?}",self.coal_site);
         let lookup_key = format!(
             "{root}|{}|{}|{}|{}|{},{}|{:?}|{}|{}",
             self.c.surface(), spec.resource, spec.drill, spec.drills,
@@ -1819,7 +1858,8 @@ impl Supplier {
         let clear = self.c.s.read().unwrap().nest_clear as f64;
         let nests = if clear > 0.0 { self.nests(near, radius as f64 + clear + SITE_WINDOW as f64) } else { vec![] };
         let demo_boxes = self.c.demolisher_boxes(Some((near.0 as f64, near.1 as f64)), (radius + SITE_WINDOW) as f64);
-        let cl = self.clusters(&spec.resource, near, radius)?;
+        let mut cl = self.clusters(&spec.resource, near, radius)?;
+        restrict_power_coal(&mut cl, &spec.resource, self.coal_site);
         let can_generate = !gen_tried;
         let gen_r = (radius - 64).max(448).min(WIDE_MINE_RADIUS);
         if cl.is_empty() {
@@ -2336,11 +2376,42 @@ impl Supplier {
         port_access: Option<&TS>,
         allow_ocean: bool,
     ) -> Result<Vec<Entity>> {
+        super::reserve::route(&self.c,avoid,|av, bypass| {
+            let search = |water| self.route_with_ocean_inner(belt, start, d_in, goal, goal_dir,
+                planned, av, wide, narrow, relax_tiles, ignore_west_keepout, allow_tiles,
+                port_access, water, bypass);
+            match search(allow_ocean) {
+                Err(e) if bypass.is_some() && !allow_ocean && is_supply_err(&e)
+                    && self.can_water_route() => search(true),
+                other => other,
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_with_ocean_inner(
+        &self,
+        belt: &str,
+        start: Tile,
+        d_in: i64,
+        goal: Tile,
+        goal_dir: i64,
+        planned: &[Entity],
+        avoid: &TS,
+        wide: bool,
+        narrow: bool,
+        relax_tiles: Option<&HashSet<Tile>>,
+        ignore_west_keepout: bool,
+        allow_tiles: Option<&HashSet<Tile>>,
+        port_access: Option<&TS>,
+        allow_ocean: bool,
+        bypass: Option<i64>,
+    ) -> Result<Vec<Entity>> {
         let data = self.data();
         let mut reason = "没有可试的寻路范围".to_string();
         let boxes = self.route_boxes(start, goal);
         let distance = start.0.abs_diff(goal.0).saturating_add(start.1.abs_diff(goal.1));
-        let expansion_budget = if distance > 512 { MAX_EXPAND * 2 } else { MAX_EXPAND };
+        let expansion_budget = if distance > 512 || bypass.is_some() { MAX_EXPAND * 2 } else { MAX_EXPAND };
         let n = ROUTE_PADS.len();
         let mut use_: Vec<(i64, i64, i64, i64)> = Vec::new();
         if narrow {
@@ -2348,6 +2419,14 @@ impl Supplier {
         }
         if wide {
             use_.extend(boxes.iter().skip(n).copied());
+        }
+        if let Some(length) = bypass {
+            // The successful direct pass may have been narrow-only. Its
+            // failure to avoid a future district must not skip the wide pass.
+            let bounds = super::reserve::bypass_bounds(start, goal, length);
+            if !use_.contains(&bounds) {
+                use_.push(bounds);
+            }
         }
         let planet = crate::rules::surface_ctx::canonical_planet(&self.c.surface());
         let is_aquilo = planet == "aquilo";

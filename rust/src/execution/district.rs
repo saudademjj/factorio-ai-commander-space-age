@@ -48,6 +48,14 @@ pub(crate) fn lease_in(
     store.with_snapshot(Some(&surface), |snapshot| {
         let existing = snapshot.spatial.districts.get(&id);
         let mut bounds = existing.map_or(default, |d| d.bounds);
+        if existing.is_none() && canonical_planet(&surface) == "nauvis" && id != "bus-main" {
+            let end = s.x0 + crate::logistics::reserve::width(&id);
+            let projected = BoxI::new(default.x0, default.y0, end, default.y1).expanded(4);
+            if let Some(b) = crate::logistics::reserve::creation_obstacles(snapshot, &id)
+                .into_iter().find(|b| b.overlaps(&projected)) {
+                return Err(Error::Command(format!("工业区 {id} 向东扩到 x={end} 会撞上 {b:?}，请更换位置")));
+            }
+        }
         if let Some(layout) = layout {
             let (_, _, right, _) = layout.bbox();
             if right > bounds.x1 {
@@ -78,6 +86,9 @@ pub(crate) fn lease_in(
         metadata.insert("origin".into(), json!([s.x0, s.b]));
         metadata.insert("belt".into(), json!(s.belt_now()));
         metadata.insert("lanes".into(), json!(s.lanes.len()));
+        if canonical_planet(&surface) == "nauvis" && (existing.is_none() || metadata.contains_key("east_reserve")) {
+            crate::logistics::reserve::update(&mut metadata, existing.is_none(),bounds,s.x0,&east_obstacles(snapshot,&id));
+        }
         Ok(DistrictLease {
             district_id: id,
             kind: "bus".into(),
@@ -110,7 +121,9 @@ fn east_obstacles(snapshot: &crate::world::WorldSnapshot, id: &str) -> Vec<BoxI>
         .filter(|corridor| is_managed_belt(corridor) || (traversable && is_managed_pipe(corridor)))
         .map(|corridor| corridor.corridor_id.clone())
         .collect::<Vec<_>>();
-    snapshot.spatial_registry().query_obstacles(None, &[id.to_string()], &passable_corridors, true, true)
+    let mut obstacles=snapshot.spatial_registry().query_obstacles(None, &[id.to_string()], &passable_corridors, true, true);
+    obstacles.extend(crate::logistics::reserve::pending(snapshot, Some(id)));
+    obstacles
 }
 
 /// A pipeline this program laid for any of its districts. The bus bridges it and
@@ -189,11 +202,20 @@ pub(crate) fn projected_end(bus: &BusState, widths: &[i64]) -> i64 {
 
 /// `projected_end` with the spans in `standing` also off limits to new modules.
 fn projected_end_around(bus: &BusState, widths: &[i64], standing: &[(i64, i64)]) -> i64 {
+    let mut occupied: Vec<_> = bus.modules.iter().map(|m| (m.x, m.x + m.width)).collect();
+    occupied.extend(bus.reserved.iter().copied());
+    project_batch(bus, &mut occupied, widths, standing)
+}
+
+/// Retain the projected modules for the next batch, but not temporary terrain spans.
+pub(super) fn project_batch(
+    bus: &BusState, occupied: &mut Vec<(i64, i64)>, widths: &[i64], standing: &[(i64, i64)],
+) -> i64 {
     let gap = bus.slot_gap;
-    let mut taken: Vec<(i64, i64)> = bus.modules.iter().map(|m| (m.x, m.x + m.width)).collect();
-    taken.extend(bus.reserved.iter().copied());
-    let mut end = taken.iter().map(|&(_, b)| b).max().unwrap_or(bus.x0 + 4);
-    taken.extend(standing.iter().copied());
+    let mut end = occupied.iter().map(|&(_, b)| b).max().unwrap_or(bus.x0 + 4);
+    let mut taken = Vec::with_capacity(occupied.len() + standing.len() + widths.len());
+    taken.extend_from_slice(occupied);
+    taken.extend_from_slice(standing);
     for &width in widths {
         taken.sort_unstable();
         let mut start = bus.x0 + 4;
@@ -207,6 +229,7 @@ fn projected_end_around(bus: &BusState, widths: &[i64], standing: &[(i64, i64)])
         }
         let x = hole.unwrap_or(start);
         taken.push((x, x + width));
+        occupied.push((x, x + width));
         end = end.max(x + width);
     }
     end
@@ -358,7 +381,13 @@ pub(crate) fn init(
     let belt = belt
         .map(str::to_owned)
         .unwrap_or_else(|| tech.best("belt", &data, None));
-    let (x, y) = match origin {
+    let planned = if id != "bus-main" && canonical_planet(&surface) == "nauvis" {
+        super::district_plan::origin(ctx,store,&surface,&id)?
+    } else { None };
+    if origin.is_some() && planned.is_some() && origin != planned {
+        return Err(Error::Command(format!("工业区 {id} 已规划在 {planned:?}，指定位置与规划不符")));
+    }
+    let (x, y) = match origin.or(planned) {
         Some(origin) => origin,
         None => auto_origin(ctx, store, &surface, &id)?,
     };
@@ -398,6 +427,11 @@ pub(crate) fn init(
     )
 }
 
+fn projected_width(id: &str, current: i64) -> i64 {
+    // Leases begin twelve tiles west of the bus origin.
+    current.max(crate::logistics::reserve::width(id) + 12)
+}
+
 fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &str) -> Result<Tile> {
     let (zones, _) = ctx.zones()?;
     let (x, y) = zones
@@ -405,10 +439,15 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
         .map(|&(a, b, c, d)| ((a + c) / 2.0, (b + d) / 2.0))
         .unwrap_or_else(|| ctx.perception.agent_center(Some(surface), (0.0, 0.0)));
     let center = (x.round() as i64, y.round() as i64);
-    let obstacles = store.with_snapshot(Some(surface), |snapshot| {
-        snapshot.spatial_registry().query_obstacles(None, &[id.into()], &[], true, true)
-    })?;
     let planet = canonical_planet(surface);
+    let project = planet == "nauvis" && id != "bus-main";
+    let obstacles = store.with_snapshot(Some(surface), |snapshot| {
+        if project {
+            crate::logistics::reserve::creation_obstacles(snapshot, id)
+        } else {
+            snapshot.spatial_registry().query_obstacles(None, &[id.into()], &[], true, true)
+        }
+    })?;
     let is_nauvis_main = planet == "nauvis" && id == "bus-main";
     let starter_power_center: Option<Tile> = if is_nauvis_main && zones.is_empty() {
         store.with_snapshot(Some(surface), |snapshot| {
@@ -502,12 +541,16 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
                 break;
             }
             let lease_w = initial_bus_width(surface).max(w as i64);
+            let lease_w = if project { projected_width(id, lease_w) } else { lease_w };
             let found = if allow_ore {
                 nearest_site_matching(&grid, center, (w, n, s), &obstacles, lease_w, is_free_ch)
             } else {
                 nearest_site(&grid, center, (w, n, s), &obstacles, lease_w)
             };
             if let Some(at) = found {
+                let at = if is_nauvis_main {
+                    crate::logistics::reserve::nearby(at,&grid,(w,n,s),allow_ore,&obstacles,is_nauvis_main)
+                } else { at };
                 if rank == 0 || !prefer_full_rank {
                     return Ok(at);
                 }
@@ -518,6 +561,10 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
     }
     if let Some((_, at)) = fallback {
         return Ok(at);
+    }
+    if project {
+        let width = crate::logistics::reserve::width(id);
+        return Err(Error::Command(format!("工业区 {id} 在 {center:?} 附近找不到可建干地且向东 {width} 格避开已有区、预留和固定设施的位置")));
     }
     Err(Error::Command(format!(
         "在 ({}, {}) 附近找不到可向东扩建的干地，请指定工业区原点",
@@ -537,7 +584,9 @@ pub(super) fn stage_mall_bus(ctx: &LogisticsContext) -> Result<(BusManager, Worl
         .unwrap_or_else(|| ctx.perception.agent_center(Some(&surface), (0.0, 0.0)));
     let center = (x.round() as i64, y.round() as i64);
     let mut obstacles = store.with_snapshot(Some(&surface), |snapshot| {
-        snapshot.spatial_registry().query_obstacles(None, &[], &[], true, true)
+        let mut obstacles=snapshot.spatial_registry().query_obstacles(None, &[], &[], true, true);
+        obstacles.extend(crate::logistics::reserve::pending(snapshot,None));
+        obstacles
     })?;
     obstacles.extend(banned.into_iter().map(|(x0, y0, x1, y1)| {
         BoxI::new(x0.floor() as i64, y0.floor() as i64, x1.ceil() as i64, y1.ceil() as i64)
@@ -938,6 +987,22 @@ mod tests {
         let cliff_picked = nearest_site_matching(&cliff_grid, (0, 134), (640, 36, 60), &[], 640, is_free_ch)
             .expect("should shift clear of cliff line at y=100");
         assert!(cliff_picked.1 - 36 > 100 || cliff_picked.1 + 60 <= 100, "picked site includes cliff in bounds.y0..y1: {cliff_picked:?}");
+    }
+
+    #[test]
+    fn orbit_rejects_the_old_silo_site_before_placing_modules() {
+        let mut grid = Grid::new(-483, -190, -123, -94);
+        grid.cells.fill(b'.');
+        let main = BoxI::new(-33, -125, 207, -29);
+        let pick = |width, obstacles: &[BoxI]| nearest_site_matching(
+            &grid, (-483,-154), (360,36,60), obstacles, width, is_free_ch);
+        assert_eq!(pick(360, &[main]), Some((-483,-154)));
+        let width = projected_width("bus-nauvis-orbit",360);
+        assert!(-483 + width - 12 >= 206);
+        assert_eq!(pick(width, &[main]), None);
+        assert_eq!(pick(width, &[BoxI::new(202,-180,205,-177)]), None);
+        assert_eq!(pick(width, &[BoxI::new(230,-180,240,-177)]), None);
+        assert_eq!(pick(width, &[BoxI::new(245,-180,255,-177)]), Some((-483,-154)));
     }
 
     #[test]

@@ -1958,7 +1958,11 @@ function steps.build(a, t)
   if not same_surface(c, job.surface) then return "failed", "surface_mismatch" end
   if #job.entities == 0 and job.remove_ai then
     t.surface = job.surface
-    t.boxes = t.boxes or table.deepcopy(job.remove_ai)
+    if not t.boxes then
+      -- mine_ai drops empty boxes. Keep the job's list intact for retries.
+      t.boxes = {}
+      for i, box in ipairs(job.remove_ai) do t.boxes[i] = box end
+    end
     local state, reason = steps.mine_ai(a, t)
     if state == "done" then B.character_finished(job) end
     return state, reason

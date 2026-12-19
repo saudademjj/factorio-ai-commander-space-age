@@ -1454,9 +1454,18 @@ fn satisfy_research_trigger(rt: &Runtime, args: &Parsed) -> Result<Json> {
 fn world_events(rt: &Runtime, a: &Parsed) -> Result<Json> {
     match a.get("action").as_str().unwrap() {
         "summary" => return Ok(rt.watcher.summary()),
+        "resume_refill" => return crate::execution::starter_line::refill::resume(&rt.logistics, a.get("task_id").as_str().unwrap_or("")),
+        "cancel_task" if a.get("task_id").as_str().is_some_and(|t| t.starts_with("refill:")) => {
+            return crate::execution::starter_line::refill::cancel(&rt.logistics, a.get("task_id").as_str().unwrap())
+        }
         "tasks" | "cancel_task" | "prioritize_task" => {
-            return Ok(json!({"running": null, "queued": [], "recent": [],
-            "note": "当前不是常驻 agent 模式，工具调用都是同步执行，没有后台任务"}))
+            let refill = crate::execution::starter_line::refill::status(&rt.logistics);
+            let note = if refill.is_null() {
+                "工具同步执行，当前没有后台任务"
+            } else {
+                "前台工具同步执行，自动补料可用 refill 任务号取消"
+            };
+            return Ok(json!({"running": null, "queued": [], "recent": [], "refill":refill, "note":note}))
         }
         _ => {}
     }

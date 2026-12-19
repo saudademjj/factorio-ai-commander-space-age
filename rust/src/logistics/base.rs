@@ -243,9 +243,20 @@ impl Ord for Fo {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RefillClock {
+    pub id: String,
+    pub next: Option<std::time::Instant>,
+    pub quiet_until: Option<std::time::Instant>,
+    pub failures: u32,
+    pub error: Option<String>,
+    pub running: Option<Arc<crate::core::taskctl::Control>>,
+}
+
 /// L6 跨领地物流层纯向下上下文（只持有 L0 Settings、L2 PerceptionEngine、L3 WorldStore）。
 #[derive(Clone)]
 pub struct LogisticsContext {
+    pub(crate) refill: Arc<std::sync::Mutex<RefillClock>>,
     pub s: Arc<RwLock<Settings>>,
     pub perception: Arc<PerceptionEngine>,
     pub store: Option<Arc<WorldStore>>,
@@ -255,7 +266,7 @@ pub struct LogisticsContext {
 
 impl LogisticsContext {
     pub fn new(s: Arc<RwLock<Settings>>, perception: Arc<PerceptionEngine>, store: Option<Arc<WorldStore>>, district_id: Option<String>, power_tiles: Option<Arc<RwLock<HashSet<Tile>>>>) -> Self {
-        LogisticsContext { s, perception, store, district_id, power_tiles: power_tiles.unwrap_or_default() }
+        LogisticsContext { refill: Default::default(), s, perception, store, district_id, power_tiles: power_tiles.unwrap_or_default() }
     }
     pub fn settings(&self) -> Settings {
         self.s.read().unwrap().clone()
@@ -822,13 +833,15 @@ impl LogisticsContext {
     pub fn with_surface_and_district(&self, surface: &str, district_id: &str) -> LogisticsContext {
         let mut settings = self.settings();
         settings.surface = surface.into();
-        LogisticsContext::new(
+        let mut view = LogisticsContext::new(
             Arc::new(RwLock::new(settings)),
             self.perception.clone(),
             self.store.clone(),
             Some(district_id.into()),
             Some(self.power_tiles.clone()),
-        )
+        );
+        view.refill = self.refill.clone();
+        view
     }
 
     /// 把 L6 产出的走廊租约、端口接通、AI 资产与钩子一次性原子提交到 WorldStore。

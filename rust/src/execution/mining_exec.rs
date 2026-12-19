@@ -417,6 +417,11 @@ pub(super) fn execute_locked(
         &default_belt,
         &tech.best("pole", &game, None),
     )?;
+    if setup.power {
+        rail.sup.coal_site = plan.step(&setup.target_id).and_then(|s| s.params.get("_coal_site"))
+            .map(|v| serde_json::from_value(v.clone())).transpose()
+            .map_err(|_| Error::Command("电厂煤田记录无效".into()))?;
+    }
     if setup.ports.is_empty() {
         return Ok(
             json!({"ok":false,"reason":format!("{} 没有记录外部口坐标（是否已建成？）",setup.target_id)}),

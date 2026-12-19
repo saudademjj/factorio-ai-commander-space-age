@@ -194,6 +194,7 @@
        "summary",
        "tasks",
        "cancel_task",
+       "resume_refill",
        "prioritize_task"
       ],
       "type": "string"
@@ -216,7 +217,7 @@
        }
       ],
       "default": null,
-      "description": "cancel_task / prioritize_task 的后台任务号（如 t3）"
+      "description": "cancel_task / prioritize_task 的后台任务号（如 t3，或 refill:p1 取消小产线自动补料，resume_refill 用原补料任务号重新开启）"
      }
     },
     "type": "object"
@@ -620,6 +621,12 @@
            "heavy"
           ],
           "description": "[production] 固体燃料配方来源 gas/light/heavy"
+         },
+         "form": {
+          "type": "string",
+          "enum": ["auto", "compact", "bus"],
+          "default": "auto",
+          "description": "[production] 母星红瓶每秒不超过 0.5 且无总线时优先小产线，已有总线或大产量用 bus"
          },
          "allow_duplicate": {
           "type": "boolean",
@@ -2233,6 +2240,10 @@
           "minimum": 1,
           "description": "[run] 单次最多推进步骤数"
          },
+         "retire_starter": {
+          "type": "boolean",
+          "description": "[run] 正式总线实验室实收红瓶后，按小产线计划号一次拆除，默认关闭"
+         },
          "wait_character": {
           "type": "boolean",
           "description": "[run] character 模式下是否阻塞等待当前步完工"
@@ -2406,6 +2417,10 @@
           "type": "integer",
           "minimum": 1,
           "description": "[green_science/blue_science] 实验室数量别名"
+         },
+         "prepare_only": {
+          "type": "boolean",
+          "description": "[red_science] 完成电站、研究和作坊后暂停，默认继续建红瓶总线"
          },
          "verify_tech": {
           "type": "string",
