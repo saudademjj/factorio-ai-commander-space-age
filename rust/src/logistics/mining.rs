@@ -345,6 +345,34 @@ pub fn is_supply_err(e: &Error) -> bool {
     matches!(e, Error::Named(n, _) if n == "SupplyError")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackKind {
+    Space,
+    Reserve,
+    Route,
+}
+
+impl FallbackKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Space => "space",
+            Self::Reserve => "reserve",
+            Self::Route => "route",
+        }
+    }
+}
+
+struct MineSearchErr {
+    error: Error,
+    kind: FallbackKind,
+}
+
+impl MineSearchErr {
+    fn new(kind: FallbackKind, error: Error) -> Self {
+        Self { error, kind }
+    }
+}
+
 fn mine_does_not_fit(error: &Error) -> bool {
     is_supply_err(error) && error.to_string().contains("放不下")
 }
@@ -576,6 +604,7 @@ fn add_mine_life_fields(obj: &mut Map, mine: &Layout) {
         "cluster_box",
         "planned_source",
         "source_fallback",
+        "fallback_kind",
         "short_lived",
         "reserve",
         "required_reserve",
@@ -1719,14 +1748,15 @@ impl Supplier {
         if let Some(q) = self.planned_sources.get(&spec.resource) {
             let dist = (near.0-q.point.0).abs() + (near.1-q.point.1).abs();
             let radius = (dist+96).clamp(MINE_RADIUS,WIDE_MINE_RADIUS);
-            let mut m = match self.find_mine_in_radius(spec, near, avoid, radius, true) {
+            let mut m = match self.find_mine_in_radius_classified(spec, near, avoid, radius, true) {
                 Ok(m) => m,
-                Err(e) if is_supply_err(&e) => {
+                Err(MineSearchErr { error: e, kind }) if is_supply_err(&e) => {
                     let mut m = self.find_mine_in_radius(spec, near, avoid, WIDE_MINE_RADIUS, false)?;
                     m.info.insert("source_fallback".into(),json!(e.to_string()));
+                    m.info.insert("fallback_kind".into(),json!(kind.as_str()));
                     m
                 }
-                Err(e) => return Err(e),
+                Err(MineSearchErr { error: e, .. }) => return Err(e),
             };
             m.info.insert("planned_source".into(),json!(q.point));
             return Ok(m);
@@ -1764,22 +1794,29 @@ impl Supplier {
     }
 
     fn find_mine_in_radius(&self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, preferred:bool) -> Result<Layout> {
+        self.find_mine_in_radius_classified(spec, near, avoid, radius, preferred)
+            .map_err(|e| e.error)
+    }
+
+    fn find_mine_in_radius_classified(
+        &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, preferred: bool,
+    ) -> std::result::Result<Layout, MineSearchErr> {
         if self.skip_full_footprint_first {
-            return self.find_mine_with_coverage(spec, near, avoid, radius, false, preferred);
+            return self.find_mine_with_coverage_classified(spec, near, avoid, radius, false, preferred);
         }
-        match self.find_mine_with_coverage(spec, near, avoid, radius, true, preferred) {
-            Err(error) if mine_does_not_fit(&error) => {
-                self.find_mine_with_coverage(spec, near, avoid, radius, false, preferred)
+        match self.find_mine_with_coverage_classified(spec, near, avoid, radius, true, preferred) {
+            Err(err) if mine_does_not_fit(&err.error) => {
+                self.find_mine_with_coverage_classified(spec, near, avoid, radius, false, preferred)
             }
             result => result,
         }
     }
 
-    fn find_mine_with_coverage(
+    fn find_mine_with_coverage_classified(
         &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, require_full_footprint: bool, preferred:bool,
-    ) -> Result<Layout> {
-        let needed_rate = self.target_rate(spec)?;
-        let need = self.required_reserve_for(spec)?;
+    ) -> std::result::Result<Layout, MineSearchErr> {
+        let needed_rate = self.target_rate(spec).map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?;
+        let need = self.required_reserve_for(spec).map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?;
         let mut best: Option<Layout> = None;
         let mut near_ok: Option<Layout> = None;
         let score = |mine: &Layout| info_f(&mine.info, "site_score");
@@ -1797,15 +1834,15 @@ impl Supplier {
             }
             let mut av = avoid.clone();
             av.extend(skip.iter().copied());
-            let mut m = match self.find_mine_once(spec, near, &av, radius, false, require_full_footprint, preferred) {
+            let mut m = match self.find_mine_once_classified(spec, near, &av, radius, false, require_full_footprint, preferred) {
                 Ok(m) => m,
                 Err(e) => {
-                    if !is_supply_err(&e) || best.is_none() {
+                    if !is_supply_err(&e.error) || best.is_none() {
                         if rejected_mixed && best.is_none() {
-                            return Err(supply_err(format!(
+                            return Err(MineSearchErr::new(FallbackKind::Space, supply_err(format!(
                                 "{} 矿点采矿区存在异种杂矿混采风险，已拒绝选址（放不下纯矿场）",
                                 spec.resource
-                            )));
+                            ))));
                         }
                         return Err(e);
                     }
@@ -1813,7 +1850,8 @@ impl Supplier {
                 }
             };
             let drills: Vec<Entity> = m.entities.iter().filter(|e| e.role == "drill").cloned().collect();
-            let (reserve, contaminated) = self.ore_amount_and_purity(&drills, &spec.resource)?;
+            let (reserve, contaminated) = self.ore_amount_and_purity(&drills, &spec.resource)
+                .map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?;
             if !contaminated.is_empty() {
                 // 采矿区存在重叠/邻接异种矿（即使 resource_grid 同格被标成 O），坚决拒选并避开污染格。
                 rejected_mixed = true;
@@ -1882,26 +1920,34 @@ impl Supplier {
             }
         }
         let Some(best) = best else {
-            return Err(supply_err(format!(
+            return Err(MineSearchErr::new(FallbackKind::Space, supply_err(format!(
                 "{} 矿点采矿区存在异种杂矿混采风险，已拒绝选址（放不下纯矿场）",
                 spec.resource
-            )));
+            ))));
         };
         if self.planned_sources.contains_key(&spec.resource) {
-            return Err(supply_err(format!("{} 放不下安全且产能足够的矿场",spec.resource)));
+            let safe = score(&best) < UNREACHABLE_BELT_EST
+                && !info_b(&best.info, "nest_warn")
+                && !info_b(&best.info, "demolisher_warn");
+            let kind = if !safe { FallbackKind::Route } else { FallbackKind::Space };
+            return Err(MineSearchErr::new(
+                kind,
+                supply_err(format!("{} 放不下安全且产能足够的矿场", spec.resource)),
+            ));
         }
         Ok(near_ok.filter(|near| score(near) < score(&best)).unwrap_or(best))
     }
 
     /// 在矿簇里找一处送料带最短（按绕开禁区估的带长）的位置，返回世界坐标布局。
-    fn find_mine_once(
+    fn find_mine_once_classified(
         &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, gen_tried: bool, require_full_footprint: bool, preferred:bool,
-    ) -> Result<Layout> {
-        let mut templates = vec![self.build_mine(spec)?];
+    ) -> std::result::Result<Layout, MineSearchErr> {
+        let mut templates = vec![self.build_mine(spec).map_err(|e| MineSearchErr::new(FallbackKind::Space, e))?];
         if !require_full_footprint && spec.drills >= 2 && spec.drill != BIG_DRILL
             && self.data().resources.get(&spec.resource).is_some_and(|r| r.fluid.is_none())
         {
-            let compact = build_two_row_mine(spec, &self.data())?;
+            let compact = build_two_row_mine(spec, &self.data())
+                .map_err(|e| MineSearchErr::new(FallbackKind::Space, e))?;
             if compact.collisions().is_empty() {
                 templates.push(compact);
             }
@@ -1912,32 +1958,34 @@ impl Supplier {
         let clear = self.c.s.read().unwrap().nest_clear as f64;
         let nests = if clear > 0.0 { self.nests(near, radius as f64 + clear + SITE_WINDOW as f64) } else { vec![] };
         let demo_boxes = self.c.demolisher_boxes(Some((near.0 as f64, near.1 as f64)), (radius + SITE_WINDOW) as f64);
-        let mut cl = self.clusters(&spec.resource, near, radius)?;
+        let mut cl = self.clusters(&spec.resource, near, radius)
+            .map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?;
         restrict_power_coal(&mut cl, &spec.resource, self.coal_site);
         if let Some(q) = self.planned_sources.get(&spec.resource) {
             let active=self.c.active_district_id();
             let data=self.data();
-            let rate=q.rate.max(self.target_rate(spec)?);
+            let rate=q.rate.max(self.target_rate(spec).map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?);
             self.c.with_snap(|s| cl.retain(|c| {
                 let Some(b)=ore::bounds(&c["box"]) else {return false};
                 if q.planned(b) != preferred {return false;}
                 let booked=ore::booked(s,&active,&spec.resource,self.replacing.as_deref(),b,&data);
                 c["amount"].as_f64().unwrap_or(0.) + 1e-6 >= (booked+rate)*ore::HORIZON
-            })).ok_or_else(||supply_err("缺少矿簇储量账本"))?;
+            })).ok_or_else(|| MineSearchErr::new(FallbackKind::Reserve, supply_err("缺少矿簇储量账本")))?;
             if cl.is_empty(){
-                return Err(supply_err(format!("{} {} 格内找不到满足 50 小时累计需求的{}矿簇",spec.resource,radius,if preferred {"规划"} else {"备用"})));
+                return Err(MineSearchErr::new(FallbackKind::Reserve, supply_err(format!("{} {} 格内找不到满足 50 小时累计需求的{}矿簇",spec.resource,radius,if preferred {"规划"} else {"备用"}))));
             }
         }
         let can_generate = !gen_tried;
         let gen_r = (radius - 64).max(448).min(WIDE_MINE_RADIUS);
         if cl.is_empty() {
             if can_generate && self.c.ensure_chunks(near.0 - gen_r, near.1 - gen_r, near.0 + gen_r, near.1 + gen_r) > 0 {
-                return self.find_mine_once(spec, near, avoid, radius, true, require_full_footprint, preferred);
+                return self.find_mine_once_classified(spec, near, avoid, radius, true, require_full_footprint, preferred);
             }
-            return Err(supply_err(format!("{} 格内找不到 {} 矿", radius, spec.resource)));
+            return Err(MineSearchErr::new(FallbackKind::Reserve, supply_err(format!("{} 格内找不到 {} 矿", radius, spec.resource))));
         }
         let cboxes: Vec<(i64, i64, i64, i64)> = cl.iter().map(Self::box_of).collect();
-        let est = self.belt_estimator(near, &cboxes)?;
+        let est = self.belt_estimator(near, &cboxes)
+            .map_err(|e| MineSearchErr::new(FallbackKind::Route, e))?;
         let mut order: Vec<(i64, i64, Tile, usize)> = Vec::new();
         for (ci, &(bx0, by0, bx1, by1)) in cboxes.iter().enumerate() {
             if cluster_box_avoided((bx0, by0, bx1, by1), avoid) {
@@ -2012,7 +2060,8 @@ impl Supplier {
                     rel_start, rel_f, sx0, sy0, sx1, sy1,
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+            .map_err(|e| MineSearchErr::new(FallbackKind::Space, e))?;
         for (c_demo, lb, (px, py), ci) in order {
             if let Some(b) = &best {
                 if c_demo > 0 || (!prefer_rich && lb >= b.0) {
@@ -2035,9 +2084,11 @@ impl Supplier {
             let (wx1, wy1) = ((bx1 + 6).min(px + h), (by1 + 6).min(py + h));
             // 资源格查询比选址窗口外扩 drill_pad，确保边界钻机的完整采矿半径都在杂矿校验覆盖内。
             let (rx0, ry0, rx1, ry1) = (wx0 - drill_pad, wy0 - drill_pad, wx1 + drill_pad, wy1 + drill_pad);
-            let ore = self.resource_rows((rx0, ry0, rx1, ry1), &spec.resource)?;
+            let ore = self.resource_rows((rx0, ry0, rx1, ry1), &spec.resource)
+                .map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?;
             let amounts = if prefer_rich {
-                self.ore_amounts((rx0, ry0, rx1, ry1), &spec.resource)?
+                self.ore_amounts((rx0, ry0, rx1, ry1), &spec.resource)
+                    .map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?
             } else {
                 Arc::new(HashMap::new())
             };
@@ -2070,8 +2121,10 @@ impl Supplier {
                     }
                 }
             }
-            let g = self.scan_grid_cached(wx0, wy0, wx1, wy1)?;
-            let mut bad = self.forbidden((wx0, wy0, wx1, wy1), true, false, true)?;
+            let g = self.scan_grid_cached(wx0, wy0, wx1, wy1)
+                .map_err(|e| MineSearchErr::new(FallbackKind::Space, e))?;
+            let mut bad = self.forbidden((wx0, wy0, wx1, wy1), true, false, true)
+                .map_err(|e| MineSearchErr::new(FallbackKind::Space, e))?;
             bad.extend(avoid.iter().copied());
             for y in wy0..wy1 {
                 for x in wx0..wx1 {
@@ -2260,7 +2313,7 @@ impl Supplier {
                 && can_generate
                 && self.c.ensure_chunks(near.0 - gen_r, near.1 - gen_r, near.0 + gen_r, near.1 + gen_r) > 0
             {
-                return self.find_mine_once(spec, near, avoid, radius, true, require_full_footprint, preferred);
+                return self.find_mine_once_classified(spec, near, avoid, radius, true, require_full_footprint, preferred);
             }
             lay.info.insert("site_score".into(), json!(score));
             lay.info.insert("cluster_box".into(), json!(bx));
@@ -2280,6 +2333,7 @@ impl Supplier {
             lay.info.insert("nest_dist".into(), if best_nd.is_infinite() { Value::Null } else { json!(py_round0(best_nd)) });
             return Ok(lay);
         }
+        let had_far = far.is_some();
         if let Some((_, f_nd, f_score, mut m, f_box, f_demo)) = far.filter(|_| radius == MINE_RADIUS) {
             m.info.insert("site_score".into(), json!(f_score));
             m.info.insert("cluster_box".into(), json!(f_box));
@@ -2293,10 +2347,14 @@ impl Supplier {
             return Ok(m);
         }
         if can_generate && self.c.ensure_chunks(near.0 - gen_r, near.1 - gen_r, near.0 + gen_r, near.1 + gen_r) > 0 {
-            return self.find_mine_once(spec, near, avoid, radius, true, require_full_footprint, preferred);
+            return self.find_mine_once_classified(spec, near, avoid, radius, true, require_full_footprint, preferred);
         }
+        let kind = if had_far { FallbackKind::Route } else { FallbackKind::Space };
         let tr = if tried.is_empty() { "(无)".to_string() } else { format!("[{}]", tried.iter().map(|s| py_str_repr(s)).collect::<Vec<_>>().join(", ")) };
-        Err(supply_err(format!("{} 矿簇 {} 里放不下 {} 台采矿机的矿场（地形/别的矿/建筑）", spec.resource, tr, spec.drills)))
+        Err(MineSearchErr::new(
+            kind,
+            supply_err(format!("{} 矿簇 {} 里放不下 {} 台采矿机的矿场（地形/别的矿/建筑）", spec.resource, tr, spec.drills)),
+        ))
     }
 
     /// 出口格往外（不穿过矿场自己）至少连着 EXIT_MIN 格空地，或者能走到搜索窗口边上。
@@ -3716,7 +3774,7 @@ impl Supplier {
                     }
                     let throughput=data.belts[belt].items_per_s;
                     let comparing = candidate.is_some() || tap.is_some();
-                    let extra_r = if !comparing && opt.tappable && (is_fuel(item) || solid) {
+                    let extra_r = if opt.tappable && (is_fuel(item) || solid) {
                         opt.reserve.get(item).copied().unwrap_or(0.).min((throughput-r).max(0.))
                     } else { 0.0 };
                     let use_drill = self.drill_for(item, &opt.drill);
@@ -6516,6 +6574,7 @@ mod fulgora_scrap_lifetime_tests {
         assert_eq!(m.info["cluster_box"], json!([10, 0, 34, 24]));
         assert_eq!(m.info["planned_source"], json!([122, 12]));
         assert!(m.info["source_fallback"].as_str().unwrap().contains("50"));
+        assert_eq!(m.info["fallback_kind"], json!("reserve"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -6662,6 +6721,126 @@ mod fulgora_scrap_lifetime_tests {
             .branch(ore, 1.5, field, (0, 26), W, &[], &TS::default(), "transport-belt", None, 200)
             .expect("pruned root job must not raise BridgeError");
         assert_eq!(pruned.as_ref().map(|b| b.root.as_str()), Some("p11:s13:in"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn space_fallback_for_large_mine_keeps_planned_cluster_for_smaller_inlet() {
+        let mut scans = ScrapScans::iron();
+        // Planned cluster A: 12x12 patch (fits 4 drills, cannot fit 19 drills), abundant 50h reserve.
+        for x in 10..22 {
+            for y in 0..12 {
+                scans.ore.insert((x, y), 35000);
+            }
+        }
+        // Backup cluster B: 44x44 patch (easily fits 19 drills), abundant 50h reserve.
+        for x in 120..164 {
+            for y in 0..44 {
+                scans.ore.insert((x, y), 3000);
+            }
+        }
+        scans.clusters = vec![
+            cluster("iron-ore", [10, 0, 22, 12], 5_000_000, (16., 6.)),
+            cluster("iron-ore", [120, 0, 164, 44], 5_000_000, (142., 22.)),
+        ];
+        let dir = std::env::temp_dir().join(format!("fai-space-fb-{}", std::process::id()));
+        let store = crate::world::WorldStore::new(&dir, "nauvis");
+        let mut tx = crate::world::WorldTransaction::new("planned small patch + large backup");
+        tx.district_data_updates.insert(
+            "_nauvis_district_plan".into(),
+            json!({
+                "sites":{"bus-orbit":{"feeds":{"iron-ore":{
+                    "source":[16,6],"cluster_box":[10,0,22,12],"rate":11.25
+                }}}}
+            }),
+        );
+        store.commit_tx(&tx, None).unwrap();
+        let ctx = scans.context_with_store(Some(store)).with_district("bus-orbit");
+        let mut s = Supplier::new(ctx).unwrap();
+        let ore = "iron-ore";
+
+        // 19-drill demand cannot fit on planned cluster A -> falls back to B with fallback_kind="space".
+        s.use_district_sources(None);
+        let r1 = s.supply(
+            "p11:s4:in", &[ore.into()], (0, 30), W, 9.375, None, &[(0, 30)],
+            "instant", "transport-belt", "small-electric-pole", SupplyOpts::default(),
+        ).unwrap();
+        assert_eq!(r1["ok"], true, "{r1}");
+        assert_eq!(s.recs["p11:s4:in"].mines[0]["cluster_box"], json!([120, 0, 164, 44]));
+        assert_eq!(s.recs["p11:s4:in"].mines[0]["fallback_kind"], json!("space"));
+        assert!(!s.recs["p11:s4:in"].mines[0]["source_fallback"].is_null());
+
+        // Subsequent 4-drill demand must still target and build on the original planned cluster A.
+        s.use_district_sources(None);
+        assert_eq!(s.planned_sources[ore].patch, Some(crate::core::BoxI::new(10, 0, 22, 12)));
+        let r2 = s.supply(
+            "p12:s2:in", &[ore.into()], (0, 6), W, 1.875, None, &[(0, 0)],
+            "instant", "transport-belt", "small-electric-pole", SupplyOpts::default(),
+        ).unwrap();
+        assert_eq!(r2["ok"], true, "{r2}");
+        assert_eq!(s.recs["p12:s2:in"].mines[0]["cluster_box"], json!([10, 0, 22, 12]));
+        assert!(s.recs["p12:s2:in"].mines[0]["source_fallback"].is_null());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn direct_win_while_comparing_still_builds_reserved_drills() {
+        let mut scans = ScrapScans::iron();
+        for x in 110..134 {
+            for y in 0..24 {
+                scans.ore.insert((x, y), 10000);
+            }
+        }
+        scans.clusters = vec![cluster("iron-ore", [110, 0, 134, 24], 5_000_000, (122., 12.))];
+        let dir = std::env::temp_dir().join(format!("fai-cmp-res-{}", std::process::id()));
+        let store = crate::world::WorldStore::new(&dir, "nauvis");
+        let mut tx = crate::world::WorldTransaction::new("planned coal-like shared field");
+        tx.district_data_updates.insert(
+            "_nauvis_district_plan".into(),
+            json!({
+                "sites":{"bus-orbit":{"feeds":{"iron-ore":{
+                    "source":[122,12],"cluster_box":[110,0,134,24],"rate":1.31
+                }}}}
+            }),
+        );
+        store.commit_tx(&tx, None).unwrap();
+        let ctx = scans.context_with_store(Some(store)).with_district("bus-orbit");
+        let mut s = Supplier::new(ctx).unwrap();
+        let ore = "iron-ore";
+
+        // First root on the west side with spare capacity (2 drills = 1.0/s, load = 0.675/s, spare = 0.325/s).
+        s.use_district_sources(None);
+        let root_opts = SupplyOpts {
+            reserve: IndexMap::from([(ore.into(), 0.325)]),
+            ..Default::default()
+        };
+        let r1 = s.supply(
+            "p11:s13:in", &[ore.into()], (0, 12), W, 0.675, None, &[(0, 0)],
+            "instant", "transport-belt", "small-electric-pole", root_opts,
+        ).unwrap();
+        assert_eq!(r1["ok"], true, "{r1}");
+        assert_eq!(s.recs["p11:s13:in"].mines[0]["drills"], 2);
+
+        // Second inlet right beside the east edge of the cluster: tap is feasible (comparing=true),
+        // direct leg wins by distance, and the new direct root must include reserve (0.068 + 0.5675 -> 2 drills).
+        s.use_district_sources(None);
+        let fields = s.tap_fields(ore, 0.068, (146, 12)).unwrap();
+        assert!(!fields.is_empty(), "expected tappable root field");
+        let cand = s.branch(ore, 0.068, fields[0], (146, 12), E, &[], &TS::default(), "transport-belt", None, i64::MAX).unwrap();
+        assert!(cand.is_some(), "expected comparing=true branch candidate before direct comparison");
+        let cmp_opts = SupplyOpts {
+            reserve: IndexMap::from([(ore.into(), 0.5675)]),
+            ..Default::default()
+        };
+        let r2 = s.supply(
+            "p12:s2:in", &[ore.into()], (146, 12), E, 0.068, None, &[(146, 0)],
+            "instant", "transport-belt", "small-electric-pole", cmp_opts,
+        ).unwrap();
+        assert_eq!(r2["ok"], true, "{r2}");
+        let m2 = &s.recs["p12:s2:in"].mines[0];
+        assert!(m2["tap"].is_null(), "expected direct win over tap, got {m2}");
+        assert_eq!(m2["drills"], 2, "direct root must include extra_r reserve when comparing=true: {m2}");
+        assert!(s.recs["p12:s2:in"].feeds[ore].cap >= 1.0 - 1e-6);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

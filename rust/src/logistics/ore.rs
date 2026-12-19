@@ -55,6 +55,13 @@ pub(crate) fn site<'a>(s: &'a WorldSnapshot, id: &str) -> Option<&'a Json> {
     })
 }
 
+fn shifts_district_source(m: &Json) -> bool {
+    if m["source_fallback"].is_null() {
+        return false;
+    }
+    !matches!(m["fallback_kind"].as_str(), Some("space"))
+}
+
 fn promised(s: &WorldSnapshot, id: &str, item: &str) -> Option<Source> {
     let f = &site(s, id)?["feeds"][item];
     let rate = f["rate"].as_f64()?;
@@ -75,7 +82,7 @@ fn promised(s: &WorldSnapshot, id: &str, item: &str) -> Option<Source> {
             // for the field boundary.
             if !mines
                 .iter()
-                .any(|m| m["item"] == item && !m["source_fallback"].is_null())
+                .any(|m| m["item"] == item && shifts_district_source(m))
             {
                 continue;
             }
@@ -407,5 +414,47 @@ mod reservation_tests {
         assert_eq!(power_claims(&s, b, &data), 2.);
         s.plans["p4"].status = "abandoned".into();
         assert_eq!(power_claims(&s, b, &data), 1.);
+    }
+
+    #[test]
+    fn space_fallback_keeps_district_target_while_reserve_and_route_shift_it() {
+        let mut s = WorldSnapshot::default();
+        let data = crate::rules::gamedata::bundled_space_age();
+        let original = BoxI::new(0, 0, 32, 32);
+        let alt = BoxI::new(200, 200, 240, 240);
+        s.district_data.insert(
+            super::super::reserve::PLAN.into(),
+            json!({
+                "sites":{"orbit":{"feeds":{"copper-ore":{"source":[16,16],"cluster_box":original,"rate":11.25}}}}
+            }),
+        );
+        s.district_data.insert(
+            "_logistics_supply:orbit".into(),
+            json!({
+                "p11:s4":{"feeds":{"copper-ore":{"load":9.375}},"mines":[{
+                    "item":"copper-ore","at":[210,210],"cluster_box":alt,
+                    "source_fallback":"cannot fit 19 drills","fallback_kind":"space"
+                }]}
+            }),
+        );
+        let kept = planned(&s, "orbit");
+        assert_eq!(kept["copper-ore"].patch, Some(original));
+        assert!((kept["copper-ore"].rate - 1.875).abs() < 1e-9);
+        assert!((booked(&s, "other", "copper-ore", None, original, &data) - 1.875).abs() < 1e-9);
+        assert!((booked(&s, "other", "copper-ore", None, alt, &data) - 9.375).abs() < 1e-9);
+
+        for kind in ["reserve", "route"] {
+            s.district_data.insert(
+                "_logistics_supply:orbit".into(),
+                json!({
+                    "p11:s4":{"feeds":{"copper-ore":{"load":9.375}},"mines":[{
+                        "item":"copper-ore","at":[210,210],"cluster_box":alt,
+                        "source_fallback":"shifted","fallback_kind":kind
+                    }]}
+                }),
+            );
+            let moved = planned(&s, "orbit");
+            assert_eq!(moved["copper-ore"].patch, Some(alt), "kind={kind}");
+        }
     }
 }
