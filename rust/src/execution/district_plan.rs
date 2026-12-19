@@ -22,7 +22,9 @@ use std::sync::Arc;
 const BLUE: &str = "bus-nauvis-blue";
 const MILITARY: &str = "bus-nauvis-military";
 const ORBIT: &str = "bus-nauvis-orbit";
-const IDS: [&str; 3] = [ORBIT, BLUE, MILITARY];
+mod cost;
+mod distance;
+pub(super) const IDS: [&str; 3] = [BLUE, MILITARY, ORBIT];
 const RAW: [&str; 6] = [
     "iron-ore",
     "copper-ore",
@@ -36,6 +38,10 @@ type Rates = BTreeMap<String, f64>;
 struct Sources {
     points: BTreeMap<String, Vec<Tile>>,
     fields: Vec<Field>,
+    amounts: BTreeMap<(String, Tile), u64>,
+    bounds: BTreeMap<(String, Tile), BoxI>,
+    book: Option<cost::Book>,
+    ports: BTreeMap<String, cost::Ports>,
 }
 
 struct Field {
@@ -65,6 +71,53 @@ fn oil_fields(wells: &[(i64, i64, f64)]) -> Vec<Field> {
 }
 
 impl Sources {
+    // Parent loads already include their branches. Charging each child
+    // separately would reserve the same part of a mixed belt twice.
+    fn account_for_existing(&mut self, data: &IndexMap<String, Json>) {
+        let mut used = BTreeMap::new();
+        for (key, rows) in data {
+            if !key.starts_with("_logistics_supply:") {
+                continue;
+            }
+            let Some(rows) = rows.as_object() else {
+                continue;
+            };
+            for row in rows.values() {
+                let Some(mines) = row["mines"].as_array() else {
+                    continue;
+                };
+                for mine in mines {
+                    let Some(item) = mine["item"].as_str() else {
+                        continue;
+                    };
+                    let feed = &row["feeds"][item];
+                    if !feed["parent"].is_null() {
+                        continue;
+                    }
+                    let Some(load) = feed["load"].as_f64() else {
+                        continue;
+                    };
+                    let Ok(at) = serde_json::from_value::<Tile>(mine["at"].clone()) else {
+                        continue;
+                    };
+                    let nearest = self
+                        .bounds
+                        .iter()
+                        .filter(|((name, _), b)| name == item && b.expanded(4).contains_tile(at))
+                        .min_by_key(|((_, p), _)| distance(*p, at));
+                    if let Some((key, _)) = nearest {
+                        *used.entry(key.clone()).or_insert(0.) += load;
+                    }
+                }
+            }
+        }
+        for (k, rate) in used {
+            if let Some(n) = self.amounts.get_mut(&k) {
+                *n = n.saturating_sub(cost::reserve_for(rate))
+            }
+        }
+    }
+
     fn oil(&self, inlet: Tile, rate: f64) -> impl Iterator<Item = OilSupply> + '_ {
         let reserved = rate * MARGIN;
         self.fields
@@ -94,11 +147,18 @@ impl<const N: usize> From<[(String, Vec<Tile>); N]> for Sources {
         Self {
             points,
             fields: oil_fields(&wells),
+            ..Self::default()
         }
     }
 }
 
+#[cfg(test)]
 fn requirements(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<Rates> {
+    Ok(forecast(id, data, tech)?.0)
+}
+
+fn forecast(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<(Rates, cost::Ports)> {
+    let mut platform_start = usize::MAX;
     use super::planning::forecast_inputs;
     let inputs = if id == ORBIT {
         let rocket = IndexMap::from([("rocket-part".into(), 0.15)]);
@@ -109,6 +169,7 @@ fn requirements(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<Rate
             } else {
                 prepare_starter_ground_supply("science", 900., 10, "nauvis")?
             };
+        platform_start = ports.len();
         ports.extend(forecast_inputs(
             data,
             tech,
@@ -140,12 +201,14 @@ fn requirements(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<Rate
         forecast_inputs(data, tech, furnace, &goals, None, id == BLUE)?
     };
     let mut rates: Rates = RAW.into_iter().map(|k| (k.into(), 0.)).collect();
-    for (item, rate) in inputs {
+    let mut ports = cost::Ports::new();
+    for (i, (item, rate)) in inputs.into_iter().enumerate() {
         if let Some(total) = rates.get_mut(&item) {
             *total += rate;
+            cost::add_ports(&mut ports, id, &item, rate, i >= platform_start);
         }
     }
-    Ok(rates)
+    Ok((rates, ports))
 }
 
 fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources> {
@@ -154,8 +217,7 @@ fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources>
     for item in RAW {
         let sites = match item {
             "water" => {
-                // Keep one pump-compatible shore per half chunk.
-                let mut shore = BTreeMap::new();
+                let mut shore = Vec::new();
                 for (i, &c) in grid.cells.iter().enumerate() {
                     if c != b'~' {
                         continue;
@@ -169,13 +231,11 @@ fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources>
                         ((x, y + 1), N),
                     ] {
                         if pump_tile_ok(grid, t, d) {
-                            shore
-                                .entry((x.div_euclid(16), y.div_euclid(16)))
-                                .or_insert(t);
+                            shore.push(t);
                         }
                     }
                 }
-                shore.into_values().collect()
+                shore
             }
             CRUDE => {
                 let wells = FluidSupplier::new(ctx.clone(), &mut sup).survey(center)?;
@@ -186,10 +246,16 @@ fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources>
                 .clusters(item, center, 768)?
                 .iter()
                 .filter_map(|c| {
-                    Some((
+                    let center = (
                         c["center"]["x"].as_f64()?.round() as i64,
                         c["center"]["y"].as_f64()?.round() as i64,
-                    ))
+                    );
+                    let amount = c["amount"].as_u64()?;
+                    let [l, t, r, b]: [i64; 4] = serde_json::from_value(c["box"].clone()).ok()?;
+                    let key = (item.to_owned(), center);
+                    out.amounts.insert(key.clone(), amount);
+                    out.bounds.insert(key, BoxI::new(l, t, r, b));
+                    Some(center)
                 })
                 .collect(),
         };
@@ -203,6 +269,10 @@ struct Feed {
     source: Tile,
     inlet: Tile,
     rate: f64,
+    #[serde(default)]
+    quote: Option<cost::Choice>,
+    #[serde(skip)]
+    alternatives: Vec<cost::Choice>,
 }
 
 fn detour(a: Tile, b: Tile, rect: BoxI) -> i64 {
@@ -253,6 +323,12 @@ struct Site {
     feeds: BTreeMap<String, Feed>,
     #[serde(default)]
     detour_cost: f64,
+    #[serde(default)]
+    anchors: Vec<Tile>,
+    #[serde(default)]
+    direct: bool,
+    #[serde(default)]
+    wire: u16,
 }
 
 impl Site {
@@ -269,7 +345,10 @@ impl Site {
     fn surcharge(&self, other: &Site) -> f64 {
         self.feeds
             .values()
-            .map(|f| f.rate * detour(f.source, f.inlet, other.area) as f64)
+            .map(|f| {
+                f.quote.as_ref().map_or(1, |q| q.lines) as f64
+                    * detour(f.source, f.inlet, other.area) as f64
+            })
             .sum()
     }
 }
@@ -278,61 +357,128 @@ fn distance(a: Tile, b: Tile) -> i64 {
     (a.0 - b.0).abs() + (a.1 - b.1).abs()
 }
 
-fn site(id: &str, at: Tile, width: i64, main: Tile, rates: &Rates, sources: &Sources) -> Site {
+#[cfg(test)]
+fn site(id: &str, at: Tile, width: i64, _main: Tile, rates: &Rates, sources: &Sources) -> Site {
+    priced(id, at, width, rates, sources, None).unwrap()
+}
+
+fn priced(
+    id: &str,
+    at: Tile,
+    width: i64,
+    rates: &Rates,
+    sources: &Sources,
+    field: Option<Tile>,
+) -> Option<Site> {
     let (x, y) = at;
     let area = BoxI::new(x - 12, y - 36, x + reserve::width(id), y + 60);
-    let middle = (x + width / 2, y);
-    let bus = distance(middle, main);
-    let mut distances = BTreeMap::from([("bus-main".into(), bus)]);
-    let mut cost = 0.;
-    let mut oil = None;
-    let mut feeds = BTreeMap::new();
-    for (item, rate) in rates {
-        if *rate <= 0. {
-            continue;
-        }
-        // The orbital refinery is the first module. Other lines draw along the bus.
-        let inlet = if id == ORBIT && item == "crude-oil" {
-            at
-        } else {
-            middle
-        };
-        let source = if item == CRUDE {
-            let selected = sources
-                .oil(inlet, *rate)
-                .min_by_key(|f| distance(f.nearest, inlet))
-                .expect("oil capacity checked before enumerating origins");
-            let tile = selected.nearest;
-            oil = Some(selected);
-            tile
-        } else {
-            *sources.points[item]
-                .iter()
-                .min_by_key(|&&p| distance(p, inlet))
-                .expect("surveyed source")
-        };
-        feeds.insert(
-            item.clone(),
-            Feed {
-                source,
-                inlet,
-                rate: *rate,
-            },
-        );
-        let d = distance(source, inlet);
-        distances.insert(item.clone(), d);
-        cost += rate * (d + bus) as f64;
-    }
-    Site {
+    let (wire, anchors) = match &sources.book {
+        Some(book) => book.connect(id, at)?,
+        None => (0, vec![]),
+    };
+    let mut s = Site {
         origin: at,
         area,
         dry_width: width,
         checked_x_tiles: 0,
-        cost,
-        distances,
-        oil,
-        feeds,
+        cost: 0.1 * wire as f64,
+        distances: BTreeMap::new(),
+        oil: None,
+        feeds: BTreeMap::new(),
         detour_cost: 0.,
+        anchors,
+        direct: sources.book.is_none(),
+        wire,
+    };
+    for (item, &rate) in rates {
+        if rate <= 0. {
+            continue;
+        }
+        let mut inlet = if id == ORBIT && item == CRUDE {
+            at
+        } else {
+            (x + width / 2, y)
+        };
+        let mut alternatives = vec![];
+        let mut oil_field = field;
+        let mut quote = None;
+        if let Some(book) = &sources.book {
+            let ports = &sources.ports[id][item];
+            inlet = (x + ports[0].at.0, y + ports[0].at.1);
+            let mut choices = book.quote(sources, at, item, rate, ports, field);
+            let first = choices.first()?.clone();
+            if item == CRUDE {
+                oil_field = Some(first.source)
+            }
+            if first.amount.is_some() {
+                choices.remove(0);
+                alternatives = choices
+            }
+            quote = Some(first);
+        }
+        let source = if item == CRUDE {
+            let selected = sources
+                .oil(inlet, rate)
+                .filter(|o| oil_field.is_none_or(|k| k == o.field))
+                .min_by_key(|o| distance(o.nearest, inlet))?;
+            let nearest = selected.nearest;
+            s.oil = Some(selected);
+            nearest
+        } else if let Some(q) = quote.as_ref().filter(|q| q.amount.is_some()) {
+            q.source
+        } else if item == "water" && sources.book.is_some() {
+            // Resolve the individual water root only for retained candidates.
+            inlet
+        } else {
+            *sources.points[item]
+                .iter()
+                .min_by_key(|&&p| distance(p, inlet))?
+        };
+        let d = distance(source, inlet);
+        s.cost += quote.as_ref().map_or(d as f64, cost::Choice::price);
+        s.distances.insert(item.clone(), d);
+        s.feeds.insert(
+            item.clone(),
+            Feed {
+                source,
+                inlet,
+                rate,
+                quote,
+                alternatives,
+            },
+        );
+    }
+    Some(s)
+}
+
+impl Site {
+    fn allocate(&mut self, picked: &[Site]) -> bool {
+        for (item, f) in &mut self.feeds {
+            let Some(q) = f.quote.as_ref().filter(|q| q.amount.is_some()) else {
+                continue;
+            };
+            let fits = |v: &cost::Choice| {
+                let used = picked
+                    .iter()
+                    .filter_map(|s| s.feeds.get(item))
+                    .filter(|a| a.source == v.source)
+                    .map(|a| a.rate)
+                    .sum::<f64>();
+                v.fits(used + f.rate) && !picked.iter().any(|s| s.area.contains_tile(v.source))
+            };
+            if fits(q) {
+                continue;
+            }
+            let Some(alt) = f.alternatives.iter().find(|v| fits(v)) else {
+                return false;
+            };
+            self.cost += alt.price() - q.price();
+            f.source = alt.source;
+            self.distances
+                .insert(item.clone(), distance(f.inlet, f.source));
+            f.quote = Some(alt.clone());
+        }
+        true
     }
 }
 
@@ -553,7 +699,17 @@ fn candidates(
                 continue;
             }
             let key = (x.div_euclid(32), y.div_euclid(32));
-            let trial = site(id, (x, y), width as i64, main, rates, sources);
+            if !cost::in_radius(
+                main,
+                (x, y),
+                id,
+                sources.book.as_ref().and_then(|b| b.radius),
+            ) {
+                continue;
+            }
+            let Some(mut trial) = priced(id, (x, y), width as i64, rates, sources, None) else {
+                continue;
+            };
             if !eligible(&trial) {
                 continue;
             }
@@ -561,7 +717,12 @@ fn candidates(
                 if !expansion.fits(plain, i, j + 36) {
                     continue;
                 }
-                let mut trial = trial;
+                if let Some(book) = &sources.book {
+                    trial.direct = book.direct(&trial);
+                    if id == BLUE && !trial.direct {
+                        continue;
+                    }
+                }
                 trial.checked_x_tiles = plain.count(&plain.unknown, i, j, east);
                 best.insert(key, trial);
             }
@@ -580,12 +741,13 @@ fn candidates(
                 .oil(inlet, rates[CRUDE])
                 .filter(|f| f.field != first.field)
             {
-                let mut other = s.clone();
-                let d = distance(inlet, alt.nearest);
-                other.cost += rates[CRUDE] * (d - s.distances[CRUDE]) as f64;
-                other.distances.insert(CRUDE.into(), d);
-                other.feeds.get_mut(CRUDE).unwrap().source = alt.nearest;
-                other.oil = Some(alt);
+                let Some(mut other) =
+                    priced(id, s.origin, s.dry_width, rates, sources, Some(alt.field))
+                else {
+                    continue;
+                };
+                other.direct = s.direct;
+                other.checked_x_tiles = s.checked_x_tiles;
                 if eligible(&other) {
                     options.push(other);
                 }
@@ -593,30 +755,51 @@ fn candidates(
         }
         options.push(s);
     }
+    for option in &mut options {
+        if let Some(f) = option.feeds.get_mut("water") {
+            if let Some(&tap) = sources.points["water"]
+                .iter()
+                .min_by_key(|&&p| distance(p, f.inlet))
+            {
+                f.source = tap;
+                if let Some(q) = &mut f.quote {
+                    q.source = tap;
+                }
+                option
+                    .distances
+                    .insert("water".into(), distance(tap, f.inlet));
+            }
+        }
+    }
     options.sort_by(|a, b| a.cost.total_cmp(&b.cost).then(a.origin.cmp(&b.origin)));
     Ok(options)
 }
 
 fn choose(groups: &[Vec<Site>]) -> Option<Vec<Site>> {
-    fn visit<'a>(
-        groups: &'a [Vec<Site>],
-        picked: &mut Vec<&'a Site>,
+    fn visit(
+        groups: &[Vec<Site>],
+        picked: &mut Vec<Site>,
         cost: f64,
         best: &mut Option<(f64, Vec<Site>)>,
     ) {
         let Some((group, rest)) = groups.split_first() else {
-            *best = Some((cost, picked.iter().map(|s| (*s).clone()).collect()));
+            if best.as_ref().is_none_or(|v| cost < v.0) {
+                *best = Some((cost, picked.clone()))
+            }
             return;
         };
+        let floor = rest
+            .iter()
+            .map(|g| g.first().map_or(f64::INFINITY, |v| v.cost))
+            .sum::<f64>();
         for s in group {
-            if best.as_ref().is_some_and(|v| cost + s.cost >= v.0) {
+            if best.as_ref().is_some_and(|v| cost + s.cost + floor >= v.0) {
                 break;
             }
-            if picked.iter().any(|p| {
-                p.area.expanded(4).overlaps(&s.area)
-                    || p.source_inside(s.area)
-                    || s.source_inside(p.area)
-            }) {
+            if picked
+                .iter()
+                .any(|p| p.area.expanded(4).overlaps(&s.area) || p.source_inside(s.area))
+            {
                 continue;
             }
             if let Some(oil) = &s.oil {
@@ -630,9 +813,19 @@ fn choose(groups: &[Vec<Site>]) -> Option<Vec<Site>> {
                     continue;
                 }
             }
-            let extra: f64 = picked.iter().map(|p| p.surcharge(s) + s.surcharge(p)).sum();
+            if !s.direct && !picked.iter().any(|p| cost::reaches(&s.anchors, &p.anchors)) {
+                continue;
+            }
+            let mut s = s.clone();
+            if !s.allocate(picked) || picked.iter().any(|p| s.source_inside(p.area)) {
+                continue;
+            }
+            let extra: f64 = picked
+                .iter()
+                .map(|p| p.surcharge(&s) + s.surcharge(p))
+                .sum();
             let next = cost + s.cost + extra;
-            if best.as_ref().is_some_and(|v| next >= v.0) {
+            if best.as_ref().is_some_and(|v| next + floor >= v.0) {
                 continue;
             }
             picked.push(s);
@@ -724,11 +917,12 @@ fn solve(
     main: Tile,
     ids: &[&str],
     obstacles: &[BoxI],
-    survey: &Survey,
+    survey: &mut Survey,
 ) -> Result<Json> {
     let mut rates = BTreeMap::new();
     for &id in ids {
-        let r = requirements(id, &ctx.data(), &ctx.tech())?;
+        let (r, ports) = forecast(id, &ctx.data(), &ctx.tech())?;
+        survey.sources.ports.insert(id.to_owned(), ports);
         for (item, rate) in &r {
             if *rate <= 0. {
                 continue;
@@ -749,10 +943,6 @@ fn solve(
         rates.insert(id, r);
     }
     pick_sites(main, ids, obstacles, survey, &rates)
-}
-
-fn dry_penalty(widest: usize, width: usize) -> f64 {
-    (widest - width) as f64 * 10.
 }
 
 fn pick_sites(
@@ -778,12 +968,8 @@ fn pick_sites(
                 if tiers[..index].contains(&width) {
                     continue;
                 }
-                let mut options =
-                    candidates(id, survey, capped, obstacles, main, &rates[id], width)?;
+                let options = candidates(id, survey, capped, obstacles, main, &rates[id], width)?;
                 any |= !options.is_empty();
-                for s in &mut options {
-                    s.cost += dry_penalty(tiers[0], width);
-                }
                 bins.insert((id, width), options);
             }
             if capped && !any {
@@ -847,11 +1033,10 @@ fn select_or_replan(
     scan: impl FnOnce(BoxI) -> Result<Grid>,
     replan: impl FnOnce() -> Result<Json>,
 ) -> Result<(Option<Tile>, Option<Json>)> {
-    let known = IDS.contains(&id);
+    if !IDS.contains(&id) {
+        return Ok((None, None));
+    }
     let reason = if let Some(p) = previous {
-        if !known {
-            return Ok((None, None));
-        }
         match serde_json::from_value::<Site>(p["sites"][id].clone()) {
             Ok(s)
                 if s.area
@@ -883,9 +1068,9 @@ fn select_or_replan(
     if let Some(changes) = plan["transitions"].as_array() {
         history.extend(changes.iter().cloned());
     }
-    history.push(json!({"trigger":id,"reason":reason,"level":plan["level"],"sites":plan["sites"],"cost":plan["cost"],"rates":plan["rates"],"elapsed_s":plan["elapsed_s"],"rank":plan["rank"],"attempts":plan["attempts"]}));
+    history.push(json!({"trigger":id,"reason":reason,"level":plan["level"],"sites":plan["sites"],"cost":plan["cost"],"rates":plan["rates"],"elapsed_s":plan["elapsed_s"],"survey_s":plan["survey_s"],"distance_table_s":plan["distance_table_s"],"search_s":plan["search_s"],"rank":plan["rank"],"attempts":plan["attempts"]}));
     plan["history"] = Json::Array(history);
-    let at = if known && plan["level"] != 3 {
+    let at = if plan["level"] != 3 {
         Some(serde_json::from_value(plan["sites"][id]["origin"].clone())?)
     } else {
         None
@@ -916,7 +1101,7 @@ pub(super) fn origin(
         )
     })?;
     let Some(main) = main else { return Ok(None) };
-    if remaining.is_empty() || (IDS.contains(&id) && !remaining.contains(&id)) {
+    if remaining.is_empty() || !remaining.contains(&id) {
         return Ok(None);
     }
     let (at, update) = select_or_replan(
@@ -925,10 +1110,36 @@ pub(super) fn origin(
         &obstacles,
         |b| ctx.scan_grid(b.x0, b.y0, b.x1, b.y1),
         || {
-            let survey = Survey::scan(ctx, main)?;
-            with_fallback(id, &remaining, |ids| {
-                solve(ctx, main, ids, &obstacles, &survey)
-            })
+            let t = std::time::Instant::now();
+            let mut survey = Survey::scan(ctx, main)?;
+            let roots = super::power::ready_poles_near(ctx, main, 2048.)?;
+            ctx.with_snap(|s| survey.sources.account_for_existing(&s.district_data));
+            let radius = cost::radius(
+                ctx.capability_profile(None, None)
+                    .requires_walkable_corridor,
+                ctx.perception.enemies_disabled(surface),
+                std::env::var("FAI_NAUVIS_DISTRICT_RADIUS")
+                    .ok()
+                    .and_then(|s| s.parse().ok()),
+            );
+            let survey_s = t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            survey.sources.book = Some(cost::Book::new(
+                &survey.grid,
+                &survey.sources,
+                roots,
+                radius,
+            )?);
+            let distance_table_s = t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            let mut p = with_fallback(id, &remaining, |ids| {
+                solve(ctx, main, ids, &obstacles, &mut survey)
+            })?;
+            p["search_s"] = json!(t.elapsed().as_secs_f64());
+            p["radius"] = json!(radius);
+            p["survey_s"] = json!(survey_s);
+            p["distance_table_s"] = json!(distance_table_s);
+            Ok(p)
         },
     )?;
     if let Some(plan) = update {
@@ -1185,19 +1396,19 @@ mod tests {
     }
 
     #[test]
-    fn dry_strip_penalty_keeps_the_wider_near_tie() {
+    fn equal_cost_prefers_wider_strip() {
         let mut grid = Grid::new(0, -8, 640, 96);
         grid.cells.fill(b'.');
         let survey = Survey {
             plain: Plain::new(&grid),
             grid,
             existing: vec![],
-            sources: Sources::from([("iron-ore".into(), vec![(150, 36)])]),
+            sources: Sources::from([("iron-ore".into(), vec![(320, 36)])]),
         };
         let rates = BTreeMap::from([(ORBIT, Rates::from([("iron-ore".into(), 1.)]))]);
         let p = pick_sites((150, 36), &[ORBIT], &[], &survey, &rates).unwrap();
         assert_eq!(p["rank"], 1);
-        assert_eq!(p["cost"], 900.);
+        assert_eq!(p["cost"], 0.);
     }
 
     #[test]
@@ -1292,7 +1503,7 @@ mod tests {
         let only = choose(&[vec![orbit.clone()], vec![south.clone()]]).unwrap();
         // The dry strip midpoint (-3,227) can skirt the west edge in
         // 278 extra steps. The actual stone port above needs 416 via the east.
-        assert_eq!(only[1].detour_cost, 278. * 2.5);
+        assert_eq!(only[1].detour_cost, 278.);
         let north = military(-351);
         assert!(south.cost < north.cost && north.cost < only[1].cost);
         let best = choose(&[vec![south, north], vec![orbit]]).unwrap();
@@ -1323,7 +1534,7 @@ mod tests {
                 340,
                 main,
                 &Rates::from([("iron-ore".into(), 1.)]),
-                &Sources::from([("iron-ore".into(), vec![(0, -150)])]),
+                &Sources::from([("iron-ore".into(), vec![(-250, -150)])]),
             )
         };
         (
@@ -1441,6 +1652,58 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_bus_never_attempts_planning() {
+        for id in ["bus-main", "bus-late-science", "bus-unknown"] {
+            let (at, update) =
+                select_or_replan(None, id, &[], |_| panic!("scan"), || panic!("solve")).unwrap();
+            assert!(at.is_none() && update.is_none());
+        }
+    }
+
+    #[test]
+    fn power_relays_only_use_previously_connected_sites() {
+        let (mut a, mut b, _, _) = fixture();
+        a.anchors = vec![(0, 0)];
+        b.anchors = vec![(320, 240)];
+        b.direct = false;
+        assert!(choose(&[vec![b.clone()], vec![a.clone()]]).is_none());
+        assert!(choose(&[vec![a.clone()], vec![b.clone()]]).is_some());
+        b.anchors[0].1 += 1;
+        assert!(choose(&[vec![a], vec![b]]).is_none());
+    }
+
+    #[test]
+    fn shared_ore_is_reserved_for_fifty_hours_and_reassigned() {
+        let mk = |x| cost::Choice {
+            source: (x, -1000),
+            amount: Some(360_000),
+            length: x as u32,
+            fill: 0,
+            lines: 1,
+            platform_lines: 0,
+        };
+        let mut a = site(
+            BLUE,
+            (0, 0),
+            300,
+            (0, 0),
+            &Rates::from([("coal".into(), 1.)]),
+            &Sources::from([("coal".into(), vec![(42, -1000)])]),
+        );
+        let mut b = a.clone();
+        let f = b.feeds.get_mut("coal").unwrap();
+        f.quote = Some(mk(42));
+        f.alternatives = vec![mk(132)];
+        assert!(b.allocate(&[a.clone()]));
+        assert_eq!(b.feeds["coal"].source, (42, -1000));
+        a.feeds.get_mut("coal").unwrap().rate = 1.001;
+        let price = b.cost;
+        assert!(b.allocate(&[a]));
+        assert_eq!(b.feeds["coal"].source, (132, -1000));
+        assert_eq!(b.cost - price, 90.);
+    }
+
+    #[test]
     fn plan_uses_recipe_flows_including_platform_cargo() {
         let data = crate::rules::gamedata::bundled_space_age();
         let tech = TechState::from_export(
@@ -1451,7 +1714,10 @@ mod tests {
             }),
             &json!({}),
         );
-        let orbit = requirements(ORBIT, &data, &tech).unwrap();
+        let (orbit, ports) = forecast(ORBIT, &data, &tech).unwrap();
+        assert_eq!(ports[CRUDE].len(), 4);
+        assert_eq!(ports["water"].len(), 13);
+        assert_eq!(ports["water"].iter().filter(|p| p.platform).count(), 5);
         let blue = requirements(BLUE, &data, &tech).unwrap();
         let military = requirements(MILITARY, &data, &tech).unwrap();
         for (key, rates) in [("blue", &blue), ("military", &military), ("orbit", &orbit)] {
