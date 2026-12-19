@@ -69,12 +69,19 @@ fn promised(s: &WorldSnapshot, id: &str, item: &str) -> Option<Source> {
             if sid.ends_with(":fuel") || !row["feeds"][item]["parent"].is_null() {
                 continue;
             }
-            let Some(m) = current(row.list_of("mines"), item) else {
-                continue;
-            };
-            if m["source_fallback"].is_null() {
+            let mines = row.list_of("mines");
+            // Drills replaced on the same field do not trigger a second
+            // fallback. Use the full history for the switch, the active mine
+            // for the field boundary.
+            if !mines
+                .iter()
+                .any(|m| m["item"] == item && !m["source_fallback"].is_null())
+            {
                 continue;
             }
+            let Some(m) = current(mines, item) else {
+                continue;
+            };
             if let Some(b) = bounds(&m["cluster_box"]) {
                 let (x, y) = b.center();
                 return Some(Source {
@@ -320,6 +327,38 @@ mod reservation_tests {
         assert_eq!(planned(&s, "blue")["coal"].patch, Some(b));
         assert_eq!(future_coal(&s, a), 0.);
         assert_eq!(future_coal(&s, b), 1.75);
+    }
+
+    #[test]
+    fn replacing_drills_on_the_fallback_field_keeps_the_remaining_reservation() {
+        let mut s = WorldSnapshot::default();
+        let original = BoxI::new(0, 0, 32, 32);
+        let next = BoxI::new(200, 200, 232, 232);
+        let shifted = BoxI::new(201, 200, 232, 231);
+        s.district_data.insert(
+            super::super::reserve::PLAN.into(),
+            json!({"sites":{"blue":{"feeds":{
+                "coal":{"source":[16,16],"cluster_box":original,"rate":3.},
+                "iron-ore":{"source":[16,16],"cluster_box":original,"rate":2.}
+            }}}}),
+        );
+        s.district_data.insert(
+            "_logistics_supply:blue".into(),
+            json!({"root":{
+                "feeds":{"coal":{"load":1.25},"iron-ore":{"load":0.5}},
+                "mines":[
+                    {"item":"coal","at":[214,210],"cluster_box":next,"source_fallback":"depleted"},
+                    {"item":"iron-ore","at":[10,11],"cluster_box":original},
+                    {"item":"coal","at":[216,214],"cluster_box":shifted,"extends":true},
+                    {"item":"coal","at":[9,11],"cluster_box":original,"extends":true,"supplemental":true}
+                ]
+            }}),
+        );
+        let targets = planned(&s, "blue");
+        assert_eq!(targets["coal"].patch, Some(shifted));
+        assert_eq!(targets["iron-ore"].point, (16, 16));
+        assert_eq!(future_coal(&s, original), 0.);
+        assert_eq!(future_coal(&s, next), 1.75);
     }
 
     #[test]
