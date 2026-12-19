@@ -239,10 +239,10 @@ impl Supplier {
                 continue;
             }
             if let Some(job) = r.job {
-                let status = self.c.bridge().call("job_status", json!({"id":job}))?;
+                let status = self.c.job_status(job)?;
                 if status["state"]
                     .as_str()
-                    .is_some_and(|s| !matches!(s, "done" | "done_with_conflicts"))
+                    .is_some_and(|s| !matches!(s, "done" | "done_with_conflicts" | "gone"))
                 {
                     continue;
                 }

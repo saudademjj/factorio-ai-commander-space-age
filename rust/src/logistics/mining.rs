@@ -5855,6 +5855,7 @@ mod fulgora_scrap_lifetime_tests {
         power_rows: Option<Vec<Json>>,
         pole_networks: Option<Json>,
         block_scan_after_build: bool,
+        job_states: Arc<Mutex<HashMap<i64, Option<String>>>>,
     }
 
     impl ScrapScans {
@@ -5881,6 +5882,7 @@ mod fulgora_scrap_lifetime_tests {
                 power_rows: None,
                 pole_networks: None,
                 block_scan_after_build: false,
+                job_states: Arc::new(Mutex::new(HashMap::new())),
             }
         }
 
@@ -5896,6 +5898,7 @@ mod fulgora_scrap_lifetime_tests {
                 power_rows: None,
                 pole_networks: None,
                 block_scan_after_build: false,
+                job_states: Arc::new(Mutex::new(HashMap::new())),
             }
         }
 
@@ -5919,6 +5922,7 @@ mod fulgora_scrap_lifetime_tests {
                 power_rows: self.power_rows.clone(),
                 pole_networks: self.pole_networks.clone(),
                 block_scan_after_build: self.block_scan_after_build,
+                job_states: self.job_states.clone(),
             });
             let perception = Arc::new(PerceptionEngine::new(
                 settings.clone(),
@@ -5941,6 +5945,7 @@ mod fulgora_scrap_lifetime_tests {
         power_rows: Option<Vec<Json>>,
         pole_networks: Option<Json>,
         block_scan_after_build: bool,
+        job_states: Arc<Mutex<HashMap<i64, Option<String>>>>,
     }
 
     impl Bridge for ScrapBridge {
@@ -5966,8 +5971,18 @@ mod fulgora_scrap_lifetime_tests {
                     Ok(json!({"accepted": true, "job": 1}))
                 }
                 "job_status" => {
-                    if args.get("id").is_some() {
-                        Ok(json!({"id": 1, "state": "done"}))
+                    if let Some(id) = args.get("id").and_then(Json::as_i64) {
+                        if let Some(entry) = self.job_states.lock().unwrap().get(&id).cloned() {
+                            return match entry {
+                                Some(state) => Ok(json!({"id": id, "state": state})),
+                                None => Err(crate::core::Error::Bridge {
+                                    cmd: "job_status".into(),
+                                    err: format!("__factorio_ai_bridge__/modules/builder.lua:1706: 找不到任务 {id}"),
+                                    tick: None,
+                                }),
+                            };
+                        }
+                        Ok(json!({"id": id, "state": "done"}))
                     } else {
                         Ok(json!([]))
                     }
@@ -6583,6 +6598,70 @@ mod fulgora_scrap_lifetime_tests {
         }
         assert_eq!(s.recs["root"].mines[0]["cluster_box"],json!([10,0,34,24]));
         assert_eq!(s.recs["branch"].mines[0]["tap"], "root");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn branch_accepts_pruned_root_job_and_skips_running_root_job() {
+        let mut scans = ScrapScans::iron();
+        for start in [10, 110] {
+            for x in start..start + 24 {
+                for y in 0..24 {
+                    scans.ore.insert((x, y), 2500);
+                }
+            }
+        }
+        scans.clusters = vec![
+            cluster("iron-ore", [10, 0, 34, 24], 1440000, (22., 12.)),
+            cluster("iron-ore", [110, 0, 134, 24], 1440000, (122., 12.)),
+        ];
+        let dir = std::env::temp_dir().join(format!("fai-trunk-gone-{}", std::process::id()));
+        let store = crate::world::WorldStore::new(&dir, "nauvis");
+        let mut tx = crate::world::WorldTransaction::new("two iron fields");
+        tx.district_data_updates.insert(
+            "_nauvis_district_plan".into(),
+            json!({"sites":{"bus-main":{"feeds":{"iron-ore":{"source":[122,12],"rate":1.75}}}}}),
+        );
+        store.commit_tx(&tx, None).unwrap();
+        let job_states = scans.job_states.clone();
+        let ctx = scans.context_with_store(Some(store)).with_district("bus-main");
+        let mut s = Supplier::new(ctx).unwrap();
+        let ore = "iron-ore";
+        s.use_district_sources(None);
+        let root_opts = SupplyOpts {
+            reserve: IndexMap::from([(ore.into(), 1.5)]),
+            ..Default::default()
+        };
+        let res = s
+            .supply(
+                "p11:s13:in",
+                &[ore.into()],
+                (0, 12),
+                W,
+                0.25,
+                None,
+                &[(0, 0)],
+                "instant",
+                "transport-belt",
+                "small-electric-pole",
+                root_opts,
+            )
+            .unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        let job_id = s.recs["p11:s13:in"].job.expect("root job id");
+        let field = crate::core::BoxI::new(110, 0, 134, 24);
+        // Running root must not be tapped.
+        job_states.lock().unwrap().insert(job_id, Some("running".into()));
+        let running = s
+            .branch(ore, 1.5, field, (0, 26), W, &[], &TS::default(), "transport-belt", None, 200)
+            .unwrap();
+        assert!(running.is_none(), "running root job must be skipped");
+        // Pruned root ("找不到任务") must not fail and must still allow branching.
+        job_states.lock().unwrap().insert(job_id, None);
+        let pruned = s
+            .branch(ore, 1.5, field, (0, 26), W, &[], &TS::default(), "transport-belt", None, 200)
+            .expect("pruned root job must not raise BridgeError");
+        assert_eq!(pruned.as_ref().map(|b| b.root.as_str()), Some("p11:s13:in"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
