@@ -17,34 +17,6 @@ type Point = (f64, f64);
 fn distance(a: Tile, b: Tile) -> i64 {
     (a.0 - b.0).abs() + (a.1 - b.1).abs()
 }
-pub(super) fn pending_clear(area: BoxI, future: &[BoxI]) -> bool {
-    !future.iter().any(|b| b.overlaps(&area.expanded(1)))
-}
-
-// Both shoreline search and the bus fallback must use this same policy.
-pub(super) fn site_penalty(area: BoxI, future: &[BoxI], east: &[BoxI]) -> Option<bool> {
-    pending_clear(area, future).then(|| east.iter().any(|b| b.overlaps(&area)))
-}
-
-fn protected_link<T>(
-    area: BoxI,
-    future: &[BoxI],
-    route: impl FnOnce(&[BoxI]) -> Result<Option<T>>,
-) -> Result<Option<T>> {
-    if !pending_clear(area, future) {
-        return Ok(None);
-    }
-    let protected: Vec<_> = future.iter().map(|b| b.expanded(1)).collect();
-    route(&protected)
-}
-
-fn eligible_coal(patch: BoxI, future: &[BoxI]) -> bool {
-    let (x, y) = patch.center();
-    !future
-        .iter()
-        .any(|b| b.contains_tile((x.floor() as i64, y.floor() as i64)))
-}
-
 fn safe(b: BoxI, nests: &[Point], clear: f64) -> bool {
     nests.iter().all(|&(x, y)| {
         (x - x.clamp(b.x0 as f64, b.x1 as f64)).hypot(y - y.clamp(b.y0 as f64, b.y1 as f64))
@@ -52,6 +24,14 @@ fn safe(b: BoxI, nests: &[Point], clear: f64) -> bool {
     })
 }
 const POWER_LIFE_H: f64 = 50.;
+
+// The second plant can need a different shore. A 144-tile scan missed
+// a pump 163 tiles north of its coal field and led to a 1,099-tile belt.
+const SHORE_RADIUS: i64 = 288;
+fn shore_window((x, y): Tile) -> BoxI {
+    let r = SHORE_RADIUS;
+    BoxI::new(x - r, y - r, x + r, y + r)
+}
 #[derive(Default)]
 struct Load {
     drills: i64,
@@ -136,11 +116,7 @@ fn eligible_fields(
             unused.push(patch);
         }
     }
-    if shared.is_empty() {
-        unused
-    } else {
-        shared
-    }
+    if shared.is_empty() { unused } else { shared }
 }
 
 pub(super) fn score(belt: i64, water: i64, poles: i64, terrain: i64, walk: i64, trips: i64) -> i64 {
@@ -216,20 +192,22 @@ impl<'a> GridLink<'a> {
         })
     }
     pub fn connected(&self, layout: Layout, mode: &str) -> Result<Option<Layout>> {
-        let future = crate::logistics::reserve::planned(self.ctx);
-        let (a, b, c, d) = layout.bbox();
-        protected_link(BoxI::new(a, b, c, d), &future, |protected| {
-            self.try_link(layout, mode, protected)
-        })
+        let future=self.ctx.with_snap(|s|crate::logistics::reserve::pending(s,None)).unwrap_or_default();
+        if !future.is_empty() && !crate::logistics::reserve::touches(&future,&layout.entities) {
+            if let Some(connected)=self.try_link(layout.clone(),mode,&future)? {
+                return Ok(Some(connected));
+            }
+        }
+        self.try_link(layout,mode,&[])
     }
-    fn try_link(&self, mut layout: Layout, mode: &str, future: &[BoxI]) -> Result<Option<Layout>> {
+    fn try_link(&self, mut layout: Layout, mode:&str, future:&[BoxI]) -> Result<Option<Layout>> {
         let (a, b, c, d) = layout.bbox();
         if !safe(BoxI::new(a, b, c, d), &self.nests, self.clear) {
             return Ok(None);
         }
         let mut avoid: HashSet<_> = layout.entities.iter().flat_map(Entity::tiles).collect();
         avoid.extend(layout.ports.iter().map(|p| p.outside()));
-        crate::logistics::reserve::block(future, &mut avoid);
+        crate::logistics::reserve::block(future,&mut avoid);
         let mut pairs = vec![];
         for p in layout.entities.iter().filter(|e| e.name == self.pole) {
             let end = (p.x as f64 + p.w as f64 / 2., p.y as f64 + p.h as f64 / 2.);
@@ -256,7 +234,6 @@ impl<'a> GridLink<'a> {
                     continue;
                 };
                 if line.is_empty()
-                    || crate::logistics::reserve::touches(future, &line)
                     || line.iter().any(|e| {
                         !safe(
                             BoxI::new(e.x, e.y, e.x + e.w, e.y + e.h),
@@ -310,32 +287,24 @@ impl<'a> GridLink<'a> {
             origin.0 + 768,
             origin.1 + 768,
         );
-        let future = crate::logistics::reserve::planned(ctx);
         let fields = sup.clusters("coal", origin, 768)?;
         let candidates = fields.iter().filter_map(|field| {
             let [a, b, c, d] = serde_json::from_value::<[i64; 4]>(field["box"].clone()).ok()?;
             let patch = BoxI::new(a, b, c, d);
-            if !eligible_coal(patch, &future) || !safe(patch, &self.nests, self.clear) {
+            if !safe(patch, &self.nests, self.clear) {
                 return None;
             }
-            let used = ctx
-                .with_snap(|s| {
-                    let mut used = load(s, patch);
-                    let demand = crate::logistics::ore::future_coal(s, patch);
-                    used.drills += (demand / rate - 1e-9).ceil() as i64;
-                    used
-                })
-                .unwrap_or_default();
-            Some((
-                patch,
-                used,
-                field.i64_or("tiles", 0),
-                field["amount"].as_f64()?,
-            ))
+            let used = ctx.with_snap(|s| {
+                let mut used = load(s, patch);
+                let demand = crate::logistics::ore::future_coal(s, patch);
+                used.drills += (demand / rate - 1e-9).ceil() as i64;
+                used
+            }).unwrap_or_default();
+            Some((patch, used, field.i64_or("tiles", 0), field["amount"].as_f64()?))
         });
         let mut fallback = None;
         let mut heap = BinaryHeap::new();
-        let reserved = crate::logistics::reserve::east_areas(ctx, None);
+        let reserved = crate::logistics::reserve::areas(ctx, None);
         let mut eligible = 0;
         for patch in eligible_fields(candidates, need, rate) {
             let (a, b, c, d) = patch.as_tuple();
@@ -343,11 +312,11 @@ impl<'a> GridLink<'a> {
             eligible += 1;
             crate::core::taskctl::checkpoint()?;
             let center = ((a + c) / 2, (b + d) / 2);
-            let r = 144;
-            let grid = ctx.scan_grid(center.0 - r, center.1 - r, center.0 + r, center.1 + r)?;
+            let area = shore_window(center);
+            let grid = ctx.scan_grid(area.x0, area.y0, area.x1, area.y1)?;
             let mut shores = vec![];
-            for x in center.0 - r + 3..center.0 + r - 3 {
-                for y in center.1 - r + 3..center.1 + r - 3 {
+            for x in area.x0 + 3..area.x1 - 3 {
+                for y in area.y0 + 3..area.y1 - 3 {
                     if !crate::perception::scanner::is_free_ch(grid.at((x, y))) {
                         continue;
                     }
@@ -372,9 +341,6 @@ impl<'a> GridLink<'a> {
                     }
                     let at = (water.0 - pump.x, water.1 - pump.y);
                     let area = BoxI::new(at.0, at.1, at.0 + w, at.1 + h);
-                    let Some(overlap) = site_penalty(area, &future, &reserved) else {
-                        continue;
-                    };
                     if patch.overlaps(&area)
                         || blocked.iter().any(|b| b.overlaps(&area.expanded(1)))
                         || !safe(area, &self.nests, self.clear)
@@ -411,6 +377,10 @@ impl<'a> GridLink<'a> {
                         distance(worker, at),
                         trips,
                     );
+                    let overlap = reserved.iter().any(|b| b.overlaps(&area));
+                    if overlap {
+                        continue;
+                    }
                     heap.push((overlap, cost, at, idx, [a, b, c, d]));
                     if heap.len() > 48 {
                         heap.pop();
@@ -446,29 +416,25 @@ impl<'a> GridLink<'a> {
 mod tests {
     use super::*;
     #[test]
-    fn pending_excludes_power_sites_and_coal_centres_but_not_east_preference() {
-        let b = BoxI::new(0, 0, 608, 96);
-        let edge = BoxI::new(608, 40, 633, 65);
-        assert!(!pending_clear(edge, &[b]));
-        assert!(pending_clear(BoxI::new(609, 40, 634, 65), &[b]));
-        assert!(!eligible_coal(BoxI::new(-8, 10, 12, 42), &[b]));
-        assert!(eligible_coal(BoxI::new(-30, 10, 12, 42), &[b]));
-        assert!(pending_clear(edge, &[]));
-        assert_eq!(site_penalty(edge, &[b], &[]), None);
-        assert_eq!(site_penalty(b, &[], &[b]), Some(true));
-        assert_eq!(site_penalty(edge, &[], &[b]), Some(false));
-        assert!(protected_link::<()>(edge, &[b], |_| panic!("occupied"))
-            .unwrap()
-            .is_none());
-        let mut calls = 0;
-        let link = protected_link(BoxI::new(-64, 32, -20, 55), &[b], |avoid| {
-            calls += 1;
-            let pole = Entity::new("small-electric-pole", -1, 44, 1, 1, 0);
-            Ok((!crate::logistics::reserve::touches(avoid, &[pole])).then_some(()))
-        })
-        .unwrap();
-        assert_eq!(calls, 1);
-        assert!(link.is_none());
+    fn shore_window_reaches_the_second_p8_pump_and_its_layout() {
+        let area = shore_window((200, -340));
+        // The pump needs a three-tile margin for the shoreline test.
+        let pump = BoxI::new(156, -503, 157, -502).expanded(3);
+        assert!(area.contains_tile((pump.x0, pump.y0)));
+        assert!(area.contains_tile((pump.x1 - 1, pump.y1 - 1)));
+        assert!(area.contains_tile((181, -477)));
+    }
+
+    #[test]
+    fn p9_can_source_coal_inside_a_pending_district() {
+        let military = BoxI::new(143, -687, 763, -591);
+        let coal = BoxI::new(328, -664, 376, -616);
+        assert!(military.contains_tile((328, -664)));
+        assert!(military.contains_tile((375, -617)));
+        // Reserve two drills for the future district before sizing the plant.
+        let used = Load { drills: 2, boilers: 0 };
+        let fields = [(coal, used, 960, 4_903_027.)];
+        assert_eq!(eligible_fields(fields.into_iter(), 9, 0.5), [coal]);
     }
 
     #[test]
@@ -488,15 +454,7 @@ mod tests {
         let pick = |drills, need| {
             let fields = [
                 (near, Load::default(), 800, 5_000_000.),
-                (
-                    active,
-                    Load {
-                        drills,
-                        boilers: 10,
-                    },
-                    732,
-                    3_083_273.,
-                ),
+                (active, Load { drills, boilers: 10 }, 732, 3_083_273.),
             ];
             eligible_fields(fields.into_iter(), need, 0.5)
         };

@@ -2314,11 +2314,9 @@ fn place_power(
     let mut best: Option<((bool, i64, usize), Layout)> = None;
     let mut checked = HashSet::new();
     let mut soft = vec![];
-    let mut future = vec![];
     let grid_link = if steam && crate::rules::surface_ctx::canonical_planet(&surface) == "nauvis"
         && layouts[0].ports.iter().any(|p| p.name == "fuel" && p.items == ["coal"]) {
-        soft = crate::logistics::reserve::east_areas(ctx,None);
-        future = crate::logistics::reserve::planned(ctx);
+        soft = crate::logistics::reserve::areas(ctx,None);
         let link = super::power_site::GridLink::new(ctx,(x,y),step)?;
         let mut blocked = districts.clone();
         blocked.extend(factory);
@@ -2344,11 +2342,10 @@ fn place_power(
                         let at = (x + dx, y + dy);
                         if checked.contains(&(rotation, at)) { continue; }
                         let footprint = BoxI::new(at.0, at.1, at.0 + w, at.1 + h);
-                        let Some(east)=super::power_site::site_penalty(footprint,&future,&soft) else {continue};
                         if factory.is_some_and(|area| area.overlaps(&footprint.expanded(1))) {
                             continue;
                         }
-                        let in_production_area = east || districts.iter().any(|district| district.overlaps(&footprint))
+                        let in_production_area = soft.iter().chain(&districts).any(|district| district.overlaps(&footprint))
                             || bus_corridor.is_some_and(|corridor| corridor.overlaps(&footprint));
                         let score = (in_production_area, dx * dx + dy * dy, rotation);
                         let candidate = (score, at);

@@ -1984,6 +1984,33 @@ mod tests {
     }
 
     #[test]
+    fn p9_coal_corridor_forces_military_replanning() {
+        let main = (87, -77);
+        let original = site(MILITARY, (155, -651), 160, main, &Rates::new(), &Sources::default());
+        let corridor = BoxI::new(341, -631, 373, -630);
+        assert!(original.area.overlaps(&corridor));
+        let previous = json!({"level":1,"sites":{(MILITARY):original}});
+        let grid = Grid::new(100, -800, 900, -500);
+        let survey = Survey {
+            existing: vec![corridor],
+            plain: Plain::new(&grid),
+            grid,
+            sources: Sources::default(),
+        };
+        let old = reprice(
+            Some(&previous), main, &[MILITARY], &[corridor], &survey, &BTreeMap::new()
+        );
+        let replacement = json!({"level":1,"cost":999999.,"sites":{(MILITARY):{"origin":[164,-698]}}});
+        let (at, p) = select_or_replan(Some(&previous), MILITARY, old, || Ok(replacement)).unwrap();
+        assert_eq!(at, Some((164, -698)));
+        let p = p.unwrap();
+        let entry = &p["history"][0];
+        assert_eq!(entry["decision"], "forced");
+        assert!(entry["reason"].as_str().unwrap().contains("预留地有新增占用"));
+        assert!(entry["old_cost"].is_null());
+    }
+
+    #[test]
     fn rolling_reprices_old_origin_with_new_power_and_stock_before_forcing() {
         let origin = (0, 0);
         let mut grid = Grid::new(-500, -100, 840, 110);

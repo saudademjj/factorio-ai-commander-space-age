@@ -154,12 +154,13 @@ fn read(meta: &Map, owner: &str, ignore: Option<&str>) -> Option<BoxI> {
     }
     serde_json::from_value(meta.get(KEY)?.get("area")?.clone()).ok()
 }
-pub(crate) fn east_areas(ctx: &LogisticsContext, ignore: Option<&str>) -> Vec<BoxI> {
+pub(crate) fn areas(ctx: &LogisticsContext, ignore: Option<&str>) -> Vec<BoxI> {
     ctx.with_snap(|s| {
         s.spatial
             .districts
             .iter()
             .filter_map(|(id, d)| read(&d.metadata, id, ignore))
+            .chain(pending(s, ignore))
             .collect()
     })
     .unwrap_or_default()
@@ -177,7 +178,7 @@ fn lane(b: BoxI, t: Tile) -> bool {
 }
 type Tiles = FxSet<Tile>;
 
-pub(crate) fn planned(ctx:&LogisticsContext) -> Vec<BoxI> {
+pub(super) fn planned(ctx:&LogisticsContext) -> Vec<BoxI> {
     ctx.with_snap(|s| pending(s,None)).unwrap_or_default()
 }
 

@@ -1702,9 +1702,6 @@ impl Supplier {
             Err(e) if !is_supply_err(&e)=>return Err(e),
             _=>{}
         }
-        if self.coal_site.is_some() {
-            return Err(supply_err("电厂煤矿及出口无法避开待建区"));
-        }
         eprintln!("{} 矿区在待建区 {future:?} 外无可行布局，临时占用预留地",spec.resource);
         Ok(direct)
     }
@@ -2521,7 +2518,7 @@ impl Supplier {
         port_access: Option<&TS>,
         allow_ocean: bool,
     ) -> Result<Vec<Entity>> {
-        let path = super::reserve::route(&self.c,avoid,|av, bypass| {
+        super::reserve::route(&self.c,avoid,|av, bypass| {
             let search = |water| self.route_with_ocean_inner(belt, start, d_in, goal, goal_dir,
                 planned, av, wide, narrow, relax_tiles, ignore_west_keepout, allow_tiles,
                 port_access, water, bypass);
@@ -2530,11 +2527,7 @@ impl Supplier {
                     && self.can_water_route() => search(true),
                 other => other,
             }
-        })?;
-        if self.coal_site.is_some() && super::reserve::touches(&super::reserve::planned(&self.c), &path) {
-            return Err(supply_err("电厂煤带无法绕开待建区"));
-        }
-        Ok(path)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3963,10 +3956,6 @@ impl Supplier {
                 }
                 let mut taken: TS = planned.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
                 taken.extend(avoid.iter().copied());
-                if self.coal_site.is_some() {
-                    let future: Vec<_> = super::reserve::planned(&self.c).into_iter().map(|b|b.expanded(1)).collect();
-                    super::reserve::block(&future, &mut taken);
-                }
                 for k in 0..leg_paths.len() {
                     let (mine, path) = &leg_paths[k];
                     let mpoles: Vec<Tile> = mine.entities.iter().filter(|e| data.poles.contains_key(&e.name)).map(|e| e.tile()).collect();
