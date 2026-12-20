@@ -471,14 +471,15 @@ mod tests {
         assert!(enabled(true, "instant", "nauvis"));
         assert!(!enabled(true, "character", "nauvis"));
         assert!(!enabled(true, "ghost", "nauvis"));
-        let branch = [2..6];
+        let range = 2..6;
+        let branch = std::slice::from_ref(&range);
         assert!(!obstructed(
             &json!({"conflicts":[{"i":2,"reason":"water"}],"exists_indices":[7]}),
-            &branch
+            branch
         ));
-        assert!(obstructed(&json!({"conflicts":[{"i":3}]}), &branch));
-        assert!(obstructed(&json!({"exists_indices":[6]}), &branch));
-        assert!(!obstructed(&json!({"conflicts":[]}), &branch));
+        assert!(obstructed(&json!({"conflicts":[{"i":3}]}), branch));
+        assert!(obstructed(&json!({"exists_indices":[6]}), branch));
+        assert!(!obstructed(&json!({"conflicts":[]}), branch));
     }
     #[test]
     fn split_only_when_shorter_and_below_both_limits() {
