@@ -335,7 +335,7 @@ pub(crate) fn run_locked(ctx: &LogisticsContext, spec: &Json, wait: bool) -> Res
     delta.upsert_assets = entities_to_asset_records(&entlikes(&diff.add), "ai", &did, mid, &label, false);
     delta.release_corridors = torn.iter().map(|s| format!("cor:belt:{s}")).collect();
     delta.lease_corridors = leases;
-    delta.district_data_updates.insert(supplier.store_key(), supplier.recs_json());
+    supplier.stage_records(&mut delta.district_data_updates)?;
 
     let mut plan = record.plan.clone();
     if let Some(s) = plan.step_mut(step_id) {
@@ -416,6 +416,17 @@ mod tests {
         let added = vec![belt(0, 2), Entity::new("electric-furnace", 2, 1, 3, 3, 0)];
         let stale = stale_feed_entities(&entities, &added);
         assert_eq!(stale, vec![belt(0, 1), Entity::new("inserter", 1, 1, 1, 1, 6)]);
+    }
+
+    #[test]
+    fn clipping_only_the_side_of_a_live_splitter_stops_electrification() {
+        let mut recs = IndexMap::new();
+        let feed = Feed {tiles:vec![],cap:2.,load:1.,parent:None,tappable:true};
+        let tap = Feed {parent:Some(("a:in".into(),"coal".into())),..feed.clone()};
+        recs.insert("a:in".into(),rec("a:in",vec![Entity::new("splitter",10,10,2,1,0)],vec![("coal",feed)],vec![]));
+        recs.insert("b:in".into(),rec("b:in",vec![],vec![("coal",tap)],vec![json!({"tap":"a:in","at":[10,10],"gate":[11,10]})]));
+        assert!(split_supply(&recs,"a:",&HashSet::from([(13,10)])).is_err());
+        assert!(split_supply(&recs,"a:",&HashSet::from([(14,10)])).is_ok());
     }
 
     #[test]

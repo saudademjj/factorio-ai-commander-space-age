@@ -34,10 +34,16 @@ All notable changes to this project are documented here. The format follows
 - New Nauvis steam plants are placed next to a coal field that lasts at least 50 hours at full load, or share an existing field that does, near the shore. Their link to the main grid is checked first, and their mining area is locked.
 - Crude oil wells are picked by unmet demand and field capacity, from the field the district plan assigned. Wells inside another district's lease or reserve are never taken. When the assigned field runs short, the extra wells and the reason are recorded in the ledger.
 - In character mode, the engineer checks the full recipe chain again after gathering construction materials, so wood burned as fuel no longer leaves it short.
+- Nauvis district sites are priced by the surveyed terrain distance of each supply route times its lanes, plus a small term for the first power link. A coal, water or crude line that several inlets share is priced once. A district is only placed where its first link to the main grid stays within 400 tiles, and its solid ore comes from clusters that last 50 hours for the district's whole demand.
+- On instant builds, inlets of one Nauvis district that take the same ore from one field tap the field's first belt through a splitter, when the branch is shorter than a new line and the belt carries the combined load. The first mine on a field gets drills for the district's whole demand of that ore, up to what its belt carries. A shared belt is upgraded as one piece, and mine checks count the load of every tap.
+- Mines are built on the ore cluster the district plan assigned. Construction moves to another cluster only when the assigned one cannot last 50 hours or cannot be reached, and records why. When only one large mine does not fit, smaller mines that follow still use the assigned cluster.
+- Steam plant coal fields and the coal that districts reserve now count against each other.
+- New Nauvis mine feeds that would detour far around the bus compare the detour with a short crossing over dry bus lanes, in every build mode. The crossings move with the bus as it grows and are removed with the feed.
 
 ### Fixed
 
 - Planning room checks no longer treat a pipeline that the program laid for another district as a wall: bus lanes jump it and modules go around it.
+- Retrofitting an output meter reserves the tiles of existing supply buildings first, so a matching pole already in place no longer stops the retrofit. The mod's placement check can report which planned entities already exist.
 - `space_ops` `plan_platform` stops before building anything when the silo's district cannot grow far enough for the supply lines, and names the next step.
 - Silo logistic coverage goes by the silo's center, as the game does. A finished depot link that stops short of the silo is now continued instead of being reported as done.
 - Demolishing a chemical cell also clears the manifold pipes that led only to it. A fluid port is no longer placed against a pipe that already stands there.

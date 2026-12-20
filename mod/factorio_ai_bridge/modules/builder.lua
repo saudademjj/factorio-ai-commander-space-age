@@ -1897,6 +1897,13 @@ function B.submit(args, opts)
     args.dry_run and args.verify_owned == true)
   local result = { preflight = stat, conflicts = conflicts, need = need, missing = missing }
   if args.dry_run then
+    if args.report_exists and stat.exists > 0 then
+      local indices = {}
+      for i = 1, #entities do
+        if existed[i] then indices[#indices + 1] = i end
+      end
+      result.exists_indices = indices
+    end
     result.accepted = false
     return result
   end

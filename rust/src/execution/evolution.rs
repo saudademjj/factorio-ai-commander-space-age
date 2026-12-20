@@ -145,7 +145,21 @@ fn upgrade(ctx: &LogisticsContext, spec: &Json, plan: &mut Plan) -> Result<Json>
         value
     }).collect();
     plan.tiers = serde_json::from_value(json!(best))?;
-    add_steps(plan,"upgrade",specs,summary["delta_kw"].as_f64().unwrap_or_default(),Some(&map))?;
+    let mut owners=std::collections::HashMap::new();
+    let supplier=Supplier::new(ctx.clone())?;
+    for (i,r) in supplier.recs.values().enumerate() {
+        if r.entities.iter().any(|e|e.role=="trunk-splitter") {
+            for e in r.entities.iter().filter(|e|upgrade_math::kind_of(&e.name,&data)=="belt") {
+                owners.insert(e.tile(), i);
+            }
+        }
+    }
+    let groups=upgrade_math::upgrade_batches(&pairs,&owners,4000);
+    if groups.iter().any(|g|g.len()>4000) {
+        return Err(Error::Command("共用矿线超过单批 4000 个升级实体，无法保证整段同步升级".into()));
+    }
+    let batches=groups.iter().map(|g|g.iter().map(|&i|specs[i].clone()).collect()).collect();
+    add_steps(plan,"upgrade",batches,summary["delta_kw"].as_f64().unwrap_or_default(),Some(&map))?;
     let mut out = json!({"upgrade":summary["groups"],"delta_mw":plan.power_kw / 1000.0});
     if let Some(e) = electrify { out["electrify"] = e; }
     Ok(out)
@@ -229,13 +243,13 @@ fn modules(ctx: &LogisticsContext, spec: &Json, plan: &mut Plan) -> Result<Json>
         }
         report.insert(key,row);
     }
-    add_steps(plan,"modules",specs,kw,None)?;
+    add_steps(plan,"modules",specs.chunks(4000).map(|s|s.to_vec()).collect(),kw,None)?;
     Ok(json!({"groups":report,"available":available,"delta_mw":kw / 1000.0}))
 }
 
-fn add_steps(plan: &mut Plan, kind: &str, specs: Vec<Json>, kw: f64, map: Option<&IndexMap<String,String>>) -> Result<()> {
-    let batches = specs.chunks(4000);
-    for (i,batch) in batches.clone().enumerate() {
+fn add_steps(plan: &mut Plan, kind: &str, batches: Vec<Vec<Json>>, kw: f64, map: Option<&IndexMap<String,String>>) -> Result<()> {
+    let total = batches.iter().map(Vec::len).sum::<usize>();
+    for (i,batch) in batches.iter().enumerate() {
         let mut step = PlanStep::new(&format!("s{}-{kind}",i+1),kind,
             &format!("{} {} 个实体",if kind == "upgrade" { "升级" } else { "补装插件" },batch.len()));
         for entity in batch {
@@ -248,7 +262,7 @@ fn add_steps(plan: &mut Plan, kind: &str, specs: Vec<Json>, kw: f64, map: Option
         }
         for (name,n) in &step.bom { *plan.bom.entry(name.clone()).or_default() += n; }
         step.entities = batch.len() as i64;
-        step.power_kw = kw * batch.len() as f64 / specs.len() as f64;
+        step.power_kw = kw * batch.len() as f64 / total as f64;
         step.params.insert("entities".into(), json!(batch));
         if i+1 == batches.len() {
             if let Some(map) = map { step.params.insert("map".into(),serde_json::to_value(map)?); }
@@ -332,6 +346,32 @@ mod burner_smelting_tests {
             entities, ports: vec![], external: vec![], warnings: vec![],
             info: json!({"kind": "smelting", "fuel_per_s": fuel}).as_object().unwrap().clone(),
         }
+    }
+
+    #[test]
+    fn upgrade_covers_the_entire_trunk_including_its_splits_and_tunnels() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let map = upgrade_math::tier_map(&TechState::everything(), &data, &["belt"]);
+        let mut trunk: Vec<_> = (0..14).map(|x| Entity::new("transport-belt",x,5,1,1,4)).collect();
+        for x in [3,11] {
+            trunk[x]=Entity::new("splitter", x as i64,5,1,2,4).role("trunk-splitter");
+        }
+        for (x,ug) in [(6,"input"),(7,"output")] {
+            trunk[x].name="underground-belt".into();
+            trunk[x].ug=Some(ug.into());
+        }
+        let pairs = upgrade_math::upgrade_items(&trunk,&map);
+        assert_eq!(pairs.len(),trunk.len());
+        let owners=trunk.iter().map(|e|(e.tile(),7)).collect();
+        let mut all=pairs.clone();
+        all.insert(0,(Entity::new("transport-belt",-1,5,1,1,4),pairs[0].1.clone()));
+        let batches=upgrade_math::upgrade_batches(&all,&owners,trunk.len());
+        assert_eq!(batches[0],(1..=trunk.len()).collect::<Vec<_>>());
+        assert_eq!(batches[1],[0]);
+        let best=&map["transport-belt"];
+        let names=[best.clone(),data.underground_for(best).unwrap(),data.splitter_for(best).unwrap()];
+        assert!(pairs.iter().all(|(a,b)| a.tile()==b.tile() && names.contains(&b.name)));
+        assert_eq!(pairs.iter().filter(|(_,b)| b.name==names[2]).count(),2);
     }
 
     #[test]

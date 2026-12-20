@@ -873,6 +873,25 @@ impl LogisticsContext {
         tx.lease_corridors = corridors.clone();
         tx.connect_ports = connect.clone();
         tx.upsert_assets = assets.clone();
+        if !a.trunk_changes.is_empty() {
+            store.with_snapshot(Some(&surf), |snap| -> Result<()> {
+                for (root,old,splitter,trunk) in &a.trunk_changes {
+                    let removed = snap.assets.assets.values().find(|r|
+                        r.owner=="ai" && r.district_id==did && r.module_id==*root &&
+                        r.name==old.name && (r.x,r.y)==old.tile())
+                        .ok_or_else(||Error::Command(format!("{root} 分流器原直带归属不符")))?;
+                    tx.remove_assets.push(removed.asset_id.clone());
+                    tx.upsert_assets.extend(entities_to_asset_records(
+                        &entlikes(std::slice::from_ref(splitter)), "ai", &did, root, "ai", false));
+                    let cid=format!("cor:belt:{root}");
+                    let md=crate::world::store::map_from(json!({"district_id":did,"connector_id":cid}));
+                    if let Some(c)=build_corridor_lease(&cid,"belt_trunk",trunk,Some(snap),md) {
+                        tx.lease_corridors.push(c);
+                    }
+                }
+                Ok(())
+            })??;
+        }
         tx.upsert_hooks = a.hooks.clone();
         tx.district_data_updates = a.district_data_updates.clone();
         store.commit_tx(&tx, Some(&surf))?;
@@ -895,6 +914,9 @@ pub struct CommitArgs {
     pub port_target: Option<Tile>,
     pub connector_id: String,
     pub built_entities: Vec<Entity>,
+    // (root id, replaced belt, splitter, updated trunk). The branch never
+    // owns the splitter, even if it was the reason for the replacement.
+    pub trunk_changes: Vec<(String, Entity, Entity, Vec<Entity>)>,
     pub module_id: String,
     pub hooks: Vec<DeferredHook>,
     pub district_data_updates: IndexMap<String, Json>,

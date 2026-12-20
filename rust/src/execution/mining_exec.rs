@@ -421,6 +421,8 @@ pub(super) fn execute_locked(
         rail.sup.coal_site = plan.step(&setup.target_id).and_then(|s| s.params.get("_coal_site"))
             .map(|v| serde_json::from_value(v.clone())).transpose()
             .map_err(|_| Error::Command("电厂煤田记录无效".into()))?;
+    } else {
+        rail.sup.use_district_sources(None);
     }
     if setup.ports.is_empty() {
         return Ok(
@@ -449,7 +451,10 @@ pub(super) fn execute_locked(
     let mut results = Vec::new();
     let mut jobs = Vec::new();
     let mut verified = Map::new();
-    for port in &setup.ports {
+    for (index, port) in setup.ports.iter().enumerate() {
+        if index > 0 && !setup.power {
+            ex.rail.sup.use_district_sources(None);
+        }
         let existing = ex.rail.sup.recs.keys().cloned().collect();
         let updated = prepare(
             plan,

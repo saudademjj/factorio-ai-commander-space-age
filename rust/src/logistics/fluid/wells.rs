@@ -130,21 +130,7 @@ impl WellPolicy {
         use crate::logistics::reserve;
         let mut blocked = reserve::leases(s, Some(id));
         blocked.extend(reserve::pending(s, Some(id)));
-        let plan = s.district_data.get(reserve::PLAN);
-        let site = plan.and_then(|p| {
-            p["sites"].get(id).or_else(|| {
-                // Replanning only lists future districts. Keep the original assignment
-                // for a district that has already been built.
-                if !s.spatial.districts.contains_key(id) {
-                    return None;
-                }
-                p["history"]
-                    .as_array()?
-                    .iter()
-                    .rev()
-                    .find_map(|h| h["sites"].get(id))
-            })
-        });
+        let site = crate::logistics::ore::site(s,id);
         let oil = site.map(|v| &v["oil"]).unwrap_or(&Value::Null);
         let field = serde_json::from_value(oil["field"].clone()).ok();
         let members = serde_json::from_value(oil["positions"].clone()).unwrap_or_default();

@@ -363,6 +363,10 @@ pub(crate) fn bus_delta(
     Ok(())
 }
 
+fn plans_nauvis_district(id: &str, surface: &str) -> bool {
+    super::district_plan::IDS.contains(&id) && canonical_planet(surface) == "nauvis"
+}
+
 pub(crate) fn init(
     ctx: &LogisticsContext,
     origin: Option<Tile>,
@@ -381,7 +385,7 @@ pub(crate) fn init(
     let belt = belt
         .map(str::to_owned)
         .unwrap_or_else(|| tech.best("belt", &data, None));
-    let planned = if id != "bus-main" && canonical_planet(&surface) == "nauvis" {
+    let planned = if plans_nauvis_district(&id, &surface) {
         super::district_plan::origin(ctx,store,&surface,&id)?
     } else { None };
     if origin.is_some() && planned.is_some() && origin != planned {
@@ -763,6 +767,17 @@ pub(crate) fn map(value: Json) -> Map {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_initial_nauvis_districts_enter_the_joint_planner() {
+        for id in super::super::district_plan::IDS {
+            assert!(plans_nauvis_district(id, "nauvis"));
+            assert!(!plans_nauvis_district(id, "gleba"));
+        }
+        for id in ["bus-main", "bus-late-utility", "bus-unknown"] {
+            assert!(!plans_nauvis_district(id, "nauvis"));
+        }
+    }
 
     #[test]
     fn research_prefers_a_district_with_usable_imported_science() {
