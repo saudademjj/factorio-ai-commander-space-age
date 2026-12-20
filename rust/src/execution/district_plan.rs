@@ -24,6 +24,7 @@ const MILITARY: &str = "bus-nauvis-military";
 const ORBIT: &str = "bus-nauvis-orbit";
 mod cost;
 mod distance;
+mod pipe_cost;
 pub(super) const IDS: [&str; 3] = [BLUE, MILITARY, ORBIT];
 const RAW: [&str; 6] = [
     "iron-ore",
@@ -42,6 +43,7 @@ struct Sources {
     bounds: BTreeMap<(String, Tile), BoxI>,
     book: Option<cost::Book>,
     ports: BTreeMap<String, cost::Ports>,
+    shore: Option<pipe_cost::Shore>,
 }
 
 struct Field {
@@ -1043,7 +1045,10 @@ impl Survey {
         {
             row.copy_from_slice(&src[12..2060]);
         }
-        let sources = sources(ctx, main, &inner)?;
+        let mut sources = sources(ctx, main, &inner)?;
+        sources.shore = Some(pipe_cost::Shore::scan(&grid, |b| {
+            ctx.scan_grid(b.x0, b.y0, b.x1, b.y1)
+        })?);
         let plain = Plain::new(&grid);
         Ok(Self {
             existing: ctx
@@ -1099,6 +1104,7 @@ fn pick_sites(
         BLUE => [368, 300, 300, 300, 160],
         _ => [340, 300, 300, 300, 160],
     };
+    let clock = std::time::Instant::now();
     let mut bins = BTreeMap::new();
     for &id in ids {
         let tiers = widths(id);
@@ -1111,7 +1117,7 @@ fn pick_sites(
         }
     }
     let mut attempts = vec![];
-    let mut best: Option<(f64, usize, Vec<Site>)> = None;
+    let mut finalists = vec![];
     for rank in 0..5 {
         let groups: Vec<_> = ids
             .iter()
@@ -1138,17 +1144,34 @@ fn pick_sites(
             .as_ref()
             .map(|v| v.iter().map(|s| s.cost).sum::<f64>());
         attempts.push(json!({"rank":rank,"candidates":counts,"cost":total}));
-        if let (Some(cost), Some(sites)) = (total, picks) {
-            if best.as_ref().is_none_or(|b| cost < b.0) {
-                best = Some((cost, rank, sites));
+        if let Some(sites) = picks {
+            // Keep one feasible challenger for each district with fluids.
+            // Removing a single winner preserves joint ore/relay constraints.
+            if survey.sources.book.is_some() {
+                for (i, s) in sites
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.feeds.contains_key("water"))
+                {
+                    let mut alternate = groups.clone();
+                    alternate[i].retain(|a| a.origin != s.origin);
+                    if let Some(next) = choose(&alternate) {
+                        finalists.push((rank, next));
+                    }
+                }
             }
+            finalists.push((rank, sites));
         }
     }
-    if let Some((total, rank, picks)) = best {
+    let coarse_s = clock.elapsed().as_secs_f64();
+    let fine = std::time::Instant::now();
+    let best = pipe_cost::rank(ids, survey, finalists)?;
+    if let Some((total, rank, picks, detail)) = best {
         let sites: BTreeMap<_, _> = ids.iter().copied().zip(picks).collect();
         return Ok(json!({"main":main,"rates":rates,"sites":sites,"cost":total,
             "candidate_counts":attempts[rank]["candidates"],"rank":rank,"attempts":attempts,
-            "orbit_oil_limit":null}));
+            "orbit_oil_limit":null,"pipe_estimate":detail,
+            "coarse_s":coarse_s,"fine_s":fine.elapsed().as_secs_f64()}));
     }
     Err(Error::Command(format!(
         "没有能同时容纳 {ids:?} 及东扩范围的母星区域，逐档候选 {}",
@@ -1237,9 +1260,13 @@ fn reprice(
         }
     }
     let picks = choose(&groups).ok_or("旧址组合冲突或矿簇50小时累计储量、油田产能不足")?;
-    let cost = picks.iter().map(|s| s.cost).sum::<f64>();
+    let (cost, _, picks, detail) = pipe_cost::rank(ids, survey, vec![(0, picks)])
+        .map_err(|e| e.to_string())?
+        .ok_or("旧址流体接入不可达")?;
     let sites: BTreeMap<_, _> = ids.iter().copied().zip(picks).collect();
-    Ok(json!({"level":1,"main":main,"rates":rates,"sites":sites,"cost":cost,"rank":p["rank"]}))
+    Ok(
+        json!({"level":1,"main":main,"rates":rates,"sites":sites,"cost":cost,"rank":p["rank"],"pipe_estimate":detail}),
+    )
 }
 
 fn select_or_replan(
@@ -1274,6 +1301,8 @@ fn select_or_replan(
         history.extend(changes.iter().cloned());
     }
     let attempts = new["attempts"].clone();
+    let coarse = new["coarse_s"].clone();
+    let fine = new["fine_s"].clone();
     let (mut plan, decision, reason) = match old {
         Err(reason) => (new, "forced", reason),
         Ok(mut fixed) => match (old_cost, new_cost) {
@@ -1299,7 +1328,8 @@ fn select_or_replan(
     history.push(json!({"trigger":id,"reason":reason,"decision":decision,
         "old_cost":old_cost,"new_cost":new_cost,"delta":delta,"pct":pct,
         "level":plan["level"],"sites":plan["sites"],"cost":plan["cost"],"rates":plan["rates"],
-        "rank":plan["rank"],"attempts":attempts}));
+        "rank":plan["rank"],"attempts":attempts,"coarse_s":coarse,"fine_s":fine,
+        "pipe_estimate":plan["pipe_estimate"]}));
     plan["history"] = Json::Array(history);
     let at = if plan["level"] == 3 {
         None

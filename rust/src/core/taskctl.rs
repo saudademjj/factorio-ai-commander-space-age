@@ -53,3 +53,8 @@ pub(crate) fn record(id: i64) {
         }
     })
 }
+
+/// A scoped planner worker must observe the same cancellation as its caller.
+pub(crate) fn current() -> Option<Arc<Control>> {
+    CURRENT.with(|current| current.borrow().clone())
+}
