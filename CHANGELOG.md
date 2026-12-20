@@ -43,6 +43,7 @@ All notable changes to this project are documented here. The format follows
 - Ore clusters are assigned per inlet group of a district, so inlets on different roots can use different nearby fields. Fields that buildings or other districts already occupy are left out before alternatives are ranked.
 - Supply belts and pipes that run into a pending district search for a way around it within the district's box plus 32 tiles, and their route budget grows to match.
 - New Nauvis steam plants look for a shore up to 288 tiles from their coal field, up from 144. Pending districts are only a soft preference for plant sites. When a plant takes a field inside one, that district is replanned before it is leased.
+- Water and crude lines of Nauvis districts are priced by routing them in the order construction builds them. The same router, search budgets and tee rules are used, and later inlets tee into the network already laid. The shore search reaches 268 tiles past the surveyed grid to the west, north and south, so it also finds pumps outside that grid. The best candidates of each rank and one runner-up for each district with water are priced this way. A candidate is skipped only when even a lower bound, with every unpriced line at zero length, cannot win. Up to 4 threads do the routing, leaving one CPU free, and the result does not depend on the thread count. The plan history records the route estimate and the time of each phase.
 
 ### Fixed
 
