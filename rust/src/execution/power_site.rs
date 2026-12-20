@@ -24,6 +24,14 @@ fn safe(b: BoxI, nests: &[Point], clear: f64) -> bool {
     })
 }
 const POWER_LIFE_H: f64 = 50.;
+
+// The second plant can need a different shore. A 144-tile scan missed
+// a pump 163 tiles north of its coal field and led to a 1,099-tile belt.
+const SHORE_RADIUS: i64 = 288;
+fn shore_window((x, y): Tile) -> BoxI {
+    let r = SHORE_RADIUS;
+    BoxI::new(x - r, y - r, x + r, y + r)
+}
 #[derive(Default)]
 struct Load {
     drills: i64,
@@ -304,11 +312,11 @@ impl<'a> GridLink<'a> {
             eligible += 1;
             crate::core::taskctl::checkpoint()?;
             let center = ((a + c) / 2, (b + d) / 2);
-            let r = 144;
-            let grid = ctx.scan_grid(center.0 - r, center.1 - r, center.0 + r, center.1 + r)?;
+            let area = shore_window(center);
+            let grid = ctx.scan_grid(area.x0, area.y0, area.x1, area.y1)?;
             let mut shores = vec![];
-            for x in center.0 - r + 3..center.0 + r - 3 {
-                for y in center.1 - r + 3..center.1 + r - 3 {
+            for x in area.x0 + 3..area.x1 - 3 {
+                for y in area.y0 + 3..area.y1 - 3 {
                     if !crate::perception::scanner::is_free_ch(grid.at((x, y))) {
                         continue;
                     }
@@ -407,6 +415,28 @@ impl<'a> GridLink<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shore_window_reaches_the_second_p8_pump_and_its_layout() {
+        let area = shore_window((200, -340));
+        // The pump needs a three-tile margin for the shoreline test.
+        let pump = BoxI::new(156, -503, 157, -502).expanded(3);
+        assert!(area.contains_tile((pump.x0, pump.y0)));
+        assert!(area.contains_tile((pump.x1 - 1, pump.y1 - 1)));
+        assert!(area.contains_tile((181, -477)));
+    }
+
+    #[test]
+    fn p9_can_source_coal_inside_a_pending_district() {
+        let military = BoxI::new(143, -687, 763, -591);
+        let coal = BoxI::new(328, -664, 376, -616);
+        assert!(military.contains_tile((328, -664)));
+        assert!(military.contains_tile((375, -617)));
+        // Reserve two drills for the future district before sizing the plant.
+        let used = Load { drills: 2, boilers: 0 };
+        let fields = [(coal, used, 960, 4_903_027.)];
+        assert_eq!(eligible_fields(fields.into_iter(), 9, 0.5), [coal]);
+    }
+
     #[test]
     fn power_site_budget_and_hazards() {
         assert!(capacity(180, 900000., 5, 5, 0.5));

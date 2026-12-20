@@ -452,7 +452,7 @@ impl<'a> FluidSupplier<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn route_oriented_inner(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>, branch_from_source: bool, bypass: Option<i64>) -> Result<Vec<Entity>> {
+    fn route_oriented_inner(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>, branch_from_source: bool, bypass: Option<(i64, &[crate::core::BoxI])>) -> Result<Vec<Entity>> {
         let pts: Vec<Tile> = std::iter::once(start).chain(goals.iter().copied()).collect();
         let occ: HashSet<Tile> = world.iter().chain(planned.iter()).filter(|e| is_sa_fluid_entity(&e.name)).flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
         let back: Vec<i64> = [N, E, S, W].into_iter().filter(|d| occ.contains(&add(start, opposite(*d), 1))).collect();
@@ -467,9 +467,9 @@ impl<'a> FluidSupplier<'a> {
         if wide != bb.last().unwrap().0 {
             bb.push((wide, *ROUTE_BUDGET.last().unwrap()));
         }
-        if let Some(length) = bypass {
-            let bounds = super::reserve::bypass_bounds((mnx, mny), (mxx, mxy), length);
-            bb.push((bounds, *ROUTE_BUDGET.last().unwrap()));
+        if let Some((length, hit)) = bypass {
+            let bounds = super::reserve::bypass_bounds((mnx, mny), (mxx, mxy), length, hit);
+            bb.push((bounds, super::reserve::bypass_budget(bounds, *ROUTE_BUDGET.last().unwrap())));
         }
         let ends: HashSet<Tile> = pts.iter().copied().collect();
         let mut combined_access = self.module_port_exit_access(&ends, fluid);

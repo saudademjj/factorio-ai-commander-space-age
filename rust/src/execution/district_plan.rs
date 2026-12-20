@@ -86,9 +86,13 @@ impl Sources {
                 let Some(mines) = row["mines"].as_array() else {
                     continue;
                 };
-                let Some(feeds) = row["feeds"].as_object() else { continue; };
+                let Some(feeds) = row["feeds"].as_object() else {
+                    continue;
+                };
                 for (item, feed) in feeds {
-                    let Some(mine) = crate::logistics::ore::current(mines, item) else { continue; };
+                    let Some(mine) = crate::logistics::ore::current(mines, item) else {
+                        continue;
+                    };
                     if !feed["parent"].is_null() {
                         continue;
                     }
@@ -200,10 +204,10 @@ fn forecast(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<(Rates, 
     };
     let mut rates: Rates = RAW.into_iter().map(|k| (k.into(), 0.)).collect();
     let mut ports = cost::Ports::new();
-    for (i, (item, rate)) in inputs.into_iter().enumerate() {
+    for (i, (item, rate, member)) in inputs.into_iter().enumerate() {
         if let Some(total) = rates.get_mut(&item) {
             *total += rate;
-            cost::add_ports(&mut ports, id, &item, rate, i >= platform_start);
+            cost::add_ports(&mut ports, id, &item, rate, i >= platform_start, &member);
         }
     }
     Ok((rates, ports))
@@ -271,6 +275,10 @@ fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources>
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Feed {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    members: Vec<String>,
+    #[serde(default)]
+    platform: bool,
     source: Tile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cluster_box: Option<BoxI>,
@@ -401,6 +409,43 @@ fn priced(
         if rate <= 0. {
             continue;
         }
+        if let Some(book) = sources
+            .book
+            .as_ref()
+            .filter(|_| item != CRUDE && item != "water")
+        {
+            let mut ports = &sources.ports[id][item][..];
+            let mut index = 0;
+            while !ports.is_empty() {
+                let n = 1 + ports[1..].iter().take_while(|p| p.join_previous).count();
+                let (root, rest) = ports.split_at(n);
+                let rate = root.iter().map(|p| p.rate).sum();
+                let mut options = book.quote(sources, at, item, rate, root, None);
+                let first = options.first()?.clone();
+                options.remove(0);
+                let inlet = (x + root[0].at.0, y + root[0].at.1);
+                let key = format!("{item}#{index}");
+                s.distances
+                    .insert(key.clone(), distance(first.source, inlet));
+                s.cost += first.price();
+                s.feeds.insert(
+                    key,
+                    Feed {
+                        members: root.iter().map(|p| p.member.clone()).collect(),
+                        platform: root[0].platform,
+                        source: first.source,
+                        cluster_box: first.cluster_box,
+                        inlet,
+                        rate,
+                        quote: Some(first),
+                        alternatives: options,
+                    },
+                );
+                index += 1;
+                ports = rest;
+            }
+            continue;
+        }
         let mut inlet = if id == ORBIT && item == CRUDE {
             at
         } else {
@@ -447,6 +492,8 @@ fn priced(
         s.feeds.insert(
             item.clone(),
             Feed {
+                members: vec![],
+                platform: false,
                 source,
                 cluster_box: sources.bounds.get(&(item.clone(), source)).copied(),
                 inlet,
@@ -456,36 +503,110 @@ fn priced(
             },
         );
     }
-    Some(s)
+    s.allocate(&[]).then_some(s)
 }
 
+// A group may be the only consumer that fits a small field. Backtrack if
+// assigning the cheapest source to an earlier group strands a later one.
+fn resource(key: &str) -> &str {
+    key.split_once('#').map_or(key, |p| p.0)
+}
 impl Site {
     fn allocate(&mut self, picked: &[Site]) -> bool {
-        for (item, f) in &mut self.feeds {
-            let Some(q) = f.quote.as_ref().filter(|q| q.amount.is_some()) else {
-                continue;
-            };
-            let fits = |v: &cost::Choice| {
+        // Rebase before reassigning with additional districts. Every
+        // incremental price in the branch bound must be non-negative.
+        for (key, f) in &mut self.feeds {
+            let Some(q) = f.quote.as_mut() else { continue };
+            if let Some(alt) = f.alternatives.iter_mut().min_by_key(|c| c.price() as u64) {
+                if alt.price() < q.price() {
+                    self.cost += alt.price() - q.price();
+                    std::mem::swap(alt, q);
+                    f.source = q.source;
+                    f.cluster_box = q.cluster_box;
+                    self.distances
+                        .insert(key.clone(), distance(f.inlet, q.source));
+                }
+            }
+        }
+        let groups: Vec<_> = self
+            .feeds
+            .iter()
+            .filter(|(_, f)| f.quote.as_ref().is_some_and(|q| q.amount.is_some()))
+            .collect();
+        if groups.is_empty() {
+            return true;
+        }
+        type Group<'a> = (&'a String, &'a Feed);
+        fn assign<'a>(
+            groups: &[Group<'a>],
+            picked: &[Site],
+            chosen: &mut Vec<&'a cost::Choice>,
+            price: f64,
+            best: &mut Option<(f64, Vec<&'a cost::Choice>)>,
+        ) {
+            if best.as_ref().is_some_and(|b| price >= b.0) {
+                return;
+            }
+            let n = chosen.len();
+            if n == groups.len() {
+                *best = Some((price, chosen.clone()));
+                return;
+            }
+            let (key, f) = groups[n];
+            let item = resource(key);
+            let q = f.quote.as_ref().unwrap();
+            for alt in std::iter::once(q).chain(&f.alternatives) {
+                if picked.iter().any(|s| s.area.contains_tile(alt.source)) {
+                    continue;
+                }
                 let used = picked
                     .iter()
-                    .filter_map(|s| s.feeds.get(item))
-                    .filter(|a| a.source == v.source)
-                    .map(|a| a.rate)
-                    .sum::<f64>();
-                v.fits(used + f.rate) && !picked.iter().any(|s| s.area.contains_tile(v.source))
-            };
-            if fits(q) {
-                continue;
+                    .flat_map(|s| &s.feeds)
+                    .filter(|(k, v)| resource(k) == item && v.source == alt.source)
+                    .map(|(_, v)| v.rate)
+                    .sum::<f64>()
+                    + chosen
+                        .iter()
+                        .zip(groups)
+                        .filter(|(v, (k, _))| resource(k) == item && v.source == alt.source)
+                        .map(|(_, (_, g))| g.rate)
+                        .sum::<f64>();
+                if !alt.fits(used + f.rate) {
+                    continue;
+                }
+                chosen.push(alt);
+                assign(
+                    groups,
+                    picked,
+                    chosen,
+                    price + alt.price() - q.price(),
+                    best,
+                );
+                chosen.pop();
+                if best.as_ref().is_some_and(|b| b.0 <= 0.) {
+                    return;
+                }
             }
-            let Some(alt) = f.alternatives.iter().find(|v| fits(v)) else {
-                return false;
-            };
-            self.cost += alt.price() - q.price();
-            f.source = alt.source;
-            f.cluster_box = alt.cluster_box;
-            self.distances
-                .insert(item.clone(), distance(f.inlet, f.source));
-            f.quote = Some(alt.clone());
+        }
+        let mut best = None;
+        assign(&groups, picked, &mut Vec::new(), 0., &mut best);
+        let Some((delta, chosen)) = best else {
+            return false;
+        };
+        let changes: Vec<_> = groups
+            .iter()
+            .zip(chosen)
+            .filter(|((_, f), q)| f.source != q.source)
+            .map(|((k, _), q)| ((*k).clone(), q.clone()))
+            .collect();
+        self.cost += delta;
+        for (key, q) in changes {
+            let f = self.feeds.get_mut(&key).unwrap();
+            f.source = q.source;
+            f.cluster_box = q.cluster_box;
+            f.alternatives.retain(|v| v.source != q.source);
+            f.alternatives.push(f.quote.replace(q).unwrap());
+            self.distances.insert(key, distance(f.inlet, f.source));
         }
         true
     }
@@ -762,7 +883,12 @@ fn candidates(
         }
         options.push(s);
     }
-    for option in &mut options {
+    finalize_options(&mut options, sources);
+    Ok(options)
+}
+
+fn finalize_options(options: &mut [Site], sources: &Sources) {
+    for option in options.iter_mut() {
         if let Some(f) = option.feeds.get_mut("water") {
             if let Some(&tap) = sources.points["water"]
                 .iter()
@@ -779,7 +905,6 @@ fn candidates(
         }
     }
     options.sort_by(|a, b| a.cost.total_cmp(&b.cost).then(a.origin.cmp(&b.origin)));
-    Ok(options)
 }
 
 fn choose(groups: &[Vec<Site>]) -> Option<Vec<Site>> {
@@ -888,6 +1013,18 @@ struct Survey {
 }
 
 impl Survey {
+    // A covered root must leave the pool before pricing. Rejecting its
+    // winning site afterwards would discard all viable second choices.
+    fn price_distances(&mut self, roots: Vec<Tile>, radius: Option<f64>) -> Result<()> {
+        for (item, points) in &mut self.sources.points {
+            if item != "water" {
+                points.retain(|&p| !self.existing.iter().any(|b| b.contains_tile(p)));
+            }
+        }
+        self.sources.book = Some(cost::Book::new(&self.grid, &self.sources, roots, radius)?);
+        Ok(())
+    }
+
     fn scan(ctx: &LogisticsContext, main: Tile) -> Result<Self> {
         let (x, y) = main;
         // Include the western apron and enough eastern padding for the
@@ -919,13 +1056,11 @@ impl Survey {
     }
 }
 
-fn solve(
+fn prepare_rates<'a>(
     ctx: &LogisticsContext,
-    main: Tile,
-    ids: &[&str],
-    obstacles: &[BoxI],
+    ids: &[&'a str],
     survey: &mut Survey,
-) -> Result<Json> {
+) -> Result<BTreeMap<&'a str, Rates>> {
     let mut rates = BTreeMap::new();
     for &id in ids {
         let (r, ports) = forecast(id, &ctx.data(), &ctx.tech())?;
@@ -935,7 +1070,7 @@ fn solve(
                 continue;
             }
             if item == CRUDE {
-                if survey.sources.oil(main, *rate).next().is_none() {
+                if survey.sources.oil((0, 0), *rate).next().is_none() {
                     return Err(Error::Command(format!(
                         "没有可用油田满足 {id} 的 {:.2}/s 预留量",
                         rate * MARGIN
@@ -949,7 +1084,7 @@ fn solve(
         }
         rates.insert(id, r);
     }
-    pick_sites(main, ids, obstacles, survey, &rates)
+    Ok(rates)
 }
 
 fn pick_sites(
@@ -1021,54 +1156,155 @@ fn pick_sites(
     )))
 }
 
+// Hold origins fixed, but recompute the price, source reservations and
+// relay order on exactly the survey used for the unrestricted search.
+fn reprice(
+    previous: Option<&Json>,
+    main: Tile,
+    ids: &[&str],
+    obstacles: &[BoxI],
+    survey: &Survey,
+    rates: &BTreeMap<&str, Rates>,
+) -> std::result::Result<Json, String> {
+    let p = previous.ok_or("首次统一规划未建工业区")?;
+    let src = &survey.sources;
+    let grid = &survey.grid;
+    let mut groups = Vec::new();
+    for &id in ids {
+        let defect = || format!("{id} 规划缺失或范围已失效");
+        let old: Site = serde_json::from_value(p["sites"][id].clone()).map_err(|_| defect())?;
+        let (x, y) = old.origin;
+        if !(grid.x0 + 12..grid.x1).contains(&x)
+            || !(grid.y0 + 36..=grid.y1 - 60).contains(&y)
+            || !(1..=reserve::width(id)).contains(&old.dry_width)
+            || old.area != BoxI::new(x - 12, y - 36, x + reserve::width(id), y + 60)
+            || !cost::in_radius(
+                main,
+                old.origin,
+                id,
+                src.book.as_ref().and_then(|b| b.radius),
+            )
+        {
+            return Err(defect());
+        }
+        if let Some(why) = invalid(id, &old, obstacles, |b| {
+            let mut g = Grid::new(b.x0, b.y0, b.x1, b.y1);
+            for (n, c) in g.cells.iter_mut().enumerate() {
+                *c = grid.at((b.x0 + (n % g.w) as i64, b.y0 + (n / g.w) as i64));
+            }
+            Ok(g)
+        })
+        .map_err(|e| e.to_string())?
+        {
+            return Err(format!("{id} {why}"));
+        }
+        let r = &rates[id];
+        let fields: Vec<_> = match r.get(CRUDE).filter(|&&v| v > 0.) {
+            Some(&rate) => src.oil(old.origin, rate).map(|o| Some(o.field)).collect(),
+            None => vec![None],
+        };
+        let mut options = vec![];
+        for field in fields {
+            let Some(mut s) = priced(id, old.origin, old.dry_width, r, src, field) else {
+                continue;
+            };
+            s.direct = src.book.as_ref().is_none_or(|b| b.direct(&s));
+            if survey.existing.iter().any(|&b| s.source_inside(b)) {
+                continue;
+            }
+            s.checked_x_tiles = survey.plain.count(
+                &survey.plain.unknown,
+                (x - grid.x0) as usize,
+                (y - 36 - grid.y0) as usize,
+                checked_east(id),
+            );
+            options.push(s);
+        }
+        if options.is_empty() {
+            return Err(format!("{id} 无可达且满足50小时储量或油田产能的替代源"));
+        }
+        finalize_options(&mut options, src);
+        groups.push(options);
+    }
+    for (i, group) in groups.iter().enumerate() {
+        let s = &group[0];
+        if !s.direct
+            && !groups[..i]
+                .iter()
+                .any(|g| cost::reaches(&s.anchors, &g[0].anchors))
+        {
+            return Err(format!("{} 接电距离超过 {} 格", ids[i], cost::GAP));
+        }
+    }
+    let picks = choose(&groups).ok_or("旧址组合冲突或矿簇50小时累计储量、油田产能不足")?;
+    let cost = picks.iter().map(|s| s.cost).sum::<f64>();
+    let sites: BTreeMap<_, _> = ids.iter().copied().zip(picks).collect();
+    Ok(json!({"level":1,"main":main,"rates":rates,"sites":sites,"cost":cost,"rank":p["rank"]}))
+}
+
 fn select_or_replan(
     previous: Option<&Json>,
     id: &str,
-    obstacles: &[BoxI],
-    scan: impl FnOnce(BoxI) -> Result<Grid>,
+    old: std::result::Result<Json, String>,
     replan: impl FnOnce() -> Result<Json>,
 ) -> Result<(Option<Tile>, Option<Json>)> {
     if !IDS.contains(&id) {
         return Ok((None, None));
     }
-    let reason = if let Some(p) = previous {
-        match serde_json::from_value::<Site>(p["sites"][id].clone()) {
-            Ok(s)
-                if s.area
-                    == BoxI::new(
-                        s.origin.0 - 12,
-                        s.origin.1 - 36,
-                        s.origin.0 + reserve::width(id),
-                        s.origin.1 + 60,
-                    )
-                    && (1..=reserve::width(id)).contains(&s.dry_width) =>
-            {
-                match invalid(id, &s, obstacles, scan)? {
-                    None => return Ok((Some(s.origin), None)),
-                    Some(why) => why,
-                }
-            }
-            _ => format!("{id} 规划缺失或范围已失效"),
+    let new = match replan() {
+        Ok(p) => p,
+        Err(e) if old.is_ok() => {
+            crate::core::taskctl::checkpoint()?;
+            json!({"level":3,"failure":e.to_string()})
         }
-    } else {
-        "首次统一规划未建工业区".into()
+        Err(e) => return Err(e),
     };
-    let started = std::time::Instant::now();
-    let mut plan = replan()?;
-    plan["elapsed_s"] = json!(started.elapsed().as_secs_f64());
+    let old_cost = old.as_ref().ok().and_then(|p| p["cost"].as_f64());
+    let new_cost = new["cost"].as_f64().filter(|_| new["level"] == 1);
+    let delta = old_cost.zip(new_cost).map(|(a, b)| a - b);
+    let pct = delta
+        .zip(old_cost)
+        .filter(|(_, a)| *a > 0.)
+        .map(|(d, a)| 100. * d / a);
     let mut history = previous
         .and_then(|p| p["history"].as_array())
         .cloned()
         .unwrap_or_default();
-    if let Some(changes) = plan["transitions"].as_array() {
+    if let Some(changes) = new["transitions"].as_array() {
         history.extend(changes.iter().cloned());
     }
-    history.push(json!({"trigger":id,"reason":reason,"level":plan["level"],"sites":plan["sites"],"cost":plan["cost"],"rates":plan["rates"],"elapsed_s":plan["elapsed_s"],"survey_s":plan["survey_s"],"distance_table_s":plan["distance_table_s"],"search_s":plan["search_s"],"rank":plan["rank"],"attempts":plan["attempts"]}));
+    let attempts = new["attempts"].clone();
+    let (mut plan, decision, reason) = match old {
+        Err(reason) => (new, "forced", reason),
+        Ok(mut fixed) => match (old_cost, new_cost) {
+            (Some(a), Some(b)) if b <= a * 0.95 && a - b >= 300. => {
+                (new, "switched", "改善同时达到5%和300格".into())
+            }
+            (Some(_), Some(_)) => (
+                fixed,
+                "kept",
+                "改善未同时达到5%和300格，原址刷新供料".into(),
+            ),
+            _ => {
+                let warning = format!(
+                    "重解失败或降级到{}，保留可行旧址。{} {}",
+                    new["level"], new["failure"], new["transitions"]
+                );
+                eprintln!("{warning}");
+                fixed["warning"] = json!(warning);
+                (fixed, "kept", warning)
+            }
+        },
+    };
+    history.push(json!({"trigger":id,"reason":reason,"decision":decision,
+        "old_cost":old_cost,"new_cost":new_cost,"delta":delta,"pct":pct,
+        "level":plan["level"],"sites":plan["sites"],"cost":plan["cost"],"rates":plan["rates"],
+        "rank":plan["rank"],"attempts":attempts}));
     plan["history"] = Json::Array(history);
-    let at = if plan["level"] != 3 {
-        Some(serde_json::from_value(plan["sites"][id]["origin"].clone())?)
-    } else {
+    let at = if plan["level"] == 3 {
         None
+    } else {
+        Some(serde_json::from_value(plan["sites"][id]["origin"].clone())?)
     };
     Ok((at, Some(plan)))
 }
@@ -1099,57 +1335,75 @@ pub(super) fn origin(
     if remaining.is_empty() || !remaining.contains(&id) {
         return Ok(None);
     }
-    let (at, update) = select_or_replan(
-        previous.as_ref(),
-        id,
-        &obstacles,
-        |b| ctx.scan_grid(b.x0, b.y0, b.x1, b.y1),
-        || {
-            let t = std::time::Instant::now();
-            let mut survey = Survey::scan(ctx, main)?;
-            let roots = super::power::ready_poles_near(ctx, main, 2048.)?;
-            let data = ctx.data();
-            ctx.with_snap(|s| {
-                let src = &mut survey.sources;
-                src.account_for_existing(&s.district_data);
-                for (k, b) in &src.bounds {
-                    if k.0 == "coal" {
-                        let rate = crate::logistics::ore::power_claims(s, *b, &data);
-                        if let Some(n) = src.amounts.get_mut(k) {
-                            *n = n.saturating_sub(cost::reserve_for(rate));
-                        }
-                    }
+    let started = std::time::Instant::now();
+    let t = std::time::Instant::now();
+    let mut survey = Survey::scan(ctx, main)?;
+    let roots = super::power::ready_poles_near(ctx, main, 2048.)?;
+    let data = ctx.data();
+    ctx.with_snap(|s| {
+        let src = &mut survey.sources;
+        src.account_for_existing(&s.district_data);
+        for (k, b) in &src.bounds {
+            if k.0 == "coal" {
+                let rate = crate::logistics::ore::power_claims(s, *b, &data);
+                if let Some(n) = src.amounts.get_mut(k) {
+                    *n = n.saturating_sub(cost::reserve_for(rate));
                 }
-            });
-            let radius = cost::radius(
-                ctx.capability_profile(None, None)
-                    .requires_walkable_corridor,
-                ctx.perception.enemies_disabled(surface),
-                std::env::var("FAI_NAUVIS_DISTRICT_RADIUS")
-                    .ok()
-                    .and_then(|s| s.parse().ok()),
-            );
-            let survey_s = t.elapsed().as_secs_f64();
-            let t = std::time::Instant::now();
-            survey.sources.book = Some(cost::Book::new(
-                &survey.grid,
-                &survey.sources,
-                roots,
-                radius,
-            )?);
-            let distance_table_s = t.elapsed().as_secs_f64();
-            let t = std::time::Instant::now();
-            let mut p = with_fallback(id, &remaining, |ids| {
-                solve(ctx, main, ids, &obstacles, &mut survey)
-            })?;
-            p["search_s"] = json!(t.elapsed().as_secs_f64());
-            p["radius"] = json!(radius);
-            p["survey_s"] = json!(survey_s);
-            p["distance_table_s"] = json!(distance_table_s);
-            Ok(p)
-        },
-    )?;
-    if let Some(plan) = update {
+            }
+        }
+    });
+    let radius = cost::radius(
+        ctx.capability_profile(None, None)
+            .requires_walkable_corridor,
+        ctx.perception.enemies_disabled(surface),
+        std::env::var("FAI_NAUVIS_DISTRICT_RADIUS")
+            .ok()
+            .and_then(|s| s.parse().ok()),
+    );
+    let survey_s = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    survey.price_distances(roots, radius)?;
+    let distance_table_s = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    let mut rates = BTreeMap::new();
+    let old = match prepare_rates(ctx, &remaining, &mut survey) {
+        Ok(r) => {
+            rates = r;
+            reprice(
+                previous.as_ref(),
+                main,
+                &remaining,
+                &obstacles,
+                &survey,
+                &rates,
+            )
+        }
+        Err(e) if e.is_command() || e.is_named("SolverError") || matches!(e, Error::Value(_)) => {
+            Err(e.to_string())
+        }
+        Err(e) => return Err(e),
+    };
+    let (at, update) = select_or_replan(previous.as_ref(), id, old, || {
+        with_fallback(id, &remaining, |ids| {
+            if rates.len() != ids.len() {
+                let partial = prepare_rates(ctx, ids, &mut survey)?;
+                return pick_sites(main, ids, &obstacles, &survey, &partial);
+            }
+            pick_sites(main, ids, &obstacles, &survey, &rates)
+        })
+    })?;
+    if let Some(mut plan) = update {
+        plan["radius"] = json!(radius);
+        let n = plan["history"].as_array().unwrap().len() - 1;
+        for (field, time) in [
+            ("survey_s", survey_s),
+            ("distance_table_s", distance_table_s),
+            ("search_s", t.elapsed().as_secs_f64()),
+            ("elapsed_s", started.elapsed().as_secs_f64()),
+        ] {
+            plan[field] = json!(time);
+            plan["history"][n][field] = json!(time);
+        }
         let mut tx = WorldTransaction::new(format!("plan_districts:{id}"));
         tx.expected_district_data
             .insert(reserve::PLAN.into(), previous);
@@ -1201,21 +1455,15 @@ mod tests {
     #[test]
     fn fallback_keeps_only_current_site_and_records_joint_failure() {
         let (_, _, current, _) = fixture();
-        let (at, plan) = select_or_replan(
-            None,
-            MILITARY,
-            &[],
-            |_| unreachable!(),
-            || {
-                with_fallback(MILITARY, &[ORBIT, MILITARY], |ids| {
-                    if ids.len() > 1 {
-                        return Err(Error::Command("待建区互相重叠".into()));
-                    }
-                    assert_eq!(ids, [MILITARY]);
-                    Ok(json!({"sites":{(MILITARY):current}}))
-                })
-            },
-        )
+        let (at, plan) = select_or_replan(None, MILITARY, Err("首次规划".into()), || {
+            with_fallback(MILITARY, &[ORBIT, MILITARY], |ids| {
+                if ids.len() > 1 {
+                    return Err(Error::Command("待建区互相重叠".into()));
+                }
+                assert_eq!(ids, [MILITARY]);
+                Ok(json!({"sites":{(MILITARY):current}}))
+            })
+        })
         .unwrap();
         let plan = plan.unwrap();
         assert_eq!(plan["level"], 2);
@@ -1232,8 +1480,7 @@ mod tests {
         let (at, plan) = select_or_replan(
             Some(&previous),
             MILITARY,
-            &[],
-            |_| unreachable!(),
+            Err("首次规划".into()),
             || {
                 with_fallback(MILITARY, &[ORBIT, MILITARY], |ids| {
                     Err(Error::Command(if ids.len() == 2 {
@@ -1578,20 +1825,13 @@ mod tests {
         assert!(picks[1].distances["crude-oil"] < far.distances["crude-oil"]);
         assert!(picks[0].cost > first.cost);
         let plan = json!({"sites":{(MILITARY):picks[0],(ORBIT):picks[1]}});
-        let (at, update) = select_or_replan(
-            Some(&plan),
-            MILITARY,
-            &[],
-            |b| {
-                let mut g = Grid::new(b.x0, b.y0, b.x1, b.y1);
-                g.cells.fill(b'.');
-                Ok(g)
-            },
-            || panic!("valid plan must not move"),
-        )
-        .unwrap();
+        let mut priced = plan.clone();
+        priced["level"] = json!(1);
+        priced["cost"] = json!(picks.iter().map(|s| s.cost).sum::<f64>());
+        let (at, update) =
+            select_or_replan(Some(&plan), MILITARY, Ok(priced.clone()), || Ok(priced)).unwrap();
         assert_eq!(at, Some(picks[0].origin));
-        assert!(update.is_none());
+        assert_eq!(update.unwrap()["history"][0]["decision"], "kept");
     }
 
     #[test]
@@ -1606,34 +1846,30 @@ mod tests {
         );
         let plan = json!({"sites":{(MILITARY):planned}});
         let belt = BoxI::new(328, -512, 370, -511);
-        let (at, update) = select_or_replan(
-            Some(&plan),
+        let scan = |b: BoxI| {
+            let mut grid = Grid::new(b.x0, b.y0, b.x1, b.y1);
+            grid.cells.fill(b'.');
+            Ok(grid)
+        };
+        assert!(invalid(MILITARY, &planned, &[belt], scan)
+            .unwrap()
+            .is_none());
+        let why = invalid(
             MILITARY,
-            &[belt],
-            |b| {
-                let mut grid = Grid::new(b.x0, b.y0, b.x1, b.y1);
-                grid.cells.fill(b'.');
-                Ok(grid)
-            },
-            || panic!("outside the half-open lease"),
-        )
-        .unwrap();
-        assert_eq!(at, Some((169, -475)));
-        assert!(update.is_none());
-        let (_, update) = select_or_replan(
-            Some(&plan),
-            MILITARY,
+            &planned,
             &[BoxI::new(328, -511, 370, -510)],
             |_| panic!("inside lease"),
-            || Ok(plan.clone()),
         )
+        .unwrap()
         .unwrap();
+        let (_, update) =
+            select_or_replan(Some(&plan), MILITARY, Err(why), || Ok(plan.clone())).unwrap();
         let updated = update.unwrap();
         assert!(updated["history"][0]["reason"]
             .as_str()
             .unwrap()
             .contains("328"));
-        assert!(updated["history"][0]["elapsed_s"].is_number());
+        assert_eq!(updated["history"][0]["decision"], "forced");
     }
 
     #[test]
@@ -1644,8 +1880,11 @@ mod tests {
         let (at, update) = select_or_replan(
             Some(&plan),
             ORBIT,
-            &[occupied],
-            |_| panic!("known obstruction"),
+            Err(
+                invalid(ORBIT, &near, &[occupied], |_| panic!("known obstruction"))
+                    .unwrap()
+                    .unwrap(),
+            ),
             || Ok(json!({"sites":{(ORBIT):far}})),
         )
         .unwrap();
@@ -1662,8 +1901,230 @@ mod tests {
     fn unrelated_bus_never_attempts_planning() {
         for id in ["bus-main", "bus-late-science", "bus-unknown"] {
             let (at, update) =
-                select_or_replan(None, id, &[], |_| panic!("scan"), || panic!("solve")).unwrap();
+                select_or_replan(None, id, Err(String::new()), || panic!("solve")).unwrap();
             assert!(at.is_none() && update.is_none());
+        }
+    }
+
+    #[test]
+    fn rolling_compares_only_repriced_remaining_sites_and_preserves_history() {
+        let previous = json!({"cost":999999.,"history":[{"sites":{(BLUE):{"oil":{"field":[0,1]},"feeds":{"coal":{"source":[5,4]}}}}}]});
+        for (a, b, decision) in [
+            (10000., 9510., "kept"),
+            (5000., 4701., "kept"),
+            (10000., 9600., "kept"),
+            (6800., 6450., "switched"),
+            (6000., 5700., "switched"),
+        ] {
+            let old = json!({"level":1,"cost":a,"sites":{(ORBIT):{"origin":[2,3]}}});
+            let new = json!({"level":1,"cost":b,"sites":{(ORBIT):{"origin":[5,6]}}});
+            let (at, plan) = select_or_replan(Some(&previous), ORBIT, Ok(old), || Ok(new)).unwrap();
+            assert_eq!(at, Some(if decision == "kept" { (2, 3) } else { (5, 6) }));
+            let p = plan.unwrap();
+            assert_eq!(p["history"][0], previous["history"][0]);
+            let h = &p["history"][1];
+            assert_eq!(h["decision"], decision);
+            assert_eq!(h["old_cost"], a);
+            assert_eq!(h["new_cost"], b);
+            assert_eq!(h["delta"], a - b);
+            assert_eq!(h["pct"], 100. * (a - b) / a);
+        }
+        for failed in [true, false] {
+            let old = json!({"level":1,"cost":4000.,"sites":{(ORBIT):{"origin":[2,3]}}});
+            let (at, p) = select_or_replan(Some(&previous), ORBIT, Ok(old), || {
+                if failed {
+                    Err(Error::Command("重解失败".into()))
+                } else {
+                    Ok(json!({"level":3,"sites":{}}))
+                }
+            })
+            .unwrap();
+            assert_eq!(at, Some((2, 3)));
+            let p = p.unwrap();
+            assert_eq!(p["history"][1]["decision"], "kept");
+            assert!(p["warning"].is_string());
+        }
+    }
+
+    #[test]
+    fn covered_copper_does_not_eliminate_the_blue_district() {
+        let mut grid = Grid::new(-340, -200, 420, 200);
+        grid.cells.fill(b'.');
+        let main = BoxI::new(-33, -125, 207, -29);
+        let mut survey = Survey {
+            existing: vec![main],
+            plain: Plain::new(&grid),
+            grid,
+            sources: Sources::default(),
+        };
+        let mut ports = cost::Ports::new();
+        let item = "copper-ore";
+        for member in ["s1:in_a", "s7:in_a", "s18:in"] {
+            cost::add_ports(&mut ports, BLUE, item, 0.5, false, member);
+        }
+        let src = &mut survey.sources;
+        src.ports.insert(BLUE.into(), ports);
+        let points = vec![(36, -36), (-270, -78)];
+        src.points.insert(item.into(), points.clone());
+        for p in points {
+            src.amounts.insert((item.into(), p), 1000000);
+        }
+        survey.price_distances(vec![(0, 0)], None).unwrap();
+        let s = priced(
+            BLUE,
+            (-246, 91),
+            160,
+            &Rates::from([(item.into(), 1.5)]),
+            &survey.sources,
+            None,
+        )
+        .unwrap();
+        assert!(!s.source_inside(main));
+        assert_eq!(s.feeds["copper-ore#2"].source, (-270, -78));
+    }
+
+    #[test]
+    fn p9_coal_corridor_forces_military_replanning() {
+        let main = (87, -77);
+        let original = site(MILITARY, (155, -651), 160, main, &Rates::new(), &Sources::default());
+        let corridor = BoxI::new(341, -631, 373, -630);
+        assert!(original.area.overlaps(&corridor));
+        let previous = json!({"level":1,"sites":{(MILITARY):original}});
+        let grid = Grid::new(100, -800, 900, -500);
+        let survey = Survey {
+            existing: vec![corridor],
+            plain: Plain::new(&grid),
+            grid,
+            sources: Sources::default(),
+        };
+        let old = reprice(
+            Some(&previous), main, &[MILITARY], &[corridor], &survey, &BTreeMap::new()
+        );
+        let replacement = json!({"level":1,"cost":999999.,"sites":{(MILITARY):{"origin":[164,-698]}}});
+        let (at, p) = select_or_replan(Some(&previous), MILITARY, old, || Ok(replacement)).unwrap();
+        assert_eq!(at, Some((164, -698)));
+        let p = p.unwrap();
+        let entry = &p["history"][0];
+        assert_eq!(entry["decision"], "forced");
+        assert!(entry["reason"].as_str().unwrap().contains("预留地有新增占用"));
+        assert!(entry["old_cost"].is_null());
+    }
+
+    #[test]
+    fn rolling_reprices_old_origin_with_new_power_and_stock_before_forcing() {
+        let origin = (0, 0);
+        let mut grid = Grid::new(-500, -100, 840, 110);
+        grid.cells.fill(b'.');
+        let mut survey = Survey {
+            existing: vec![],
+            plain: Plain::new(&grid),
+            grid,
+            sources: Sources::default(),
+        };
+        let mut ports = cost::Ports::new();
+        cost::add_ports(&mut ports, MILITARY, "coal", 1., false, "s22-raw:in");
+        let rates = BTreeMap::from([(MILITARY, Rates::from([("coal".into(), 1.)]))]);
+        survey.sources.ports.insert(MILITARY.into(), ports);
+        let old = site(
+            MILITARY,
+            origin,
+            160,
+            origin,
+            &Rates::new(),
+            &Sources::default(),
+        );
+        let previous = json!({"cost":999999.,"sites":{(MILITARY):old}});
+        let new = json!({"level":1,"cost":1000000.,"sites":{(MILITARY):{"origin":[80,90]}}});
+        for (root, amount, why) in [
+            ((-396, 3), 180000, ""),
+            ((-397, 3), 180000, "400"),
+            ((-396, 3), 179999, "50"),
+        ] {
+            let src = &mut survey.sources;
+            src.points.insert("coal".into(), vec![(180, 72), (320, 90)]);
+            src.amounts.insert(("coal".into(), (180, 72)), 179999);
+            src.amounts.insert(("coal".into(), (320, 90)), amount);
+            src.book = Some(cost::Book::new(&survey.grid, src, vec![root], None).unwrap());
+            let old = reprice(Some(&previous), origin, &[MILITARY], &[], &survey, &rates);
+            let (_, p) =
+                select_or_replan(Some(&previous), MILITARY, old, || Ok(new.clone())).unwrap();
+            let plan = p.unwrap();
+            let h = &plan["history"][0];
+            if why.is_empty() {
+                assert_eq!(h["decision"], "kept", "{h}");
+                assert!(h["old_cost"].as_f64().unwrap() < 1000.);
+                assert_eq!(
+                    h["sites"][MILITARY]["feeds"]["coal#0"]["source"],
+                    json!([320, 90])
+                );
+            } else {
+                assert_eq!(h["decision"], "forced", "{h}");
+                assert!(h["reason"].as_str().unwrap().contains(why), "{h}");
+                assert_eq!(h["sites"][MILITARY]["origin"], json!([80, 90]));
+            }
+        }
+    }
+
+    #[test]
+    fn per_root_iron_and_new_coal_use_the_near_field_without_overspending() {
+        for (id, item, start, near, far, loads, stock) in [
+            (
+                MILITARY,
+                "iron-ore",
+                (33, -697),
+                (154, -617),
+                (303, -617),
+                vec![0.625, 1.25, 1.25],
+                441915,
+            ),
+            (
+                ORBIT,
+                "coal",
+                (-930, -45),
+                (-792, 4),
+                (-400, 4),
+                vec![0.675, 0.635],
+                140000,
+            ),
+        ] {
+            let mut grid = Grid::new(start.0 - 30, start.1 - 100, start.0 + 800, start.1 + 180);
+            grid.cells.fill(b'.');
+            let mut src = Sources::default();
+            let mut ports = cost::Ports::new();
+            for (i, &load) in loads.iter().enumerate() {
+                cost::add_ports(
+                    &mut ports,
+                    id,
+                    item,
+                    load,
+                    id == ORBIT && i > 0,
+                    &format!("s{i}:in"),
+                );
+            }
+            src.ports.insert(id.into(), ports);
+            let rates = Rates::from([(item.into(), loads.iter().sum())]);
+            for visible in [false, true] {
+                src.points.insert(
+                    item.into(),
+                    if visible { vec![far, near] } else { vec![far] },
+                );
+                src.amounts.insert((item.into(), near), stock);
+                src.amounts.insert((item.into(), far), 800000);
+                src.book = Some(cost::Book::new(&grid, &src, vec![start], None).unwrap());
+                let s = priced(id, start, 160, &rates, &src, None).unwrap();
+                assert_eq!(
+                    s.feeds[&format!("{item}#0")].source,
+                    if visible { near } else { far }
+                );
+                let used = s
+                    .feeds
+                    .values()
+                    .filter(|f| f.source == near)
+                    .map(|f| f.rate)
+                    .sum();
+                assert!(cost::reserve_for(used) <= stock);
+                assert!(s.feeds.values().any(|f| f.source == far));
+            }
         }
     }
 
@@ -1683,7 +2144,7 @@ mod tests {
     fn shared_ore_is_reserved_for_fifty_hours_and_reassigned() {
         let mk = |x| cost::Choice {
             source: (x, -1000),
-            cluster_box: Some(BoxI::new(x, -1000, x+8, -992)),
+            cluster_box: Some(BoxI::new(x, -1000, x + 8, -992)),
             amount: Some(360_000),
             length: x as u32,
             fill: 0,
@@ -1725,6 +2186,12 @@ mod tests {
         );
         let (orbit, ports) = forecast(ORBIT, &data, &tech).unwrap();
         assert_eq!(ports[CRUDE].len(), 4);
+        assert_eq!(ports["coal"][0].member, "s13-raw:in");
+        assert_eq!(ports["coal"].last().unwrap().member, "s13-raw:in");
+        assert_eq!(
+            forecast(MILITARY, &data, &tech).unwrap().1["iron-ore"][0].member,
+            "s3-iron-plate:in_a"
+        );
         assert_eq!(ports["water"].len(), 13);
         assert_eq!(ports["water"].iter().filter(|p| p.platform).count(), 5);
         let blue = requirements(BLUE, &data, &tech).unwrap();

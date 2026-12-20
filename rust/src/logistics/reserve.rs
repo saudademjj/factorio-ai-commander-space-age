@@ -194,11 +194,13 @@ pub(crate) fn touches(areas:&[BoxI], entities:&[Entity])->bool {
 
 // Future districts get a strict first pass, even if a bypass exceeds the
 // normal detour budget for east extensions of existing districts.
-fn outside(direct:Vec<Entity>, future:&[BoxI], avoid:&Tiles, solve:impl Fn(&Tiles)->Result<Vec<Entity>>)->Result<Vec<Entity>> {
-    if !touches(future,&direct) {return Ok(direct);}
+fn outside(direct:Vec<Entity>, future:&[BoxI], avoid:&Tiles, solve:impl Fn(&Tiles,&[BoxI])->Result<Vec<Entity>>)->Result<Vec<Entity>> {
+    let hit:Vec<_> = future.iter().copied()
+        .filter(|b| touches(std::slice::from_ref(b), &direct)).collect();
+    if hit.is_empty() {return Ok(direct);}
     let mut blocked=avoid.clone();
     block(future,&mut blocked);
-    match solve(&blocked) {
+    match solve(&blocked, &hit) {
         Ok(path) if !touches(future,&path)=>return Ok(path),
         Err(e) if !super::mining::is_supply_err(&e)=>return Err(e),
         _=>{}
@@ -206,23 +208,30 @@ fn outside(direct:Vec<Entity>, future:&[BoxI], avoid:&Tiles, solve:impl Fn(&Tile
     eprintln!("供料线找不到避开待建区 {future:?} 的可行路线，临时穿过预留地，起终点 {:?} {:?}",direct.first().map(Entity::tile),direct.last().map(Entity::tile));
     Ok(direct)
 }
-/// Any route at most twice as long as the direct path stays inside this
-/// envelope: every step beyond the endpoint rectangle also costs a step back.
-pub(super) fn bypass_bounds(a: Tile, b: Tile, direct: i64) -> (i64, i64, i64, i64) {
+// A short route can cut across the centre of a 736-tile lease.
+// The endpoint envelope alone need not include either end of that lease.
+pub(super) fn bypass_bounds(a: Tile, b: Tile, direct: i64, hit: &[BoxI]) -> (i64, i64, i64, i64) {
     let distance = (a.0 - b.0).abs() + (a.1 - b.1).abs();
     let pad = direct.max(distance) - (distance + 1) / 2;
-    (
-        a.0.min(b.0) - pad,
-        a.1.min(b.1) - pad,
-        a.0.max(b.0) + pad + 1,
-        a.1.max(b.1) + pad + 1,
-    )
+    let mut bounds = BoxI::new(a.0.min(b.0) - pad, a.1.min(b.1) - pad,
+        a.0.max(b.0) + pad + 1, a.1.max(b.1) + pad + 1);
+    for area in hit {
+        let b = area.expanded(32);
+        bounds = BoxI::new(bounds.x0.min(b.x0), bounds.y0.min(b.y0),
+            bounds.x1.max(b.x1), bounds.y1.max(b.y1));
+    }
+    bounds.as_tuple()
+}
+
+pub(super) fn bypass_budget(bounds:(i64,i64,i64,i64), base:u64) -> u64 {
+    let (x,y,u,v)=bounds;
+    base.max(((u-x)*(v-y)) as u64 * 4)
 }
 
 pub(crate) fn route(
     ctx: &LogisticsContext,
     avoid: &Tiles,
-    solve: impl Fn(&Tiles, Option<i64>) -> Result<Vec<Entity>>,
+    solve: impl Fn(&Tiles, Option<(i64,&[BoxI])>) -> Result<Vec<Entity>>,
 ) -> Result<Vec<Entity>> {
     let direct = solve(avoid, None)?;
     let distance = span(&direct) - 1;
@@ -234,7 +243,7 @@ pub(crate) fn route(
     let initial=(!future.is_empty()&&!touches(&future,&direct)).then(||direct.clone());
     let path=choose(direct, &east, avoid, |av| solve(av, None))?;
     if let Some(clear)=initial.filter(|_|touches(&future,&path)) {return Ok(clear);}
-    outside(path, &future, avoid, |av| solve(av, Some(distance)))
+    outside(path, &future, avoid, |av,hit| solve(av, Some((distance,hit))))
 }
 fn choose(
     direct: Vec<Entity>,
@@ -386,14 +395,14 @@ mod tests {
         ];
         let length = span(&direct) - 1;
         assert_eq!(length, 600);
-        let path = outside(direct, &future, &Tiles::default(), |blocked| {
+        let path = outside(direct, &future, &Tiles::default(), |blocked,hit| {
             let search = |(x0,y0,x1,y1)| {
                 let mut r = Router::new(&data,"transport-belt",&[],(x0,y0,x1-1,y1-1),blocked,true).unwrap();
                 r.route(start, S, goal, S, super::super::mining::MAX_EXPAND)
             };
             // Even a clear map is disconnected in the previous 64-tile box.
             assert!(search((53,-62,452,307)).is_err());
-            let result = search(bypass_bounds(start, goal, length))
+            let result = search(bypass_bounds(start, goal, length, hit))
                 .map_err(|_| super::super::mining::supply_err("no bypass"))?;
             Ok(result.entities)
         }).unwrap();
@@ -402,14 +411,36 @@ mod tests {
     }
 
     #[test]
+    fn short_coal_crossing_detours_round_the_full_military_reservation() {
+        use crate::geometry::routers::belt_router::Router;
+        use crate::geometry::templates::base::S;
+        let data=crate::rules::gamedata::bundled_space_age();
+        let start=(304,-2);
+        let end=(304,98);
+        let future=[BoxI::new(0,0,608,96),BoxI::new(900,0,1636,96)];
+        let direct=(start.1..=end.1).map(|y|Entity::new("transport-belt",304,y,1,1,S)).collect();
+        let path=outside(direct,&future,&Tiles::default(),|avoid,hit|{
+            assert_eq!(hit,&future[..1]);
+            let bounds=bypass_bounds(start,end,100,hit);
+            let (x,y,u,v)=bounds;
+            assert!(x<=-32 && u>=640 && u<900 && y<=-32 && v>=128);
+            let mut r=Router::new(&data,"transport-belt",&[],(x,y,u-1,v-1),avoid,true).unwrap();
+            let route=r.route(start,S,end,S,bypass_budget(bounds,1_200_000)).unwrap();
+            Ok(route.entities)
+        }).unwrap();
+        assert!(!touches(&future,&path));
+        assert!(path.iter().any(|e|e.x<0 || e.x>=608));
+    }
+
+    #[test]
     fn pending_site_prefers_a_long_bypass_before_crossing() {
         let future = [BoxI::new(0,0,10,10)];
-        let picked=outside(line(6), &future,&Tiles::default(),|avoid| {
+        let picked=outside(line(6), &future,&Tiles::default(),|avoid,_| {
             assert!(avoid.contains(&(6,5)));
             Ok(line(99))
         }).unwrap();
         assert_eq!(picked[1].x,99);
-        let fallback=outside(line(6),&future,&Tiles::default(),|_|Ok(line(4))).unwrap();
+        let fallback=outside(line(6),&future,&Tiles::default(),|_,_|Ok(line(4))).unwrap();
         assert_eq!(fallback[1].x,6);
     }
 }

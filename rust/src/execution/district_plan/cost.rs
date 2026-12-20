@@ -54,14 +54,23 @@ fn offsets(id: &str, item: &str, platform: bool) -> &'static [Tile] {
         _ => &[(150, 10)],
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
 pub(super) struct Port {
     pub at: Tile,
     pub platform: bool,
-    join_previous: bool,
+    pub join_previous: bool,
+    pub rate: f64,
+    pub member: String,
 }
 pub(super) type Ports = BTreeMap<String, Vec<Port>>;
-pub(super) fn add_ports(ports: &mut Ports, id: &str, item: &str, rate: f64, platform: bool) {
+pub(super) fn add_ports(
+    ports: &mut Ports,
+    id: &str,
+    item: &str,
+    rate: f64,
+    platform: bool,
+    member: &str,
+) {
     if rate <= 0. {
         return;
     }
@@ -87,7 +96,10 @@ pub(super) fn add_ports(ports: &mut Ports, id: &str, item: &str, rate: f64, plat
         group.push(Port {
             at,
             platform,
-            join_previous: line == 0 && join_previous,
+            join_previous: (line == 0 && join_previous)
+                || line > 0 && !matches!(item, CRUDE | "water"),
+            rate: (rate - line as f64 * throughput).min(throughput),
+            member: member.to_owned(),
         });
     }
 }
@@ -122,7 +134,7 @@ fn price_routes(
     span: u32,
 ) -> bool {
     let mut nearest: Option<u32> = Some(0);
-    for (n, (&p, &(i, fill))) in ports.iter().zip(targets).enumerate() {
+    for (n, (p, &(i, fill))) in ports.iter().zip(targets).enumerate() {
         if p.join_previous {
             choice.length += distance(ports[n - 1].at, p.at) as u32;
         } else {
@@ -371,7 +383,7 @@ mod tests {
     fn estimate(id: &str, item: &str, main: usize, platform: usize, ds: &[u16]) -> Choice {
         let mut ports = Ports::new();
         for i in 0..main + platform {
-            add_ports(&mut ports, id, item, 1., i >= main);
+            add_ports(&mut ports, id, item, 1., i >= main, "test");
         }
         let mut q = Choice {
             source: (0, 0),
