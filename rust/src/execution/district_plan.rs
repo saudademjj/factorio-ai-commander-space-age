@@ -1013,6 +1013,18 @@ struct Survey {
 }
 
 impl Survey {
+    // A covered root must leave the pool before pricing. Rejecting its
+    // winning site afterwards would discard all viable second choices.
+    fn price_distances(&mut self, roots: Vec<Tile>, radius: Option<f64>) -> Result<()> {
+        for (item, points) in &mut self.sources.points {
+            if item != "water" {
+                points.retain(|&p| !self.existing.iter().any(|b| b.contains_tile(p)));
+            }
+        }
+        self.sources.book = Some(cost::Book::new(&self.grid, &self.sources, roots, radius)?);
+        Ok(())
+    }
+
     fn scan(ctx: &LogisticsContext, main: Tile) -> Result<Self> {
         let (x, y) = main;
         // Include the western apron and enough eastern padding for the
@@ -1357,12 +1369,7 @@ pub(super) fn origin(
     );
     let survey_s = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
-    survey.sources.book = Some(cost::Book::new(
-        &survey.grid,
-        &survey.sources,
-        roots,
-        radius,
-    )?);
+    survey.price_distances(roots, radius)?;
     let distance_table_s = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
     let mut rates = BTreeMap::new();
@@ -1946,6 +1953,43 @@ mod tests {
             assert_eq!(p["history"][1]["decision"], "kept");
             assert!(p["warning"].is_string());
         }
+    }
+
+    #[test]
+    fn covered_copper_does_not_eliminate_the_blue_district() {
+        let mut grid = Grid::new(-340, -200, 420, 200);
+        grid.cells.fill(b'.');
+        let main = BoxI::new(-33, -125, 207, -29);
+        let mut survey = Survey {
+            existing: vec![main],
+            plain: Plain::new(&grid),
+            grid,
+            sources: Sources::default(),
+        };
+        let mut ports = cost::Ports::new();
+        let item = "copper-ore";
+        for member in ["s1:in_a", "s7:in_a", "s18:in"] {
+            cost::add_ports(&mut ports, BLUE, item, 0.5, false, member);
+        }
+        let src = &mut survey.sources;
+        src.ports.insert(BLUE.into(), ports);
+        let points = vec![(36, -36), (-270, -78)];
+        src.points.insert(item.into(), points.clone());
+        for p in points {
+            src.amounts.insert((item.into(), p), 1000000);
+        }
+        survey.price_distances(vec![(0, 0)], None).unwrap();
+        let s = priced(
+            BLUE,
+            (-246, 91),
+            160,
+            &Rates::from([(item.into(), 1.5)]),
+            &survey.sources,
+            None,
+        )
+        .unwrap();
+        assert!(!s.source_inside(main));
+        assert_eq!(s.feeds["copper-ore#2"].source, (-270, -78));
     }
 
     #[test]
