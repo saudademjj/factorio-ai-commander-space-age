@@ -1839,9 +1839,7 @@ mod tests {
                     self.built.lock().unwrap().extend(entities);
                     Ok(json!({"accepted": true, "job": 901}))
                 }
-                "job_status" => Ok(json!({"id": 901, "state": "done","finished_tick":4567})),
-                "radar_survey"=>Ok(json!({"radars":self.built.lock().unwrap().len(),"tick":4560})),
-                "power_budget"=>Ok(json!({"generators":{"steam-engine":{"n":2,"w":1800000.}},"boilers":1,"use_w":100000.})),
+                "job_status" => Ok(json!({"id": 901, "state": "done"})),
                 "pole_networks" => {
                     let built = self.built.lock().unwrap();
                     if built.is_empty() {
@@ -1867,7 +1865,7 @@ mod tests {
 
     fn mock_ctx(bridge: Arc<RelayMockBridge>, tech: TechState) -> LogisticsContext {
         let mut settings = Settings::default();
-        settings.surface = bridge.surface.clone();
+        settings.surface = "gleba".into();
         let settings = Arc::new(RwLock::new(settings));
         let perception = Arc::new(PerceptionEngine::new(
             settings.clone(),
@@ -1876,32 +1874,6 @@ mod tests {
             Some(tech),
         ));
         LogisticsContext::new(settings, perception, None, None, None)
-    }
-
-    #[test]
-    fn early_radar_builds_once_on_a_real_bus_snapshot() {
-        use crate::geometry::{bus_layout::BusState,templates::base::Entity};
-        let mut mock=RelayMockBridge::new(HashMap::new(),HashSet::new(),
-            json!({"networks":[{"gen_total":2,"gen_ready":2,"starved":0,"poles":[[0.5,15.5]]}]}));
-        mock.surface="nauvis".into();
-        let bridge=Arc::new(mock);
-        let mut ctx=mock_ctx(bridge.clone(),TechState::everything()).with_district("bus-main");
-        let dir=std::env::temp_dir().join(format!("fai-radar-{}-{}",std::process::id(),rand::random::<u64>()));
-        let store=crate::world::WorldStore::new(&dir,"nauvis");
-        let mut tx=WorldTransaction::new("radar mock");
-        let mut bus=BusState::new(0,0);
-        bus.poles.push(Entity::new("small-electric-pole",0,15,1,1,0));
-        tx.district_data_updates.insert("bus-main".into(),json!({"bus_state":bus}));
-        tx.lease_districts.push(serde_json::from_value(json!({"district_id":"bus-main","kind":"bus",
-            "bounds":crate::core::BoxI::new(-12,-36,228,60)})).unwrap());
-        store.commit_tx(&tx,None).unwrap();
-        ctx.store=Some(store.clone());
-        let result=super::super::radar::ensure(&ctx,"instant","p1");
-        assert_eq!(result["tick"],4567,"{result}");
-        assert_eq!(super::super::radar::ensure(&ctx,"instant","p2")["existing"],true);
-        assert_eq!(bridge.built.lock().unwrap().len(),1);
-        assert_eq!(store.snapshot(None).unwrap().assets.assets.values().filter(|a|a.name=="radar").count(),1);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

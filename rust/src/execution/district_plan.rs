@@ -1336,13 +1336,6 @@ pub(super) fn origin(
         return Ok(None);
     }
     let started = std::time::Instant::now();
-    // Imported campaigns may predate the early radar hook.
-    let radar = super::radar::ensure(
-        &ctx.with_district("bus-main"),
-        &ctx.capability_profile(None, None).build_mode,
-        id,
-    );
-    let visibility = super::radar::survey(ctx).unwrap_or_else(|e| json!({"warning":e.to_string()}));
     let t = std::time::Instant::now();
     let mut survey = Survey::scan(ctx, main)?;
     let roots = super::power::ready_poles_near(ctx, main, 2048.)?;
@@ -1402,8 +1395,6 @@ pub(super) fn origin(
     if let Some(mut plan) = update {
         plan["radius"] = json!(radius);
         let n = plan["history"].as_array().unwrap().len() - 1;
-        plan["history"][n]["visibility"] = visibility;
-        plan["history"][n]["radar"] = radar;
         for (field, time) in [
             ("survey_s", survey_s),
             ("distance_table_s", distance_table_s),

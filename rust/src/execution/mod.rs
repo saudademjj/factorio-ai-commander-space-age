@@ -22,7 +22,6 @@ pub(crate) mod plan_run;
 pub(crate) mod planning;
 pub(crate) mod power;
 mod power_site;
-mod radar;
 pub mod lane_feed;
 pub mod lane_link;
 pub mod lane_measure;

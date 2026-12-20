@@ -2328,7 +2328,7 @@ fn default_electric_furnace(
 }
 
 /// Spare grid power at full load, by the same rule as the other power checks; None without a grid.
-pub(super) fn spare_power_w(ctx: &LogisticsContext, data: &GameData, surf: &str) -> Option<f64> {
+fn spare_power_w(ctx: &LogisticsContext, data: &GameData, surf: &str) -> Option<f64> {
     let budget = ctx.perception.power_budget(Some(surf));
     let capacity = if budget.is_object() { power_capacity_w(&budget, data, Some(surf)) } else { 0.0 };
     (capacity > 0.0).then(|| capacity * POWER_HEADROOM - budget["use_w"].as_f64().unwrap_or_default())

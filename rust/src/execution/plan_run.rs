@@ -720,10 +720,6 @@ pub(crate) fn run_locked(
             result["lane_links"] = json!(links);
         }
     }
-    if plan.district_id=="bus-main" && result["left"].as_array().is_some_and(Vec::is_empty)
-        && matches!(plan.product.as_str(),"automation-science-pack"|"automation-2"|"logistic-science-pack") {
-        result["early_radar"]=super::radar::ensure(ctx,mode,&plan.id);
-    }
     Ok(result)
 }
 
