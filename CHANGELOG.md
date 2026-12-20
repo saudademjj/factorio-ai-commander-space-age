@@ -39,6 +39,10 @@ All notable changes to this project are documented here. The format follows
 - Mines are built on the ore cluster the district plan assigned. Construction moves to another cluster only when the assigned one cannot last 50 hours or cannot be reached, and records why. When only one large mine does not fit, smaller mines that follow still use the assigned cluster.
 - Steam plant coal fields and the coal that districts reserve now count against each other.
 - New Nauvis mine feeds that would detour far around the bus compare the detour with a short crossing over dry bus lanes, in every build mode. The crossings move with the bus as it grows and are removed with the feed.
+- Each pending Nauvis district is planned again with the current map, grid and consumers before it is leased. It moves only when the new site is at least 5% and 300 tiles cheaper, or when the old site is no longer valid, for example because its area was taken, its power link is out of reach, or its ore or oil falls short. A failed replan keeps the old site. Each decision is recorded as kept, switched or forced.
+- Ore clusters are assigned per inlet group of a district, so inlets on different roots can use different nearby fields. Fields that buildings or other districts already occupy are left out before alternatives are ranked.
+- Supply belts and pipes that run into a pending district search for a way around it within the district's box plus 32 tiles, and their route budget grows to match.
+- New Nauvis steam plants look for a shore up to 288 tiles from their coal field, up from 144. Pending districts are only a soft preference for plant sites. When a plant takes a field inside one, that district is replanned before it is leased.
 
 ### Fixed
 
