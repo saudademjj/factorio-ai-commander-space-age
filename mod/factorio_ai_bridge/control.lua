@@ -397,6 +397,7 @@ local handlers = {
   power = S.power,
   power_flow = S.power_flow,
   pole_networks = S.pole_networks,
+  radar_survey = S.radar_survey,
   mine_power_status = S.mine_power_status,
   power_budget = S.power_budget,
   module_targets = S.module_targets,

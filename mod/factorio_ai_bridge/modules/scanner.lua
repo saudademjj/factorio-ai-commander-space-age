@@ -1131,6 +1131,19 @@ end
 local GEN_TYPES = { "generator", "solar-panel", "burner-generator", "electric-energy-interface", "fusion-generator", "lightning-attractor" }
 local USE_TYPES = { "assembling-machine", "furnace", "lab", "inserter", "mining-drill", "radar", "roboport", "beacon",
   "pump", "electric-turret", "rocket-silo", "agricultural-tower" }
+-- Observe existing chunks only. Never chart or generate a chunk for a survey.
+function S.radar_survey(args)
+  local surf = util.surface(args.surface)
+  local force = util.force()
+  local generated, charted = 0, 0
+  for chunk in surf.get_chunks() do
+    generated = generated + 1
+    if force.is_chunk_charted(surf, chunk) then charted = charted + 1 end
+  end
+  return { tick = game.tick, generated = generated, charted = charted,
+    radars = surf.count_entities_filtered { name = "radar" } }
+end
+
 function S.pole_networks(args)
   args = args or {}
   local surf = util.surface(args.surface)

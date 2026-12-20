@@ -930,13 +930,17 @@ fn power_site_keeps_the_promised_patch() {
 
 impl Supplier {
     pub(crate) fn use_district_sources(&mut self, replacing: Option<&str>) {
+        self.select_sources(replacing,replacing);
+    }
+
+    pub(crate) fn select_sources(&mut self,sid:Option<&str>,replacing:Option<&str>){
         self.replacing = replacing.map(String::from);
         if replacing.is_some_and(|sid| sid.ends_with(":fuel")) {
             self.planned_sources.clear();
             return;
         }
         let id = self.c.active_district_id();
-        self.planned_sources = self.c.with_snap(|s| ore::planned(s, &id)).unwrap_or_default();
+        self.planned_sources = self.c.with_snap(|s| ore::planned_for(s, &id,sid)).unwrap_or_default();
     }
 
 
@@ -1685,13 +1689,21 @@ impl Supplier {
     pub fn find_mine(&self, spec: &MineSpec, near: Tile, avoid: &TS) -> Result<Layout> {
         let direct=self.cached_mine(spec,near,avoid)?;
         let future=super::reserve::planned(&self.c);
-        if !super::reserve::touches(&future,&direct.entities) {return Ok(direct);}
+        let clear = |layout: &Layout| {
+            !super::reserve::touches(&future, &layout.entities)
+                && layout.ports.iter().filter(|p| p.kind == "out").all(|p|
+                    !future.iter().any(|b| b.contains_tile(p.outside())))
+        };
+        if clear(&direct) {return Ok(direct);}
         let mut blocked=avoid.clone();
         super::reserve::block(&future,&mut blocked);
         match self.cached_mine(spec,near,&blocked) {
-            Ok(layout) if !super::reserve::touches(&future,&layout.entities)=>return Ok(layout),
+            Ok(layout) if clear(&layout)=>return Ok(layout),
             Err(e) if !is_supply_err(&e)=>return Err(e),
             _=>{}
+        }
+        if self.coal_site.is_some() {
+            return Err(supply_err("电厂煤矿及出口无法避开待建区"));
         }
         eprintln!("{} 矿区在待建区 {future:?} 外无可行布局，临时占用预留地",spec.resource);
         Ok(direct)
@@ -1974,7 +1986,8 @@ impl Supplier {
             self.c.with_snap(|s| cl.retain(|c| {
                 let Some(b)=ore::bounds(&c["box"]) else {return false};
                 if q.planned(b) != preferred {return false;}
-                let booked=ore::booked(s,&active,&spec.resource,self.replacing.as_deref(),b,&data);
+                let booked=ore::booked(s,&active,&spec.resource,self.replacing.as_deref(),b,&data)
+                    +if preferred {0.} else {ore::fallback_claims(s,&active,&spec.resource,b)};
                 c["amount"].as_f64().unwrap_or(0.) + 1e-6 >= (booked+rate)*ore::HORIZON
             })).ok_or_else(|| MineSearchErr::new(FallbackKind::Reserve, supply_err("缺少矿簇储量账本")))?;
             if cl.is_empty(){
@@ -2508,7 +2521,7 @@ impl Supplier {
         port_access: Option<&TS>,
         allow_ocean: bool,
     ) -> Result<Vec<Entity>> {
-        super::reserve::route(&self.c,avoid,|av, bypass| {
+        let path = super::reserve::route(&self.c,avoid,|av, bypass| {
             let search = |water| self.route_with_ocean_inner(belt, start, d_in, goal, goal_dir,
                 planned, av, wide, narrow, relax_tiles, ignore_west_keepout, allow_tiles,
                 port_access, water, bypass);
@@ -2517,7 +2530,11 @@ impl Supplier {
                     && self.can_water_route() => search(true),
                 other => other,
             }
-        })
+        })?;
+        if self.coal_site.is_some() && super::reserve::touches(&super::reserve::planned(&self.c), &path) {
+            return Err(supply_err("电厂煤带无法绕开待建区"));
+        }
+        Ok(path)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2537,7 +2554,7 @@ impl Supplier {
         allow_tiles: Option<&HashSet<Tile>>,
         port_access: Option<&TS>,
         allow_ocean: bool,
-        bypass: Option<i64>,
+        bypass: Option<(i64, &[crate::core::BoxI])>,
     ) -> Result<Vec<Entity>> {
         let data = self.data();
         let mut reason = "没有可试的寻路范围".to_string();
@@ -2552,10 +2569,10 @@ impl Supplier {
         if wide {
             use_.extend(boxes.iter().skip(n).copied());
         }
-        if let Some(length) = bypass {
+        if let Some((length, hit)) = bypass {
             // The successful direct pass may have been narrow-only. Its
             // failure to avoid a future district must not skip the wide pass.
-            let bounds = super::reserve::bypass_bounds(start, goal, length);
+            let bounds = super::reserve::bypass_bounds(start, goal, length, hit);
             if !use_.contains(&bounds) {
                 use_.push(bounds);
             }
@@ -2571,6 +2588,9 @@ impl Supplier {
         let mut oil_deep = 0usize;
         let mut oil_at: Option<Tile> = None;
         for &bx in &use_ {
+            let expansion_budget = if bypass.is_some() {
+                super::reserve::bypass_budget(bx, expansion_budget)
+            } else { expansion_budget };
             let mut g = (*self.scan_grid_cached(bx.0, bx.1, bx.2, bx.3)?).clone();
             if planet == "fulgora" {
                 for (idx, &cell) in g.cells.iter().enumerate() {
@@ -3781,7 +3801,8 @@ impl Supplier {
                     let throughput=data.belts[belt].items_per_s;
                     let comparing = candidate.is_some() || tap.is_some();
                     let extra_r = if opt.tappable && (is_fuel(item) || solid) {
-                        opt.reserve.get(item).copied().unwrap_or(0.).min((throughput-r).max(0.))
+                        let spare=opt.reserve.get(item).copied().unwrap_or(0.).min((throughput-r).max(0.));
+                        self.planned_sources.get(item).map_or(spare,|q|spare.min((q.rate-r).max(0.)))
                     } else { 0.0 };
                     let use_drill = self.drill_for(item, &opt.drill);
                     let mut n = self.drills_for(item, r + extra_r, &use_drill)?;
@@ -3942,6 +3963,10 @@ impl Supplier {
                 }
                 let mut taken: TS = planned.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
                 taken.extend(avoid.iter().copied());
+                if self.coal_site.is_some() {
+                    let future: Vec<_> = super::reserve::planned(&self.c).into_iter().map(|b|b.expanded(1)).collect();
+                    super::reserve::block(&future, &mut taken);
+                }
                 for k in 0..leg_paths.len() {
                     let (mine, path) = &leg_paths[k];
                     let mpoles: Vec<Tile> = mine.entities.iter().filter(|e| data.poles.contains_key(&e.name)).map(|e| e.tile()).collect();

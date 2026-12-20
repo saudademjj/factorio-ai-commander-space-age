@@ -1,6 +1,6 @@
 //! 新矿带已有外围路线时，只为严重回折比较一次干地地下穿越。
 use super::*;
-use crate::logistics::reserve::{areas, span, touches};
+use crate::logistics::reserve::{east_areas, span, touches};
 
 impl Supplier {
     #[allow(clippy::too_many_arguments)]
@@ -35,7 +35,7 @@ impl Supplier {
             return Ok(direct);
         };
         let active = self.c.active_district_id();
-        if length - span(&path) < MIN_SAVING || touches(&areas(&self.c, Some(&active)), &path) {
+        if length - span(&path) < MIN_SAVING || touches(&east_areas(&self.c, Some(&active)), &path) || touches(&crate::logistics::reserve::planned(&self.c), &path) {
             return Ok(direct);
         }
         // 穿越原本是断路兜底，能走填海路线。这里已有路，只接受干地落点。

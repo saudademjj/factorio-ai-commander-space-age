@@ -62,8 +62,21 @@ fn shifts_district_source(m: &Json) -> bool {
     !matches!(m["fallback_kind"].as_str(), Some("space"))
 }
 
-fn promised(s: &WorldSnapshot, id: &str, item: &str) -> Option<Source> {
-    let f = &site(s, id)?["feeds"][item];
+fn member(s: &WorldSnapshot, f: &Json, sid: &str) -> bool {
+    if f["members"].is_null() {
+        return true;
+    }
+    let Some((plan, port)) = sid.split_once(':') else {
+        return false;
+    };
+    let platform = s
+        .plans
+        .get(plan)
+        .is_some_and(|p| p.product.starts_with("platform:"));
+    f["platform"] == platform && f.list_of("members").iter().any(|m| m == port)
+}
+
+fn promised(s: &WorldSnapshot, id: &str, item: &str, f: &Json) -> Option<Source> {
     let rate = f["rate"].as_f64()?;
     // The same transaction that releases the new supply record moves the
     // district's remaining reservation. Preserve the original survey for audit.
@@ -73,7 +86,10 @@ fn promised(s: &WorldSnapshot, id: &str, item: &str) -> Option<Source> {
         .and_then(Json::as_object)
     {
         for (sid, row) in rows.iter().rev() {
-            if sid.ends_with(":fuel") || !row["feeds"][item]["parent"].is_null() {
+            if !member(s, f, sid)
+                || sid.ends_with(":fuel")
+                || !row["feeds"][item]["parent"].is_null()
+            {
                 continue;
             }
             let mines = row.list_of("mines");
@@ -195,6 +211,50 @@ pub(crate) fn power_claims(s: &WorldSnapshot, patch: BoxI, data: &crate::rules::
     rate
 }
 
+// Debit consumption at each entrance. The root's recorded load includes
+// its children, which may belong to different forecast groups.
+fn remaining(s: &WorldSnapshot, id: &str, item: &str, f: &Json) -> Option<Source> {
+    let mut q = promised(s, id, item, f)?;
+    if let Some(rows) = s
+        .district_data
+        .get(&format!("_logistics_supply:{id}"))
+        .and_then(Json::as_object)
+    {
+        for (sid, row) in rows {
+            if sid.ends_with(":fuel") {
+                continue;
+            }
+            let feed = &row["feeds"][item];
+            let Some(rate) = feed["load"].as_f64() else {
+                continue;
+            };
+            if member(s, f, sid) {
+                q.rate -= rate;
+            }
+            if feed["parent"]
+                .get(0)
+                .and_then(Json::as_str)
+                .is_some_and(|parent| member(s, f, parent))
+            {
+                q.rate += rate;
+            }
+        }
+    }
+    q.rate = q.rate.max(0.);
+    Some(q)
+}
+
+fn claims<'a>(s: &'a WorldSnapshot, id: &str, item: &str) -> Vec<(&'a Json, Source)> {
+    let Some(feeds) = site(s, id).and_then(|p| p["feeds"].as_object()) else {
+        return vec![];
+    };
+    feeds
+        .iter()
+        .filter(|(k, _)| k.split('#').next() == Some(item))
+        .filter_map(|(_, f)| Some((f, remaining(s, id, item, f)?)))
+        .collect()
+}
+
 fn outstanding(s: &WorldSnapshot, item: &str, skip: &str, patch: BoxI) -> f64 {
     let mut ids = std::collections::BTreeSet::new();
     if let Some(p) = s.district_data.get(super::reserve::PLAN) {
@@ -205,24 +265,10 @@ fn outstanding(s: &WorldSnapshot, item: &str, skip: &str, patch: BoxI) -> f64 {
     ids.extend(s.spatial.districts.keys());
     ids.into_iter()
         .filter(|id| id.as_str() != skip)
-        .filter_map(|id| {
-            let q = promised(s, id, item)?;
-            if !q.planned(patch) {
-                return None;
-            }
-            Some((q.rate - served(s, id, item)).max(0.))
-        })
+        .flat_map(|id| claims(s, id, item))
+        .filter(|(_, q)| q.planned(patch))
+        .map(|(_, q)| q.rate)
         .sum()
-}
-
-fn served(s: &WorldSnapshot, id: &str, item: &str) -> f64 {
-    let mut built = 0.;
-    roots(s, item, |zone, sid, m| {
-        if zone == id && !sid.ends_with(":fuel") {
-            built += m.rate;
-        }
-    });
-    built
 }
 
 pub(crate) fn future_coal(s: &WorldSnapshot, patch: BoxI) -> f64 {
@@ -230,15 +276,37 @@ pub(crate) fn future_coal(s: &WorldSnapshot, patch: BoxI) -> f64 {
 }
 
 pub(crate) type Sources = BTreeMap<String, Source>;
-pub(crate) fn planned(s: &WorldSnapshot, id: &str) -> Sources {
+#[cfg(test)]
+fn planned(s: &WorldSnapshot, id: &str) -> Sources {
+    planned_for(s, id, None)
+}
+
+pub(crate) fn planned_for(s: &WorldSnapshot, id: &str, sid: Option<&str>) -> Sources {
     SOLIDS
         .into_iter()
         .filter_map(|item| {
-            let mut q = promised(s, id, item)?;
-            q.rate = (q.rate - served(s, id, item)).max(0.);
+            let groups = claims(s, id, item);
+            let (_, mut q) = groups
+                .iter()
+                .find(|(f, _)| sid.is_none_or(|k| member(s, f, k)))
+                .copied()?;
+            // Share spare drills only among future taps on this same physical field.
+            q.rate = groups
+                .iter()
+                .filter(|(_, v)| q.patch.map_or(q.point == v.point, |b| v.planned(b)))
+                .map(|(_, v)| v.rate)
+                .sum();
             Some((item.to_string(), q))
         })
         .collect()
+}
+
+pub(crate) fn fallback_claims(s: &WorldSnapshot, id: &str, item: &str, b: BoxI) -> f64 {
+    claims(s, id, item)
+        .into_iter()
+        .filter(|(_, v)| v.planned(b))
+        .map(|(_, v)| v.rate)
+        .sum()
 }
 
 pub(crate) fn booked(
@@ -366,6 +434,29 @@ mod reservation_tests {
         assert_eq!(targets["iron-ore"].point, (16, 16));
         assert_eq!(future_coal(&s, original), 0.);
         assert_eq!(future_coal(&s, next), 1.75);
+    }
+
+    #[test]
+    fn group_reservations_follow_the_port_and_subtract_child_loads_once() {
+        let mut s = WorldSnapshot::default();
+        let a = BoxI::new(0, 0, 20, 20);
+        let b = BoxI::new(200, 0, 220, 20);
+        s.district_data.insert(super::super::reserve::PLAN.into(),json!({"sites":{"blue":{"feeds":{
+            "coal#0":{"source":[10,10],"cluster_box":a,"members":["s1:in"],"platform":false,"rate":1.},
+            "coal#1":{"source":[10,10],"cluster_box":a,"members":["s2:in"],"platform":false,"rate":1.},
+            "coal#2":{"source":[210,10],"cluster_box":b,"members":["s3:in"],"platform":false,"rate":0.75}
+        }}}}));
+        s.district_data.insert(
+            "_logistics_supply:blue".into(),
+            json!({
+                "p1:s1:in":{"feeds":{"coal":{"load":1.25}},"mines":[{"item":"coal","at":[5,8]}]},
+                "p1:s2:in":{"feeds":{"coal":{"load":0.25,"parent":["p1:s1:in","coal"]}}}
+            }),
+        );
+        let target = planned_for(&s, "blue", Some("p1:s3:in"));
+        assert_eq!(target["coal"].patch, Some(b));
+        assert_eq!(future_coal(&s, a), 0.75);
+        assert_eq!(future_coal(&s, b), 0.75);
     }
 
     #[test]

@@ -2328,7 +2328,7 @@ fn default_electric_furnace(
 }
 
 /// Spare grid power at full load, by the same rule as the other power checks; None without a grid.
-fn spare_power_w(ctx: &LogisticsContext, data: &GameData, surf: &str) -> Option<f64> {
+pub(super) fn spare_power_w(ctx: &LogisticsContext, data: &GameData, surf: &str) -> Option<f64> {
     let budget = ctx.perception.power_budget(Some(surf));
     let capacity = if budget.is_object() { power_capacity_w(&budget, data, Some(surf)) } else { 0.0 };
     (capacity > 0.0).then(|| capacity * POWER_HEADROOM - budget["use_w"].as_f64().unwrap_or_default())
@@ -2383,7 +2383,7 @@ pub(super) fn forecast_inputs(
     goals: &IndexMap<String, f64>,
     platform: Option<&PlatformSupply>,
     basic_oil: bool,
-) -> Result<Vec<(String, f64)>> {
+) -> Result<Vec<(String, f64, String)>> {
     let mut future = tech.clone();
     // Project the equipment available at the corresponding scenario stage.
     for item in ["assembling-machine-2", furnace, "long-handed-inserter", "oil-refinery",
@@ -2419,17 +2419,18 @@ pub(super) fn forecast_inputs(
             let Some(name) = port["port"].as_str().filter(|s| s.starts_with("in")) else {
                 continue;
             };
+            let key = format!("{}:{name}", step.id);
             let items = port.list_of("items");
             if items.len() == 1 {
                 if let (Some(item), Some(rate)) = (items[0].as_str(), port["rate"].as_f64()) {
-                    inputs.push((item.into(), rate));
+                    inputs.push((item.into(), rate, key));
                 }
             } else {
                 // The compact plan omits the per-item split of a mixed ore/fuel belt.
                 let layout = production::layout(&step.kind, &json!(step.params), data)?;
                 let p = layout.ports.into_iter().find(|p| p.name == name)
                     .ok_or_else(|| Error::Command(format!("找不到供料端口 {name}")))?;
-                inputs.extend(p.split);
+                inputs.extend(p.split.into_iter().map(|(item,rate)|(item,rate,key.clone())));
             }
         }
     }
