@@ -14,9 +14,10 @@ with the exact on-screen label in brackets.
 1. Under **Startup mode** (「啟動方式」), choose **Host on this Windows PC and start the agent**
    (「在此 Windows 開服並啟動 Agent」). Confirm the auto-detected `factorio.exe` in **Factorio binary**
    (「Factorio 程式」), or pick it with **Browse** (「瀏覽…」).
-2. Enter your key in **DeepSeek API Key** (「DeepSeek API Key」). Checking **Remember key and RCON password**
-   (「記住密鑰與 RCON 密碼（此 Windows 帳號）」) lets this Windows account start directly next time; the key is
-   encrypted with Windows user-scope DPAPI.
+2. Enter your key in one of **DeepSeek API Key**, **Gemini API Key**, or **Claude API Key** (whichever field you
+   fill in is the provider the launcher uses; leave the other two empty). Checking **Remember key and RCON password**
+   (「记住密钥与 RCON 密码（仅限当前 Windows 账号，三个 API 填哪个用哪个）」) lets this Windows account start
+   directly next time; keys are encrypted with Windows user-scope DPAPI.
 3. Optionally choose an existing save ZIP in **Source save** (「來源存檔」). The first time, the launcher copies it
    into its data folder and keeps using that copy. Leave it empty to create a new map. If the save needs other mods,
    choose their `mod-list.json` in **Other mod list** (「其他模組清單」), and set **Enable Space Age**
@@ -35,7 +36,8 @@ to `27015`; both can be changed in the window.
 
 1. Under **Startup mode** (「啟動方式」), choose **Connect to an existing server, start agent only**
    (「連接已有伺服器，只啟動 Agent」), enter **Host name / IP** (「主機名稱／IP」), **RCON TCP port**
-   (「RCON TCP 埠」), **RCON password** (「RCON 密碼」), and your **DeepSeek API Key** (「DeepSeek API Key」).
+   (「RCON TCP 埠」), **RCON password** (「RCON 密碼」), and fill in one of **DeepSeek API Key**, **Gemini API Key**,
+   or **Claude API Key**.
 2. The Factorio host can run on Windows or another platform. It needs Factorio 2.1 with AI Bridge 0.2.8 loaded, and
    its RCON port must be reachable from the PC running the launcher, for example over a LAN, a private network, or
    an SSH tunnel. The server admin copies `mod/factorio_ai_bridge` from the ZIP into the server's mods folder,
@@ -45,6 +47,7 @@ to `27015`; both can be changed in the window.
 4. When you switch to another save on the same host, use a different **Save code** (「存檔代號」) so each save
    keeps its own build ledger.
 
-Both modes use DeepSeek's `deepseek-flash`. Signing in only reads the model list. **Data and logs**
-(「資料與日誌」) opens the folder with agent logs and the build ledger for that session (and the game data when
-hosting locally).
+Both modes use the default model for the provider whose API key is filled in (`deepseek-flash` for DeepSeek,
+`gemini-2.5-pro` for Gemini, or `claude-sonnet-4-5` for Claude). Signing in only reads the model list. **Data and
+logs** (「資料與日誌」) opens the folder with agent logs and the build ledger for that session (and the game data
+when hosting locally).

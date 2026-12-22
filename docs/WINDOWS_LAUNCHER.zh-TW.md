@@ -7,7 +7,7 @@
 ## 在這台 Windows 開服
 
 1. 在「啟動方式」中選擇「在此 Windows 開服並啟動 Agent」。確認「Factorio 程式」中自動偵測到的 `factorio.exe`，或點「瀏覽…」手動選擇。
-2. 在「DeepSeek API Key」填入密鑰。勾選「記住密鑰與 RCON 密碼（此 Windows 帳號）」會讓此 Windows 帳號下次直接啟動；密鑰使用 Windows 使用者範圍的 DPAPI 加密。
+2. 在「DeepSeek API Key」、「Gemini API Key」或「Claude API Key」中任選一個填入密鑰（三個欄位填哪一個就使用哪一個，其餘兩個留空）。勾選「记住密钥与 RCON 密码（仅限当前 Windows 账号，三个 API 填哪个用哪个）」會讓此 Windows 帳號下次直接啟動；密鑰使用 Windows 使用者範圍的 DPAPI 加密。
 3. 可在「來源存檔」選擇現有存檔 ZIP。第一次會在啟動器資料目錄複製一份，後續繼續使用該副本；留空會建立新地圖。若存檔還需要其他模組，請在「其他模組清單」選擇這些模組同目錄的 `mod-list.json`，並依遊戲內容設定「啟用 Space Age」。
 4. 點「啟動伺服器與 Agent」。視窗顯示就緒後，可點「加入遊戲」開啟相同模組版本的本機 Factorio。其他玩家使用同版本 Factorio 和 Mod，從「多人遊戲 -> 直接連接」輸入這台 Windows 主機的位址及遊戲 UDP 埠即可加入。
 5. 在遊戲聊天框輸入 `@ai`、空格和指令。點「停止」會停止 Agent，並請本機伺服器儲存後正常關閉。
@@ -16,9 +16,9 @@
 
 ## 連接已有伺服器
 
-1. 在「啟動方式」中選擇「連接已有伺服器，只啟動 Agent」，填入「主機名稱／IP」、「RCON TCP 埠」、「RCON 密碼」與「DeepSeek API Key」。
+1. 在「啟動方式」中選擇「連接已有伺服器，只啟動 Agent」，填入「主機名稱／IP」、「RCON TCP 埠」、「RCON 密碼」，並在「DeepSeek API Key」、「Gemini API Key」或「Claude API Key」中任選一個填入密鑰。
 2. Factorio 主機可以在 Windows 或其他平台，需要運行 Factorio 2.1、載入 AI Bridge 0.2.8，且其 RCON 埠能從啟動器所在的 Windows 連到（例如透過區網、私人網路或現有的 SSH 轉送）。管理員可將 ZIP 內的 `mod/factorio_ai_bridge` 放入伺服器模組目錄並啟用，再載入存檔。
 3. 點「連接伺服器並啟動 Agent」。啟動器會核對模組版本並啟動 Agent；此模式下點「停止」只會關閉本機 Agent。
 4. 換用同一台主機上的另一個存檔時，請填不同的「存檔代號」，讓每個存檔保留各自的建造帳本。
 
-兩種方式都使用 DeepSeek 的 `deepseek-flash`，登入驗證只讀取模型清單。點「資料與日誌」可開啟該次工作階段的 Agent 日誌與建造帳本資料夾（本機開服時遊戲資料也在其中）。
+兩種方式都會自動使用所填密鑰對應的預設模型（DeepSeek 為 `deepseek-flash`，Gemini 為 `gemini-2.5-pro`，Claude 為 `claude-sonnet-4-5`），登入驗證只讀取模型清單。點「資料與日誌」可開啟該次工作階段的 Agent 日誌與建造帳本資料夾（本機開服時遊戲資料也在其中）。

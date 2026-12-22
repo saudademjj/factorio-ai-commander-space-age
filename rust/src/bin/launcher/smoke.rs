@@ -37,7 +37,10 @@ fn windows_launcher_starts_and_attaches_without_paid_api() {
         preferences,
         home: home.clone(),
         bundle: bundle.clone(),
-        key: TEST_KEY.into(),
+        keys: ApiKeys {
+            deepseek: TEST_KEY.into(),
+            ..ApiKeys::default()
+        },
         remote_password,
     };
     let (local, directory, join) = launch(request(prefs.clone(), String::new()), &exe, &api_base);
@@ -102,7 +105,7 @@ fn windows_launcher_starts_and_attaches_without_paid_api() {
         "source save changed"
     );
     let stored = Preferences::load(&home).unwrap().credentials().unwrap();
-    assert!(stored.0 == TEST_KEY && stored.1 == rcon.password);
+    assert!(stored.0.deepseek == TEST_KEY && stored.1 == rcon.password);
     for config in [home.join("launcher.json"), directory.join("agent.toml")] {
         let text = fs::read_to_string(config).unwrap();
         assert!(!text.contains(TEST_KEY) && !text.contains(&rcon.password));
@@ -180,4 +183,229 @@ fn launch(
             }
         }
     }
+}
+
+#[test]
+fn api_keys_select_picks_the_single_filled_provider_and_rejects_empty_or_multiple() {
+    assert!(ApiKeys::default().select().is_err());
+
+    let deepseek = ApiKeys {
+        deepseek: "  ds-key-123  ".into(),
+        ..ApiKeys::default()
+    };
+    assert_eq!(
+        deepseek.select().unwrap(),
+        (LlmProvider::DeepSeek, "ds-key-123".into())
+    );
+
+    let gemini = ApiKeys {
+        gemini: "gm-key-456".into(),
+        ..ApiKeys::default()
+    };
+    assert_eq!(
+        gemini.select().unwrap(),
+        (LlmProvider::Gemini, "gm-key-456".into())
+    );
+
+    let claude = ApiKeys {
+        claude: "sk-ant-789".into(),
+        ..ApiKeys::default()
+    };
+    assert_eq!(
+        claude.select().unwrap(),
+        (LlmProvider::Claude, "sk-ant-789".into())
+    );
+
+    let multiple = ApiKeys {
+        deepseek: "ds-key".into(),
+        gemini: "gm-key".into(),
+        claude: String::new(),
+    };
+    let err = multiple.select().unwrap_err().to_string();
+    assert!(err.contains("DeepSeek") && err.contains("Gemini"));
+
+    let invalid = ApiKeys {
+        claude: "bad key with spaces".into(),
+        ..ApiKeys::default()
+    };
+    assert!(invalid.select().is_err());
+}
+
+fn serve_once(
+    expected_path: &'static str,
+    expected_headers: &'static [(&'static str, &'static str)],
+    status: &'static str,
+    body: String,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        assert_eq!(first.trim_end(), format!("GET {expected_path} HTTP/1.1"));
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim_end().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            }
+        }
+        for (name, value) in expected_headers {
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k == &name.to_ascii_lowercase() && v == value),
+                "missing expected header {name}: {value} in {headers:?}"
+            );
+        }
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    (base, handle)
+}
+
+#[test]
+fn verify_provider_checks_deepseek_gemini_and_claude_headers() {
+    let (base, server) = serve_once(
+        "/models",
+        &[("authorization", "Bearer ds-secret")],
+        "200 OK",
+        json!({"data": [{"id": DEEPSEEK_DEFAULT_MODEL}]}).to_string(),
+    );
+    verify_provider(LlmProvider::DeepSeek, &base, "ds-secret").unwrap();
+    server.join().unwrap();
+
+    let (base, server) = serve_once(
+        "/models",
+        &[("x-goog-api-key", "gm-secret")],
+        "200 OK",
+        json!({"models": [{"name": "models/gemini-2.5-pro"}]}).to_string(),
+    );
+    verify_provider(LlmProvider::Gemini, &base, "gm-secret").unwrap();
+    server.join().unwrap();
+
+    let (base, server) = serve_once(
+        "/models",
+        &[("x-goog-api-key", "gm-bad")],
+        "400 Bad Request",
+        json!({"error": {"status": "INVALID_ARGUMENT"}}).to_string(),
+    );
+    let err = verify_provider(LlmProvider::Gemini, &base, "gm-bad")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Gemini 拒绝 API Key"));
+    server.join().unwrap();
+
+    let (base, server) = serve_once(
+        "/v1/models",
+        &[
+            ("x-api-key", "sk-ant-secret"),
+            ("anthropic-version", "2023-06-01"),
+        ],
+        "200 OK",
+        json!({"data": [{"id": "claude-sonnet-4-5-20250929"}]}).to_string(),
+    );
+    verify_provider(LlmProvider::Claude, &base, "sk-ant-secret").unwrap();
+    server.join().unwrap();
+
+    let (base, server) = serve_once(
+        "/v1/models",
+        &[
+            ("x-api-key", "sk-ant-bad"),
+            ("anthropic-version", "2023-06-01"),
+        ],
+        "401 Unauthorized",
+        json!({"error": {"type": "authentication_error"}}).to_string(),
+    );
+    let err = verify_provider(LlmProvider::Claude, &base, "sk-ant-bad")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Claude 拒绝 API Key"));
+    server.join().unwrap();
+}
+
+#[test]
+fn write_agent_config_emits_selected_provider_and_default_model() {
+    let dir = std::env::temp_dir().join(format!(
+        "fai-launcher-cfg-{:016x}",
+        rand::random::<u64>()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let rcon = RconSettings::default();
+
+    for (provider, expected_provider, expected_model) in [
+        (LlmProvider::DeepSeek, "openai", DEEPSEEK_DEFAULT_MODEL),
+        (LlmProvider::Gemini, "gemini", "gemini-2.5-pro"),
+        (LlmProvider::Claude, "anthropic", "claude-sonnet-4-5"),
+    ] {
+        let path = write_agent_config(
+            &dir,
+            &rcon,
+            provider,
+            provider.default_api_base(),
+            "ghost",
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = toml::from_str(&text).unwrap();
+        let agent = parsed["agent"].as_table().unwrap();
+        assert_eq!(agent["provider"].as_str(), Some(expected_provider));
+        assert_eq!(agent["base_url"].as_str(), Some(provider.default_api_base()));
+        assert_eq!(agent["model"].as_str(), Some(expected_model));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preferences_remember_round_trips_multi_provider_keys() {
+    let home = std::env::temp_dir().join(format!(
+        "fai-launcher-prefs-{:016x}",
+        rand::random::<u64>()
+    ));
+    fs::create_dir_all(&home).unwrap();
+
+    let mut prefs = Preferences::default();
+    prefs.remember = true;
+    let keys = ApiKeys {
+        deepseek: String::new(),
+        gemini: "gm-saved-key".into(),
+        claude: String::new(),
+    };
+    prefs.save(&home, &keys, Some("rcon-pw")).unwrap();
+    let raw = fs::read_to_string(home.join("launcher.json")).unwrap();
+    assert!(!raw.contains("gm-saved-key") && !raw.contains("rcon-pw"));
+
+    let loaded = Preferences::load(&home).unwrap();
+    let (restored_keys, restored_pw) = loaded.credentials().unwrap();
+    assert_eq!(restored_keys, keys);
+    assert_eq!(restored_pw, "rcon-pw");
+
+    let mut switched = loaded;
+    let claude_keys = ApiKeys {
+        deepseek: String::new(),
+        gemini: String::new(),
+        claude: "sk-ant-saved".into(),
+    };
+    switched.save(&home, &claude_keys, None).unwrap();
+    let (restored_keys, restored_pw) = Preferences::load(&home)
+        .unwrap()
+        .credentials()
+        .unwrap();
+    assert_eq!(restored_keys, claude_keys);
+    assert_eq!(restored_pw, "rcon-pw");
+
+    let _ = fs::remove_dir_all(&home);
 }
