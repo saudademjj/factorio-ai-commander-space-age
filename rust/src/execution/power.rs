@@ -532,6 +532,10 @@ fn link_selected(
         "gen_ready":n.i64_or("gen_ready",0),"consumers":n.i64_or("consumers",0),"starved":n.i64_or("starved",0)})).collect();
     let mut links = Vec::new();
     let mut separate_grids = Vec::new();
+    // Such a grid's own lightning rods may carry it, so the plan goes on, but the
+    // caller must know that it could not be joined.
+    let on_fulgora = crate::rules::surface_ctx::canonical_planet(&surface) == "fulgora";
+    let stands_alone = |net: &Json| on_fulgora && net.i64_or("gen_ready", 0) > 0;
     let mut lacks_source = false;
     let mut overloaded_without_source = false;
     let data = ctx.data();
@@ -564,7 +568,14 @@ fn link_selected(
         };
         let mut row = json!({"from_net":net["id"],"to_net":id,"from":a,"to":b,"gap":py_round(gap,1),"starved":net["starved"]});
         if candidate_pairs.is_empty() {
-            row["skipped"] = json!(format!("两网最近距离 {gap:.1} 格超过 max_gap={max_gap}"));
+            let why = format!("两网最近距离 {gap:.1} 格超过 max_gap={max_gap}");
+            if stands_alone(net) {
+                row["consumers"] = net["consumers"].clone();
+                row["reason"] = json!(why);
+                separate_grids.push(row);
+                continue;
+            }
+            row["skipped"] = json!(why);
         } else {
             match search_relay_candidates(ctx, mode, gap, &pole_candidates, &candidate_pairs)? {
                 RelaySearchResult::Planned {
@@ -632,11 +643,7 @@ fn link_selected(
                     row["conflicts"] = checked["conflicts"].clone();
                 }
                 RelaySearchResult::Error(message) => {
-                    if crate::rules::surface_ctx::canonical_planet(&surface) == "fulgora"
-                        && net.i64_or("gen_ready", 0) > 0
-                    {
-                        // Its own lightning rods may carry it, so the plan goes on, but the
-                        // caller must know that the two grids stay apart.
+                    if stands_alone(net) {
                         row["consumers"] = net["consumers"].clone();
                         row["reason"] = json!(message);
                         separate_grids.push(row);
@@ -684,7 +691,7 @@ fn link_selected(
         "no_healthy_grid_to_link"
     } else if !ok {
         "needs_attention"
-    } else if links.is_empty() && !separate_grids.is_empty() {
+    } else if !separate_grids.is_empty() {
         "separate_grids"
     } else if links.is_empty() {
         "no_isolated_power_network"
@@ -2450,6 +2457,27 @@ mod tests {
         assert_eq!(res["separate_grids"][0]["consumers"], 116);
         assert!(res["separate_grids"][0]["reason"].as_str().is_some_and(|why| !why.is_empty()), "{res}");
         assert!(res["note"].is_string());
+
+        // One grid out of reach must stay visible when another one is joined.
+        let nets = json!({
+            "networks": [
+                {"id": 1, "poles": [[300.5, 30.5]], "gen_ready": 11, "consumers": 0, "starved": 0},
+                {"id": 2, "poles": [[340.5, 30.5]], "gen_ready": 1, "consumers": 5, "starved": 5},
+                {"id": 3, "poles": [[300.5, 900.5]], "gen_ready": 11, "consumers": 116, "starved": 116}
+            ]
+        });
+        let settings = Arc::new(RwLock::new(Settings { surface: "fulgora".into(), ..Settings::default() }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(RelayMockBridge::new(HashMap::new(), HashSet::new(), nets)),
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, None, Some("bus-fulgora-recycling".into()), None);
+        let res = link(&ctx, "instant", 256.0, true, true).unwrap();
+        assert_eq!(res.list_of("links").len(), 1, "{res}");
+        assert_eq!(res["power_state"], "separate_grids", "{res}");
+        assert_eq!(res["separate_grids"][0]["from_net"], 3, "{res}");
     }
 
     #[test]

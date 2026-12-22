@@ -16,7 +16,7 @@ use crate::geometry::{
         planetary::{self, Agriculture, Captive, ScrapSort},
         platform::{build_depot, prepare_ground_supply, prepare_starter_ground_supply, DepotSpec, PlatformSupply, ROBOT},
         production::{self, Chain, Labs, Smelting, Stage, Steam, Tiers},
-        sa_machines::SaSpec,
+        sa_machines::{foundries_for_output, SaSpec},
         sa_power::SpacePower,
         solar::{solar_spec_for_kw, SUBSTATION},
     },
@@ -1046,7 +1046,7 @@ fn check_room(
         (district::lease_east(owner, did, bus, &widths)?, PLATFORM_ROOM_ADVICE.to_string())
     } else {
         let needed = 4 + widths.iter().map(|width| width + bus.slot_gap).sum::<i64>();
-        (district::room_east(owner, did, bus, &widths, depth)?, format!("{ROOM_ADVICE}。新工业区可填 width={needed}，自动选址会找够宽的空地"))
+        (district::room_east(owner, did, bus, &widths, depth)?, format!("{ROOM_ADVICE}。新工业区可填 width={needed}、depth={depth}，自动选址会找够大的空地"))
     };
     match room {
         Ok(()) => Ok(()),
@@ -4359,6 +4359,16 @@ impl Compiler {
                     "{} 按机械臂吞吐增加组装机 {} → {}",
                     s.recipe, s.machines, count_total
                 ));
+            }
+        }
+        if kind == "sa_foundry" {
+            let mut spec = SaSpec::new(&s.recipe);
+            (spec.machines, spec.rate, spec.target) = (s.machines, rate, Some(item.clone()));
+            (spec.belt, spec.inserter) = (self.tier.belt.clone(), self.tier.inserter.clone());
+            spec.aquilo_heat = crate::rules::surface_ctx::canonical_planet(&self.surface) == "aquilo";
+            count_total = foundries_for_output(&spec, &data)?;
+            if count_total > s.machines {
+                self.plan.warnings.push(format!("{} 按出货能力增加铸造厂 {} → {}", s.recipe, s.machines, count_total));
             }
         }
         let max_machines = if farm_seed.is_some() {

@@ -679,6 +679,39 @@ fn top_header(lay: &mut Layout, data: &GameData, name: &str, xs: &[i64], col_top
 }
 
 /// 5×5 铸造厂产线。
+/// Whether a row of `n` casting foundries must load both sides of its output belt.
+/// Inserters only fill the far side, which carries half of what the belt can.
+fn loads_both_sides(n: i64, rate: f64, belt: &str, data: &GameData) -> bool {
+    n >= 2 && data.belts.get(belt).is_some_and(|b| rate > b.items_per_s / 2.0 + 1e-9)
+}
+
+/// Foundries the row needs so its output inserters and belt sides can carry `spec.rate`.
+/// Smelting lava is left alone: its rate is that of the molten metal, not of the stone.
+pub fn foundries_for_output(spec: &SaSpec, data: &GameData) -> Result<i64> {
+    let (so_in, _, so_out, fl_out, _) = recipe_io(&spec.recipe, data)?;
+    if so_out.is_empty() || spec.target.as_ref().is_some_and(|target| *target != so_out[0].0) {
+        return Ok(spec.machines);
+    }
+    let (arms, inserter) = match fl_out.len() {
+        _ if spec.aquilo_heat => (1, &spec.long_inserter),
+        0 if so_in.is_empty() => (3, &spec.inserter),
+        0 => (2, &spec.inserter),
+        1 => (3, &spec.long_inserter),
+        _ => (1, &spec.long_inserter),
+    };
+    let per_machine = arms as f64
+        * data.inserter_of(inserter).ok_or_else(|| Error::Key(inserter.clone()))?.items_per_s(spec.inserter_stack);
+    let mut n = spec.machines.max((spec.rate / per_machine - 1e-9).ceil() as i64);
+    let casting = so_in.is_empty() && fl_out.is_empty() && !spec.aquilo_heat;
+    if casting && n % 2 == 1 && loads_both_sides(n + 1, spec.rate, &spec.belt, data) {
+        let side = data.belts[&spec.belt].items_per_s / 2.0;
+        if spec.rate * (n - n / 2) as f64 / n as f64 > side + 1e-9 {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 pub fn build_foundry_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
     spec.validate()?;
     let (so_in, fl_in, so_out, fl_out, rtime) = recipe_io(&spec.recipe, data)?;
@@ -709,7 +742,15 @@ pub fn build_foundry_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
     } else {
         (0, if has_out { if has_fo { 2 } else { 1 } } else if has_fo { 1 } else { 0 })
     };
-    let mxs: Vec<i64> = (0..n).map(|k| mx0 + pitch * k).collect();
+    let ef = spec.effect(data, FOUNDRY)?;
+    let spd = data.machine_of(FOUNDRY).map(|m| m.speed).unwrap_or(4.0);
+    let cpm = spd * ef.speed_mult() / rtime;
+    let main_amt = if has_out { so_out[0].1 } else { fl_out[0].1 };
+    let craft_s = (spec.rate / (main_amt * ef.out_mult()).max(1e-9)).min(n as f64 * cpm);
+    // The eastern foundries' belt side-loads onto the western ones' belt, one tile further on.
+    let west = (s1.is_empty() && has_out && !has_fo && !aq
+        && loads_both_sides(n, craft_s * main_amt * ef.out_mult(), belt, data)).then_some(n - n / 2);
+    let mxs: Vec<i64> = (0..n).map(|k| mx0 + pitch * k + i64::from(west.is_some_and(|west| k >= west))).collect();
     let last = *mxs.last().unwrap();
     let (y_in_belt, y_out_belt, y_in_ins, y_out_ins, in_long, out_long, my);
     if s1.is_empty() && !has_out {
@@ -740,14 +781,21 @@ pub fn build_foundry_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
     } else {
         (y_in_belt, y_out_belt, y_in_ins, in_long, y_out_ins, out_long, my) = (2, 3, 4, true, 5, true, 6);
     }
-    let ef = spec.effect(data, FOUNDRY)?;
-    let spd = data.machine_of(FOUNDRY).map(|m| m.speed).unwrap_or(4.0);
-    let cpm = spd * ef.speed_mult() / rtime;
-    let main_amt = if has_out { so_out[0].1 } else { fl_out[0].1 };
-    let craft_s = (spec.rate / (main_amt * ef.out_mult()).max(1e-9)).min(n as f64 * cpm);
     if has_out {
         let oxe = last + if aq { 3 } else if fl_out.len() >= 2 { 2 } else { 4 };
-        place_north_out_belt(&mut lay, data, belt, &ug, oxe, y_out_belt, aq && !s1.is_empty() && x_entry >= 3)?;
+        if let Some(west) = west {
+            // The belt tile at `join` + 1 stays empty: without it the join would be a bend,
+            // which keeps the items on the side they are already on.
+            let join = mxs[west as usize] - 2;
+            let y = y_out_belt;
+            lay.belt_line(data, belt, &row_rev(oxe, join + 3, y), W, "out")?;
+            lay.place(data, belt, join + 2, y, S, "out")?;
+            lay.belt_line(data, belt, &[(join + 2, y + 1), (join + 1, y + 1)], W, "out")?;
+            lay.place(data, belt, join, y + 1, N, "out")?;
+            place_north_out_belt(&mut lay, data, belt, &ug, join + 1, y, false)?;
+        } else {
+            place_north_out_belt(&mut lay, data, belt, &ug, oxe, y_out_belt, aq && !s1.is_empty() && x_entry >= 3)?;
+        }
         lay.ports.push(port("out", "out", &so_out[0].0, 0, 0, N, craft_s * so_out[0].1 * ef.out_mult(), false));
     }
     if !s1.is_empty() {
@@ -2143,6 +2191,47 @@ mod tests {
             assert!(flow.issues.is_empty(), "{recipe} flow issues: {:?}", flow.issues);
             let out = flow.port_items.get("out").cloned().unwrap_or_default();
             assert!(out.contains(&recipe.to_string()), "{recipe} out port missing product: {out:?}");
+        }
+    }
+
+    #[test]
+    fn casting_row_loads_both_sides_when_one_cannot_carry_the_rate() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let spec = |machines, rate, belt: &str| {
+            let mut spec = SaSpec::new("casting-copper-cable");
+            (spec.machines, spec.rate, spec.belt) = (machines, rate, belt.into());
+            spec
+        };
+        let fast = "fast-transport-belt";
+        // 7.2/s for the three inserters of one foundry, 15/s for one side of a fast belt.
+        for (machines, rate, belt, want) in [
+            (1, 7.0, fast, 1), (1, 8.0, fast, 2), (2, 14.0, fast, 2), (2, 19.17, fast, 3), (3, 14.0, "transport-belt", 4),
+        ] {
+            assert_eq!(foundries_for_output(&spec(machines, rate, belt), &data).unwrap(), want, "{machines} at {rate}/s");
+        }
+        let mut lava = SaSpec::new("molten-iron-from-lava");
+        (lava.rate, lava.target) = (125.0, Some("molten-iron".into()));
+        assert_eq!(foundries_for_output(&lava, &data).unwrap(), 1);
+        for (machines, rate, both) in [(2, 14.0, false), (2, 16.0, true), (3, 19.17, true), (4, 28.0, true)] {
+            let layout = build_foundry_row(&spec(machines, rate, fast), &data).unwrap();
+            assert!(layout.collisions().is_empty(), "{:?}", layout.collisions());
+            let power = check_power(&layout, &data, &[]);
+            assert!(power.components == 1 && power.unpowered.is_empty(), "{:?}", power.unpowered);
+            let fluids = check_sa_fluids(&layout.entities, &data, false);
+            assert!(fluids.ok(), "{fluids:?}");
+            let flow = simulate_flow(&layout, &data, None);
+            assert!(flow.issues.is_empty(), "{:?}", flow.issues);
+
+            let belts: HashMap<Tile, i64> = layout.entities.iter().filter(|e| e.name == fast).map(|e| (e.tile(), e.d)).collect();
+            let joins: Vec<_> = belts.iter().filter(|(&(x, y), &d)| {
+                d == W && belts.get(&(x + 1, y)) == Some(&W) && belts.get(&(x, y + 1)) == Some(&N)
+            }).map(|(&at, _)| at).collect();
+            assert_eq!(joins.len(), usize::from(both), "{machines} at {rate}/s");
+            for (x, y) in joins {
+                assert_eq!(belts.get(&(x + 2, y)), Some(&S), "nothing may feed the tile behind the join");
+                let west = layout.entities.iter().filter(|e| e.name == FOUNDRY && e.x < x).count() as i64;
+                assert_eq!(west, machines - machines / 2);
+            }
         }
     }
 

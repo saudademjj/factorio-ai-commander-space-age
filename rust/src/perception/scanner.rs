@@ -1171,7 +1171,7 @@ mod tests {
     #[test]
     fn land_around_stops_at_water_but_not_at_cliffs() {
         let mut grid = Grid::new(0, 0, 7, 1);
-        grid.cells.copy_from_slice(b".C.R~..");
+        grid.cells.copy_from_slice(b".X.R~..");
         let land = grid.land_around((0, 0));
         assert_eq!(land.len(), 4);
         assert!(land.contains(&(3, 0)) && !land.contains(&(5, 0)));

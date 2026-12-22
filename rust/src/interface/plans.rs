@@ -264,12 +264,12 @@ pub(super) fn context(rt: &Runtime, args: &Parsed) -> Result<Json> {
                 .map(serde_json::from_value)
                 .transpose()?
                 .unwrap_or_default();
-            let width = args.p("width").as_i64();
-            if width.is_some() && x.is_some() {
-                return Err(Error::Command("width 用于自动选址，不能和 origin_x、origin_y 同时指定".into()));
+            let (width, depth) = (args.p("width").as_i64(), args.p("depth").as_i64());
+            if (width.is_some() || depth.is_some()) && x.is_some() {
+                return Err(Error::Command("width、depth 用于自动选址，不能和 origin_x、origin_y 同时指定".into()));
             }
             let mut response = district::init_sized(
-                &owner, x.zip(y), &lanes, &supply, args.p("belt").as_str(), width,
+                &owner, x.zip(y), &lanes, &supply, args.p("belt").as_str(), width, depth,
             )?;
             response["district"] = json!(owner.active_district_id());
             response["state_file"] = json!(store.path_for(Some(&active)));
