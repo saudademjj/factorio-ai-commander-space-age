@@ -5,6 +5,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- On Nauvis, gears and copper cable are made next to the machines that use them and handed over by inserters, instead of travelling on their own bus lanes. A plan keeps the shared lane for an item when any of its consumers cannot be fed this way. Modules that already stand are left as they are.
+- A new district joins the power grid as soon as its modules stand, before its ore, water and crude oil lines are built. The link at the end of the plan stays as a fallback.
+
+### Fixed
+
+- A power pole that stands where a new belt has to go is replaced by two poles, one on each side of the belt, when no single tile keeps the line connected. Placement used to give up there.
+- When no shore on the near side of a bus can be piped to an inlet, for example because modules close it in, water is now taken from a shore behind the bus. Shore spots whose outlet lies inside a module are skipped.
+- Checking how much ore is left no longer fails when one line draws on fields more than 256 tiles apart.
+- The `bootstrap_starter` stage check counts buildings inside the stage's own district. It used to look only near the map origin, so a finished silo in a far district was reported as missing.
+
 ## [0.3.0] - 2026-12-23
 
 This release brings joint planning of Nauvis districts, a compact red science start, electric smelting, and the repairs made while playing the first 14 of 16 Space Age campaign stages.

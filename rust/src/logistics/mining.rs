@@ -15,7 +15,7 @@ use crate::geometry::templates::base::{add, inserter_tiles, is_belt, is_splitter
 use crate::geometry::templates::bus_tap::{cross_entities, BusGeom, GROUP, GROUP_PITCH};
 use crate::geometry::templates::mining::{build_two_row_mine, drill_kw, drill_rate, drills_for, left_of, mining_area, orient, right_of, MineSpec, ORIENTATIONS};
 use crate::geometry::templates::sa_mining::{big_drill_rate, big_drills_for, big_mining_area, build_big_mine, BigMineSpec, BIG_DRILL, BIG_DRILL_KW};
-use crate::perception::scanner::{is_free_ch, Grid};
+use crate::perception::scanner::{is_free_ch, Grid, GRID_CHUNK};
 use crate::rules::gamedata::GameData;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -408,6 +408,55 @@ fn xy(v: Option<&Json>) -> Option<(f64, f64)> {
         Value::Array(a) if a.len() >= 2 => Some((as_f64(&a[0])?, as_f64(&a[1])?)),
         _ => None,
     }
+}
+
+/// What surrounds a pole that has to move.
+struct PoleSite<'a> {
+    supply: f64,
+    wire: f64,
+    neighbours: Vec<(f64, f64, f64)>,
+    consumers: Vec<Box4>,
+    others: Vec<(f64, f64, f64)>,
+    free: &'a dyn Fn(Tile) -> bool,
+}
+
+/// Poles as they stand after a change: each one it takes away gives way to its replacements.
+fn follow_moves(poles: &[(f64, f64, f64)], moved: &HashMap<Tile, Vec<Tile>>) -> Vec<(f64, f64, f64)> {
+    poles.iter().flat_map(|&pole| match moved.get(&(pole.0.floor() as i64, pole.1.floor() as i64)) {
+        Some(new) => new.iter().map(|t| (t.0 as f64 + 0.5, t.1 as f64 + 0.5, pole.2)).collect(),
+        None => vec![pole],
+    }).collect()
+}
+
+/// A line with a pole every 7 tiles leaves a 7.5-tile wire almost no slack, so a belt along the
+/// pole's column can take every tile it could move to. A pole on each side of the belt still works.
+#[allow(clippy::too_many_arguments)]
+fn pick_pole_pair(
+    old: Tile,
+    supply: f64,
+    wire: f64,
+    neighbours: &[(f64, f64, f64)],
+    consumers: &[Box4],
+    others: &[(f64, f64, f64)],
+    blocked: &HashSet<Tile>,
+    free: &dyn Fn(Tile) -> bool,
+    radius: i64,
+) -> Option<(Tile, Tile)> {
+    let mut firsts: Vec<Tile> = (-radius..=radius)
+        .flat_map(|dx| (-radius..=radius).map(move |dy| (old.0 + dx, old.1 + dy)))
+        .filter(|t| *t != old && !blocked.contains(t) && free(*t))
+        .collect();
+    firsts.sort_by_key(|t| ((t.0 - old.0).abs() + (t.1 - old.1).abs(), *t));
+    firsts.into_iter().find_map(|first| {
+        let (x, y) = (first.0 as f64 + 0.5, first.1 as f64 + 0.5);
+        let mut near = neighbours.to_vec();
+        near.push((x, y, wire));
+        let mut all = others.to_vec();
+        all.push((x, y, supply));
+        let mut taken = blocked.clone();
+        taken.insert(first);
+        pick_pole_spot(old, supply, wire, &near, consumers, &all, &taken, free, radius).map(|second| (first, second))
+    })
 }
 
 /// 给挡在进料口必经格上的自家 1×1 电杆找个新位置（邻杆仍连成一张网、原供电设备仍有电），找不到返回 None。
@@ -3490,6 +3539,22 @@ impl Supplier {
     // ---- 预检冲突的处理（挡口的自家电杆、成片悬崖、同一个口反复失败）----
 
     fn pole_spot(&self, name: &str, old: Tile, blocked: &HashSet<Tile>) -> Result<Option<Tile>> {
+        self.with_pole_site(name, old, |s| {
+            pick_pole_spot(old, s.supply, s.wire, &s.neighbours, &s.consumers, &s.others, blocked, s.free, POLE_MOVE_RADIUS)
+        })
+    }
+
+    /// Two poles that take over from `old` where no single tile can. `moved` maps poles
+    /// that the same change takes away to what replaces them.
+    pub(crate) fn pole_pair(&self, name: &str, old: Tile, blocked: &HashSet<Tile>, moved: &HashMap<Tile, Vec<Tile>>) -> Result<Option<(Tile, Tile)>> {
+        self.with_pole_site(name, old, |s| {
+            s.neighbours = follow_moves(&s.neighbours, moved);
+            s.others = follow_moves(&s.others, moved);
+            pick_pole_pair(old, s.supply, s.wire, &s.neighbours, &s.consumers, &s.others, blocked, s.free, POLE_MOVE_RADIUS)
+        })
+    }
+
+    fn with_pole_site<T>(&self, name: &str, old: Tile, pick: impl FnOnce(&mut PoleSite) -> Option<T>) -> Result<Option<T>> {
         let data = self.data();
         let Some(spec) = data.poles.get(name) else { return Ok(None) };
         if spec.size != (1, 1) {
@@ -3526,7 +3591,7 @@ impl Supplier {
         }
         let r = POLE_MOVE_RADIUS;
         let g = self.scan_grid_cached(old.0 - r - 1, old.1 - r - 1, old.0 + r + 2, old.1 + r + 2)?;
-        Ok(pick_pole_spot(old, spec.supply_distance, reach, &neighbours, &consumers, &others, blocked, &|t| is_free_ch(g.at(t)), POLE_MOVE_RADIUS))
+        Ok(pick(&mut PoleSite { supply: spec.supply_distance, wire: reach, neighbours, consumers, others, free: &|t| is_free_ch(g.at(t)) }))
     }
 
     /// 冲突点周围整段悬崖（外包框外再让 CLIFF_PAD 格）。
@@ -4229,10 +4294,21 @@ impl Supplier {
         if area.is_empty() {
             return Ok(0);
         }
-        let (x0, x1) = (area.iter().map(|t| t.0).min().unwrap(), area.iter().map(|t| t.0).max().unwrap());
-        let (y0, y1) = (area.iter().map(|t| t.1).min().unwrap(), area.iter().map(|t| t.1).max().unwrap());
-        let rows = self.resource_rows((x0, y0, x1 + 1, y1 + 1), item)?;
-        Ok(area.iter().filter(|t| rows.get(t) == Some(&b'O')).count() as i64)
+        // One line can draw on fields hundreds of tiles apart, and the game answers at most
+        // 256 x 256 tiles per request: look only at the squares that hold mining area.
+        let mut squares: HashMap<Tile, (i64, i64, i64, i64)> = HashMap::new();
+        let (x0, y0) = (area.iter().map(|t| t.0).min().unwrap(), area.iter().map(|t| t.1).min().unwrap());
+        for &(x, y) in &area {
+            let b = squares.entry(((x - x0) / GRID_CHUNK, (y - y0) / GRID_CHUNK)).or_insert((x, y, x + 1, y + 1));
+            *b = (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1));
+        }
+        let mut left = 0;
+        for b in squares.into_values() {
+            let rows = self.resource_rows(b, item)?;
+            left += area.iter().filter(|t| b.0 <= t.0 && t.0 < b.2 && b.1 <= t.1 && t.1 < b.3)
+                .filter(|t| rows.get(t) == Some(&b'O')).count() as i64;
+        }
+        Ok(left)
     }
 
     /// 一次 RCON 同时核对采矿区的目标矿储量与异种固体矿污染格（防混矿）。
@@ -5372,6 +5448,35 @@ mod tests {
     }
 
     #[test]
+    fn a_pole_under_a_crossing_belt_becomes_two() {
+        // Poles every 7 tiles along y = -167; a belt comes down the column of the middle one.
+        let old = (-389, -167);
+        let line = [(-395.5, -166.5, 7.5), (-381.5, -166.5, 7.5)];
+        let belt: HashSet<Tile> = (-172..-160).map(|y| (-389, y)).collect();
+        assert_eq!(pick_pole_spot(old, 2.5, 7.5, &line, &[], &[], &belt, &|_| true, POLE_MOVE_RADIUS), None);
+        let (a, b) = pick_pole_pair(old, 2.5, 7.5, &line, &[], &[], &belt, &|_| true, POLE_MOVE_RADIUS).unwrap();
+        assert!(!belt.contains(&a) && !belt.contains(&b) && a != b);
+        let (west, east) = if a.0 < b.0 { (a, b) } else { (b, a) };
+        assert!(dist_i((-396, -167), west) <= 7.5 && dist_i(west, east) <= 7.5 && dist_i(east, (-382, -167)) <= 7.5);
+        // Nothing to stand on beside the belt: still no answer.
+        assert_eq!(pick_pole_pair(old, 2.5, 7.5, &line, &[], &[], &belt, &|_| false, POLE_MOVE_RADIUS), None);
+    }
+
+    #[test]
+    fn a_second_pole_pair_connects_to_the_first() {
+        let line = [(0.5, 0.5, 7.5), (14.5, 0.5, 7.5)];
+        let free = |t: Tile| matches!(t, (6, 0) | (8, 0));
+        let pick = |near: &[(f64, f64, f64)]| pick_pole_pair((7, 0), 2.5, 7.5, near, &[], &[], &HashSet::new(), &free, 5);
+        assert_eq!(pick(&line), Some(((6, 0), (8, 0))));
+        // The west neighbour is replaced in the same change; its new poles are what counts.
+        let near = follow_moves(&line, &HashMap::from([((0, 0), vec![(-3, 0), (1, 0)])]));
+        assert_eq!(near, [(-2.5, 0.5, 7.5), (1.5, 0.5, 7.5), (14.5, 0.5, 7.5)]);
+        assert_eq!(pick(&near), Some(((6, 0), (8, 0))));
+        // Too far west now: the old position would still have looked connected.
+        assert_eq!(pick(&follow_moves(&line, &HashMap::from([((0, 0), vec![(-3, 0), (-5, 0)])]))), None);
+    }
+
+    #[test]
     fn pole_hops_straight() {
         let bad = TS::default();
         let h = Supplier::pole_hops((0, 0), &[(30, 0)], &bad, 7.5, (-40, -40, 40, 40), 40000).unwrap();
@@ -6083,6 +6188,9 @@ mod fulgora_scrap_lifetime_tests {
                     let y0 = area[0][1].as_i64().unwrap();
                     let x1 = area[1][0].as_i64().unwrap();
                     let y1 = area[1][1].as_i64().unwrap();
+                    if (x1 - x0) * (y1 - y0) > 65536 {
+                        return Err(Error::Command("区域必须非空且不超过 65536 格".into()));
+                    }
                     let mut rows = Vec::new();
                     for y in y0..y1 {
                         let mut row = String::new();
@@ -6901,6 +7009,15 @@ mod fulgora_scrap_lifetime_tests {
             m.info
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ore_left_counts_fields_far_apart() {
+        let mut scans = ScrapScans::iron();
+        let drills = [(0, 0), (900, -700)].map(|(x, y)| Entity::new("electric-mining-drill", x, y, 3, 3, 0));
+        scans.ore = HashMap::from([((1, 1), 500), ((2, 1), 500), ((901, -699), 500), ((450, -350), 500)]);
+        let ctx = scans.context();
+        assert_eq!(Supplier::new(ctx).unwrap().ore_left(&drills, "iron-ore").unwrap(), 3);
     }
 
     #[test]
