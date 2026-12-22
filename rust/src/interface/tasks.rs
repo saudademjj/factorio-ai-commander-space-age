@@ -53,15 +53,16 @@ pub(super) struct Tasks {
     runtime: Arc<Runtime>,
 }
 
+pub(super) fn try_call(rt: &Runtime, name: &str, args: &Json) -> Result<Json> {
+    let handler =
+        tools::handler(name).ok_or_else(|| Error::Command(format!("未知工具: {name}")))?;
+    let args = registry::mcp_arg_model(name, args).map_err(Error::Command)?;
+    let parsed = registry::parse_tool_args(name, &args).map_err(Error::Command)?;
+    tools::invoke(rt, name, &args, &parsed, handler)
+}
+
 pub(super) fn call(rt: &Runtime, name: &str, args: &Json) -> Json {
-    let result = (|| {
-        let handler =
-            tools::handler(name).ok_or_else(|| Error::Command(format!("未知工具: {name}")))?;
-        let args = registry::mcp_arg_model(name, args).map_err(Error::Command)?;
-        let parsed = registry::parse_tool_args(name, &args).map_err(Error::Command)?;
-        tools::invoke(rt, name, &args, &parsed, handler)
-    })();
-    result.unwrap_or_else(tools::error)
+    try_call(rt, name, args).unwrap_or_else(tools::error)
 }
 
 impl Tasks {

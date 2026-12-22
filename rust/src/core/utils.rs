@@ -20,7 +20,9 @@ pub enum Error {
     Bridge { cmd: String, err: String, tick: Option<i64> },
     /// 传输层错误
     Rcon(String),
-    /// RCON 密码错误
+    /// 连不上 RCON，本次请求从未发出
+    RconConnect(String),
+    /// RCON 密码错误，本次请求从未发出
     RconAuth(String),
     Value(String),
     Key(String),
@@ -46,7 +48,7 @@ impl Error {
         match self {
             Error::Command(_) => "CommandError",
             Error::Bridge { .. } => "BridgeError",
-            Error::Rcon(_) => "RconError",
+            Error::Rcon(_) | Error::RconConnect(_) => "RconError",
             Error::RconAuth(_) => "RconAuthError",
             Error::Value(_) => "ValueError",
             Error::Key(_) => "KeyError",
@@ -73,14 +75,14 @@ impl Error {
         matches!(self, Error::Command(_))
     }
     pub fn is_rcon(&self) -> bool {
-        matches!(self, Error::Rcon(_) | Error::RconAuth(_))
+        matches!(self, Error::Rcon(_) | Error::RconConnect(_) | Error::RconAuth(_))
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Command(s) | Error::Rcon(s) | Error::RconAuth(s) | Error::Value(s) | Error::Type(s)
+            Error::Command(s) | Error::Rcon(s) | Error::RconConnect(s) | Error::RconAuth(s) | Error::Value(s) | Error::Type(s)
             | Error::Runtime(s) | Error::Io(s) | Error::Timeout(s) | Error::Named(_, s) => f.write_str(s),
             // KeyError 的文本是带引号的键名
             Error::Key(s) => write!(f, "'{}'", s),
