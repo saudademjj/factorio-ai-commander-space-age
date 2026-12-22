@@ -42,6 +42,8 @@ export FAI_LLM_PROVIDER=anthropic
 export ANTHROPIC_API_KEY='YOUR_ANTHROPIC_KEY'
 ```
 
+The default model is `claude-sonnet-5-6`. `temperature` is not sent to Anthropic, because current Claude models reject it. The model's thinking counts toward `max_tokens` (default 8192) and takes time, so raise `max_tokens` if replies are cut off and `timeout_s` (default 90) if requests time out.
+
 ## Google Gemini
 
 ```toml
@@ -54,7 +56,7 @@ export FAI_LLM_PROVIDER=gemini
 export GEMINI_API_KEY='YOUR_GEMINI_KEY'
 ```
 
-`GOOGLE_API_KEY` also works if `GEMINI_API_KEY` is unset or empty.
+The default model is `gemini-3.8-flash`. `GOOGLE_API_KEY` also works if `GEMINI_API_KEY` is unset or empty.
 
 ## OpenRouter
 
@@ -72,7 +74,7 @@ export FAI_LLM_BASE_URL=https://openrouter.ai/api/v1
 export OPENROUTER_API_KEY='YOUR_OPENROUTER_KEY'
 ```
 
-For this official address, the agent recognizes the provider and can read `OPENROUTER_API_KEY`. This is not a generic fallback for custom addresses.
+The default model is `anthropic/claude-sonnet-5.6`. For this official address, the agent recognizes the provider and can read `OPENROUTER_API_KEY`. This is not a generic fallback for custom addresses.
 
 ## Local OpenAI-compatible server
 
