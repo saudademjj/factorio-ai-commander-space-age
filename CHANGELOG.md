@@ -5,6 +5,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Nauvis production-science and utility-science districts now get their own planned sites. Ground is held for both once the orbital district has its site, and each site is checked again when its district is built. The cost of a site includes the belt that carries its science packs to the orbital bus. Blue-science, military and orbital sites are still chosen first, without regard to the late ones.
+
 ### Changed
 
 - On Nauvis, gears and copper cable are made next to the machines that use them and handed over by inserters, instead of travelling on their own bus lanes. A plan keeps the shared lane for an item when any of its consumers cannot be fed this way. Modules that already stand are left as they are.
@@ -14,6 +18,7 @@ All notable changes to this project are documented here. The format follows
 
 - A power pole that stands where a new belt has to go is replaced by two poles, one on each side of the belt, when no single tile keeps the line connected. Placement used to give up there.
 - When no shore on the near side of a bus can be piped to an inlet, for example because modules close it in, water is now taken from a shore behind the bus. Shore spots whose outlet lies inside a module are skipped.
+- A planned ore field that is rich enough but too short for one mine with all its drills is now worked by several smaller mines. Planning used to give up on it. Site costs count one belt for each of those mines, and one for every 15 items per second.
 - Checking how much ore is left no longer fails when one line draws on fields more than 256 tiles apart.
 - The `bootstrap_starter` stage check counts buildings inside the stage's own district. It used to look only near the map origin, so a finished silo in a far district was reported as missing.
 

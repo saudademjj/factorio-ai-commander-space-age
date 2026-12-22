@@ -22,10 +22,18 @@ use std::sync::Arc;
 const BLUE: &str = "bus-nauvis-blue";
 const MILITARY: &str = "bus-nauvis-military";
 const ORBIT: &str = "bus-nauvis-orbit";
+const SCIENCE: &str = "bus-nauvis-late-science";
+const UTILITY: &str = "bus-nauvis-late-utility";
 mod cost;
 mod distance;
 mod pipe_cost;
-pub(super) const IDS: [&str; 3] = [BLUE, MILITARY, ORBIT];
+const CORE: [&str; 3] = [BLUE, MILITARY, ORBIT];
+// Placed after the core sites are settled, so they never move those.
+const LATE: [&str; 2] = [SCIENCE, UTILITY];
+pub(super) const IDS: [&str; 5] = [BLUE, MILITARY, ORBIT, SCIENCE, UTILITY];
+fn peers(id: &str) -> &'static [&'static str] {
+    if LATE.contains(&id) { &LATE } else { &CORE }
+}
 const RAW: [&str; 6] = [
     "iron-ore",
     "copper-ore",
@@ -44,6 +52,8 @@ struct Sources {
     book: Option<cost::Book>,
     ports: BTreeMap<String, cost::Ports>,
     shore: Option<pipe_cost::Shore>,
+    // West end of the orbital bus, where both late science belts arrive.
+    packs: Option<Tile>,
 }
 
 struct Field {
@@ -184,6 +194,15 @@ fn forecast(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<(Rates, 
         )?);
         ports
     } else {
+        if LATE.contains(&id) {
+            let pack = if id == SCIENCE { "production-science-pack" } else { "utility-science-pack" };
+            let goals = IndexMap::from([(pack.into(), 0.5)]);
+            return Ok(split_inputs(
+                id,
+                forecast_inputs(data, tech, "electric-furnace", &goals, None, false)?,
+                usize::MAX,
+            ));
+        }
         let (research, labs, furnace) = if id == BLUE {
             ("advanced-oil-processing", 2., "stone-furnace")
         } else {
@@ -204,6 +223,14 @@ fn forecast(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<(Rates, 
             .collect();
         forecast_inputs(data, tech, furnace, &goals, None, id == BLUE)?
     };
+    Ok(split_inputs(id, inputs, platform_start))
+}
+
+fn split_inputs(
+    id: &str,
+    inputs: Vec<(String, f64, String)>,
+    platform_start: usize,
+) -> (Rates, cost::Ports) {
     let mut rates: Rates = RAW.into_iter().map(|k| (k.into(), 0.)).collect();
     let mut ports = cost::Ports::new();
     for (i, (item, rate, member)) in inputs.into_iter().enumerate() {
@@ -212,7 +239,7 @@ fn forecast(id: &str, data: &Arc<GameData>, tech: &TechState) -> Result<(Rates, 
             cost::add_ports(&mut ports, id, &item, rate, i >= platform_start, &member);
         }
     }
-    Ok((rates, ports))
+    (rates, ports)
 }
 
 fn sources(ctx: &LogisticsContext, center: Tile, grid: &Grid) -> Result<Sources> {
@@ -346,6 +373,17 @@ struct Site {
     direct: bool,
     #[serde(default)]
     wire: u16,
+    #[serde(default, skip_serializing_if = "no_belt")]
+    pack_belt: i64,
+}
+
+// These start with their refineries, so crude enters at the west end.
+fn refines_first(id: &str) -> bool {
+    id == ORBIT || LATE.contains(&id)
+}
+
+fn no_belt(n: &i64) -> bool {
+    *n == 0
 }
 
 impl Site {
@@ -406,6 +444,7 @@ fn priced(
         anchors,
         direct: sources.book.is_none(),
         wire,
+        pack_belt: 0,
     };
     for (item, &rate) in rates {
         if rate <= 0. {
@@ -448,7 +487,7 @@ fn priced(
             }
             continue;
         }
-        let mut inlet = if id == ORBIT && item == CRUDE {
+        let mut inlet = if refines_first(id) && item == CRUDE {
             at
         } else {
             (x + width / 2, y)
@@ -504,6 +543,10 @@ fn priced(
                 alternatives,
             },
         );
+    }
+    if let Some(goal) = sources.packs.filter(|_| LATE.contains(&id)) {
+        s.pack_belt = distance((x + pack_exit(id), y), goal);
+        s.cost += s.pack_belt as f64;
     }
     s.allocate(&[]).then_some(s)
 }
@@ -622,6 +665,8 @@ fn checked_east(id: &str) -> usize {
         BLUE => 368,
         MILITARY => 339,
         ORBIT => 709,
+        SCIENCE => 340,
+        UTILITY => 493,
         _ => 0,
     }) + 8
 }
@@ -644,6 +689,19 @@ const P12: &[i64] = &[
     6, 11, 8, 11, 8, 4, 4, 8, 2, 7, 9, 15, 9, 9, 8, 5, 8, 9, 11, 11, 9, 11, 6,
 ];
 
+// Late districts, from the first completed purple and yellow ledgers.
+const P14: &[i64] = &[
+    6, 6, 13, 15, 4, 13, 13, 15, 15, 4, 4, 2, 7, 7, 15, 15, 13, 13, 2, 15, 13, 15, 15,
+];
+const P15: &[i64] = &[
+    6, 6, 6, 13, 13, 15, 8, 13, 13, 15, 4, 4, 4, 4, 8, 2, 7, 7, 15, 13, 14, 9, 9, 9, 15, 5, 8, 9,
+    9, 15, 9, 9, 9, 9, 9, 15,
+];
+// Where the finished packs leave the bus, relative to its origin.
+fn pack_exit(id: &str) -> i64 {
+    if id == SCIENCE { 317 } else { 470 }
+}
+
 struct Expansion {
     bus: crate::geometry::bus_layout::BusState,
     widths: &'static [i64],
@@ -659,6 +717,8 @@ impl Expansion {
             BLUE => (P6, 10, 16),
             MILITARY => (P10, 9, 15),
             ORBIT => (P11, 30, 27),
+            SCIENCE => (P14, 39, 16),
+            UTILITY => (P15, 36, 18),
             _ => unreachable!(),
         };
         let bus = crate::geometry::bus_layout::BusState::new(0, 0);
@@ -864,7 +924,7 @@ fn candidates(
     for s in best.into_values() {
         // Retain alternate fields: the nearest two reservations may not fit together.
         if let Some(first) = &s.oil {
-            let inlet = if id == ORBIT {
+            let inlet = if refines_first(id) {
                 s.origin
             } else {
                 (s.origin.0 + s.dry_width / 2, s.origin.1)
@@ -1100,9 +1160,11 @@ fn pick_sites(
     obstacles: &[BoxI],
     survey: &Survey,
     rates: &BTreeMap<&str, Rates>,
+    held: &BTreeMap<&str, Site>,
 ) -> Result<Json> {
     let widths = |id: &str| match id {
         ORBIT => [696, 640, 420, 300, 160],
+        UTILITY => [496, 420, 360, 300, 160],
         BLUE => [368, 300, 300, 300, 160],
         _ => [340, 300, 300, 300, 160],
     };
@@ -1110,6 +1172,10 @@ fn pick_sites(
     let mut bins = BTreeMap::new();
     for &id in ids {
         let tiers = widths(id);
+        if let Some(site) = held.get(id) {
+            bins.extend(tiers.map(|width| ((id, width), vec![site.clone()])));
+            continue;
+        }
         for (index, &width) in tiers.iter().enumerate() {
             if tiers[..index].contains(&width) {
                 continue;
@@ -1347,29 +1413,44 @@ pub(super) fn origin(
     surface: &str,
     id: &str,
 ) -> Result<Option<Tile>> {
-    let (main, remaining, previous, obstacles) = store.with_snapshot(Some(surface), |s| {
+    let (main, remaining, previous, mut obstacles, packs, built) = store.with_snapshot(Some(surface), |s| {
         let main = s.spatial.districts.get("bus-main").map(|d| {
             let (x, y) = d.bounds.center();
             (x.round() as i64, y.round() as i64)
         });
-        let remaining: Vec<_> = IDS
+        let built: Vec<_> = IDS
             .into_iter()
-            .filter(|&key| !s.spatial.districts.contains_key(key))
+            .filter(|&key| s.spatial.districts.contains_key(key))
             .collect();
+        let remaining: Vec<_> = peers(id).iter().copied().filter(|key| !built.contains(key)).collect();
+        let packs = s.spatial.districts.get(ORBIT).map(|d| (d.bounds.x0 + 12, d.bounds.y0 + 36));
         (
             main,
             remaining,
             s.district_data.get(reserve::PLAN).cloned(),
             reserve::fixed_obstacles(s, id),
+            packs,
+            built,
         )
     })?;
     let Some(main) = main else { return Ok(None) };
     if remaining.is_empty() || !remaining.contains(&id) {
         return Ok(None);
     }
+    let waiting = |group: &[&'static str]| -> BTreeMap<&'static str, Site> {
+        let sites = previous.as_ref().map(|p| &p["sites"]);
+        group
+            .iter()
+            .filter(|&&key| !built.contains(&key))
+            .filter_map(|&key| Some((key, serde_json::from_value(sites?[key].clone()).ok()?)))
+            .collect()
+    };
+    let core_waiting = if LATE.contains(&id) { waiting(&CORE) } else { BTreeMap::new() };
+    obstacles.extend(core_waiting.values().map(|s| s.area));
     let started = std::time::Instant::now();
     let t = std::time::Instant::now();
     let mut survey = Survey::scan(ctx, main)?;
+    survey.sources.packs = packs;
     let roots = super::power::ready_poles_near(ctx, main, 2048.)?;
     let data = ctx.data();
     ctx.with_snap(|s| {
@@ -1419,12 +1500,15 @@ pub(super) fn origin(
         with_fallback(id, &remaining, |ids| {
             if rates.len() != ids.len() {
                 let partial = prepare_rates(ctx, ids, &mut survey)?;
-                return pick_sites(main, ids, &obstacles, &survey, &partial);
+                return pick_sites(main, ids, &obstacles, &survey, &partial, &BTreeMap::new());
             }
-            pick_sites(main, ids, &obstacles, &survey, &rates)
+            pick_sites(main, ids, &obstacles, &survey, &rates, &BTreeMap::new())
         })
     })?;
     if let Some(mut plan) = update {
+        for (key, site) in core_waiting {
+            plan["sites"][key] = json!(site);
+        }
         plan["radius"] = json!(radius);
         let n = plan["history"].as_array().unwrap().len() - 1;
         for (field, time) in [
@@ -1436,6 +1520,10 @@ pub(super) fn origin(
             plan[field] = json!(time);
             plan["history"][n][field] = json!(time);
         }
+        if CORE.contains(&id) && (id == ORBIT || !waiting(&LATE).is_empty()) {
+            let late: Vec<_> = LATE.into_iter().filter(|key| !built.contains(key)).collect();
+            hold_late(ctx, id, main, &late, &obstacles, &mut survey, &mut plan)?;
+        }
         let mut tx = WorldTransaction::new(format!("plan_districts:{id}"));
         tx.expected_district_data
             .insert(reserve::PLAN.into(), previous);
@@ -1443,6 +1531,53 @@ pub(super) fn origin(
         store.commit_tx(&tx, Some(surface))?;
     }
     Ok(at)
+}
+
+// Give the late districts the best ground the settled core sites leave over.
+// Failing to find any only means they are placed when they are built.
+fn hold_late(
+    ctx: &LogisticsContext,
+    id: &str,
+    main: Tile,
+    late: &[&'static str],
+    obstacles: &[BoxI],
+    survey: &mut Survey,
+    plan: &mut Json,
+) -> Result<()> {
+    let clock = std::time::Instant::now();
+    let core: BTreeMap<&str, Site> = CORE
+        .into_iter()
+        .filter_map(|key| Some((key, serde_json::from_value(plan["sites"][key].clone()).ok()?)))
+        .collect();
+    if late.is_empty() || plan["level"] == 3 {
+        return Ok(());
+    }
+    if let Some(orbit) = core.get(ORBIT) {
+        survey.sources.packs = Some(orbit.origin);
+    }
+    let ids: Vec<&str> = core.keys().copied().chain(late.iter().copied()).collect();
+    let found = prepare_rates(ctx, late, survey)
+        .and_then(|rates| pick_sites(main, &ids, obstacles, survey, &rates, &core));
+    let mut entry = json!({"trigger":id,"decision":"held","elapsed_s":clock.elapsed().as_secs_f64()});
+    match found {
+        Ok(found) => {
+            for key in late {
+                plan["sites"][key] = found["sites"][key].clone();
+                entry["sites"][key] = found["sites"][key].clone();
+            }
+            entry["rank"] = found["rank"].clone();
+            entry["pipe_estimate"] = found["pipe_estimate"].clone();
+        }
+        Err(e) if e.is_command() || e.is_named("SolverError") || matches!(e, Error::Value(_)) => {
+            crate::core::taskctl::checkpoint()?;
+            crate::log_warn!("fai.placement", "后期工业区暂时没有合适的预留地：{e}");
+            entry["decision"] = json!("not_held");
+            entry["failure"] = json!(e.to_string());
+        }
+        Err(e) => return Err(e),
+    }
+    plan["history"].as_array_mut().unwrap().push(entry);
+    Ok(())
 }
 
 fn with_fallback(
@@ -1559,7 +1694,7 @@ mod tests {
             (ORBIT, Rates::from([("crude-oil".into(), 10.)])),
             (MILITARY, Rates::from([("stone".into(), 1.)])),
         ]);
-        let p = pick_sites((87, -77), &[ORBIT, MILITARY], &[], &survey, &rates).unwrap();
+        let p = pick_sites((87, -77), &[ORBIT, MILITARY], &[], &survey, &rates, &BTreeMap::new()).unwrap();
         assert_eq!(p["rank"], 3);
         assert_eq!(p["sites"][ORBIT]["origin"], json!([130, -833]));
         assert_eq!(p["sites"][MILITARY]["origin"], json!([84, -721]));
@@ -1672,12 +1807,12 @@ mod tests {
             2
         );
         let rates = BTreeMap::from([(ORBIT, r)]);
-        let plan = pick_sites(main, &[ORBIT], &[], &survey, &rates).unwrap();
+        let plan = pick_sites(main, &[ORBIT], &[], &survey, &rates, &BTreeMap::new()).unwrap();
         assert_eq!(plan["rank"], 3);
         assert_eq!(plan["sites"][ORBIT]["distances"][CRUDE], 232);
         assert_eq!(plan["attempts"].as_array().unwrap().len(), 5);
         survey.sources.fields = oil_fields(&[(800, 184, 5_400_000.)]);
-        let far = pick_sites(main, &[ORBIT], &[], &survey, &rates).unwrap();
+        let far = pick_sites(main, &[ORBIT], &[], &survey, &rates, &BTreeMap::new()).unwrap();
         assert!(far["orbit_oil_limit"].is_null());
     }
 
@@ -1692,7 +1827,7 @@ mod tests {
             sources: Sources::from([("iron-ore".into(), vec![(320, 36)])]),
         };
         let rates = BTreeMap::from([(ORBIT, Rates::from([("iron-ore".into(), 1.)]))]);
-        let p = pick_sites((150, 36), &[ORBIT], &[], &survey, &rates).unwrap();
+        let p = pick_sites((150, 36), &[ORBIT], &[], &survey, &rates, &BTreeMap::new()).unwrap();
         assert_eq!(p["rank"], 1);
         assert_eq!(p["cost"], 0.);
     }
@@ -2247,5 +2382,99 @@ mod tests {
         rocket.use_sa_machines = false;
         let bare = solver::solve_closed_oil(&rocket, &data).unwrap();
         assert!(orbit["copper-ore"] > bare.raw_inputs["copper-ore"]);
+    }
+
+    #[test]
+    fn late_forecast_matches_the_built_purple_and_yellow_ledgers() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let tech = TechState::from_export(&json!({}), &json!({}));
+        for (id, roots, taps) in [
+            (
+                SCIENCE,
+                [("iron-ore", 26.25), ("copper-ore", 10.), ("coal", 1.67), ("stone", 6.25), (CRUDE, 34.18), ("water", 45.3)],
+                [2, 1, 1, 2, 2, 5],
+            ),
+            (
+                UTILITY,
+                [("iron-ore", 16.88), ("copper-ore", 25.), ("coal", 1.92), ("stone", 0.), (CRUDE, 0.), ("water", 0.)],
+                [2, 2, 1, 0, 3, 9],
+            ),
+        ] {
+            let (rates, ports) = forecast(id, &data, &tech).unwrap();
+            println!("forecast {id} {rates:?}");
+            for ((item, rate), n) in roots.into_iter().zip(taps) {
+                assert_eq!(ports.get(item).map_or(0, Vec::len), n, "{id} {item}");
+                assert!(rate == 0. || (rates[item] - rate).abs() < 0.05, "{id} {item} {}", rates[item]);
+            }
+            assert!(ports[CRUDE][1..].iter().chain(&ports["water"][1..]).all(|p| p.join_previous));
+        }
+    }
+
+    // Two equal strips for the purple district, one on each side of the ore.
+    fn late_survey(packs: Tile) -> Survey {
+        let mut grid = Grid::new(-1100, -400, 1100, 400);
+        grid.cells.fill(b'B');
+        for x0 in [-1000i64, 0] {
+            for y in -36i64..60 {
+                let i = (y - grid.y0) as usize * grid.w + (x0 - grid.x0) as usize;
+                grid.cells[i..i + 700].fill(b'.');
+            }
+        }
+        Survey {
+            existing: vec![],
+            plain: Plain::new(&grid),
+            grid,
+            sources: Sources {
+                packs: Some(packs),
+                ..Sources::from([("stone".into(), vec![(-150, -80)])])
+            },
+        }
+    }
+
+    #[test]
+    fn late_site_pays_for_its_science_belt_to_the_orbital_bus() {
+        let rates = BTreeMap::from([(SCIENCE, Rates::from([("stone".into(), 1.)]))]);
+        let pick = |packs| {
+            let p = pick_sites((0, 0), &[SCIENCE], &[], &late_survey(packs), &rates, &BTreeMap::new()).unwrap();
+            serde_json::from_value::<Site>(p["sites"][SCIENCE].clone()).unwrap()
+        };
+        let (west, east) = (pick((-1000, 200)), pick((1000, 200)));
+        assert!(west.origin.0 < -600 && east.origin.0 >= 0, "{:?} {:?}", west.origin, east.origin);
+        assert_eq!(west.pack_belt, distance((west.origin.0 + pack_exit(SCIENCE), west.origin.1), (-1000, 200)));
+    }
+
+    #[test]
+    fn late_sites_leave_the_settled_orbital_site_alone() {
+        let survey = late_survey((-1000, 0));
+        let orbit = site(ORBIT, (-980, 0), 300, (0, 0), &Rates::new(), &Sources::default());
+        let held = BTreeMap::from([(ORBIT, orbit.clone())]);
+        let rates = BTreeMap::from([(SCIENCE, Rates::from([("stone".into(), 1.)]))]);
+        let p = pick_sites((0, 0), &[ORBIT, SCIENCE], &[], &survey, &rates, &held).unwrap();
+        let late: Site = serde_json::from_value(p["sites"][SCIENCE].clone()).unwrap();
+        assert_eq!(p["sites"][ORBIT]["origin"], json!(orbit.origin));
+        assert!(!late.area.overlaps(&orbit.area) && late.origin.0 >= 0);
+    }
+
+    #[test]
+    fn late_districts_never_join_the_core_solve() {
+        for id in CORE {
+            assert_eq!(peers(id), CORE);
+        }
+        for id in LATE {
+            assert_eq!(peers(id), LATE);
+        }
+        assert_eq!([CORE.as_slice(), LATE.as_slice()].concat(), IDS);
+    }
+
+    #[test]
+    fn late_site_rejects_a_cliff_that_would_push_modules_past_the_detour_limit() {
+        let mut grid = Grid::new(-12, -36, 900, 60);
+        grid.cells.fill(b'.');
+        let clear = Plain::new(&grid);
+        assert!(Expansion::new(UTILITY).fits(&clear, 12, 36));
+        for row in grid.cells.chunks_exact_mut(grid.w) {
+            row[350..430].fill(b'X');
+        }
+        assert!(!Expansion::new(UTILITY).fits(&Plain::new(&grid), 12, 36));
     }
 }

@@ -280,11 +280,12 @@ pub(super) fn estimate(id: &str, site: &mut Site, survey: &Survey) -> Result<Jso
             })
             .collect(),
         stats: Default::default(),
-        refinery_end: if id == ORBIT {
-            site.origin.0 + 30
-        } else {
-            site.origin.0
-        },
+        refinery_end: site.origin.0
+            + match id {
+                ORBIT | UTILITY => 30,
+                SCIENCE => 20,
+                _ => 0,
+            },
     };
     let mut oil = Network::default();
     let mut water = Network::default();
@@ -467,7 +468,7 @@ fn networks<'a>(
     let mut seen = HashSet::new();
     for (_, sites) in options {
         for (&id, s) in ids.iter().zip(sites) {
-            if id == ORBIT
+            if refines_first(id)
                 && survey.sources.book.is_some()
                 && s.feeds.contains_key(WATER)
                 && seen.insert(key(id, s))

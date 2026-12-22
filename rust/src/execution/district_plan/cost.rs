@@ -52,6 +52,27 @@ fn offsets(id: &str, item: &str, platform: bool) -> &'static [Tile] {
         (ORBIT, "coal", true) => &[(357, 16), (385, 24), (436, 10)],
         (ORBIT, CRUDE, true) => &[(344, 13)],
         (ORBIT, "water", true) => &[(342, 13), (387, 6), (420, 5), (531, 9), (538, 9)],
+        (SCIENCE, "iron-ore", _) => &[(74, 45), (91, 45)],
+        (SCIENCE, "copper-ore", _) => &[(30, 36)],
+        (SCIENCE, "coal", _) => &[(156, 10)],
+        (SCIENCE, "stone", _) => &[(256, 10), (287, 18)],
+        (SCIENCE, CRUDE, _) => &[(7, 13), (17, 13)],
+        (SCIENCE, "water", _) => &[(5, 13), (15, 13), (60, 5), (140, 5), (148, 5)],
+        (UTILITY, "iron-ore", _) => &[(105, 33), (122, 33)],
+        (UTILITY, "copper-ore", _) => &[(40, 42), (57, 42)],
+        (UTILITY, "coal", _) => &[(196, 10)],
+        (UTILITY, CRUDE, _) => &[(7, 13), (17, 13), (27, 13)],
+        (UTILITY, "water", _) => &[
+            (5, 13),
+            (15, 13),
+            (25, 13),
+            (87, 6),
+            (152, 5),
+            (160, 5),
+            (168, 5),
+            (336, 9),
+            (349, 9),
+        ],
         _ => &[(150, 10)],
     }
 }
@@ -90,7 +111,8 @@ pub(super) fn add_ports(
     let join_previous = match (id, item) {
         (BLUE, "coal") => matches!(seq,1..=3 | 5..=6),
         (ORBIT, "coal") => platform && seq > 0,
-        (ORBIT, CRUDE | "water") => !group.is_empty(),
+        (ORBIT | SCIENCE | UTILITY, CRUDE | "water") => !group.is_empty(),
+        (SCIENCE, "stone") | (UTILITY, "iron-ore" | "copper-ore") => seq == 1,
         _ => false,
     };
     for line in 0..(rate / throughput).ceil() as usize {
@@ -125,6 +147,16 @@ impl Choice {
     }
 }
 
+// Belts a solid root really gets: one per 15/s, and one per mine when the
+// field is too short for a single two-row mine with all its drills.
+fn belts(rate: f64, field: Option<BoxI>) -> u32 {
+    let drills = (rate / 0.5 - 1e-6).ceil();
+    let row = field.map_or(f64::INFINITY, |b| {
+        (2 * ((b.x1 - b.x0).max(b.y1 - b.y0) / 3)).max(2) as f64
+    });
+    (rate / 15. - 1e-6).ceil().max((drills / row).ceil()).max(1.) as u32
+}
+
 // One terrain-priced trunk per root, plus the rectilinear bus run
 // between adjacent taps. Landing connectors are charged once per port.
 fn price_routes(
@@ -133,6 +165,7 @@ fn price_routes(
     targets: &[(usize, u16)],
     d: &[u16],
     span: u32,
+    belts: u32,
 ) -> bool {
     let mut nearest: Option<u32> = Some(0);
     for (n, (p, &(i, fill))) in ports.iter().zip(targets).enumerate() {
@@ -161,7 +194,8 @@ fn price_routes(
             choice.fill += u32::from(fill)
         }
     }
-    choice.length += nearest.unwrap_or(span);
+    choice.length += nearest.unwrap_or(span) * belts;
+    choice.lines += belts - 1;
     true
 }
 
@@ -212,6 +246,38 @@ fn poles(id: &str) -> &'static [Tile] {
             (302, 7),
             (327, 8),
             (330, 3),
+        ],
+        SCIENCE => &[
+            (4, 3),
+            (9, 8),
+            (36, 3),
+            (73, 8),
+            (116, 3),
+            (143, 8),
+            (167, 3),
+            (185, 3),
+            (216, 7),
+            (257, 12),
+            (290, 3),
+            (319, 3),
+        ],
+        UTILITY => &[
+            (4, 3),
+            (26, 3),
+            (43, 3),
+            (62, 20),
+            (94, 3),
+            (110, 14),
+            (135, 3),
+            (162, 3),
+            (190, 12),
+            (214, 3),
+            (245, 3),
+            (282, 10),
+            (298, 3),
+            (346, 3),
+            (384, 3),
+            (422, 12),
         ],
         _ => &[
             (4, 3),
@@ -368,7 +434,8 @@ impl Book {
             if !choice.fits(rate) {
                 continue;
             }
-            let ok = price_routes(&mut choice, ports, &targets, &map.d, self.terrain.span());
+            let belts = if matches!(item, CRUDE | "water") { 1 } else { belts(rate, choice.cluster_box) };
+            let ok = price_routes(&mut choice, ports, &targets, &map.d, self.terrain.span(), belts);
             if ok {
                 choices.push(choice)
             }
@@ -396,7 +463,7 @@ mod tests {
             platform_lines: 0,
         };
         let targets = (0..ds.len()).map(|i| (i, 0)).collect::<Vec<_>>();
-        assert!(price_routes(&mut q, &ports[item], &targets, ds, 2000));
+        assert!(price_routes(&mut q, &ports[item], &targets, ds, 2000, 1));
         q
     }
     #[test]
@@ -411,6 +478,32 @@ mod tests {
         assert_eq!(water.lines, 1);
         let fuel = estimate(ORBIT, "coal", 1, 3, &[10, 15, 20, 30]);
         assert_eq!((fuel.lines, fuel.platform_lines), (2, 1));
+    }
+    #[test]
+    fn heavy_ore_roots_pay_for_every_parallel_belt() {
+        let square = |n| Some(BoxI::new(0, 0, n, n));
+        assert_eq!([belts(7.5, square(40)), belts(13.125, None)], [1, 1]);
+        assert_eq!(belts(25., square(56)), 2);
+        // 27 drills in two rows need 42 tiles.
+        assert_eq!([belts(13.125, square(40)), belts(13.125, square(42))], [2, 1]);
+        let mut ports = Ports::new();
+        for _ in 0..2 {
+            add_ports(&mut ports, UTILITY, "copper-ore", 12.5, false, "test");
+        }
+        let price = |n| {
+            let mut q = Choice {
+                source: (0, 0),
+                cluster_box: None,
+                length: 0,
+                fill: 0,
+                amount: None,
+                lines: 0,
+                platform_lines: 0,
+            };
+            assert!(price_routes(&mut q, &ports["copper-ore"], &[(0, 0), (1, 0)], &[300, 320], 2000, n));
+            (q.lines, q.length)
+        };
+        assert_eq!([price(1), price(2)], [(1, 17 + 301), (2, 17 + 602)]);
     }
     #[test]
     fn pole_distance_is_euclidean_and_inclusive() {

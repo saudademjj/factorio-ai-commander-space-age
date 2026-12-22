@@ -1809,7 +1809,10 @@ impl Supplier {
             let mut m = match self.find_mine_in_radius_classified(spec, near, avoid, radius, true) {
                 Ok(m) => m,
                 Err(MineSearchErr { error: e, kind }) if is_supply_err(&e) => {
-                    let mut m = self.find_mine_in_radius(spec, near, avoid, WIDE_MINE_RADIUS, false)?;
+                    // Report why the planned field failed, not only why the spare search did.
+                    let mut m = self.find_mine_in_radius(spec, near, avoid, WIDE_MINE_RADIUS, false).map_err(|spare| {
+                        if is_supply_err(&spare) {supply_err(format!("{spare}；规划矿簇不可用：{e}"))} else {spare}
+                    })?;
                     m.info.insert("source_fallback".into(),json!(e.to_string()));
                     m.info.insert("fallback_kind".into(),json!(kind.as_str()));
                     m
@@ -1875,6 +1878,15 @@ impl Supplier {
     ) -> std::result::Result<Layout, MineSearchErr> {
         let needed_rate = self.target_rate(spec).map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?;
         let need = self.required_reserve_for(spec).map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?;
+        // A mine split into parts cannot carry the whole rate alone. Every drill
+        // must still reach full output; later parts on the same field add the rest.
+        let part_rate = if self.planned_sources.contains_key(&spec.resource) {
+            let own = spec.drills as f64 * self.drill_rate(&spec.resource, &spec.drill)
+                .map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?;
+            needed_rate.min(own)
+        } else {
+            needed_rate
+        };
         let mut best: Option<Layout> = None;
         let mut near_ok: Option<Layout> = None;
         let score = |mine: &Layout| info_f(&mine.info, "site_score");
@@ -1938,7 +1950,7 @@ impl Supplier {
             let safe = score(&m) < UNREACHABLE_BELT_EST
                 && !info_b(&m.info, "nest_warn")
                 && !info_b(&m.info, "demolisher_warn");
-            let rate_ok = info_f(&m.info, "rate") + 1e-6 >= needed_rate;
+            let rate_ok = info_f(&m.info, "rate") + 1e-6 >= part_rate;
             if self.planned_sources.contains_key(&spec.resource) && safe && rate_ok && reserve as f64 + 1e-6 >= need {
                 return Ok(m);
             }
@@ -1987,7 +1999,7 @@ impl Supplier {
             let safe = score(&best) < UNREACHABLE_BELT_EST
                 && !info_b(&best.info, "nest_warn")
                 && !info_b(&best.info, "demolisher_warn");
-            let rate_ok = info_f(&best.info, "rate") + 1e-6 >= needed_rate;
+            let rate_ok = info_f(&best.info, "rate") + 1e-6 >= part_rate;
             if safe && rate_ok {
                 // The field itself is already reserved for 50 hours; if no single drill
                 // placement reaches 8 hours, keep the richest safe placement on this field.
@@ -7008,6 +7020,42 @@ mod fulgora_scrap_lifetime_tests {
             "reserve must meet 8h need on rich interior: {:?}",
             m.info
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn planned_field_too_short_for_one_mine_is_split_instead_of_abandoned() {
+        // Deep enough for 50 hours at 13.5/s, but 27 drills in two rows need 42 tiles.
+        let mut scans = ScrapScans::iron();
+        for x in 10..40 {
+            for y in 0..30 {
+                scans.ore.insert((x, y), 5000);
+            }
+        }
+        scans.clusters = vec![cluster("iron-ore", [10, 0, 40, 30], 4_500_000, (25., 15.))];
+        let dir = std::env::temp_dir().join(format!("fai-plan-split-{}", std::process::id()));
+        let store = crate::world::WorldStore::new(&dir, "nauvis");
+        let mut tx = crate::world::WorldTransaction::new("planned patch shorter than the mine");
+        tx.district_data_updates.insert(
+            "_nauvis_district_plan".into(),
+            json!({
+                "sites":{"bus-blue":{"feeds":{"iron-ore":{
+                    "source":[25,15],"cluster_box":[10,0,40,30],"rate":13.5
+                }}}}
+            }),
+        );
+        store.commit_tx(&tx, None).unwrap();
+        let ctx = scans.context_with_store(Some(store)).with_district("bus-blue");
+        let mut s = Supplier::new(ctx).unwrap();
+        s.use_district_sources(None);
+        let whole = s.find_mine(&MineSpec::new("iron-ore", 27), (0, 12), &TS::default()).unwrap_err().to_string();
+        assert!(whole.contains("备用") && whole.contains("规划矿簇不可用"), "{whole}");
+        let m = s.fit_mine(&MineSpec::new("iron-ore", 27), (0, 12), &TS::default()).unwrap();
+        let drills = info_i(&m.info, "drills");
+        assert_eq!(m.info["cluster_box"], json!([10, 0, 40, 30]));
+        assert!((9..27).contains(&drills), "{:?}", m.info);
+        assert!((info_f(&m.info, "rate") - drills as f64 * 0.5).abs() < 1e-6, "{:?}", m.info);
+        assert!(info_f(&m.info, "rate_shortfall") > 0., "{:?}", m.info);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
