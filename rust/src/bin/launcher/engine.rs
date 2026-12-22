@@ -113,6 +113,7 @@ impl Worker {
 fn verify_provider(provider: LlmProvider, api_base: &str, key: &str) -> Result<()> {
     validate_api_key(key, provider.key_label())?;
     let base = api_base.trim_end_matches('/');
+    let model = provider.default_model();
     let client = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(10))
         .redirects(0)
@@ -124,25 +125,26 @@ fn verify_provider(provider: LlmProvider, api_base: &str, key: &str) -> Result<(
             .set("Authorization", &format!("Bearer {key}"))
             .call(),
         LlmProvider::Gemini => client
-            .get(&format!("{base}/models"))
+            .get(&format!("{base}/models/{model}"))
             .set("x-goog-api-key", key)
             .call(),
         LlmProvider::Claude => client
-            .get(&format!("{base}/v1/models"))
+            .get(&format!("{base}/v1/models/{model}"))
             .set("x-api-key", key)
             .set("anthropic-version", "2023-06-01")
             .call(),
     };
     match response {
         Ok(response) if response.status() == 200 => {
-            let models: Value =
+            let payload: Value =
                 serde_json::from_reader(response.into_reader().take(2 * 1024 * 1024))
-                    .map_err(|_| Error::Command(format!("{name} 返回的模型列表无法读取")))?;
+                    .map_err(|_| Error::Command(format!("{name} 返回的模型信息无法读取")))?;
             match provider {
                 LlmProvider::DeepSeek => {
-                    if models["data"].as_array().is_some_and(|rows| {
-                        rows.iter().any(|row| row["id"] == DEEPSEEK_DEFAULT_MODEL)
-                    }) {
+                    if payload["data"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row["id"] == DEEPSEEK_DEFAULT_MODEL))
+                    {
                         Ok(())
                     } else {
                         Err(Error::Command(format!(
@@ -151,21 +153,32 @@ fn verify_provider(provider: LlmProvider, api_base: &str, key: &str) -> Result<(
                     }
                 }
                 LlmProvider::Gemini => {
-                    if models["models"].is_array() {
+                    let expected = format!("models/{model}");
+                    if payload["name"]
+                        .as_str()
+                        .is_some_and(|returned| returned == expected || returned == model)
+                    {
                         Ok(())
                     } else {
-                        Err(Error::Command("Gemini 返回的模型列表格式异常".into()))
+                        Err(Error::Command(format!("此 Gemini 账号无法使用 {model}")))
                     }
                 }
                 LlmProvider::Claude => {
-                    if models["data"].is_array() {
+                    let prefix = format!("{model}-");
+                    if payload["id"]
+                        .as_str()
+                        .is_some_and(|returned| returned == model || returned.starts_with(&prefix))
+                    {
                         Ok(())
                     } else {
-                        Err(Error::Command("Claude 返回的模型列表格式异常".into()))
+                        Err(Error::Command(format!("此 Claude 账号无法使用 {model}")))
                     }
                 }
             }
         }
+        Err(ureq::Error::Status(404, _)) if provider != LlmProvider::DeepSeek => Err(
+            Error::Command(format!("此 {name} 账号无法使用 {model}")),
+        ),
         Err(ureq::Error::Status(400, _)) if provider == LlmProvider::Gemini => Err(
             Error::Command("Gemini 拒绝 API Key，请检查密钥或账号权限。".into()),
         ),
@@ -270,11 +283,6 @@ fn supervise_with_controls(
     verify_provider(provider, api_base, &key)?;
     check_cancelled(cancel)?;
     let saved_remote_password = request.remote_password.clone();
-    let password =
-        (!saved_remote_password.is_empty()).then_some(saved_remote_password.as_str());
-    request
-        .preferences
-        .save(&request.home, &request.keys, password)?;
 
     let mut local = if request.preferences.mode == Mode::Local {
         Some(LocalGame::start(
@@ -309,6 +317,17 @@ fn supervise_with_controls(
         };
         (Some(lock), directory, rcon)
     };
+    let password =
+        (!saved_remote_password.is_empty()).then_some(saved_remote_password.as_str());
+    if let Err(error) = request
+        .preferences
+        .save(&request.home, &request.keys, password)
+    {
+        if let Some(game) = &mut local {
+            game.abort_startup();
+        }
+        return Err(error);
+    }
     let _ = events.send(Event::Folder(directory.clone()));
     let startup = (|| {
         notify(events, "正在确认 RCON 和 Factorio AI Bridge 0.2.8…");

@@ -23,9 +23,9 @@ pub(super) const MOD_VERSION: &str = "0.2.8";
 pub(super) const DEFAULT_GAME_PORT: u16 = 34197;
 pub(super) const DEFAULT_RCON_PORT: u16 = 27015;
 pub(super) const GEMINI_API_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
-pub(super) const GEMINI_DEFAULT_MODEL: &str = "gemini-2.5-pro";
+pub(super) const GEMINI_DEFAULT_MODEL: &str = "gemini-3.8-flash";
 pub(super) const ANTHROPIC_API_URL: &str = "https://api.anthropic.com";
-pub(super) const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-4-5";
+pub(super) const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-5-6";
 pub(super) const BUILD_MODES: [(&str, &str); 4] = [
     ("ghost", "虚影（AI 画蓝图，你或建设机器人来建）"),
     ("character", "角色亲手建（AI 角色采矿、搓建材、走过去建，零作弊）"),
@@ -195,6 +195,8 @@ pub(super) struct Preferences {
     gemini_key: Option<Vec<u8>>,
     claude_key: Option<Vec<u8>>,
     remote_password: Option<Vec<u8>>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Preferences {
@@ -216,6 +218,7 @@ impl Default for Preferences {
             gemini_key: None,
             claude_key: None,
             remote_password: None,
+            extra: serde_json::Map::new(),
         }
     }
 }

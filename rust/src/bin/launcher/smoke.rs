@@ -288,17 +288,30 @@ fn verify_provider_checks_deepseek_gemini_and_claude_headers() {
     verify_provider(LlmProvider::DeepSeek, &base, "ds-secret").unwrap();
     server.join().unwrap();
 
+    // Valid DeepSeek key, but default model unavailable.
     let (base, server) = serve_once(
         "/models",
+        &[("authorization", "Bearer ds-secret")],
+        "200 OK",
+        json!({"data": [{"id": "other-model"}]}).to_string(),
+    );
+    let err = verify_provider(LlmProvider::DeepSeek, &base, "ds-secret")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(DEEPSEEK_DEFAULT_MODEL), "unexpected error: {err}");
+    server.join().unwrap();
+
+    let (base, server) = serve_once(
+        "/models/gemini-3.8-flash",
         &[("x-goog-api-key", "gm-secret")],
         "200 OK",
-        json!({"models": [{"name": "models/gemini-2.5-pro"}]}).to_string(),
+        json!({"name": "models/gemini-3.8-flash"}).to_string(),
     );
     verify_provider(LlmProvider::Gemini, &base, "gm-secret").unwrap();
     server.join().unwrap();
 
     let (base, server) = serve_once(
-        "/models",
+        "/models/gemini-3.8-flash",
         &[("x-goog-api-key", "gm-bad")],
         "400 Bad Request",
         json!({"error": {"status": "INVALID_ARGUMENT"}}).to_string(),
@@ -309,20 +322,36 @@ fn verify_provider_checks_deepseek_gemini_and_claude_headers() {
     assert!(err.contains("Gemini 拒绝 API Key"));
     server.join().unwrap();
 
+    // Valid Gemini key, but default model unavailable (404).
     let (base, server) = serve_once(
-        "/v1/models",
+        "/models/gemini-3.8-flash",
+        &[("x-goog-api-key", "gm-valid-no-model")],
+        "404 Not Found",
+        json!({"error": {"code": 404, "status": "NOT_FOUND"}}).to_string(),
+    );
+    let err = verify_provider(LlmProvider::Gemini, &base, "gm-valid-no-model")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("此 Gemini 账号无法使用 gemini-3.8-flash"),
+        "unexpected error: {err}"
+    );
+    server.join().unwrap();
+
+    let (base, server) = serve_once(
+        "/v1/models/claude-sonnet-5-6",
         &[
             ("x-api-key", "sk-ant-secret"),
             ("anthropic-version", "2023-06-01"),
         ],
         "200 OK",
-        json!({"data": [{"id": "claude-sonnet-4-5-20250929"}]}).to_string(),
+        json!({"id": "claude-sonnet-5-6-20261201", "type": "model"}).to_string(),
     );
     verify_provider(LlmProvider::Claude, &base, "sk-ant-secret").unwrap();
     server.join().unwrap();
 
     let (base, server) = serve_once(
-        "/v1/models",
+        "/v1/models/claude-sonnet-5-6",
         &[
             ("x-api-key", "sk-ant-bad"),
             ("anthropic-version", "2023-06-01"),
@@ -334,6 +363,25 @@ fn verify_provider_checks_deepseek_gemini_and_claude_headers() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("Claude 拒绝 API Key"));
+    server.join().unwrap();
+
+    // Valid Claude key, but default model unavailable (404).
+    let (base, server) = serve_once(
+        "/v1/models/claude-sonnet-5-6",
+        &[
+            ("x-api-key", "sk-ant-valid-no-model"),
+            ("anthropic-version", "2023-06-01"),
+        ],
+        "404 Not Found",
+        json!({"error": {"type": "not_found_error"}}).to_string(),
+    );
+    let err = verify_provider(LlmProvider::Claude, &base, "sk-ant-valid-no-model")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("此 Claude 账号无法使用 claude-sonnet-5-6"),
+        "unexpected error: {err}"
+    );
     server.join().unwrap();
 }
 
@@ -348,8 +396,8 @@ fn write_agent_config_emits_selected_provider_and_default_model() {
 
     for (provider, expected_provider, expected_model) in [
         (LlmProvider::DeepSeek, "openai", DEEPSEEK_DEFAULT_MODEL),
-        (LlmProvider::Gemini, "gemini", "gemini-2.5-pro"),
-        (LlmProvider::Claude, "anthropic", "claude-sonnet-4-5"),
+        (LlmProvider::Gemini, "gemini", "gemini-3.8-flash"),
+        (LlmProvider::Claude, "anthropic", "claude-sonnet-5-6"),
     ] {
         let path = write_agent_config(
             &dir,
@@ -406,6 +454,21 @@ fn preferences_remember_round_trips_multi_provider_keys() {
         .unwrap();
     assert_eq!(restored_keys, claude_keys);
     assert_eq!(restored_pw, "rcon-pw");
+
+    // Unknown fields in launcher.json are preserved across load and save.
+    let mut raw_json: Value =
+        serde_json::from_str(&fs::read_to_string(home.join("launcher.json")).unwrap()).unwrap();
+    raw_json["future_provider_key"] = json!([1, 2, 3]);
+    fs::write(
+        home.join("launcher.json"),
+        serde_json::to_string_pretty(&raw_json).unwrap(),
+    )
+    .unwrap();
+    let mut reloaded = Preferences::load(&home).unwrap();
+    reloaded.save(&home, &claude_keys, None).unwrap();
+    let after: Value =
+        serde_json::from_str(&fs::read_to_string(home.join("launcher.json")).unwrap()).unwrap();
+    assert_eq!(after["future_provider_key"], json!([1, 2, 3]));
 
     let _ = fs::remove_dir_all(&home);
 }

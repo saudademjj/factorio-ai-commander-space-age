@@ -27,5 +27,5 @@
 3. 点「連接伺服器並啟動 Agent」。启动器会检查模组版本，然后启动 Agent。在这种模式下，点「停止」只会停止本机的 Agent。
 4. 如果换用同一台服务器上的另一个存档，请填写不同的「存檔代號」，这样每个存档都有自己的建造账本。
 
-两种方式都会自动使用所填密钥对应的默认模型（DeepSeek 使用 `deepseek-flash`，Gemini 使用 `gemini-2.5-pro`，Claude 使用 `claude-sonnet-4-5`）。登录验证只读取模型列表。
+两种方式都会自动使用所填密钥对应的默认模型（DeepSeek 使用 `deepseek-flash`，Gemini 使用 `gemini-3.8-flash`，Claude 使用 `claude-sonnet-5-6`）。登录验证只检查模型可用性。
 点「資料與日誌」可以打开本次会话的文件夹，里面有 Agent 日志和建造账本。在本机开服时，游戏数据也在这个文件夹里。

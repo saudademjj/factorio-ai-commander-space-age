@@ -48,6 +48,6 @@ to `27015`; both can be changed in the window.
    keeps its own build ledger.
 
 Both modes use the default model for the provider whose API key is filled in (`deepseek-flash` for DeepSeek,
-`gemini-2.5-pro` for Gemini, or `claude-sonnet-4-5` for Claude). Signing in only reads the model list. **Data and
-logs** (「資料與日誌」) opens the folder with agent logs and the build ledger for that session (and the game data
-when hosting locally).
+`gemini-3.8-flash` for Gemini, or `claude-sonnet-5-6` for Claude). Signing in only checks model availability.
+**Data and logs** (「資料與日誌」) opens the folder with agent logs and the build ledger for that session (and the
+game data when hosting locally).
