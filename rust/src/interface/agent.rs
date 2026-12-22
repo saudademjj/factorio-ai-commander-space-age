@@ -46,6 +46,13 @@ const MAX_TOOL_RESULT_CHARS: usize = 9000;
 const MAX_CHAT_REPLY_CHARS: usize = 800;
 const MAX_PLAYER_GOALS: usize = 3;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatDelivery {
+    Sent,
+    Skipped,
+    Uncertain,
+}
+
 pub fn parser(program: &str) -> Parser {
     let mut p = Parser::new(program, "异星工厂自然语言 Agent");
     p.value("--config", "配置文件")
@@ -271,6 +278,7 @@ impl Session {
     ) -> Result<String> {
         let mut task_polls = 0;
         let mut sent_chat = false;
+        let mut uncertain_chat = false;
         for round in 1..=self.cfg.max_tool_rounds {
             if self.stopping() {
                 return Ok(String::new());
@@ -364,7 +372,7 @@ impl Session {
             }
             turn.push(reply.message);
             if reply.calls.is_empty() {
-                if runner.is_some() && !sent_chat {
+                if runner.is_some() && !sent_chat && !uncertain_chat {
                     self.chat(rt, &reply.text);
                 }
                 return Ok(reply.text);
@@ -376,13 +384,23 @@ impl Session {
                 }
                 let started = Instant::now();
                 let value = if call.name == "chat_player" {
-                    let value = if sent_chat {
+                    if sent_chat {
                         json!({"sent":false,"note":"本轮已回复玩家"})
                     } else {
-                        self.send_chat(rt, call.args["message"].as_str().unwrap_or(""))
-                    };
-                    sent_chat = true;
-                    value
+                        let (value, delivery) =
+                            self.send_chat(rt, call.args["message"].as_str().unwrap_or(""));
+                        match delivery {
+                            ChatDelivery::Sent => {
+                                sent_chat = true;
+                                uncertain_chat = false;
+                            }
+                            ChatDelivery::Skipped => {}
+                            ChatDelivery::Uncertain => {
+                                uncertain_chat = true;
+                            }
+                        }
+                        value
+                    }
                 } else if let Some(tasks) = runner {
                     let poll = call.name == "world_events" && call.args["action"] == "tasks" && tasks.busy();
                     if poll {
@@ -418,25 +436,36 @@ impl Session {
     fn chat(&mut self, rt: &Runtime, text: &str) {
         let text = text.trim();
         if !matches!(text, "" | "无" | "无需动作" | "无需处理" | "none" | "None") {
-            self.send_chat(rt, text);
+            let _ = self.send_chat(rt, text);
         }
     }
 
-    fn send_chat(&mut self, rt: &Runtime, text: &str) -> Json {
+    fn send_chat(&mut self, rt: &Runtime, text: &str) -> (Json, ChatDelivery) {
         let mut chars = text.trim().chars();
         let mut message: String = chars.by_ref().take(MAX_CHAT_REPLY_CHARS - 1).collect();
         if let Some(last) = chars.next() {
             message.push(if chars.next().is_some() { '…' } else { last });
         }
+        if message.is_empty() {
+            self.record("chat_skipped", json!({"reason":"empty"}));
+            return (json!({"sent":false,"note":"消息为空"}), ChatDelivery::Skipped);
+        }
         if similar_chat(&message, &self.last_chat) {
             self.record("chat_skipped", json!({"reason":"duplicate","text":message}));
-            return json!({"sent":false,"note":"上一条游戏内消息已包含相同进展"});
+            return (
+                json!({"sent":false,"note":"上一条游戏内消息已包含相同进展"}),
+                ChatDelivery::Skipped,
+            );
         }
         let result = tasks::call(rt, "chat_player", &json!({"message":message}));
         if result["sent"] == true {
             self.last_chat = message;
+            (result, ChatDelivery::Sent)
+        } else if result.get("sent") == Some(&Json::Bool(false)) && result.get("error").is_none() {
+            (result, ChatDelivery::Skipped)
+        } else {
+            (result, ChatDelivery::Uncertain)
         }
-        result
     }
 
     fn daemon(&mut self, rt: &Runtime, tasks: &Tasks) {
@@ -756,5 +785,272 @@ mod tests {
         ] {
             assert!(super::PROMPT.contains(needle), "PROMPT missing `{needle}`");
         }
+    }
+
+    fn read_http_request(listener: &TcpListener) -> (TcpStream, String) {
+        let deadline = Instant::now() + Duration::from_secs(9);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("expected model request: {err}"),
+            }
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut body_len = 0;
+        loop {
+            let mut line = String::new();
+            assert!(stream.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                body_len = n.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; body_len];
+        stream.read_exact(&mut body).unwrap();
+        (stream.into_inner(), String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn spawn_scripted_llm(
+        replies: Vec<serde_json::Value>,
+    ) -> (String, std::thread::JoinHandle<Vec<serde_json::Value>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (mut stream, req_body) = read_http_request(&listener);
+                seen.push(serde_json::from_str(&req_body).unwrap());
+                let body = reply.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+            seen
+        });
+        (base_url, handle)
+    }
+
+    fn spawn_fake_chat_rcon(
+        fail_on_chat: bool,
+    ) -> (
+        u16,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let recorded = messages.clone();
+        let stop = done.clone();
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                let mut sock = match listener.accept() {
+                    Ok((sock, _)) => sock,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                while !stop.load(Ordering::Acquire) {
+                    let mut hdr = [0u8; 4];
+                    match sock.read_exact(&mut hdr) {
+                        Ok(()) => {}
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::WouldBlock
+                                || err.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                    let size = i32::from_le_bytes(hdr) as usize;
+                    let mut data = vec![0u8; size];
+                    if sock.read_exact(&mut data).is_err() {
+                        break;
+                    }
+                    let pid = i32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                    let ptype = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                    let body_str = String::from_utf8_lossy(&data[8..data.len() - 2]).into_owned();
+                    let (resp_type, reply_bytes): (i32, Vec<u8>) = if ptype == 3 {
+                        (2, Vec::new())
+                    } else {
+                        let req_json = body_str.strip_prefix("/fai ").unwrap_or(&body_str);
+                        let req: serde_json::Value =
+                            serde_json::from_str(req_json).unwrap_or_else(|_| json!({}));
+                        if req["cmd"] == "chat_reply" {
+                            if let Some(msg) = req["args"]["message"].as_str() {
+                                recorded.lock().unwrap().push(msg.to_string());
+                            }
+                            if fail_on_chat {
+                                break;
+                            }
+                        }
+                        let rid = req["rid"].as_str().unwrap_or("");
+                        let resp = json!({"ok": true, "rid": rid, "data": {"sent": true}}).to_string();
+                        (0, format!("{resp}\n").into_bytes())
+                    };
+                    let mut out = Vec::with_capacity(reply_bytes.len() + 14);
+                    out.extend_from_slice(&((reply_bytes.len() + 10) as i32).to_le_bytes());
+                    out.extend_from_slice(&pid.to_le_bytes());
+                    out.extend_from_slice(&resp_type.to_le_bytes());
+                    out.extend_from_slice(&reply_bytes);
+                    out.extend_from_slice(&[0, 0]);
+                    if sock.write_all(&out).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (port, messages, done, handle)
+    }
+
+    fn make_test_session(base_url: String, last_chat: &str) -> Session {
+        let cfg = AgentSettings {
+            provider: "openai".into(),
+            base_url,
+            timeout_s: 5.0,
+            ..AgentSettings::default()
+        };
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        Session {
+            provider: Provider::new(&cfg, |_| None).unwrap(),
+            cfg,
+            tools: vec![],
+            turns: VecDeque::new(),
+            usage: 0,
+            daily_file: std::env::temp_dir().join(format!("fai-agent-chat-{stamp}.usage")),
+            last_chat: last_chat.into(),
+            transcript: None,
+            turn_number: 0,
+            player_goals: VecDeque::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn make_test_runtime(rcon_port: u16) -> Arc<Runtime> {
+        let mut settings = crate::core::Settings::default();
+        settings.rcon.host = "127.0.0.1".into();
+        settings.rcon.port = rcon_port;
+        settings.rcon.password = "pw".into();
+        settings.rcon.empty_retries = 0;
+        settings.rcon.connect_timeout_s = 1.0;
+        settings.rcon.timeout_s = 1.0;
+        settings.rcon.reconnect_max_backoff_s = 0.05;
+        Arc::new(Runtime::new(settings))
+    }
+
+    #[test]
+    fn chat_player_confirmed_send_blocks_second_chat_and_fallback() {
+        let (rcon_port, sent, rcon_stop, rcon_server) = spawn_fake_chat_rcon(false);
+        let (base_url, llm_server) = spawn_scripted_llm(vec![
+            json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                {"id":"c1","type":"function","function":{"name":"chat_player","arguments":"{\"message\":\"铜板产线完工。\"}"}},
+                {"id":"c2","type":"function","function":{"name":"chat_player","arguments":"{\"message\":\"本轮第二条消息。\"}"}}
+            ]}}],"usage":{"total_tokens":5}}),
+            json!({"choices":[{"message":{"role":"assistant","content":"最终总结。"}}],"usage":{"total_tokens":5}}),
+        ]);
+        let mut session = make_test_session(base_url, "");
+        let rt = make_test_runtime(rcon_port);
+        let tasks = Tasks::start(rt.clone());
+        let reply = session.turn(&rt, Some(&tasks), "汇报进度").unwrap();
+        rcon_stop.store(true, Ordering::Release);
+        let llm_requests = llm_server.join().unwrap();
+        rcon_server.join().unwrap();
+
+        assert_eq!(reply, "最终总结。");
+        assert_eq!(*sent.lock().unwrap(), vec!["铜板产线完工。".to_string()]);
+        let second_round_msgs = llm_requests[1]["messages"].as_array().unwrap();
+        let tool_results: Vec<serde_json::Value> = second_round_msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| serde_json::from_str(m["content"].as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(tool_results[0]["sent"], true);
+        assert_eq!(tool_results[1]["sent"], false);
+        assert_eq!(tool_results[1]["note"], "本轮已回复玩家");
+    }
+
+    #[test]
+    fn chat_player_local_duplicate_skip_allows_distinct_final_fallback() {
+        let (rcon_port, sent, rcon_stop, rcon_server) = spawn_fake_chat_rcon(false);
+        let (base_url, llm_server) = spawn_scripted_llm(vec![
+            json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                {"id":"c1","type":"function","function":{"name":"chat_player","arguments":"{\"message\":\"铁板产线完工。\"}"}},
+                {"id":"c2","type":"function","function":{"name":"chat_player","arguments":"{\"message\":\"   \"}"}}
+            ]}}],"usage":{"total_tokens":5}}),
+            json!({"choices":[{"message":{"role":"assistant","content":"煤矿还缺机械臂。"}}],"usage":{"total_tokens":5}}),
+        ]);
+        let mut session = make_test_session(base_url, "铁板产线完工。");
+        let rt = make_test_runtime(rcon_port);
+        let tasks = Tasks::start(rt.clone());
+        let reply = session.turn(&rt, Some(&tasks), "继续汇报").unwrap();
+        rcon_stop.store(true, Ordering::Release);
+        let llm_requests = llm_server.join().unwrap();
+        rcon_server.join().unwrap();
+
+        assert_eq!(reply, "煤矿还缺机械臂。");
+        assert_eq!(*sent.lock().unwrap(), vec!["煤矿还缺机械臂。".to_string()]);
+        let second_round_msgs = llm_requests[1]["messages"].as_array().unwrap();
+        let tool_results: Vec<serde_json::Value> = second_round_msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| serde_json::from_str(m["content"].as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(tool_results[0]["sent"], false);
+        assert_eq!(tool_results[1]["sent"], false);
+    }
+
+    #[test]
+    fn chat_player_uncertain_bridge_failure_reports_error_and_avoids_fallback_resend() {
+        let (rcon_port, sent, rcon_stop, rcon_server) = spawn_fake_chat_rcon(true);
+        let (base_url, llm_server) = spawn_scripted_llm(vec![
+            json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                {"id":"c1","type":"function","function":{"name":"chat_player","arguments":"{\"message\":\"开始建绿瓶。\"}"}}
+            ]}}],"usage":{"total_tokens":5}}),
+            json!({"choices":[{"message":{"role":"assistant","content":"备用回退回复。"}}],"usage":{"total_tokens":5}}),
+        ]);
+        let mut session = make_test_session(base_url, "");
+        let rt = make_test_runtime(rcon_port);
+        let tasks = Tasks::start(rt.clone());
+        let reply = session.turn(&rt, Some(&tasks), "通知玩家").unwrap();
+        rcon_stop.store(true, Ordering::Release);
+        let llm_requests = llm_server.join().unwrap();
+        rcon_server.join().unwrap();
+
+        assert_eq!(reply, "备用回退回复。");
+        let recorded = sent.lock().unwrap();
+        assert!(!recorded.is_empty());
+        assert!(
+            recorded.iter().all(|m| m == "开始建绿瓶。"),
+            "fallback should not auto-resend after uncertain bridge failure, got: {recorded:?}"
+        );
+        let second_round_msgs = llm_requests[1]["messages"].as_array().unwrap();
+        let tool_result: serde_json::Value = second_round_msgs
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .map(|m| serde_json::from_str(m["content"].as_str().unwrap()).unwrap())
+            .unwrap();
+        assert!(tool_result.get("error").is_some(), "expected error in tool result: {tool_result}");
+        assert!(tool_result.get("sent").is_none());
     }
 }
