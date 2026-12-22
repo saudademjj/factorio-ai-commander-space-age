@@ -30,6 +30,8 @@ export FAI_LLM_PROVIDER=openai
 export OPENAI_API_KEY='YOUR_OPENAI_KEY'
 ```
 
+The default model is `gpt-6-luna`. The agent runs it with reasoning turned off (`reasoning_effort` is `none`), because the Chat Completions API only lets this model call tools that way.
+
 ## Anthropic
 
 ```toml
