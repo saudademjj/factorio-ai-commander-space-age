@@ -22,7 +22,7 @@ struct Origin {
 const OPENAI: Origin = Origin {
     protocol: Protocol::OpenAi,
     url: "https://api.openai.com/v1",
-    model: "gpt-4.1",
+    model: "gpt-6-luna",
     keys: &["OPENAI_API_KEY"],
 };
 const ANTHROPIC: Origin = Origin {
@@ -246,6 +246,27 @@ impl Provider {
         }
     }
 
+    /// Every OpenAI-compatible server gets the same body, except for what `gpt-6-luna` needs.
+    fn openai_body(&self, system: &str, history: &[&Json], tools: &[Json], max_tokens: u64) -> Json {
+        let head = json!({"role":"system","content":system});
+        let messages: Vec<_> = std::iter::once(&head)
+            .chain(history.iter().copied())
+            .collect();
+        let mut body = json!({"model":self.model,"messages":messages,"temperature":self.temperature,
+            "tools":tools.iter().map(|t| json!({"type":"function","function":{
+                "name":t["name"],"description":t["description"],"parameters":t["inputSchema"]
+            }})).collect::<Vec<_>>(),"tool_choice":"auto"});
+        if self.model == "gpt-6-luna" {
+            // Its default effort is medium, but Chat Completions only accepts tools, and a custom
+            // temperature, with reasoning off. `max_tokens` is deprecated for reasoning models.
+            body["reasoning_effort"] = json!("none");
+            body["max_completion_tokens"] = json!(max_tokens);
+        } else {
+            body["max_tokens"] = json!(max_tokens);
+        }
+        body
+    }
+
     pub fn complete(
         &self,
         system: &str,
@@ -266,14 +287,7 @@ impl Provider {
                         .set("User-Agent", concat!("factorio-ai-commander/", env!("CARGO_PKG_VERSION")))
                         .set("x-opencode-session", &self.session);
                 }
-                let head = json!({"role":"system","content":system});
-                let messages: Vec<_> = std::iter::once(&head)
-                    .chain(history.iter().copied())
-                    .collect();
-                json!({"model":self.model,"messages":messages,"temperature":self.temperature,"max_tokens":max_tokens,
-                    "tools":tools.iter().map(|t| json!({"type":"function","function":{
-                        "name":t["name"],"description":t["description"],"parameters":t["inputSchema"]
-                    }})).collect::<Vec<_>>(),"tool_choice":"auto"})
+                self.openai_body(system, history, tools, max_tokens)
             }
             Protocol::Anthropic => {
                 if !self.key.is_empty() {
@@ -620,6 +634,53 @@ mod tests {
 
         settings.base_url = "https://api.openai.com/v1".into();
         assert!(Provider::new(&settings, env).is_err());
+    }
+
+    fn openai_body(provider: &str, base_url: &str, model: &str) -> Json {
+        let settings = AgentSettings {
+            provider: provider.into(),
+            base_url: base_url.into(),
+            model: model.into(),
+            api_key: "fixture".into(),
+            ..Default::default()
+        };
+        let provider = Provider::new(&settings, |_| None).unwrap();
+        let prompt = provider.user("hi");
+        let tools = [json!({"name":"t","description":"d","inputSchema":{"type":"object"}})];
+        provider.openai_body("sys", &[&prompt], &tools, 512)
+    }
+
+    #[test]
+    fn default_openai_model_gets_only_parameters_it_accepts_with_tools() {
+        assert_eq!(
+            openai_body("openai", "", ""),
+            json!({"model":"gpt-6-luna","temperature":0.2,"max_completion_tokens":512,"reasoning_effort":"none",
+                "messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],
+                "tools":[{"type":"function","function":{"name":"t","description":"d","parameters":{"type":"object"}}}],
+                "tool_choice":"auto"})
+        );
+    }
+
+    #[test]
+    fn other_openai_compatible_models_keep_the_shared_body() {
+        for (provider, base_url, model) in [
+            ("deepseek", "", ""),
+            ("opencode-go", "", ""),
+            ("auto", "https://openrouter.ai/api/v1", ""),
+            ("openai", "http://localhost:11434/v1", ""),
+            ("openai", "http://localhost:8000/v1", "served-model"),
+            ("openai", "", "gpt-4.1"),
+        ] {
+            let body = openai_body(provider, base_url, model);
+            assert_eq!(
+                body,
+                json!({"model":body["model"],"temperature":0.2,"max_tokens":512,
+                    "messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],
+                    "tools":[{"type":"function","function":{"name":"t","description":"d","parameters":{"type":"object"}}}],
+                    "tool_choice":"auto"}),
+                "{provider} {base_url} {model}"
+            );
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ All notable changes to this project are documented here. The format follows
 - When no shore on the near side of a bus can be piped to an inlet, for example because modules close it in, water is now taken from a shore behind the bus. Shore spots whose outlet lies inside a module are skipped.
 - A planned ore field that is rich enough but too short for one mine with all its drills is now worked by several smaller mines. Planning used to give up on it. Site costs count one belt for each of those mines, and one for every 15 items per second.
 - Checking how much ore is left no longer fails when one line draws on fields more than 256 tiles apart.
+- The default OpenAI model is now `gpt-6-luna`, because OpenAI shuts down `gpt-4.1` on January 14, 2027. Requests to it turn reasoning off, which it needs for tool calls, and send the output limit as `max_completion_tokens`. Requests for other models are unchanged.
 - The `bootstrap_starter` stage check counts buildings inside the stage's own district. It used to look only near the map origin, so a finished silo in a far district was reported as missing.
 
 ## [0.3.0] - 2026-12-23
