@@ -257,11 +257,13 @@ impl RconConnection {
 /// 用 Lua 长括号包住任意文本，等号层数取文本里没出现过的。
 pub fn long_bracket(text: &str) -> String {
     let mut level = 0usize;
-    while text.contains(&format!("]{}]", "=".repeat(level))) {
+    loop {
+        let eq = "=".repeat(level);
+        if !text.contains(&format!("]{eq}]")) && !text.ends_with(&format!("]{eq}")) {
+            return format!("[{eq}[{text}]{eq}]");
+        }
         level += 1;
     }
-    let eq = "=".repeat(level);
-    format!("[{eq}[{text}]{eq}]")
 }
 
 fn json_escaped_len(ch: char) -> usize {
@@ -567,7 +569,7 @@ impl FactorioBridge {
     }
 
     /// 发一条请求；空响应（游戏吞掉第一条 Lua 命令等）用同一请求重发。
-    fn send_once(&self, g: &mut Inner, request_json: &str) -> Result<String> {
+    fn send_once(&self, g: &mut Inner, request_json: &str, raw_chunk: bool) -> Result<String> {
         let command = self.encode_command(request_json);
         let retries = self.settings.empty_retries;
         for attempt in 0..=retries {
@@ -592,7 +594,16 @@ impl FactorioBridge {
                     }
                 }
             }
-            let text = String::from_utf8_lossy(&body.unwrap_or_default()).trim().to_string();
+            let body = body.unwrap_or_default();
+            let raw = String::from_utf8_lossy(&body);
+            let text = if raw_chunk {
+                raw.strip_suffix("\r\n")
+                    .or_else(|| raw.strip_suffix('\n'))
+                    .unwrap_or(&raw)
+                    .to_string()
+            } else {
+                raw.trim().to_string()
+            };
             if !text.is_empty() {
                 return Ok(text);
             }
@@ -649,7 +660,7 @@ impl FactorioBridge {
         let mut g = self.lock();
         g.stats.calls += 1;
         let mut resp = if self.encode_command(&body).len() <= self.settings.max_command_bytes {
-            let t = self.send_once(&mut g, &body)?;
+            let t = self.send_once(&mut g, &body, false)?;
             Self::parse(&t)?
         } else {
             self.upload_chunked(&mut g, &rid, &body)?
@@ -678,14 +689,14 @@ impl FactorioBridge {
                 "chunk_put",
                 &json!({"uid": rid, "i": i, "n": n, "data": part}),
             );
-            let r = Self::parse(&self.send_once(g, &put)?)?;
+            let r = Self::parse(&self.send_once(g, &put, false)?)?;
             if !r.ok {
                 return Err(Error::Bridge { cmd: "chunk_put".into(), err: r.err.unwrap_or_else(|| "未知错误".into()), tick: r.tick });
             }
             g.stats.chunks_up += 1;
         }
         let commit = Self::req_json(&format!("{}.c", rid), "chunk_commit", &json!({"uid": rid}));
-        Self::parse(&self.send_once(g, &commit)?)
+        Self::parse(&self.send_once(g, &commit, false)?)
     }
 
     fn download_chunked(&self, g: &mut Inner, rid: &str, id: &str, nparts: u64, bytes: u64) -> Result<BridgeResponse> {
@@ -693,7 +704,7 @@ impl FactorioBridge {
         for i in 1..=nparts {
             let grid = format!("{}.g{}", rid, i);
             let get = Self::req_json(&grid, "chunk_get", &json!({"id": id, "i": i}));
-            let text = self.send_once(g, &get)?;
+            let text = self.send_once(g, &get, true)?;
             if text.contains(&format!("\"rid\":\"{}\"", grid)) {
                 let r = Self::parse(&text)?;
                 return Err(Error::Bridge { cmd: "chunk_get".into(), err: r.err.unwrap_or_else(|| "未知错误".into()), tick: r.tick });
@@ -795,6 +806,161 @@ mod tests {
         assert_eq!(long_bracket("abc"), "[[abc]]");
         assert_eq!(long_bracket("a]]b"), "[=[a]]b]=]");
         assert_eq!(long_bracket("a]]b]=]"), "[==[a]]b]=]]==]");
+        assert_eq!(long_bracket("[1,2]"), "[=[[1,2]]=]");
+        assert_eq!(long_bracket("a]"), "[=[a]]=]");
+        assert_eq!(long_bracket("a]]"), "[=[a]]]=]");
+        assert_eq!(long_bracket("a]="), "[[a]=]]");
+        assert_eq!(long_bracket("a]]b]="), "[==[a]]b]=]==]");
+    }
+
+    fn start_fake_rcon(replies: Vec<Vec<u8>>) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reply_iter = replies.into_iter();
+            loop {
+                let mut hdr = [0u8; 4];
+                if sock.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let size = i32::from_le_bytes(hdr) as usize;
+                let mut data = vec![0u8; size];
+                if sock.read_exact(&mut data).is_err() {
+                    break;
+                }
+                let pid = i32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                let ptype = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                let (resp_type, body): (i32, Vec<u8>) = if ptype == SERVERDATA_AUTH {
+                    (SERVERDATA_AUTH_RESPONSE, Vec::new())
+                } else {
+                    match reply_iter.next() {
+                        Some(b) => (SERVERDATA_RESPONSE_VALUE, b),
+                        None => break,
+                    }
+                };
+                let mut out = Vec::with_capacity(body.len() + 14);
+                out.extend_from_slice(&((body.len() + 10) as i32).to_le_bytes());
+                out.extend_from_slice(&pid.to_le_bytes());
+                out.extend_from_slice(&resp_type.to_le_bytes());
+                out.extend_from_slice(&body);
+                out.extend_from_slice(&[0, 0]);
+                sock.write_all(&out).unwrap();
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn download_chunked_preserves_boundary_whitespace_and_tabs() {
+        let payload = r#"{"ok":true,"data":{"msg":"hello   world\t!"}}"#;
+        let split_at_spaces = payload.find("   ").unwrap() + 1; // ends chunk 1 with trailing spaces
+        let chunk1 = format!("{}\n", &payload[..split_at_spaces + 1]);
+        let chunk2 = format!("{}\r\n", &payload[split_at_spaces + 1..split_at_spaces + 2]); // single space chunk
+        let tab_idx = payload.find(r#"\t"#).unwrap();
+        let chunk3 = format!("{}\n", &payload[split_at_spaces + 2..tab_idx]);
+        let chunk4 = format!("{}\r\n", &payload[tab_idx..]);
+        let header = json!({
+            "ok": true,
+            "chunked": {"id": "c1", "parts": 4, "bytes": payload.len()}
+        })
+        .to_string();
+
+        let (port, server) = start_fake_rcon(vec![
+            format!("{header}\n").into_bytes(),
+            chunk1.into_bytes(),
+            chunk2.into_bytes(),
+            chunk3.into_bytes(),
+            chunk4.into_bytes(),
+        ]);
+        let bridge = FactorioBridge::new(RconSettings {
+            host: "127.0.0.1".into(),
+            port,
+            password: "pw".into(),
+            empty_retries: 2,
+            ..Default::default()
+        });
+        let resp = bridge.request("ping", json!({})).unwrap();
+        bridge.close();
+        server.join().unwrap();
+
+        assert!(resp.ok);
+        assert_eq!(resp.data["msg"], "hello   world\t!");
+        let stats = bridge.stats();
+        assert_eq!(stats.chunks_down, 4);
+        assert_eq!(stats.empty_retries, 0);
+    }
+
+    #[test]
+    fn download_chunked_preserves_literal_tab_and_newline_only_chunks() {
+        // Build a valid JSON response whose pretty formatting contains a literal '\n' and '\t' across chunk boundaries.
+        let p1 = "{\"ok\":true,\"data\":{\"v\":1}";
+        let p2 = "\n"; // line-break-only chunk -> "\n\n" on the wire
+        let p3 = "\t"; // tab-only chunk -> "\t\r\n" on the wire
+        let p4 = "   "; // spaces-only chunk -> "   \n" on the wire
+        let p5 = "}";
+        let full_len = p1.len() + p2.len() + p3.len() + p4.len() + p5.len();
+        let header = json!({
+            "ok": true,
+            "chunked": {"id": "c2", "parts": 5, "bytes": full_len}
+        })
+        .to_string();
+
+        let (port, server) = start_fake_rcon(vec![
+            format!("{header}\n").into_bytes(),
+            format!("{p1}\n").into_bytes(),
+            b"\n\n".to_vec(),
+            b"\t\r\n".to_vec(),
+            b"   \n".to_vec(),
+            format!("{p5}\r\n").into_bytes(),
+        ]);
+        let bridge = FactorioBridge::new(RconSettings {
+            host: "127.0.0.1".into(),
+            port,
+            password: "pw".into(),
+            empty_retries: 2,
+            ..Default::default()
+        });
+        let resp = bridge.request("ping", json!({})).unwrap();
+        bridge.close();
+        server.join().unwrap();
+
+        assert!(resp.ok);
+        assert_eq!(resp.data["v"], 1);
+        assert_eq!(bridge.stats().empty_retries, 0);
+    }
+
+    #[test]
+    fn download_chunked_retries_genuinely_empty_and_transport_eol_only_responses() {
+        let payload = r#"{"ok":true,"data":{"ok":1}}"#;
+        let header = json!({
+            "ok": true,
+            "chunked": {"id": "c3", "parts": 1, "bytes": payload.len()}
+        })
+        .to_string();
+
+        let (port, server) = start_fake_rcon(vec![
+            format!("{header}\n").into_bytes(),
+            b"".to_vec(),
+            b"\n".to_vec(),
+            b"\r\n".to_vec(),
+            format!("{payload}\n").into_bytes(),
+        ]);
+        let bridge = FactorioBridge::new(RconSettings {
+            host: "127.0.0.1".into(),
+            port,
+            password: "pw".into(),
+            empty_retries: 3,
+            ..Default::default()
+        });
+        let resp = bridge.request("ping", json!({})).unwrap();
+        bridge.close();
+        server.join().unwrap();
+
+        assert!(resp.ok);
+        assert_eq!(resp.data["ok"], 1);
+        assert_eq!(bridge.stats().empty_retries, 3);
     }
     #[test]
     fn split() {
