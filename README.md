@@ -22,15 +22,23 @@
 
 Type `@ai build 30/min red science` in game chat, or connect from Claude Code, Cursor, or any other MCP client. An in-game engineer works out the ratios, routes the belts, and places the machines without cheats. Everything ships as native Rust binaries (`fai`, `fai-mcp`, and a few helpers) plus the `factorio_ai_bridge` Lua mod, with no runtime to install.
 
-## Space Age campaign · 2026-12-17
+## What's new in v0.3.0
 
-**The campaign has cleared 14 of 16 stages.** The run continued from an existing save with enemies disabled. It finished the Gleba expedition on `fixed-v113` and unlocked Aquilo. An operator issued freight and research orders during the run. The Aquilo expedition (stage 15) and the trip to the solar system edge (stage 16) remain unverified.
+- **Districts planned together.** Blue science, military and orbital districts on Nauvis are planned as a group before the first one is built. Sites are priced by surveyed ore, water and crude oil routes, and each pending district is planned again before construction starts.
+- **A compact start.** `@ai build 30/min red science` on a fresh map builds a small line next to the ore, keeps it fueled, and can take it down once the main bus delivers red science.
+- **Electric smelting.** New smelting lines use electric furnaces once they are researched and the grid can carry them. Existing coal lines can be rebuilt in place.
+- **Repairs on other planets.** Lab spoilage, surplus stone on Vulcanus and stalled recycling loops on Fulgora can be cleared, and freighters check their supplies before departure.
 
-**v113** on [`main`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/main) improves freighter departure checks and mine replacement. It also repairs blocked lab spoilage belts, stone overflow on Vulcanus and stalled recycling loops on Fulgora. To use this snapshot, [build from source](docs/BUILDING.md) and use the mod from the same commit. Downloadable packages have a separate version number.
+[Download v0.3.0](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/tag/v0.3.0) · [Full changelog](CHANGELOG.md). Coming from 0.2.1? Update the program and the mod together: the mod is now 0.2.8.
 
-### Development branches
+## Space Age campaign
 
-These snapshots include work in progress. The table reports the latest playtests. Subsequent edits still need an end-to-end run in Factorio.
+**14 of 16 stages cleared.** The run continued from an existing save with enemies disabled, finished the Gleba expedition and unlocked Aquilo on 2026-12-17. An operator issued freight and research orders along the way. It ran on a build from before the new district planning and has not been resumed on v0.3.0. The Aquilo expedition (stage 15) and the trip to the solar system edge (stage 16) remain unverified.
+
+<details>
+<summary>Experimental branches for the remaining stages</summary>
+
+These four branches date from 2026-12-17 and are not part of v0.3.0. None has passed a full run in Factorio. The table reports the latest playtests; some later edits are untested.
 
 | Branch | Playtest results and remaining checks |
 | --- | --- |
@@ -39,11 +47,13 @@ These snapshots include work in progress. The table reports the latest playtests
 | [`dev/oil-supply`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/dev/oil-supply) | A new branch pipe near the second rocket silo exceeded the pipeline length limit and stopped refining. The fix must sustain at least 0.12 rocket fuel/s without reducing plastic or low density structure output. |
 | [`dev/fulgora-rail`](https://github.com/saudademjj/factorio-ai-commander-space-age/tree/dev/fulgora-rail) | With two rail lines on Fulgora, the recyclers consumed 40.4 scrap/s over 36,000 ticks. The target is 44/s, with automatic recovery from empty locomotive fuel tanks and mixed cargo. |
 
+</details>
+
 The repository includes the Rust programs, Lua mod and regression fixtures. The campaign saves and external controller scripts are separate.
 
 ## Why Rust
 
-This is a rewrite of the [original Python version](https://github.com/saudademjj/factorio-ai-commander). Factory planning does real math: a linear program solves the recipe ratios, then A* routes belts tile by tile around whatever is already on the ground. The Rust rewrite runs the same algorithms on the same game data and produces identical layouts, tile for tile, much faster ([method and all numbers](docs/BENCHMARKS.md)):
+This is a rewrite of the [original Python version](https://github.com/saudademjj/factorio-ai-commander). Factory planning does real math: a linear program solves the recipe ratios, then A* routes belts tile by tile around whatever is already on the ground. The Rust rewrite uses the same solver and routing algorithms on the same game data. In the benchmark it returned identical ratios and belt routes, much faster ([method and all numbers](docs/BENCHMARKS.md)):
 
 | Measured on the same machine | Python edition | Rust edition | Change |
 | :--- | :--- | :--- | :--- |

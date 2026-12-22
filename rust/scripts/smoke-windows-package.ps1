@@ -30,7 +30,7 @@ try {
     & "$package\fai-agent.exe" --help
     if($LASTEXITCODE) { throw 'Agent help failed' }
     $ping=& "$package\fai-rcon.exe" ping
-    if($LASTEXITCODE -or $ping[0] -notmatch '"mod":"0\.2\.7"') {throw 'RCON/mod compatibility failed'}
+    if($LASTEXITCODE -or $ping[0] -notmatch '"mod":"0\.2\.8"') {throw 'RCON/mod compatibility failed'}
     $info=[Diagnostics.ProcessStartInfo]::new("$package\fai-mcp.exe")
     $info.UseShellExecute=$false
     $info.WorkingDirectory=$package

@@ -19,7 +19,7 @@ use windows_sys::Win32::{
     },
 };
 
-pub(super) const MOD_VERSION: &str = "0.2.7";
+pub(super) const MOD_VERSION: &str = "0.2.8";
 pub(super) const DEFAULT_GAME_PORT: u16 = 34197;
 pub(super) const DEFAULT_RCON_PORT: u16 = 27015;
 pub(super) const BUILD_MODES: [(&str, &str); 4] = [

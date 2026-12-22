@@ -131,7 +131,7 @@ impl LocalGame {
             ))
         })?;
 
-        progress("正在准备 Factorio 私有数据目录和 Mod 0.2.7…");
+        progress("正在准备 Factorio 私有数据目录和 Mod 0.2.8…");
         let mods = prepare_mods(
             &directory,
             mod_source,

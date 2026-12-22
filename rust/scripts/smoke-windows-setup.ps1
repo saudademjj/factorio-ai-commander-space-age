@@ -42,7 +42,7 @@ try {
         throw 'Generated MCP environment contains unexpected fields'
     }
     $installed = Get-Content -LiteralPath (Join-Path $mods 'factorio_ai_bridge\info.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($installed.version -ne '0.2.7') { throw 'Installed Mod does not match 0.2.7' }
+    if ($installed.version -ne '0.2.8') { throw 'Installed Mod does not match 0.2.8' }
 
     $psi = [Diagnostics.ProcessStartInfo]::new($entry.command)
     $psi.WorkingDirectory = $state
