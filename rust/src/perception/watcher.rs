@@ -333,9 +333,12 @@ impl EventWatcher {
             g.wake_cd_keys = remaining_cd_keys;
             g.wake_types = remaining_wake_types;
             self.wake.clear();
+            let taken_wakeable = taken
+                .iter()
+                .any(|e| self.wake_channel(&e.kind, &e.data).is_some());
             if g.wake_types.is_empty() {
                 g.first_pending = None;
-            } else if !taken.is_empty() || g.first_pending.is_none() {
+            } else if taken_wakeable || g.first_pending.is_none() {
                 g.first_pending = Some(now);
             }
             let mut out = json!({"events": taken.iter().map(|e| e.brief()).collect::<Vec<_>>(), "more": cand.len() - taken.len()});
@@ -576,6 +579,31 @@ mod tests {
         w.ingest(&json!({"type": "task_done", "tick": 21, "prio": 5, "data": {"task": "t1"}}));
         let top = w.take(1, &[]);
         assert_eq!(top["events"][0]["type"], "player_chat");
+        assert!(w.wake.is_set());
+    }
+
+    #[test]
+    fn taking_only_non_wakeable_events_does_not_reset_first_pending() {
+        let mut settings = WatchSettings::default();
+        settings.coalesce_window_s = 3.0;
+        let (w, now) = make_watcher(StubBridge::new(vec![]), settings);
+
+        // Buffer a wakeable event at t=100 (coalesce expires at t=103).
+        w.ingest(&json!({"type": "research_finished", "tick": 1, "prio": 1, "data": {"tech": "optics"}}));
+        assert_eq!(w.inner.lock().unwrap().first_pending, Some(100.0));
+
+        // At t=102, ingest and take only a non-wakeable event while keeping research_finished deferred.
+        *now.lock().unwrap() = 102.0;
+        w.ingest(&json!({"type": "events_dropped", "tick": 2, "prio": 5, "data": {"n": 1}}));
+        let batch = w.take(10, &["research_finished"]);
+        assert_eq!(batch["events"].as_array().unwrap().len(), 1);
+        assert_eq!(batch["events"][0]["type"], "events_dropped");
+        assert_eq!(w.inner.lock().unwrap().first_pending, Some(100.0));
+        assert!(!w.wake.is_set());
+
+        // At t=103 (3s after original t=100, NOT reset to t=102), research_finished wakes on schedule.
+        *now.lock().unwrap() = 103.0;
+        w.decide_wake();
         assert!(w.wake.is_set());
     }
 }
