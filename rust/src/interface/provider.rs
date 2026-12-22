@@ -80,6 +80,17 @@ pub(super) struct Completion {
     pub usage: u64,
 }
 
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 impl Provider {
     pub fn new(cfg: &AgentSettings, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let env_key = |origin: &Origin| {
@@ -183,6 +194,12 @@ impl Provider {
                 "agent.base_url 必须是 HTTP(S) 地址，密钥请单独配置".into(),
             ));
         }
+        if endpoint.scheme() == "http" && !key.is_empty() && !is_loopback_host(&endpoint) {
+            return Err(Error::Value(
+                "携带 API Key 的远程 agent.base_url 必须使用 https://（仅 localhost / 127.0.0.0/8 / ::1 允许 http://）"
+                    .into(),
+            ));
+        }
         let default_model = if endpoint.port() == Some(11434) {
             "qwen2.5:14b"
         } else {
@@ -204,8 +221,13 @@ impl Provider {
             Protocol::Gemini => format!("{path}/models/{model}:generateContent"),
         };
         endpoint.set_path(&path);
+        if !cfg.timeout_s.is_finite() || cfg.timeout_s <= 0.0 {
+            return Err(Error::Value("无效的 agent.timeout_s".into()));
+        }
         let timeout = Duration::try_from_secs_f64(cfg.timeout_s)
-            .map_err(|_| Error::Value("无效的 agent.timeout_s".into()))?;
+            .ok()
+            .filter(|d| !d.is_zero() && *d <= Duration::from_secs(crate::core::config::MAX_DURATION_SECS))
+            .ok_or_else(|| Error::Value("无效的 agent.timeout_s".into()))?;
         Ok(Self {
             protocol,
             endpoint,
@@ -694,5 +716,79 @@ mod tests {
         assert_eq!(provider.endpoint.as_str(), "https://opencode.ai/inference/go/openai/v1/chat/completions");
         assert_eq!(provider.model, "deepseek-v4.1-flash");
         assert_eq!(provider.key, "fixture-go");
+    }
+
+    #[test]
+    fn rejects_remote_plaintext_http_when_api_key_is_set_but_allows_loopback_and_keyless() {
+        for remote in [
+            "http://example.com/v1",
+            "http://192.168.1.50:8000/v1",
+            "http://[2001:db8::1]:8000/v1",
+        ] {
+            let keyed = AgentSettings {
+                provider: "openai".into(),
+                base_url: remote.into(),
+                api_key: "secret-key".into(),
+                ..Default::default()
+            };
+            let err = Provider::new(&keyed, |_| None).err().unwrap().to_string();
+            assert!(
+                err.contains("https://"),
+                "expected https guidance for {remote}, got: {err}"
+            );
+
+            // Keyless remote HTTP remains allowed.
+            let keyless = AgentSettings {
+                provider: "openai".into(),
+                base_url: remote.into(),
+                api_key: String::new(),
+                ..Default::default()
+            };
+            assert!(Provider::new(&keyless, |_| None).is_ok());
+        }
+
+        // Loopback HTTP with a key is allowed.
+        for loopback in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://127.0.1.2:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            let keyed = AgentSettings {
+                provider: "openai".into(),
+                base_url: loopback.into(),
+                api_key: "local-token".into(),
+                ..Default::default()
+            };
+            assert!(
+                Provider::new(&keyed, |_| None).is_ok(),
+                "loopback keyed http should be allowed for {loopback}"
+            );
+        }
+
+        // Remote HTTPS with a key is allowed.
+        let https = AgentSettings {
+            provider: "openai".into(),
+            base_url: "https://api.example.com/v1".into(),
+            api_key: "remote-token".into(),
+            ..Default::default()
+        };
+        assert!(Provider::new(&https, |_| None).is_ok());
+    }
+
+    #[test]
+    fn rejects_non_positive_or_overflowing_agent_timeout() {
+        for bad in [0.0, 1e-12, -1.0, f64::NAN, f64::INFINITY, 1e10, 1e30] {
+            let settings = AgentSettings {
+                provider: "openai".into(),
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                timeout_s: bad,
+                ..Default::default()
+            };
+            assert!(
+                Provider::new(&settings, |_| None).is_err(),
+                "expected timeout error for {bad}"
+            );
+        }
     }
 }

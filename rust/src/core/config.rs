@@ -20,6 +20,8 @@ use std::sync::OnceLock;
 
 pub const DEEPSEEK_API_URL: &str = "https://api.deepseek.com";
 pub const DEEPSEEK_DEFAULT_MODEL: &str = "deepseek-flash";
+/// Upper bound in seconds that fits signed 32-bit millisecond timer / socket APIs on all platforms.
+pub(crate) const MAX_DURATION_SECS: u64 = 2_147_483;
 
 pub fn repo_root() -> PathBuf {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -405,7 +407,7 @@ pub fn load_settings(path: Option<&Path>, env: Option<&HashMap<String, String>>)
         }
         agent_env.insert("base_url".into(), json!(v.trim()));
     }
-    if let Some(v) = get("FAI_LLM_API_KEY") {
+    if let Some(v) = env.get("FAI_LLM_API_KEY") {
         agent_env.insert("api_key".into(), json!(v.trim()));
     }
     if let Some(v) = get("FAI_AGENT_CHAT_ONLY") {
@@ -485,6 +487,33 @@ fn need_f64(v: &Value, loc: &str) -> Result<f64> {
     }
     as_f64(v).ok_or_else(|| verr(loc, "Input should be a valid number"))
 }
+fn need_positive_duration_s(v: &Value, loc: &str) -> Result<f64> {
+    let secs = need_f64(v, loc)?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(verr(loc, "Input should be greater than 0"));
+    }
+    let dur = std::time::Duration::try_from_secs_f64(secs)
+        .map_err(|_| verr(loc, "Input duration is out of supported range"))?;
+    if dur.is_zero() {
+        return Err(verr(loc, "Input should be greater than 0"));
+    }
+    if dur > std::time::Duration::from_secs(MAX_DURATION_SECS) {
+        return Err(verr(loc, "Input duration is out of supported range"));
+    }
+    Ok(secs)
+}
+fn need_non_negative_duration_s(v: &Value, loc: &str) -> Result<f64> {
+    let secs = need_f64(v, loc)?;
+    if !secs.is_finite() || secs < 0.0 {
+        return Err(verr(loc, "Input should be greater than or equal to 0"));
+    }
+    let dur = std::time::Duration::try_from_secs_f64(secs)
+        .map_err(|_| verr(loc, "Input duration is out of supported range"))?;
+    if dur > std::time::Duration::from_secs(MAX_DURATION_SECS) {
+        return Err(verr(loc, "Input duration is out of supported range"));
+    }
+    Ok(secs)
+}
 fn need_i64(v: &Value, loc: &str) -> Result<i64> {
     match v {
         Value::Number(n) => {
@@ -537,12 +566,10 @@ pub fn settings_from_json(v: &Value) -> Result<Settings> {
         }
         if let Some(x) = r.get("password") { rc.password = need_str(x, "rcon.password")?; }
         if let Some(x) = r.get("connect_timeout_s") {
-            rc.connect_timeout_s = need_f64(x, "rcon.connect_timeout_s")?;
-            if rc.connect_timeout_s <= 0.0 { return Err(verr("rcon.connect_timeout_s", "Input should be greater than 0")); }
+            rc.connect_timeout_s = need_positive_duration_s(x, "rcon.connect_timeout_s")?;
         }
         if let Some(x) = r.get("timeout_s") {
-            rc.timeout_s = need_f64(x, "rcon.timeout_s")?;
-            if rc.timeout_s <= 0.0 { return Err(verr("rcon.timeout_s", "Input should be greater than 0")); }
+            rc.timeout_s = need_positive_duration_s(x, "rcon.timeout_s")?;
         }
         if let Some(x) = r.get("transport") {
             let t = need_str(x, "rcon.transport")?;
@@ -562,8 +589,7 @@ pub fn settings_from_json(v: &Value) -> Result<Settings> {
             rc.chunk_bytes = n as usize;
         }
         if let Some(x) = r.get("reconnect_max_backoff_s") {
-            rc.reconnect_max_backoff_s = need_f64(x, "rcon.reconnect_max_backoff_s")?;
-            if rc.reconnect_max_backoff_s <= 0.0 { return Err(verr("rcon.reconnect_max_backoff_s", "Input should be greater than 0")); }
+            rc.reconnect_max_backoff_s = need_positive_duration_s(x, "rcon.reconnect_max_backoff_s")?;
         }
         if let Some(x) = r.get("empty_retries") {
             let n = need_i64(x, "rcon.empty_retries")?;
@@ -575,8 +601,7 @@ pub fn settings_from_json(v: &Value) -> Result<Settings> {
         let w = w.as_object().ok_or_else(|| verr("watch", "Input should be a valid dictionary"))?;
         let ws = &mut s.watch;
         if let Some(x) = w.get("poll_interval_s") {
-            ws.poll_interval_s = need_f64(x, "watch.poll_interval_s")?;
-            if ws.poll_interval_s <= 0.0 { return Err(verr("watch.poll_interval_s", "Input should be greater than 0")); }
+            ws.poll_interval_s = need_positive_duration_s(x, "watch.poll_interval_s")?;
         }
         if let Some(x) = w.get("coalesce_window_s") {
             ws.coalesce_window_s = need_f64(x, "watch.coalesce_window_s")?;
@@ -595,7 +620,7 @@ pub fn settings_from_json(v: &Value) -> Result<Settings> {
             ws.wake_types = a.iter().enumerate().map(|(i, v)| need_str(v, &format!("watch.wake_types.{}", i))).collect::<Result<_>>()?;
         }
         if let Some(x) = w.get("missing_materials_rewake_s") {
-            ws.missing_materials_rewake_s = need_f64(x, "watch.missing_materials_rewake_s")?;
+            ws.missing_materials_rewake_s = need_non_negative_duration_s(x, "watch.missing_materials_rewake_s")?;
         }
     }
     if let Some(a) = m.get("agent") {
@@ -613,7 +638,9 @@ pub fn settings_from_json(v: &Value) -> Result<Settings> {
             ag.max_tokens = need_i64(x, "agent.max_tokens")?;
             if !(128..=32768).contains(&ag.max_tokens) { return Err(verr("agent.max_tokens", "Input should be between 128 and 32768")); }
         }
-        if let Some(x) = a.get("timeout_s") { ag.timeout_s = need_f64(x, "agent.timeout_s")?; }
+        if let Some(x) = a.get("timeout_s") {
+            ag.timeout_s = need_positive_duration_s(x, "agent.timeout_s")?;
+        }
         if let Some(x) = a.get("max_tool_rounds") {
             ag.max_tool_rounds = need_i64(x, "agent.max_tool_rounds")?;
             if !(1..=40).contains(&ag.max_tool_rounds) { return Err(verr("agent.max_tool_rounds", "Input should be between 1 and 40")); }
@@ -744,5 +771,85 @@ mod tests {
         let s = load_settings(Some(&cfg), Some(&env)).unwrap();
         assert_eq!(s.rcon.password, "explicit-env-password");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_fai_llm_api_key_env_clears_toml_api_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "fai-cfg-clear-key-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[agent]\nprovider = \"openai\"\nbase_url = \"http://localhost:11434/v1\"\napi_key = \"stale-toml-key\"\n",
+        )
+        .unwrap();
+
+        // Unset env var preserves the TOML api_key when base_url matches.
+        let mut env = HashMap::new();
+        env.insert("FAI_LLM_BASE_URL".into(), "http://localhost:11434/v1".into());
+        let preserved = load_settings(Some(&cfg), Some(&env)).unwrap();
+        assert_eq!(preserved.agent.api_key, "stale-toml-key");
+
+        // Explicitly empty FAI_LLM_API_KEY clears the TOML api_key.
+        env.insert("FAI_LLM_API_KEY".into(), String::new());
+        let cleared = load_settings(Some(&cfg), Some(&env)).unwrap();
+        assert_eq!(cleared.agent.api_key, "");
+
+        // Whitespace-only FAI_LLM_API_KEY also clears the TOML api_key.
+        env.insert("FAI_LLM_API_KEY".into(), "   ".into());
+        let cleared_ws = load_settings(Some(&cfg), Some(&env)).unwrap();
+        assert_eq!(cleared_ws.agent.api_key, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_timeout_and_duration_bounds() {
+        for bad in [
+            json!({"agent": {"timeout_s": 0.0}}),
+            json!({"agent": {"timeout_s": 1e-12}}),
+            json!({"agent": {"timeout_s": -5.0}}),
+            json!({"agent": {"timeout_s": 1e10}}),
+            json!({"agent": {"timeout_s": 1e30}}),
+            json!({"rcon": {"connect_timeout_s": 0.0}}),
+            json!({"rcon": {"connect_timeout_s": 1e-12}}),
+            json!({"rcon": {"connect_timeout_s": 1e10}}),
+            json!({"rcon": {"connect_timeout_s": 1e30}}),
+            json!({"rcon": {"timeout_s": -1.0}}),
+            json!({"rcon": {"timeout_s": 1e-12}}),
+            json!({"rcon": {"timeout_s": 1e10}}),
+            json!({"rcon": {"timeout_s": 1e30}}),
+            json!({"rcon": {"reconnect_max_backoff_s": 0.0}}),
+            json!({"rcon": {"reconnect_max_backoff_s": 1e-12}}),
+            json!({"rcon": {"reconnect_max_backoff_s": 1e30}}),
+            json!({"watch": {"poll_interval_s": 0.0}}),
+            json!({"watch": {"poll_interval_s": 1e-12}}),
+            json!({"watch": {"poll_interval_s": 1e30}}),
+            json!({"watch": {"missing_materials_rewake_s": -0.1}}),
+            json!({"watch": {"missing_materials_rewake_s": 1e10}}),
+            json!({"watch": {"missing_materials_rewake_s": 1e30}}),
+        ] {
+            assert!(
+                settings_from_json(&bad).is_err(),
+                "expected validation error for {bad}"
+            );
+        }
+
+        let valid = settings_from_json(&json!({
+            "agent": {"timeout_s": 30.0},
+            "rcon": {"connect_timeout_s": 2.5, "timeout_s": 5.0, "reconnect_max_backoff_s": 15.0},
+            "watch": {"poll_interval_s": 0.5, "missing_materials_rewake_s": 0.0}
+        }))
+        .unwrap();
+        assert_eq!(valid.agent.timeout_s, 30.0);
+        assert_eq!(valid.rcon.connect_timeout_s, 2.5);
+        assert_eq!(valid.rcon.timeout_s, 5.0);
+        assert_eq!(valid.rcon.reconnect_max_backoff_s, 15.0);
+        assert_eq!(valid.watch.poll_interval_s, 0.5);
+        assert_eq!(valid.watch.missing_materials_rewake_s, 0.0);
     }
 }
