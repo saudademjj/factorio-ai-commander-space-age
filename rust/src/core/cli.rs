@@ -220,6 +220,22 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 为 `factorio_ai_bridge_<version>.zip` 生成按数字版本号递增的排序键；
+/// 无法解析为纯数字版本号的后缀排在标准数字版本之前，并按文件名稳定排序。
+fn mod_zip_version_key(name: &str) -> (Option<Vec<u64>>, &str) {
+    let prefix = format!("{MOD_NAME}_");
+    let parsed = name
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_suffix(".zip"))
+        .filter(|ver| !ver.is_empty())
+        .and_then(|ver| {
+            ver.split('.')
+                .map(|part| part.parse::<u64>().ok())
+                .collect::<Option<Vec<u64>>>()
+        });
+    (parsed, name)
+}
+
 /// 将 factorio_ai_bridge 安装到 mods_dir（默认软链/目录联接，失败自动回退复制）并启用。
 pub fn install_mod(mods_dir: &Path, src: &Path, copy: bool, enable: bool) -> Result<Json> {
     if !src.exists() {
@@ -236,7 +252,7 @@ pub fn install_mod(mods_dir: &Path, src: &Path, copy: bool, enable: bool) -> Res
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|n| n.starts_with(&format!("{}_", MOD_NAME)) && n.ends_with(".zip"))
         .collect();
-    old_zips.sort();
+    old_zips.sort_by(|a, b| mod_zip_version_key(a).cmp(&mod_zip_version_key(b)));
     if target.exists() || is_link_or_junction(&target) {
         if is_link_or_junction(&target) {
             if std::fs::remove_dir(&target).is_err() {
@@ -650,7 +666,11 @@ pub fn run_doctor(config_path: Option<&Path>, mods_dir: Option<&Path>, host_over
                         .collect()
                 })
                 .unwrap_or_default();
-            zips.sort();
+            zips.sort_by(|a, b| {
+                let an = a.file_name().unwrap_or_default().to_string_lossy();
+                let bn = b.file_name().unwrap_or_default().to_string_lossy();
+                mod_zip_version_key(&an).cmp(&mod_zip_version_key(&bn))
+            });
             if installed.join("info.json").exists() {
                 let iv = std::fs::read_to_string(installed.join("info.json"))
                     .ok()
@@ -1016,4 +1036,86 @@ pub fn setup_main(argv: &[String]) -> i32 {
     let mut v = vec!["setup".to_string()];
     v.extend(argv.iter().cloned());
     main_with(&v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn mod_zip_version_sorting_handles_multidigit_and_nonstandard_suffixes() {
+        let mut names = vec![
+            format!("{MOD_NAME}_0.2.10.zip"),
+            format!("{MOD_NAME}_0.2.9.zip"),
+            format!("{MOD_NAME}_0.10.0.zip"),
+            format!("{MOD_NAME}_0.9.0.zip"),
+            format!("{MOD_NAME}_1.0.0.zip"),
+            format!("{MOD_NAME}_0.99.0.zip"),
+            format!("{MOD_NAME}_0.2.09.zip"),
+            format!("{MOD_NAME}_dev.zip"),
+            format!("{MOD_NAME}_0.2.10-rc1.zip"),
+        ];
+        names.sort_by(|a, b| mod_zip_version_key(a).cmp(&mod_zip_version_key(b)));
+        assert_eq!(
+            names,
+            vec![
+                format!("{MOD_NAME}_0.2.10-rc1.zip"),
+                format!("{MOD_NAME}_dev.zip"),
+                format!("{MOD_NAME}_0.2.09.zip"),
+                format!("{MOD_NAME}_0.2.9.zip"),
+                format!("{MOD_NAME}_0.2.10.zip"),
+                format!("{MOD_NAME}_0.9.0.zip"),
+                format!("{MOD_NAME}_0.10.0.zip"),
+                format!("{MOD_NAME}_0.99.0.zip"),
+                format!("{MOD_NAME}_1.0.0.zip"),
+            ]
+        );
+    }
+
+    fn write_mod_zip(path: &Path, version: &str) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file(format!("{MOD_NAME}_{version}/info.json"), opts)
+            .unwrap();
+        let info = json!({"name": MOD_NAME, "version": version}).to_string();
+        zw.write_all(info.as_bytes()).unwrap();
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn run_doctor_selects_numerically_newest_mod_zip() {
+        let dir = std::env::temp_dir().join(format!(
+            "fai-doctor-zips-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mods = dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+
+        write_mod_zip(&mods.join(format!("{MOD_NAME}_0.2.9.zip")), "0.2.9");
+        write_mod_zip(&mods.join(format!("{MOD_NAME}_0.2.10.zip")), "0.2.10");
+        write_mod_zip(&mods.join(format!("{MOD_NAME}_dev.zip")), "0.2.1");
+
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, "build_mode = \"ghost\"\n").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unused_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let report = run_doctor(Some(&cfg), Some(&mods), Some("127.0.0.1"), Some(unused_port)).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        let installed = checks
+            .iter()
+            .find(|c| c["name"] == "mod_installed")
+            .expect("mod_installed check present");
+        let detail = installed["detail"].as_str().unwrap();
+        assert!(
+            detail.contains(&format!("{MOD_NAME}_0.2.10.zip")) && detail.contains("v0.2.10"),
+            "expected doctor to select 0.2.10 zip, got: {detail}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
