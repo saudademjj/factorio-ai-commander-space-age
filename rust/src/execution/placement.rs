@@ -2182,6 +2182,7 @@ pub(super) fn move_blocking_poles(
             && !pole.tiles().any(|t| crate::logistics::base::is_tile_in_boxes(t, &banned))
     });
     let mut pairs = Vec::new();
+    let mut places: HashMap<Tile, Vec<Tile>> = moved.iter().map(|(&old, pole)| (old, vec![pole.tile()])).collect();
     for row in &conflicts {
         let (Some(name), Some(x), Some(y)) =
             (row["what"].as_str(), row["at"]["x"].as_f64(), row["at"]["y"].as_f64()) else { continue };
@@ -2193,12 +2194,13 @@ pub(super) fn move_blocking_poles(
         let blocked: HashSet<Tile> = diff.add.iter().chain(moved.values())
             .chain(pairs.iter().flat_map(|(_, poles): &(Tile, [Entity; 2])| poles))
             .flat_map(Entity::tiles).collect();
-        let Some((a, b)) = supplier.pole_pair(name, old, &blocked, &moved)? else { continue };
+        let Some((a, b)) = supplier.pole_pair(name, old, &blocked, &places)? else { continue };
         if [a, b].iter().any(|t| crate::logistics::base::is_tile_in_boxes(*t, &banned)) {
             continue;
         }
         let pole = |t: Tile| make(&data, name, t.0, t.1, 0).map(|e| e.role("power"));
         pairs.push((old, [pole(a)?, pole(b)?]));
+        places.insert(old, vec![a, b]);
     }
     let changed = !moved.is_empty() || !pairs.is_empty();
     for (old, poles) in pairs {

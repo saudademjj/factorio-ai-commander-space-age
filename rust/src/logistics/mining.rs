@@ -420,6 +420,14 @@ struct PoleSite<'a> {
     free: &'a dyn Fn(Tile) -> bool,
 }
 
+/// Poles as they stand after a change: each one it takes away gives way to its replacements.
+fn follow_moves(poles: &[(f64, f64, f64)], moved: &HashMap<Tile, Vec<Tile>>) -> Vec<(f64, f64, f64)> {
+    poles.iter().flat_map(|&pole| match moved.get(&(pole.0.floor() as i64, pole.1.floor() as i64)) {
+        Some(new) => new.iter().map(|t| (t.0 as f64 + 0.5, t.1 as f64 + 0.5, pole.2)).collect(),
+        None => vec![pole],
+    }).collect()
+}
+
 /// A line with a pole every 7 tiles leaves a 7.5-tile wire almost no slack, so a belt along the
 /// pole's column can take every tile it could move to. A pole on each side of the belt still works.
 #[allow(clippy::too_many_arguments)]
@@ -3536,15 +3544,12 @@ impl Supplier {
         })
     }
 
-    /// Two poles that take over from `old` where no single tile can. `moved` maps poles of the
-    /// same change to their new places.
-    pub(crate) fn pole_pair(&self, name: &str, old: Tile, blocked: &HashSet<Tile>, moved: &IndexMap<Tile, Entity>) -> Result<Option<(Tile, Tile)>> {
+    /// Two poles that take over from `old` where no single tile can. `moved` maps poles
+    /// that the same change takes away to what replaces them.
+    pub(crate) fn pole_pair(&self, name: &str, old: Tile, blocked: &HashSet<Tile>, moved: &HashMap<Tile, Vec<Tile>>) -> Result<Option<(Tile, Tile)>> {
         self.with_pole_site(name, old, |s| {
-            for pole in s.neighbours.iter_mut().chain(s.others.iter_mut()) {
-                if let Some(new) = moved.get(&(pole.0.floor() as i64, pole.1.floor() as i64)) {
-                    (pole.0, pole.1) = new.center();
-                }
-            }
+            s.neighbours = follow_moves(&s.neighbours, moved);
+            s.others = follow_moves(&s.others, moved);
             pick_pole_pair(old, s.supply, s.wire, &s.neighbours, &s.consumers, &s.others, blocked, s.free, POLE_MOVE_RADIUS)
         })
     }
@@ -5455,6 +5460,20 @@ mod tests {
         assert!(dist_i((-396, -167), west) <= 7.5 && dist_i(west, east) <= 7.5 && dist_i(east, (-382, -167)) <= 7.5);
         // Nothing to stand on beside the belt: still no answer.
         assert_eq!(pick_pole_pair(old, 2.5, 7.5, &line, &[], &[], &belt, &|_| false, POLE_MOVE_RADIUS), None);
+    }
+
+    #[test]
+    fn a_second_pole_pair_connects_to_the_first() {
+        let line = [(0.5, 0.5, 7.5), (14.5, 0.5, 7.5)];
+        let free = |t: Tile| matches!(t, (6, 0) | (8, 0));
+        let pick = |near: &[(f64, f64, f64)]| pick_pole_pair((7, 0), 2.5, 7.5, near, &[], &[], &HashSet::new(), &free, 5);
+        assert_eq!(pick(&line), Some(((6, 0), (8, 0))));
+        // The west neighbour is replaced in the same change; its new poles are what counts.
+        let near = follow_moves(&line, &HashMap::from([((0, 0), vec![(-3, 0), (1, 0)])]));
+        assert_eq!(near, [(-2.5, 0.5, 7.5), (1.5, 0.5, 7.5), (14.5, 0.5, 7.5)]);
+        assert_eq!(pick(&near), Some(((6, 0), (8, 0))));
+        // Too far west now: the old position would still have looked connected.
+        assert_eq!(pick(&follow_moves(&line, &HashMap::from([((0, 0), vec![(-3, 0), (-5, 0)])]))), None);
     }
 
     #[test]
