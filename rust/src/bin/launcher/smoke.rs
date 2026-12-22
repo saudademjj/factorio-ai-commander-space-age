@@ -535,7 +535,7 @@ fn a_failed_start_keeps_the_settings_and_a_refused_one_does_not_touch_them() {
 
     // The same session is now open in another launcher window.
     let folder = fs::read_dir(home.join("servers")).unwrap().next().unwrap();
-    let _local = lock_session(&folder.unwrap().path()).unwrap();
+    let local_lock = lock_session(&folder.unwrap().path()).unwrap();
     let (error, saved) = start(&home, "key-2", &|prefs| prefs.game_port = busy_port);
     assert!(error.contains("数据目录"), "{error}");
     assert_eq!(saved, "key-1");
@@ -549,10 +549,12 @@ fn a_failed_start_keeps_the_settings_and_a_refused_one_does_not_touch_them() {
         Mode::Remote,
         &["127.0.0.1", &Preferences::default().remote_port.to_string(), "busy"],
     );
-    let _remote = lock_session(&directory).unwrap();
+    let remote_lock = lock_session(&directory).unwrap();
     let (error, saved) = start(&home, "key-3", &remote);
     assert!(error.contains("数据目录"), "{error}");
     assert_eq!(saved, "key-1");
 
-    let _ = fs::remove_dir_all(&root);
+    // Windows does not delete a folder while its lock file is open.
+    drop((local_lock, remote_lock));
+    fs::remove_dir_all(&root).unwrap();
 }

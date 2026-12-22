@@ -988,12 +988,15 @@ mod tests {
         for (width, height, dpi) in [(1366, 768, 96), (1920, 1080, 120), (2560, 1440, 144)] {
             assert_eq!(layout_dpi(dpi, room(width, height, dpi)), dpi, "{width}x{height} at {dpi} dpi");
         }
-        for (width, height, dpi) in [(1920, 1080, 144), (1920, 1080, 168), (1280, 720, 96)] {
+        for (width, height, dpi) in [(1920, 1080, 144), (1920, 1080, 168), (1280, 720, 96), (600, 1080, 96)] {
             let room = room(width, height, dpi);
             let layout = layout_dpi(dpi, room);
             assert!(layout < dpi, "{width}x{height} at {dpi} dpi");
             assert!(scale(WIDTH, layout) <= room.0 && scale(HEIGHT, layout) <= room.1);
-            assert!(scale(HEIGHT, layout + 1) >= room.1, "smaller than needed");
+            assert!(
+                scale(WIDTH, layout + 1) >= room.0 || scale(HEIGHT, layout + 1) >= room.1,
+                "smaller than needed"
+            );
         }
     }
 }
