@@ -283,14 +283,18 @@ fn supervise_with_controls(
     verify_provider(provider, api_base, &key)?;
     check_cancelled(cancel)?;
     let saved_remote_password = request.remote_password.clone();
+    let password =
+        (!saved_remote_password.is_empty()).then_some(saved_remote_password.as_str());
 
     let mut local = if request.preferences.mode == Mode::Local {
+        let values = request.preferences.clone();
         Some(LocalGame::start(
-            &request.preferences,
+            &values,
             &request.home,
             &request.bundle,
             cancel,
             |stage| notify(events, stage),
+            || request.preferences.save(&request.home, &request.keys, password),
         )?)
     } else {
         None
@@ -309,6 +313,10 @@ fn supervise_with_controls(
             ],
         );
         let lock = lock_session(&directory)?;
+        request
+            .preferences
+            .save(&request.home, &request.keys, password)?;
+        let prefs = &request.preferences;
         let rcon = RconSettings {
             host: prefs.remote_host.clone(),
             port: prefs.remote_port,
@@ -317,17 +325,6 @@ fn supervise_with_controls(
         };
         (Some(lock), directory, rcon)
     };
-    let password =
-        (!saved_remote_password.is_empty()).then_some(saved_remote_password.as_str());
-    if let Err(error) = request
-        .preferences
-        .save(&request.home, &request.keys, password)
-    {
-        if let Some(game) = &mut local {
-            game.abort_startup();
-        }
-        return Err(error);
-    }
     let _ = events.send(Event::Folder(directory.clone()));
     let startup = (|| {
         notify(events, "正在确认 RCON 和 Factorio AI Bridge 0.2.8…");

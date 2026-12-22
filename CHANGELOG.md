@@ -9,11 +9,15 @@ All notable changes to this project are documented here. The format follows
 
 - Nauvis production-science and utility-science districts now get their own planned sites. Ground is held for both once the orbital district has its site, and each site is checked again when its district is built. The cost of a site includes the belt that carries its science packs to the orbital bus. Blue-science, military and orbital sites are still chosen first, without regard to the late ones.
 - `world_context(create_district)` takes an optional `width` and `depth`: the free tiles the automatic site must have east and south of the bus origin. When a plan does not fit its district, the error states both. On Vulcanus, once cliff explosives are available, a site with cliffs is accepted when no clear ground of that size is near.
+- The Windows launcher accepts a Gemini or Claude API key as well as a DeepSeek one. Fill in one of the three fields, and the agent uses that provider's default model.
 
 ### Changed
 
 - On Nauvis, gears and copper cable are made next to the machines that use them and handed over by inserters, instead of travelling on their own bus lanes. A plan keeps the shared lane for an item when any of its consumers cannot be fed this way. Modules that already stand are left as they are.
 - A new district joins the power grid as soon as its modules stand, before its ore, water and crude oil lines are built. The link at the end of the plan stays as a fallback.
+- An API key is no longer sent over plain `http://` to another machine, including one on your own network. The agent refuses to start with such an address. Use `https://`, or remove the key if the server does not need one. `localhost`, `127.0.0.0/8` and `::1` still accept `http://`.
+- An empty `FAI_LLM_API_KEY` now clears the `api_key` in `config.toml`. It used to be ignored, so leave the variable unset if you want the key from the file.
+- Out-of-range times in `config.toml` are now reported when it is loaded. `agent.timeout_s`, the `[rcon]` timeouts and `watch.poll_interval_s` must be above 0 and at most 2147483 seconds; `watch.missing_materials_rewake_s` may also be 0.
 
 ### Fixed
 
@@ -29,6 +33,10 @@ All notable changes to this project are documented here. The format follows
 - Checking how much ore is left no longer fails when one line draws on fields more than 256 tiles apart.
 - The default OpenAI model is now `gpt-6-luna`, because OpenAI shuts down `gpt-4.1` on January 14, 2027. Requests to it turn reasoning off, which it needs for tool calls, and send the output limit as `max_completion_tokens`. Requests for other models are unchanged.
 - The `bootstrap_starter` stage check counts buildings inside the stage's own district. It used to look only near the map origin, so a finished silo in a far district was reported as missing.
+- Large replies from the game no longer fail when they are split next to a space, and a request that ends in `]` is quoted correctly.
+- A warning on one planet no longer holds back or repeats the same warning on another. Events left over from a full batch wait for their normal delay instead of waking the agent at once, and a job that is still blocked keeps its wake-up when it is left over.
+- `fai doctor` picks the newest mod ZIP by version number, so `0.2.10` counts as newer than `0.2.9`.
+- The agent no longer repeats its last reply in game chat when it has already sent it with a tool. A message that never reached the game can be sent again, and one that may have arrived is not sent twice.
 
 ## [0.3.0] - 2026-12-23
 

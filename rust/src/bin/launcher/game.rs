@@ -86,14 +86,17 @@ pub(super) struct LocalGame {
     pub _lock: File,
 }
 
-impl LocalGame {
-    pub fn start(
-        values: &Preferences,
-        home: &Path,
-        mod_source: &Path,
-        stop: &AtomicBool,
-        progress: impl Fn(&str),
-    ) -> Result<Self> {
+/// The files a local session needs, found and checked before it is locked.
+struct SessionFiles {
+    executable: PathBuf,
+    data: PathBuf,
+    source_save: Option<PathBuf>,
+    source_mods: Option<PathBuf>,
+    directory: PathBuf,
+}
+
+impl SessionFiles {
+    fn find(values: &Preferences, home: &Path) -> Result<Self> {
         let executable = factorio_path(&values.factorio)?;
         let data = executable
             .ancestors()
@@ -118,7 +121,41 @@ impl LocalGame {
             |path| path.to_string_lossy().to_lowercase(),
         );
         let directory = session_dir(home, Mode::Local, &[&exe_id, &save_id]);
-        let lock = lock_session(&directory)?;
+        Ok(Self {
+            executable,
+            data,
+            source_save,
+            source_mods,
+            directory,
+        })
+    }
+}
+
+impl LocalGame {
+    pub fn start(
+        values: &Preferences,
+        home: &Path,
+        mod_source: &Path,
+        stop: &AtomicBool,
+        progress: impl Fn(&str),
+        save_preferences: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
+        let session = SessionFiles::find(values, home);
+        // Whatever fails after this, the user does not have to type everything again. Only a launch
+        // refused because another window runs this session must not replace what that one saved.
+        let lock = match &session {
+            Ok(files) => Some(lock_session(&files.directory)?),
+            Err(_) => None,
+        };
+        save_preferences()?;
+        let SessionFiles {
+            executable,
+            data,
+            source_save,
+            source_mods,
+            directory,
+        } = session?;
+        let lock = lock.expect("locked with its files");
         if values.game_port == 0 || values.local_rcon_port == 0 {
             return Err(Error::Value("端口必须介于 1 到 65535".into()));
         }
