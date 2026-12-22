@@ -721,6 +721,7 @@ mod tests {
                     Err(err) => panic!("expected model request: {err}"),
                 }
             };
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut stream = BufReader::new(stream);
             let mut body_len = 0;
@@ -824,6 +825,8 @@ mod tests {
                 Err(err) => panic!("expected model request: {err}"),
             }
         };
+        // On macOS an accepted socket is non-blocking when its listener is.
+        stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut stream = BufReader::new(stream);
         let mut body_len = 0;
@@ -893,6 +896,7 @@ mod tests {
                     }
                     Err(_) => break,
                 };
+                sock.set_nonblocking(false).unwrap();
                 sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
                 while !stop.load(Ordering::Acquire) {
                     let mut hdr = [0u8; 4];
