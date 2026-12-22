@@ -253,6 +253,8 @@ impl Provider {
         tools: &[Json],
         max_tokens: u64,
     ) -> Result<Completion> {
+        let history = self.replay(history);
+        let history: &[&Json] = &history.iter().collect::<Vec<_>>();
         let mut request = self.client.post(self.endpoint.as_str());
         let payload = match self.protocol {
             Protocol::OpenAi => {
@@ -306,26 +308,37 @@ impl Provider {
         self.decode(data, estimated_usage)
     }
 
+    /// Claude's thinking is only valid after the exact messages that preceded it, and the agent drops
+    /// its oldest turns. Send thinking for the current turn only, which is never trimmed.
+    fn replay(&self, history: &[&Json]) -> Vec<Json> {
+        let mut messages: Vec<Json> = history.iter().map(|message| (*message).clone()).collect();
+        // OpenRouter serves Claude over the OpenAI protocol. Other models there keep their reasoning.
+        let claude = match self.protocol {
+            Protocol::Anthropic => true,
+            Protocol::OpenAi => self.model.to_ascii_lowercase().contains("claude"),
+            Protocol::Gemini => false,
+        };
+        if !claude {
+            return messages;
+        }
+        // Tool results are either not user messages, or their content is not a plain string.
+        let turn = messages
+            .iter()
+            .rposition(|m| m["role"] == "user" && m["content"].is_string())
+            .unwrap_or(0);
+        for message in messages[..turn].iter_mut().filter_map(Json::as_object_mut) {
+            message.remove("reasoning");
+            message.remove("reasoning_details");
+            if let Some(blocks) = message.get_mut("content").and_then(Json::as_array_mut) {
+                blocks.retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
+            }
+        }
+        messages
+    }
+
     /// Claude 4.7 and later reject sampling parameters, so `agent.temperature` is not sent.
     fn anthropic_body(&self, system: &str, history: &[&Json], tools: &[Json], max_tokens: u64) -> Json {
-        // A thinking block is only valid after the exact messages that preceded it, and the agent
-        // drops its oldest turns. Send thinking for the current turn only, which is never trimmed.
-        // Prompts are the only messages whose content is a plain string.
-        let turn = history.iter().rposition(|m| m["content"].is_string()).unwrap_or(0);
-        let messages: Vec<Json> = history
-            .iter()
-            .enumerate()
-            .map(|(i, message)| {
-                let mut message = (*message).clone();
-                if i < turn {
-                    if let Some(blocks) = message.get_mut("content").and_then(Json::as_array_mut) {
-                        blocks.retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
-                    }
-                }
-                message
-            })
-            .collect();
-        json!({"model":self.model,"system":system,"messages":messages,"max_tokens":max_tokens,
+        json!({"model":self.model,"system":system,"messages":history,"max_tokens":max_tokens,
             "tools":tools.iter().map(|t| json!({"name":t["name"],"description":t["description"],"input_schema":t["inputSchema"]})).collect::<Vec<_>>()})
     }
 
@@ -440,6 +453,8 @@ impl Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
 
     fn keyed(provider: &str, base_url: &str) -> Provider {
         let settings = AgentSettings {
@@ -494,11 +509,75 @@ mod tests {
         let (first, second) = (provider.user("first"), provider.user("second"));
         let (old, new) = (round("old"), round("new"));
         let history = [&first, &old[0], &old[1], &second, &new[0], &new[1]];
-        let body = provider.anthropic_body("sys", &history, &[], 512);
-        assert_eq!(body["messages"][1]["content"], json!([{"type":"tool_use","id":"old","name":"t","input":{}}]));
+        let sent = provider.replay(&history);
+        assert_eq!(sent[1]["content"], json!([{"type":"tool_use","id":"old","name":"t","input":{}}]));
         for i in [0, 2, 3, 4, 5] {
-            assert_eq!(&body["messages"][i], history[i]);
+            assert_eq!(&sent[i], history[i]);
         }
+    }
+
+    /// Sends one request to a local OpenAI-compatible server and returns the messages it received.
+    fn messages_sent(model: &str, history: &[&Json]) -> Vec<Json> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let settings = AgentSettings {
+            provider: "openai".into(),
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: model.into(),
+            ..Default::default()
+        };
+        let server = std::thread::spawn(move || {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            let reply = json!({"choices":[{"message":{"role":"assistant","content":"ok"}}]}).to_string();
+            write!(
+                stream.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply.len(),
+                reply
+            )
+            .unwrap();
+            serde_json::from_slice::<Json>(&body).unwrap()
+        });
+        let provider = Provider::new(&settings, |_| None).unwrap();
+        assert_eq!(provider.complete("sys", history, &[], 512).unwrap().text, "ok");
+        server.join().unwrap()["messages"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn claude_over_openrouter_gets_reasoning_from_the_current_turn_only() {
+        let round = |id: &str| {
+            let calls = json!([{"id":id,"type":"function","function":{"name":"t","arguments":"{}"}}]);
+            [
+                json!({"role":"assistant","content":null,"tool_calls":calls,"reasoning":"why",
+                    "reasoning_details":[{"type":"reasoning.text","text":"why","signature":format!("sig-{id}")}]}),
+                json!({"role":"tool","tool_call_id":id,"name":"t","content":"{}"}),
+            ]
+        };
+        let (first, second) = (json!({"role":"user","content":"first"}), json!({"role":"user","content":"second"}));
+        let (old, new) = (round("old"), round("new"));
+        let history = [&first, &old[0], &old[1], &second, &new[0], &new[1]];
+
+        // The system prompt comes first.
+        let sent = messages_sent("anthropic/claude-sonnet-5.6", &history);
+        assert_eq!(sent[2], json!({"role":"assistant","content":null,"tool_calls":old[0]["tool_calls"]}));
+        for i in [0, 2, 3, 4, 5] {
+            assert_eq!(&sent[i + 1], history[i]);
+        }
+
+        let sent = messages_sent("deepseek/deepseek-v4", &history);
+        assert_eq!(sent[1..].iter().collect::<Vec<_>>(), history);
     }
 
     #[test]
