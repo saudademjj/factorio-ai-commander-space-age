@@ -1,12 +1,12 @@
 use super::{
     game::{check_cancelled, supported_game, JoinGame, LocalGame},
     profile::{
-        build_mode_label, lock_session, normalize_build_mode, session_dir, split_build_mode, Mode,
-        Preferences, MOD_VERSION,
+        build_mode_label, lock_session, normalize_build_mode, session_dir, split_build_mode,
+        validate_api_key, ApiKeys, LlmProvider, Mode, Preferences, MOD_VERSION,
     },
 };
 use fai::core::{
-    config::{DEEPSEEK_API_URL, DEEPSEEK_DEFAULT_MODEL},
+    config::DEEPSEEK_DEFAULT_MODEL,
     utils::atomic_write_text,
     Bridge, Error, FactorioBridge, RconSettings, Result,
 };
@@ -37,7 +37,7 @@ pub(super) struct Request {
     pub preferences: Preferences,
     pub home: PathBuf,
     pub bundle: PathBuf,
-    pub key: String,
+    pub keys: ApiKeys,
     pub remote_password: String,
 }
 
@@ -76,7 +76,7 @@ impl Worker {
                     &signal,
                     &tx,
                     &agent_path,
-                    DEEPSEEK_API_URL,
+                    None,
                     Some(&mode_rx),
                 ) {
                     Ok(()) => Event::Finished {
@@ -110,47 +110,91 @@ impl Worker {
     }
 }
 
-fn verify_deepseek(api_base: &str, key: &str) -> Result<()> {
-    if key.is_empty() || key.len() > 512 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(Error::Value("请填写 DeepSeek API Key".into()));
-    }
+fn verify_provider(provider: LlmProvider, api_base: &str, key: &str) -> Result<()> {
+    validate_api_key(key, provider.key_label())?;
+    let base = api_base.trim_end_matches('/');
+    let model = provider.default_model();
     let client = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(10))
         .redirects(0)
         .build();
-    let response = client
-        .get(&format!("{api_base}/models"))
-        .set("Authorization", &format!("Bearer {key}"))
-        .call();
+    let name = provider.display_name();
+    let response = match provider {
+        LlmProvider::DeepSeek => client
+            .get(&format!("{base}/models"))
+            .set("Authorization", &format!("Bearer {key}"))
+            .call(),
+        LlmProvider::Gemini => client
+            .get(&format!("{base}/models/{model}"))
+            .set("x-goog-api-key", key)
+            .call(),
+        LlmProvider::Claude => client
+            .get(&format!("{base}/v1/models/{model}"))
+            .set("x-api-key", key)
+            .set("anthropic-version", "2023-06-01")
+            .call(),
+    };
     match response {
         Ok(response) if response.status() == 200 => {
-            let models: Value =
+            let payload: Value =
                 serde_json::from_reader(response.into_reader().take(2 * 1024 * 1024))
-                    .map_err(|_| Error::Command("DeepSeek 返回的模型列表无法读取".into()))?;
-            if models["data"]
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|row| row["id"] == DEEPSEEK_DEFAULT_MODEL))
-            {
-                Ok(())
-            } else {
-                Err(Error::Command(format!(
-                    "此 DeepSeek 账号无法使用 {DEEPSEEK_DEFAULT_MODEL}"
-                )))
+                    .map_err(|_| Error::Command(format!("{name} 返回的模型信息无法读取")))?;
+            match provider {
+                LlmProvider::DeepSeek => {
+                    if payload["data"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row["id"] == DEEPSEEK_DEFAULT_MODEL))
+                    {
+                        Ok(())
+                    } else {
+                        Err(Error::Command(format!(
+                            "此 DeepSeek 账号无法使用 {DEEPSEEK_DEFAULT_MODEL}"
+                        )))
+                    }
+                }
+                LlmProvider::Gemini => {
+                    let expected = format!("models/{model}");
+                    if payload["name"]
+                        .as_str()
+                        .is_some_and(|returned| returned == expected || returned == model)
+                    {
+                        Ok(())
+                    } else {
+                        Err(Error::Command(format!("此 Gemini 账号无法使用 {model}")))
+                    }
+                }
+                LlmProvider::Claude => {
+                    let prefix = format!("{model}-");
+                    if payload["id"]
+                        .as_str()
+                        .is_some_and(|returned| returned == model || returned.starts_with(&prefix))
+                    {
+                        Ok(())
+                    } else {
+                        Err(Error::Command(format!("此 Claude 账号无法使用 {model}")))
+                    }
+                }
             }
         }
-        Err(ureq::Error::Status(401 | 403, _)) => Err(Error::Command(
-            "DeepSeek 拒绝 API Key，请检查密钥或账号权限。".into(),
-        )),
+        Err(ureq::Error::Status(404, _)) if provider != LlmProvider::DeepSeek => Err(
+            Error::Command(format!("此 {name} 账号无法使用 {model}")),
+        ),
+        Err(ureq::Error::Status(400, _)) if provider == LlmProvider::Gemini => Err(
+            Error::Command("Gemini 拒绝 API Key，请检查密钥或账号权限。".into()),
+        ),
+        Err(ureq::Error::Status(401 | 403, _)) => Err(Error::Command(format!(
+            "{name} 拒绝 API Key，请检查密钥或账号权限。"
+        ))),
         Err(ureq::Error::Status(code, _)) => {
-            Err(Error::Command(format!("DeepSeek 返回 HTTP {code}")))
+            Err(Error::Command(format!("{name} 返回 HTTP {code}")))
         }
         Ok(response) => Err(Error::Command(format!(
-            "DeepSeek 返回 HTTP {}",
+            "{name} 返回 HTTP {}",
             response.status()
         ))),
-        Err(ureq::Error::Transport(_)) => Err(Error::Command(
-            "无法连接到 DeepSeek，请检查本机网络。".into(),
-        )),
+        Err(ureq::Error::Transport(_)) => Err(Error::Command(format!(
+            "无法连接到 {name}，请检查本机网络。"
+        ))),
     }
 }
 
@@ -166,12 +210,13 @@ fn supervise(
     agent_path: &Path,
     api_base: &str,
 ) -> Result<()> {
-    supervise_with_controls(request, cancel, events, agent_path, api_base, None)
+    supervise_with_controls(request, cancel, events, agent_path, Some(api_base), None)
 }
 
 fn write_agent_config(
     directory: &Path,
     rcon: &RconSettings,
+    provider: LlmProvider,
     api_base: &str,
     build_mode: &str,
 ) -> Result<PathBuf> {
@@ -184,9 +229,9 @@ fn write_agent_config(
         "surface": "nauvis",
         "rcon": {"host": rcon.host, "port": rcon.port},
         "agent": {
-            "provider": "openai",
+            "provider": provider.agent_provider(),
             "base_url": api_base,
-            "model": DEEPSEEK_DEFAULT_MODEL,
+            "model": provider.default_model(),
             "chat_only": true
         }
     }))
@@ -224,7 +269,7 @@ fn supervise_with_controls(
     cancel: &AtomicBool,
     events: &Sender<Event>,
     agent_path: &Path,
-    api_base: &str,
+    api_base_override: Option<&str>,
     mode_rx: Option<&Receiver<String>>,
 ) -> Result<()> {
     if !agent_path.is_file() {
@@ -232,15 +277,12 @@ fn supervise_with_controls(
             "找不到同目录下的 fai-agent.exe，请完整解压 ZIP".into(),
         ));
     }
-    notify(events, "正在验证 DeepSeek API Key…");
-    verify_deepseek(api_base, &request.key)?;
+    let (provider, key) = request.keys.select()?;
+    let api_base = api_base_override.unwrap_or_else(|| provider.default_api_base());
+    notify(events, &format!("正在验证 {} API Key…", provider.display_name()));
+    verify_provider(provider, api_base, &key)?;
     check_cancelled(cancel)?;
     let saved_remote_password = request.remote_password.clone();
-    let password =
-        (!saved_remote_password.is_empty()).then_some(saved_remote_password.as_str());
-    request
-        .preferences
-        .save(&request.home, &request.key, password)?;
 
     let mut local = if request.preferences.mode == Mode::Local {
         Some(LocalGame::start(
@@ -275,19 +317,31 @@ fn supervise_with_controls(
         };
         (Some(lock), directory, rcon)
     };
+    let password =
+        (!saved_remote_password.is_empty()).then_some(saved_remote_password.as_str());
+    if let Err(error) = request
+        .preferences
+        .save(&request.home, &request.keys, password)
+    {
+        if let Some(game) = &mut local {
+            game.abort_startup();
+        }
+        return Err(error);
+    }
     let _ = events.send(Event::Folder(directory.clone()));
     let startup = (|| {
         notify(events, "正在确认 RCON 和 Factorio AI Bridge 0.2.8…");
         await_bridge(local.as_mut(), &rcon, cancel)?;
         notify(events, "正在同步建造模式到游戏…");
         sync_build_mode_to_game(&rcon, &request.preferences.build_mode, false)?;
-        notify(events, "正在启动 DeepSeek Agent…");
+        notify(events, &format!("正在启动 {} Agent…", provider.display_name()));
         let mut agent = Agent::spawn(
             agent_path,
             &directory,
             &request.bundle,
             &rcon,
-            &request.key,
+            provider,
+            &key,
             api_base,
             &request.preferences.build_mode,
         )?;
@@ -352,7 +406,7 @@ fn supervise_with_controls(
                 request.preferences.build_mode = normalized.into();
                 let pw =
                     (!saved_remote_password.is_empty()).then_some(saved_remote_password.as_str());
-                let _ = request.preferences.save(&request.home, &request.key, pw);
+                let _ = request.preferences.save(&request.home, &request.keys, pw);
                 match sync_build_mode_to_game(&rcon, normalized, true) {
                     Ok(()) => notify(
                         events,
@@ -449,16 +503,18 @@ struct Agent {
 }
 
 impl Agent {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         binary: &Path,
         directory: &Path,
         bundle: &Path,
         rcon: &RconSettings,
+        provider: LlmProvider,
         key: &str,
         api_base: &str,
         build_mode: &str,
     ) -> Result<Self> {
-        let config = write_agent_config(directory, rcon, api_base, build_mode)?;
+        let config = write_agent_config(directory, rcon, provider, api_base, build_mode)?;
         let log = OpenOptions::new()
             .append(true)
             .create(true)

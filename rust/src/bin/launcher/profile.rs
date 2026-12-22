@@ -22,6 +22,10 @@ use windows_sys::Win32::{
 pub(super) const MOD_VERSION: &str = "0.2.8";
 pub(super) const DEFAULT_GAME_PORT: u16 = 34197;
 pub(super) const DEFAULT_RCON_PORT: u16 = 27015;
+pub(super) const GEMINI_API_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+pub(super) const GEMINI_DEFAULT_MODEL: &str = "gemini-3.8-flash";
+pub(super) const ANTHROPIC_API_URL: &str = "https://api.anthropic.com";
+pub(super) const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-5-6";
 pub(super) const BUILD_MODES: [(&str, &str); 4] = [
     ("ghost", "虚影（AI 画蓝图，你或建设机器人来建）"),
     ("character", "角色亲手建（AI 角色采矿、搓建材、走过去建，零作弊）"),
@@ -61,6 +65,108 @@ pub(super) fn split_build_mode(value: &str) -> (&'static str, bool) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LlmProvider {
+    DeepSeek,
+    Gemini,
+    Claude,
+}
+
+impl LlmProvider {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "DeepSeek",
+            Self::Gemini => "Gemini",
+            Self::Claude => "Claude",
+        }
+    }
+
+    pub const fn key_label(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "DeepSeek API Key",
+            Self::Gemini => "Gemini API Key",
+            Self::Claude => "Claude API Key",
+        }
+    }
+
+    pub const fn agent_provider(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "openai",
+            Self::Gemini => "gemini",
+            Self::Claude => "anthropic",
+        }
+    }
+
+    pub const fn default_api_base(self) -> &'static str {
+        match self {
+            Self::DeepSeek => fai::core::config::DEEPSEEK_API_URL,
+            Self::Gemini => GEMINI_API_URL,
+            Self::Claude => ANTHROPIC_API_URL,
+        }
+    }
+
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            Self::DeepSeek => fai::core::config::DEEPSEEK_DEFAULT_MODEL,
+            Self::Gemini => GEMINI_DEFAULT_MODEL,
+            Self::Claude => ANTHROPIC_DEFAULT_MODEL,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ApiKeys {
+    pub deepseek: String,
+    pub gemini: String,
+    pub claude: String,
+}
+
+impl ApiKeys {
+    pub fn any_non_empty(&self) -> bool {
+        !self.deepseek.trim().is_empty()
+            || !self.gemini.trim().is_empty()
+            || !self.claude.trim().is_empty()
+    }
+
+    pub fn select(&self) -> Result<(LlmProvider, String)> {
+        let filled: Vec<(LlmProvider, &str)> = [
+            (LlmProvider::DeepSeek, self.deepseek.trim()),
+            (LlmProvider::Gemini, self.gemini.trim()),
+            (LlmProvider::Claude, self.claude.trim()),
+        ]
+        .into_iter()
+        .filter(|(_, key)| !key.is_empty())
+        .collect();
+        match filled.as_slice() {
+            [] => Err(Error::Value(
+                "请填写任意一个 API Key（DeepSeek、Gemini 或 Claude），填哪一个就使用哪一个。"
+                    .into(),
+            )),
+            [(provider, key)] => {
+                validate_api_key(key, provider.key_label())?;
+                Ok((*provider, (*key).to_owned()))
+            }
+            multiple => {
+                let names: Vec<&str> = multiple
+                    .iter()
+                    .map(|(provider, _)| provider.display_name())
+                    .collect();
+                Err(Error::Value(format!(
+                    "同时填写了多个 API Key（{}），请只保留要使用的一个，清空其余输入框。",
+                    names.join("、")
+                )))
+            }
+        }
+    }
+}
+
+pub(super) fn validate_api_key(value: &str, label: &str) -> Result<()> {
+    if value.is_empty() || value.len() > 512 || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(Error::Value(format!("请填写有效的 {label}")));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Mode {
@@ -86,7 +192,11 @@ pub(super) struct Preferences {
     pub remote_save: String,
     pub remember: bool,
     key: Option<Vec<u8>>,
+    gemini_key: Option<Vec<u8>>,
+    claude_key: Option<Vec<u8>>,
     remote_password: Option<Vec<u8>>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Preferences {
@@ -105,7 +215,10 @@ impl Default for Preferences {
             remote_save: "default".into(),
             remember: false,
             key: None,
+            gemini_key: None,
+            claude_key: None,
             remote_password: None,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -155,9 +268,9 @@ impl Preferences {
         Ok(values)
     }
 
-    pub fn credentials(&self) -> Result<(String, String)> {
+    pub fn credentials(&self) -> Result<(ApiKeys, String)> {
         if !self.remember {
-            return Ok((String::new(), String::new()));
+            return Ok((ApiKeys::default(), String::new()));
         }
         let decode = |value: &Option<Vec<u8>>| -> Result<String> {
             let Some(bytes) = value else {
@@ -166,18 +279,37 @@ impl Preferences {
             String::from_utf8(protect(bytes, false)?)
                 .map_err(|_| Error::Value("无法读取此账号保存的密钥".into()))
         };
-        Ok((decode(&self.key)?, decode(&self.remote_password)?))
+        Ok((
+            ApiKeys {
+                deepseek: decode(&self.key)?,
+                gemini: decode(&self.gemini_key)?,
+                claude: decode(&self.claude_key)?,
+            },
+            decode(&self.remote_password)?,
+        ))
     }
 
-    pub fn save(&mut self, home: &Path, key: &str, password: Option<&str>) -> Result<()> {
+    pub fn save(&mut self, home: &Path, keys: &ApiKeys, password: Option<&str>) -> Result<()> {
         self.build_mode = normalize_build_mode(&self.build_mode).into();
         if self.remember {
-            self.key = Some(protect(key.as_bytes(), true)?);
+            let encode = |value: &str| -> Result<Option<Vec<u8>>> {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(protect(trimmed.as_bytes(), true)?))
+                }
+            };
+            self.key = encode(&keys.deepseek)?;
+            self.gemini_key = encode(&keys.gemini)?;
+            self.claude_key = encode(&keys.claude)?;
             if let Some(password) = password {
                 self.remote_password = Some(protect(password.as_bytes(), true)?);
             }
         } else {
             self.key = None;
+            self.gemini_key = None;
+            self.claude_key = None;
             self.remote_password = None;
         }
         atomic_write_text(

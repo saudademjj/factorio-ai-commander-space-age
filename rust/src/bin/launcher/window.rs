@@ -3,7 +3,7 @@ use super::{
     game::JoinGame,
     profile::{
         app_home, build_mode_index, build_mode_label, bundled_mod, password, port, remote_host,
-        Mode, Preferences, BUILD_MODES,
+        ApiKeys, Mode, Preferences, BUILD_MODES,
     },
 };
 use fai::core::{Error, Result};
@@ -41,13 +41,15 @@ use windows_sys::Win32::{
 
 const TITLE: &str = "异星工厂 AI 指挥官（Factorio AI Commander）";
 const WIDTH: i32 = 696;
-const HEIGHT: i32 = 584;
+const HEIGHT: i32 = 664;
 const WINDOW_STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 const TIMER: usize = 1;
 
 const MODE: u16 = 100;
 const BUILD_MODE: u16 = 103;
-const KEY: u16 = 101;
+const KEY_DEEPSEEK: u16 = 101;
+const KEY_GEMINI: u16 = 104;
+const KEY_CLAUDE: u16 = 105;
 const REMEMBER: u16 = 102;
 const FACTORIO: u16 = 110;
 const SAVE: u16 = 111;
@@ -113,7 +115,11 @@ pub(super) fn run() -> Result<()> {
     let home = app_home()?;
     let bundle = bundled_mod()?;
     let (preferences, message) = match Preferences::load(&home) {
-        Ok(prefs) => (prefs, "填写 DeepSeek API Key 并选择建造模式后即可启动。".into()),
+        Ok(prefs) => (
+            prefs,
+            "填写任意一个 API Key（DeepSeek / Gemini / Claude）并选择建造模式后即可启动（填哪个用哪个）。"
+                .into(),
+        ),
         Err(error) => (Preferences::default(), error.to_string()),
     };
     let class = wide("FactorioAICommanderLauncher");
@@ -255,43 +261,47 @@ impl Window {
             }
         }
         self.label("DeepSeek API Key", 154, group)?;
-        self.edit(KEY, 162, 148, 510, ES_PASSWORD as u32, group)?;
+        self.edit(KEY_DEEPSEEK, 162, 148, 510, ES_PASSWORD as u32, group)?;
+        self.label("Gemini API Key", 194, group)?;
+        self.edit(KEY_GEMINI, 162, 188, 510, ES_PASSWORD as u32, group)?;
+        self.label("Claude API Key", 234, group)?;
+        self.edit(KEY_CLAUDE, 162, 228, 510, ES_PASSWORD as u32, group)?;
         self.control(
             REMEMBER,
             "BUTTON",
-            "记住密钥与 RCON 密码（仅限当前 Windows 账号）",
+            "记住密钥与 RCON 密码（仅限当前 Windows 账号，三个 API 填哪个用哪个）",
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
             0,
-            [162, 189, 510, 30],
+            [162, 269, 510, 30],
             group,
             0,
         )?;
 
         let group = Group::Local;
-        self.control(0, "STATIC", "本机开服", 0, 0, [24, 231, 120, 28], group, 0)?;
-        self.path(FACTORIO, BROWSE_FACTORIO, "Factorio 主程序", 264)?;
-        self.path(SAVE, BROWSE_SAVE, "来源存档", 306)?;
-        self.path(MOD_LIST, BROWSE_MODS, "其他模组列表", 348)?;
-        self.label("游戏 UDP 端口", 396, group)?;
-        self.edit(GAME_PORT, 162, 389, 130, ES_NUMBER as u32, group)?;
+        self.control(0, "STATIC", "本机开服", 0, 0, [24, 311, 120, 28], group, 0)?;
+        self.path(FACTORIO, BROWSE_FACTORIO, "Factorio 主程序", 344)?;
+        self.path(SAVE, BROWSE_SAVE, "来源存档", 386)?;
+        self.path(MOD_LIST, BROWSE_MODS, "其他模组列表", 428)?;
+        self.label("游戏 UDP 端口", 476, group)?;
+        self.edit(GAME_PORT, 162, 469, 130, ES_NUMBER as u32, group)?;
         self.control(
             0,
             "STATIC",
             "本机 RCON 端口",
             0,
             0,
-            [327, 396, 136, 30],
+            [327, 476, 136, 30],
             group,
             0,
         )?;
-        self.edit(LOCAL_PORT, 462, 389, 130, ES_NUMBER as u32, group)?;
+        self.edit(LOCAL_PORT, 462, 469, 130, ES_NUMBER as u32, group)?;
         self.control(
             SPACE_AGE,
             "BUTTON",
             "启用 Space Age（太空时代）",
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
             0,
-            [162, 429, 510, 29],
+            [162, 509, 510, 29],
             group,
             0,
         )?;
@@ -301,7 +311,7 @@ impl Window {
             "存档留空会创建新地图；运行中也可直接切换上方建造模式或在游戏内输入 /fai-mode。",
             0,
             0,
-            [162, 460, 510, 26],
+            [162, 540, 510, 26],
             group,
             0,
         )?;
@@ -313,15 +323,15 @@ impl Window {
             "已有服务器",
             0,
             0,
-            [24, 231, 128, 28],
+            [24, 311, 128, 28],
             group,
             0,
         )?;
         for (id, label, y, styles) in [
-            (REMOTE_HOST, "主机名 / IP", 264, 0),
-            (REMOTE_PORT, "RCON TCP 端口", 306, ES_NUMBER as u32),
-            (REMOTE_PASSWORD, "RCON 密码", 348, ES_PASSWORD as u32),
-            (REMOTE_SAVE, "存档代号", 390, 0),
+            (REMOTE_HOST, "主机名 / IP", 344, 0),
+            (REMOTE_PORT, "RCON TCP 端口", 386, ES_NUMBER as u32),
+            (REMOTE_PASSWORD, "RCON 密码", 428, ES_PASSWORD as u32),
+            (REMOTE_SAVE, "存档代号", 470, 0),
         ] {
             self.label(label, y + 6, group)?;
             self.edit(id, 162, y, 510, styles, group)?;
@@ -332,7 +342,7 @@ impl Window {
             "服务器需加载 AI Bridge 0.2.8；换存档时请填写新代号。运行中也可直接切换上方建造模式。",
             0,
             0,
-            [162, 440, 510, 42],
+            [162, 520, 510, 42],
             group,
             0,
         )?;
@@ -355,7 +365,7 @@ impl Window {
                 label,
                 style as u32 | WS_TABSTOP,
                 0,
-                [x, 494, width, 39],
+                [x, 574, width, 39],
                 group,
                 0,
             )?;
@@ -366,7 +376,7 @@ impl Window {
             initial,
             0,
             0,
-            [24, 540, 648, 38],
+            [24, 620, 648, 38],
             group,
             0,
         )?;
@@ -383,7 +393,7 @@ impl Window {
                 build_mode_index(&self.preferences.build_mode),
                 0,
             );
-            for id in [KEY, REMOTE_PASSWORD] {
+            for id in [KEY_DEEPSEEK, KEY_GEMINI, KEY_CLAUDE, REMOTE_PASSWORD] {
                 SendMessageW(self.handle(id), EM_LIMITTEXT, 512, 0);
             }
             for id in [GAME_PORT, LOCAL_PORT, REMOTE_PORT] {
@@ -405,10 +415,12 @@ impl Window {
         self.set_check(REMEMBER, self.preferences.remember);
         self.set_check(SPACE_AGE, self.preferences.space_age);
         match self.preferences.credentials() {
-            Ok((key, rcon)) => {
-                self.set_text(KEY, &key);
+            Ok((keys, rcon)) => {
+                self.set_text(KEY_DEEPSEEK, &keys.deepseek);
+                self.set_text(KEY_GEMINI, &keys.gemini);
+                self.set_text(KEY_CLAUDE, &keys.claude);
                 self.set_text(REMOTE_PASSWORD, &rcon);
-                if !key.is_empty() {
+                if keys.any_non_empty() {
                     self.status("配置已加载，可直接点击启动。");
                 }
             }
@@ -651,8 +663,12 @@ impl Window {
         prefs.mode = self.mode();
         prefs.build_mode = self.build_mode().into();
         prefs.remember = self.checked(REMEMBER);
-        let key = self.text(KEY).trim().to_owned();
-        password(&key, "DeepSeek API Key")?;
+        let keys = ApiKeys {
+            deepseek: self.text(KEY_DEEPSEEK).trim().to_owned(),
+            gemini: self.text(KEY_GEMINI).trim().to_owned(),
+            claude: self.text(KEY_CLAUDE).trim().to_owned(),
+        };
+        keys.select()?;
         let rcon_password = self.text(REMOTE_PASSWORD);
         match prefs.mode {
             Mode::Local => {
@@ -680,7 +696,7 @@ impl Window {
             preferences: prefs.clone(),
             home: self.home.clone(),
             bundle: self.bundle.clone(),
-            key,
+            keys,
             remote_password: rcon_password,
         })?;
         self.preferences = prefs;
