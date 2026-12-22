@@ -1043,9 +1043,10 @@ fn check_room(
     let widths: Vec<i64> = sizes.iter().map(|s| s.0).collect();
     let depth = sizes.iter().map(|s| s.1).max().unwrap_or(0);
     let (room, advice) = if platform {
-        (district::lease_east(owner, did, bus, &widths)?, PLATFORM_ROOM_ADVICE)
+        (district::lease_east(owner, did, bus, &widths)?, PLATFORM_ROOM_ADVICE.to_string())
     } else {
-        (district::room_east(owner, did, bus, &widths, depth)?, ROOM_ADVICE)
+        let needed = 4 + widths.iter().map(|width| width + bus.slot_gap).sum::<i64>();
+        (district::room_east(owner, did, bus, &widths, depth)?, format!("{ROOM_ADVICE}。新工业区可填 width={needed}，自动选址会找够宽的空地"))
     };
     match room {
         Ok(()) => Ok(()),
@@ -3102,7 +3103,8 @@ impl Compiler {
                 }
             }
         }
-        if planet == "gleba" && !self.available.get("calcite").is_some_and(|r| *r > 1e-6) {
+        // Without calcite on hand, molten metal would have to be imported from another planet.
+        if matches!(planet.as_str(), "gleba" | "fulgora") && !self.available.get("calcite").is_some_and(|r| *r > 1e-6) {
             for (rname, r) in &self.data.recipes {
                 if r.ingredients.iter().any(|a| {
                     matches!(a.name.as_str(), "calcite" | "molten-iron" | "molten-copper")
@@ -7897,6 +7899,35 @@ mod research_bottleneck_guard_tests {
                 .any(|s| s.kind == "sa_scrap_recycler" && s.outputs.contains_key("solid-fuel")),
             "fulgora rocket-part must source solid-fuel from scrap recycling"
         );
+    }
+
+    #[test]
+    fn fulgora_utility_science_needs_nothing_from_another_planet() {
+        let mut comp = Compiler {
+            data: crate::rules::gamedata::bundled_space_age(),
+            tech: Arc::new(TechState::everything()),
+            bus: None,
+            plan: Plan::new("p-fulg-yellow", "utility-science-pack", 0.1),
+            tier: Tiers { belt: "fast-transport-belt".into(), ..Tiers::default() },
+            available: IndexMap::new(),
+            mine: true,
+            modules: "none".into(),
+            meters: false,
+            beacons: false,
+            assembler: "assembling-machine-3".into(),
+            furnace: "electric-furnace".into(),
+            surface: "fulgora".into(),
+            recipe_overrides: IndexMap::new(),
+            exclude_recipes: Vec::new(),
+            instant_research: false,
+            has_landing_pad: true,
+        };
+        comp.production("utility-science-pack", 0.1, true).unwrap();
+        let steps = &comp.plan.steps;
+        assert!(!steps.iter().any(|s| s.inputs.contains_key("calcite") || s.outputs.contains_key("calcite")
+            || s.outputs.keys().any(|item| item.starts_with("molten-"))));
+        assert!(!comp.plan.warnings.iter().any(|w| w.contains("星际进口")), "{:?}", comp.plan.warnings);
+        assert!(steps.iter().any(|s| s.outputs.contains_key("pipe") && s.kind == "module"));
     }
 
     #[test]

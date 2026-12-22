@@ -531,6 +531,7 @@ fn link_selected(
     let summary:Vec<_>=networks.iter().map(|n|json!({"id":n["id"],"poles":n.list_of("poles").len(),
         "gen_ready":n.i64_or("gen_ready",0),"consumers":n.i64_or("consumers",0),"starved":n.i64_or("starved",0)})).collect();
     let mut links = Vec::new();
+    let mut separate_grids = Vec::new();
     let mut lacks_source = false;
     let mut overloaded_without_source = false;
     let data = ctx.data();
@@ -634,6 +635,11 @@ fn link_selected(
                     if crate::rules::surface_ctx::canonical_planet(&surface) == "fulgora"
                         && net.i64_or("gen_ready", 0) > 0
                     {
+                        // Its own lightning rods may carry it, so the plan goes on, but the
+                        // caller must know that the two grids stay apart.
+                        row["consumers"] = net["consumers"].clone();
+                        row["reason"] = json!(message);
+                        separate_grids.push(row);
                         continue;
                     }
                     row["error"] = json!(message);
@@ -678,6 +684,8 @@ fn link_selected(
         "no_healthy_grid_to_link"
     } else if !ok {
         "needs_attention"
+    } else if links.is_empty() && !separate_grids.is_empty() {
+        "separate_grids"
     } else if links.is_empty() {
         "no_isolated_power_network"
     } else if dry_run {
@@ -688,6 +696,10 @@ fn link_selected(
         "check_original_consumer"
     };
     let mut out = json!({"networks":summary,"links":links,"ok":ok,"power_state":outcome});
+    if !separate_grids.is_empty() {
+        out["note"] = json!("部分电网缺电，又接不到别的电网，只能靠自己的避雷针和蓄电池：没有蓄电池时白天会停电。");
+        out["separate_grids"] = json!(separate_grids);
+    }
     if let Some(pending) = links
         .iter()
         .find(|r| matches!(r["state"].as_str(), Some("running" | "queued")))
@@ -2412,6 +2424,32 @@ mod tests {
         let res = link(&ctx, "instant", 256.0, false, true).unwrap();
         assert_eq!(res["ok"], true, "sole daytime Fulgora lightning grid must pass power_link: {res}");
         assert_eq!(res["power_state"], "no_isolated_power_network");
+    }
+
+    #[test]
+    fn fulgora_grids_split_by_the_oil_sea_are_reported() {
+        let sea = (-200..700).flat_map(|x| (60..130).map(move |y| ((x, y), 'D'))).collect();
+        let nets = json!({
+            "networks": [
+                {"id": 1, "poles": [[300.5, 30.5]], "gen_ready": 11, "consumers": 0, "starved": 0},
+                {"id": 3, "poles": [[300.5, 174.5]], "gen_ready": 11, "consumers": 116, "starved": 116}
+            ]
+        });
+        let bridge = Arc::new(RelayMockBridge::new(sea, HashSet::new(), nets));
+        let settings = Arc::new(RwLock::new(Settings { surface: "fulgora".into(), ..Settings::default() }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge,
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, None, Some("bus-fulgora-recycling".into()), None);
+        let res = link(&ctx, "instant", 256.0, false, true).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["power_state"], "separate_grids", "{res}");
+        assert_eq!(res["separate_grids"][0]["consumers"], 116);
+        assert!(res["separate_grids"][0]["reason"].as_str().is_some_and(|why| !why.is_empty()), "{res}");
+        assert!(res["note"].is_string());
     }
 
     #[test]

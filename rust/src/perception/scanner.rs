@@ -84,6 +84,20 @@ impl Grid {
         }
     }
 
+    /// Tiles reachable from `from` without crossing water, lava, oil or unknown ground.
+    /// Cliffs and buildings do not divide the land.
+    pub fn land_around(&self, from: Tile) -> FxSet<Tile> {
+        let dry = |t| !matches!(self.at(t), b'~' | b'L' | b'O' | b'D' | b'I' | b'W' | b'?');
+        let mut land = FxSet::default();
+        let mut queue = vec![from];
+        while let Some(t) = queue.pop() {
+            if dry(t) && land.insert(t) {
+                queue.extend([(t.0 - 1, t.1), (t.0 + 1, t.1), (t.0, t.1 - 1), (t.0, t.1 + 1)]);
+            }
+        }
+        land
+    }
+
     pub fn at_char(&self, t: Tile) -> char {
         self.at(t) as char
     }
@@ -1153,6 +1167,16 @@ mod tests {
     use super::*;
     use crate::core::utils::Error;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn land_around_stops_at_water_but_not_at_cliffs() {
+        let mut grid = Grid::new(0, 0, 7, 1);
+        grid.cells.copy_from_slice(b".C.R~..");
+        let land = grid.land_around((0, 0));
+        assert_eq!(land.len(), 4);
+        assert!(land.contains(&(3, 0)) && !land.contains(&(5, 0)));
+        assert!(grid.land_around((4, 0)).is_empty());
+    }
 
     struct SyncMockBridge {
         sig: String,
