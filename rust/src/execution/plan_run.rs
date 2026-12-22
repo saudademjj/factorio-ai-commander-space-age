@@ -66,6 +66,16 @@ pub(crate) fn abandon(ctx: &LogisticsContext, id: &str) -> Result<Json> {
     Ok(json!({"plan":id,"status":"abandoned","ok":true}))
 }
 
+/// Every module of a factory plan stands and only ore, water and oil lines remain. The
+/// district can join the grid now: no later module needs the tiles its pole line takes.
+fn only_supply_left(steps: &[crate::world::PlanStep]) -> bool {
+    let done = |step: &&crate::world::PlanStep| matches!(step.status.as_str(), "done" | "skipped");
+    steps.iter().any(|step| done(&step) && step.module_id.is_some())
+        && !steps.iter().any(|step| super::power::is_generator_step(&step.kind))
+        && steps.iter().filter(|step| !done(step))
+            .all(|step| matches!(step.kind.as_str(), "mining" | "fluid"))
+}
+
 pub(crate) fn run_locked(
     ctx: &LogisticsContext,
     mut current: PlanRecord,
@@ -159,11 +169,18 @@ pub(crate) fn run_locked(
     let mut dispatched = 0;
     let mut attempted_research = HashSet::new();
     let mut stone_overflows: Vec<Json> = Vec::new();
+    let mut early_link = None;
     for i in 0..plan.steps.len() {
         taskctl::checkpoint()?;
         let step = &plan.steps[i];
         if matches!(step.status.as_str(), "done" | "skipped") {
             continue;
+        }
+        if early_link.is_none() && mode != "ghost" && only_supply_left(&plan.steps) {
+            // The finish-line link below still covers a line this one could not place.
+            let anchors = super::power::district_pole_anchors(ctx);
+            early_link = Some(super::power::link_anchors(ctx, mode, 400.0, &anchors)
+                .unwrap_or_else(|err| json!({"ok": false, "error": err.to_string()})));
         }
         let journal = StepJournal::new(&ledger, &plan.id, &step.id);
         if step.status == "submitted" {
@@ -487,6 +504,9 @@ pub(crate) fn run_locked(
         }
     }
     let mut result = output(&plan, results, None);
+    if let Some(link) = early_link.filter(|link| link["ok"] == false || !link.list_of("links").is_empty()) {
+        result["early_power_link"] = link;
+    }
     if plan.product == super::starter_line::START && result["left"].as_array().is_some_and(Vec::is_empty) {
         result["supplies"] = super::starter_line::supply(ctx, &plan, options.timeout)?;
         return Ok(result);
@@ -3247,5 +3267,126 @@ mod research_goal_tests {
         assert!(research_queued(&state, "electronics"));
         assert!(!research_queued(&state, "steel-processing"));
         assert!(!research_queued(&json!({"queue": []}), "electronics"));
+    }
+}
+
+#[cfg(test)]
+mod early_link_tests {
+    use super::*;
+    use crate::core::Bridge;
+    use crate::core::Settings;
+    use crate::geometry::{bus_layout::BusManager, templates::base::{make, N}};
+    use crate::perception::PerceptionEngine;
+    use crate::rules::TechState;
+    use crate::world::{Plan, PlanStep, WorldStore};
+    use std::sync::{Arc, Mutex, RwLock};
+
+    /// District poles at x=18 stand apart from a powered grid at x=0 until a build joins them.
+    struct Island {
+        starved: i64,
+        joined: Mutex<bool>,
+        calls: Mutex<Vec<String>>,
+    }
+    impl Bridge for Island {
+        fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+            self.calls.lock().unwrap().push(match cmd {
+                "build" => format!("build {}", args["label"].as_str().unwrap_or_default()),
+                _ => cmd.to_string(),
+            });
+            Ok(match cmd {
+                "pole_networks" if *self.joined.lock().unwrap() => json!({"networks": [
+                    {"id": 1, "poles": [[0.5, 0.5], [18.5, 0.5]], "gen_ready": 8, "gen_total": 8, "consumers": 5, "starved": 0}
+                ]}),
+                "pole_networks" => json!({"networks": [
+                    {"id": 1, "poles": [[0.5, 0.5]], "gen_ready": 8, "gen_total": 8, "consumers": 2, "starved": 0},
+                    {"id": 2, "poles": [[18.5, 0.5]], "gen_ready": 0, "gen_total": 0, "consumers": self.starved, "starved": self.starved}
+                ]}),
+                "set_config" | "export_prototypes" => json!({}),
+                "generate_chunks" => json!({"missing": 0, "chunks": 1}),
+                "read_map_tags" => json!({"zones": [], "no_ai": []}),
+                "get_config" => json!({"human_margin": 2, "build_mode": "instant", "free_materials": false}),
+                "scan_area" => {
+                    let at = |i: usize, j: usize| args["area"][i][j].as_i64().unwrap_or_default();
+                    let (w, h) = (at(1, 0) - at(0, 0), at(1, 1) - at(0, 1));
+                    json!({"surface": "nauvis", "x0": at(0, 0), "y0": at(0, 1), "w": w, "h": h,
+                        "rows": vec![".".repeat(w.max(0) as usize); h.max(0) as usize], "belts": []})
+                }
+                "check_placement" => json!({"preflight": {"conflict": 0, "exists": 0}, "conflicts": []}),
+                "build" => {
+                    *self.joined.lock().unwrap() = true;
+                    json!({"accepted": true, "job": 501})
+                }
+                "job_status" => json!({"id": 501, "state": "done"}),
+                other => return Err(Error::Command(format!("unexpected cmd {other}"))),
+            })
+        }
+    }
+
+    fn step(id: &str, kind: &str, status: &str) -> PlanStep {
+        let mut step = PlanStep::new(id, kind, id);
+        step.status = status.into();
+        step.module_id = (kind == "module").then(|| format!("p1:{id}"));
+        step
+    }
+
+    /// Commands sent while running a plan whose last step is an unfinished water line.
+    fn run(mode: BuildMode, starved: i64, steps: Vec<PlanStep>) -> Vec<String> {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("fai-early-link-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "nauvis");
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut bus = BusManager::create(
+            0, 0, &[], "transport-belt", 6, 4, "small-electric-pole", &Default::default(), data.clone(), true,
+        ).unwrap();
+        bus.state.poles = vec![make(&data, "small-electric-pole", 18, 0, N).unwrap()];
+        let mut tx = WorldTransaction::new("bus");
+        tx.district_data_updates.insert(
+            "bus-main".into(), json!({"bus_state": bus.state}),
+        );
+        store.commit_tx(&tx, Some("nauvis")).unwrap();
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(), state_file: dir.join("world_state.json"), ..Settings::default()
+        }));
+        let bridge = Arc::new(Island { starved, joined: Mutex::new(false), calls: Mutex::default() });
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(), bridge.clone(), Some(data), Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store.clone()), Some("bus-main".into()), None);
+        let mut plan = Plan::new("p1", "rocket-part", 1.0);
+        plan.district_id = "bus-main".into();
+        plan.steps = steps;
+        store.save_plan(&plan, Some("nauvis"), "pending").unwrap();
+        let record = store.plans(Some("nauvis")).unwrap()["p1"].clone();
+        // The water line itself cannot be built against this bridge.
+        let _ = run_locked(&ctx, record, Options { mode: Some(mode), max_steps: 10, wait: true, timeout: 1.0 });
+        let _ = std::fs::remove_dir_all(&dir);
+        let calls = bridge.calls.lock().unwrap().clone();
+        calls
+    }
+
+    fn links(calls: &[String]) -> usize {
+        calls.iter().filter(|c| c.starts_with("build grid-link")).count()
+    }
+
+    #[test]
+    fn an_island_joins_the_grid_before_its_last_water_line() {
+        let plan = || vec![step("m1", "module", "done"), step("w1", "fluid", "pending")];
+        let calls = run(BuildMode::Instant, 3, plan());
+        assert_eq!(links(&calls), 1, "{calls:?}");
+        // A grid with nothing starving is left alone, and ghosts never build.
+        assert_eq!(links(&run(BuildMode::Instant, 0, plan())), 0);
+        assert_eq!(links(&run(BuildMode::Ghost, 3, plan())), 0);
+    }
+
+    #[test]
+    fn the_line_waits_until_no_module_can_need_its_tiles() {
+        let module = |status| step("m1", "module", status);
+        let water = || step("w1", "fluid", "pending");
+        assert!(only_supply_left(&[module("done"), water()]));
+        assert!(!only_supply_left(&[module("pending"), water()]));
+        assert!(!only_supply_left(&[module("done"), step("m2", "module", "waiting_research"), water()]));
+        assert!(!only_supply_left(&[water()]));
+        assert!(!only_supply_left(&[module("done"), step("g1", "power", "done"), water()]));
     }
 }
