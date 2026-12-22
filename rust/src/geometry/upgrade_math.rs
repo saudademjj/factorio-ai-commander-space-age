@@ -2,7 +2,7 @@
 
 use crate::core::utils::{as_f64, as_i64, py_round, truthy, Json, JsonExt};
 use crate::geometry::templates::base::{is_splitter, is_ug, Entity, E, W};
-use crate::geometry::templates::solar::{storage_per_panel_mj, sustain_kw, ACC_MJ, AVG, PANEL_KW};
+use crate::geometry::templates::solar::{sustain_kw, Sun, AVG, PANEL_KW};
 use crate::rules::gamedata::GameData;
 use crate::rules::tech::{tiers, TechState, TIERS};
 use indexmap::IndexMap;
@@ -284,18 +284,10 @@ pub fn power_capacity_w(budget: &Json, data: &GameData, surface: Option<&str>) -
                 }
                 match accs_raw {
                     None => other += n as f64 * PANEL_KW * sm * 1000.0 * AVG,
-                    Some(a) if (sm - 1.0).abs() < 1e-9 => other += sustain_kw(n, a) * 1000.0,
                     Some(a) => {
-                        let (mut lo, mut hi) = (0.0, AVG);
-                        for _ in 0..40 {
-                            let mid = (lo + hi) / 2.0;
-                            if n as f64 * sm * storage_per_panel_mj(mid, 840) <= a as f64 * ACC_MJ + 1e-9 {
-                                lo = mid;
-                            } else {
-                                hi = mid;
-                            }
-                        }
-                        other += n as f64 * PANEL_KW * sm * lo * 1000.0;
+                        let name = surface.or_else(|| budget.opt("surface").and_then(Json::as_str));
+                        let day = name.map_or(1.0, |name| Sun::on(name, data).day);
+                        other += sustain_kw(n, a, Sun { strength: sm, day }) * 1000.0;
                     }
                 }
             }
