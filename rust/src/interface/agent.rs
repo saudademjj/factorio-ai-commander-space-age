@@ -458,15 +458,25 @@ impl Session {
                 ChatDelivery::Skipped,
             );
         }
-        let result = tasks::call(rt, "chat_player", &json!({"message":message}));
-        if result["sent"] == true {
-            self.last_chat = message;
-            (result, ChatDelivery::Sent)
-        } else if result.get("sent") == Some(&Json::Bool(false)) && result.get("error").is_none() {
-            (result, ChatDelivery::Skipped)
-        } else {
-            self.last_chat = message;
-            (result, ChatDelivery::Uncertain)
+        match tasks::try_call(rt, "chat_player", &json!({"message":message})) {
+            Ok(result) if result["sent"] == true => {
+                self.last_chat = message;
+                (result, ChatDelivery::Sent)
+            }
+            Ok(result) if result.get("sent") == Some(&Json::Bool(false)) => {
+                (result, ChatDelivery::Skipped)
+            }
+            Ok(result) => {
+                self.last_chat = message;
+                (result, ChatDelivery::Uncertain)
+            }
+            Err(err @ (Error::Command(_) | Error::Value(_) | Error::Key(_) | Error::Type(_))) => {
+                (super::tools::error(err), ChatDelivery::Skipped)
+            }
+            Err(err) => {
+                self.last_chat = message;
+                (super::tools::error(err), ChatDelivery::Uncertain)
+            }
         }
     }
 
@@ -1065,5 +1075,20 @@ mod tests {
         );
         assert!(tool_results[0].get("sent").is_none());
         assert_eq!(tool_results[1]["sent"], false);
+    }
+
+    #[test]
+    fn send_chat_classifies_presend_checkpoint_error_as_skipped() {
+        let (base_url, _llm) = spawn_scripted_llm(vec![]);
+        let mut session = make_test_session(base_url, "上一条消息");
+        let rt = make_test_runtime(1);
+        let control = Arc::new(crate::core::taskctl::Control::default());
+        control.cancelled.store(true, Ordering::Relaxed);
+        let (result, delivery) = crate::core::taskctl::run(control, || {
+            session.send_chat(&rt, "全新消息")
+        });
+        assert_eq!(delivery, super::ChatDelivery::Skipped);
+        assert!(result.get("error").is_some(), "expected error payload: {result}");
+        assert_eq!(session.last_chat, "上一条消息");
     }
 }
