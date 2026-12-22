@@ -672,6 +672,22 @@ fn starter_power_result(plant: &Layout, actual: &[Json], required: i64) -> Json 
         "capacity_mw":capacity_mw}})
 }
 
+fn district_area(ctx: &LogisticsContext) -> Option<[[i64; 2]; 2]> {
+    let id = ctx.active_district_id();
+    ctx.with_snap(|snap| snap.spatial.districts.get(&id).map(|lease| lease.bounds))
+        .flatten()
+        .map(|b| [[b.x0, b.y0], [b.x1, b.y1]])
+}
+
+/// Without an area the game looks only around the map origin and misses far districts.
+fn stage_entity_query(surface: &str, name: &str, area: Option<[[i64; 2]; 2]>) -> Json {
+    let mut query = json!({"surface": surface, "names": [name], "ai_only": true, "limit": 64});
+    if let Some(area) = area {
+        query["area"] = json!(area);
+    }
+    query
+}
+
 #[cfg(test)]
 mod starter_power_tests {
     use super::*;
@@ -1638,13 +1654,11 @@ pub(crate) fn run_stage(ctx: &LogisticsContext, stage: &str, spec: &Json) -> Res
                     "production",
                     json!({"items": [verify_item], "surface": target_surface, "precision": "one_minute"}),
                 )?;
+                let area = district_area(&owner);
                 let mut counts = serde_json::Map::new();
                 for name in min_entities {
                     let found = bridge
-                        .call(
-                            "inspect_entities",
-                            json!({"surface": target_surface, "names": [name], "ai_only": true, "limit": 64}),
-                        )
+                        .call("inspect_entities", stage_entity_query(&target_surface, name, area))
                         .map(|r| r.list_of("entities").len())
                         .unwrap_or(0);
                     verified_ok &= found >= 1;
@@ -1857,6 +1871,40 @@ mod stage_builder_tests {
         starter.connect("wire-bus", (-319, -114)).expect("already powered bus must succeed");
         assert_eq!(starter.state["completed"]["wire-bus"], json!(true));
         assert_eq!(*bridge.calls.lock().unwrap(), vec!["pole_networks".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_check_counts_inside_a_far_district() {
+        use crate::core::{Bridge, BoxI, Settings};
+        use crate::perception::PerceptionEngine;
+        use crate::world::WorldStore;
+        use std::sync::{Arc, RwLock};
+
+        struct Silent;
+        impl Bridge for Silent {
+            fn call(&self, _: &str, _: Json) -> Result<Json> {
+                Ok(json!({}))
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("fai-boot-far-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = WorldStore::new(&dir, "nauvis");
+        let mut tx = crate::world::WorldTransaction::new("lease");
+        tx.lease_districts.push(crate::world::DistrictLease {
+            district_id: "bus-far".into(),
+            kind: "bus".into(),
+            bounds: BoxI::new(-922, -207, -280, -111),
+            ports: vec![],
+            allow_internal_traversal: false,
+            metadata: Default::default(),
+        });
+        store.commit(&tx, None).unwrap();
+        let settings = Arc::new(RwLock::new(Settings { surface: "nauvis".into(), ..Default::default() }));
+        let perception = Arc::new(PerceptionEngine::new(settings.clone(), Arc::new(Silent), None, None));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), Some("bus-far".into()), None);
+        let query = super::stage_entity_query("nauvis", "rocket-silo", super::district_area(&ctx));
+        assert_eq!(query["area"], json!([[-922, -207], [-280, -111]]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

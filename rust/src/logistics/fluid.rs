@@ -47,6 +47,17 @@ pub const CAP_SLACK: f64 = 1e-3;
 
 type TS = FxSet<Tile>;
 
+/// Which shores to look at, seen from the port and its bus.
+#[derive(Clone, Copy)]
+enum Shores {
+    /// Not behind the bus; the far side only when nothing else can hold a pump.
+    Near,
+    /// On the port's side of this bus line.
+    SameSide(i64),
+    /// Behind the bus and outside the district.
+    AcrossBus,
+}
+
 pub fn vent_resource_of(fluid: &str) -> Option<&'static str> {
     match fluid {
         CRUDE => Some(CRUDE),
@@ -946,23 +957,23 @@ impl<'a> FluidSupplier<'a> {
     }
 
     pub fn pump_sites(&self, target: Tile, fluid: &str) -> Result<Vec<(Entity, Tile)>> {
-        self.shore_candidates(target, fluid, None)
+        self.shore_candidates(target, fluid, Shores::Near)
     }
 
-    fn shore_candidates(&self, target: Tile, fluid: &str, bus_y: Option<i64>) -> Result<Vec<(Entity, Tile)>> {
+    fn shore_candidates(&self, target: Tile, fluid: &str, shores: Shores) -> Result<Vec<(Entity, Tile)>> {
         let future=super::reserve::planned(&self.c);
         if !future.is_empty() {
-            match self.shore_options(target,fluid,bus_y,&future) {
+            match self.shore_options(target,fluid,shores,&future) {
                 Ok(sites) if !sites.is_empty()=>return Ok(sites),
                 Err(e) if !is_supply_err(&e)=>return Err(e),
                 _=>{}
             }
             eprintln!("取水点 {target:?} 在待建区外未找到可用岸线，允许在预留地内搜索");
         }
-        self.shore_options(target,fluid,bus_y,&[])
+        self.shore_options(target,fluid,shores,&[])
     }
 
-    fn shore_options(&self, target: Tile, fluid: &str, bus_y: Option<i64>, future:&[crate::core::BoxI]) -> Result<Vec<(Entity, Tile)>> {
+    fn shore_options(&self, target: Tile, fluid: &str, wanted: Shores, future:&[crate::core::BoxI]) -> Result<Vec<(Entity, Tile)>> {
         let data = self.data();
         let (_, no_ai) = self.c.zones()?;
         let (clear, nests, demo) = self.hazard_info(target, 256.0);
@@ -980,6 +991,8 @@ impl<'a> FluidSupplier<'a> {
             let nd = nests.iter().map(|&(nx, ny)| (sx - nx).hypot(sy - ny)).fold(f64::INFINITY, f64::min);
             nd >= clear - 14.0
         };
+        let own = self.c.with_snap(|snap| snap.spatial.districts.get(&self.c.active_district_id()).map(|d| d.bounds)).flatten();
+        let modules = self.module_boxes();
         let scan_group = |group: &[Json], require_safe: Option<bool>| -> Result<Vec<(Entity, Tile)>> {
             let mut sites: Vec<((f64, f64), Entity, Tile)> = Vec::new();
             let mut picked: Vec<Tile> = Vec::new();
@@ -1013,7 +1026,9 @@ impl<'a> FluidSupplier<'a> {
                         }
                         for d in [0, 4, 8, 12] {
                             let o = add(p, opposite(d), 1);
-                            if LogisticsContext::pump_ok(&g, p, d) && is_free_ch(g.at(o)) && !forb.contains(&o) {
+                            // A pipe cannot leave the footprint of a module.
+                            if LogisticsContext::pump_ok(&g, p, d) && is_free_ch(g.at(o)) && !forb.contains(&o)
+                                && !modules.iter().any(|m| m.0 <= o.0 && o.0 < m.2 && m.1 <= o.1 && o.1 < m.3) {
                                 let key = if is_safe { (0.0, dist_i(o, target)) } else { (-nd, dist_i(o, target)) };
                                 sites.push((key, make(&data, "offshore-pump", p.0, p.1, d)?.role(&fluid_role(fluid)), o));
                             }
@@ -1043,8 +1058,12 @@ impl<'a> FluidSupplier<'a> {
         let mut last_near: Vec<Json> = Vec::new();
         for radius in [64, 128, 256] {
             let (shores, near) = self.shores_in_radius(target, fluid, radius)?;
-            let near_safe: Vec<Json> = near.iter().filter(|s| maybe_safe(s) &&
-                bus_y.is_none_or(|y| (sp(s).1 >= y as f64) == (target.1 >= y))).cloned().collect();
+            let near_safe: Vec<Json> = match wanted {
+                Shores::Near => near.iter().filter(|s| maybe_safe(s)).cloned().collect(),
+                Shores::SameSide(y) => near.iter().filter(|s| maybe_safe(s) && (sp(s).1 >= y as f64) == (target.1 >= y)).cloned().collect(),
+                Shores::AcrossBus => shores.iter().filter(|s| maybe_safe(s) && !near.contains(s)
+                    && !own.is_some_and(|b| b.contains_tile((sp(s).0.floor() as i64, sp(s).1.floor() as i64)))).cloned().collect(),
+            };
             let safe_near = scan_group(&near_safe, Some(true))?;
             if !safe_near.is_empty() {
                 return Ok(safe_near);
@@ -1054,7 +1073,7 @@ impl<'a> FluidSupplier<'a> {
                 last_near = near;
             }
         }
-        if bus_y.is_some() { return Ok(vec![]); }
+        if !matches!(wanted, Shores::Near) { return Ok(vec![]); }
         if last_near.is_empty() {
             let r = self.c.bridge().call("generate_chunks", json!({"center": {"x": target.0, "y": target.1}, "chunks": GEN_CHUNKS, "surface": self.c.surface()}))?;
             if r.get("missing").filter(|v| truthy(v)).and_then(as_i64).unwrap_or(0) > 0 {
@@ -1441,6 +1460,7 @@ impl<'a> FluidSupplier<'a> {
                 Ok(sites) => {
                     let mut sites = std::collections::VecDeque::from(sites);
                     let mut best = None;
+                    let mut across = true;
                     let mut compare = fluid == WATER && canonical_planet(&self.c.surface()) == "nauvis";
                     while let Some((pump, o)) = sites.pop_front() {
                         let goals: HashSet<Tile> = [o].into_iter().collect();
@@ -1468,7 +1488,7 @@ impl<'a> FluidSupplier<'a> {
                                     if compare && water_detour(target, o, length) {
                                         compare = false;
                                         if let Some(bus) = self.c.bus_state(None) {
-                                            for alt in self.shore_candidates(target, fluid, Some(bus.b))? {
+                                            for alt in self.shore_candidates(target, fluid, Shores::SameSide(bus.b))? {
                                                 if alt.1 != o && !sites.iter().any(|p|p.1==alt.1) {
                                                     sites.push_back(alt);
                                                 }
@@ -1483,6 +1503,10 @@ impl<'a> FluidSupplier<'a> {
                                 Err(ex) if is_supply_err(&ex) => last = ex.to_string(),
                                 Err(ex) => return Err(ex),
                             }
+                        }
+                        // Shores on this side of the bus may all be closed in by modules.
+                        if sites.is_empty() && best.is_none() && std::mem::take(&mut across) {
+                            sites.extend(self.shore_candidates(target, fluid, Shores::AcrossBus)?);
                         }
                     }
                     if let Some((_,result)) = best { return Ok(result); }
@@ -2504,6 +2528,95 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A small walled map: one lake south of the bus behind cliffs, one inside the district,
+    /// one open lake behind the bus.
+    struct LakesBridge;
+
+    impl LakesBridge {
+        fn tile(x: i64, y: i64) -> char {
+            let inside = |b: (i64, i64, i64, i64)| b.0 <= x && x < b.2 && b.1 <= y && y < b.3;
+            if inside((24, 90, 30, 96)) || inside((28, 18, 34, 24)) || inside((20, -44, 36, -30)) {
+                '~'
+            } else if !inside((-20, -60, 80, 115)) || (inside((9, 75, 45, 111)) && !inside((21, 87, 33, 99))) {
+                'X'
+            } else {
+                '.'
+            }
+        }
+    }
+
+    impl crate::core::Bridge for LakesBridge {
+        fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+            match cmd {
+                "scan_water" => {
+                    let (cx, cy) = (args["center"]["x"].as_f64().unwrap(), args["center"]["y"].as_f64().unwrap());
+                    let radius = args["radius"].as_f64().unwrap();
+                    let shores: Vec<Json> = [(27.5, 90.5), (30.5, 23.5), (27.5, -30.5)]
+                        .into_iter()
+                        .filter(|&(x, y): &(f64, f64)| (x - cx).hypot(y - cy) <= radius)
+                        .map(|(x, y)| json!({"pos": {"x": x, "y": y}}))
+                        .collect();
+                    Ok(json!({"shores": shores}))
+                }
+                "scan_area" => {
+                    let a = args["area"].as_array().unwrap();
+                    let at = |i: usize, k: usize| a[i][k].as_i64().unwrap();
+                    let (x0, y0, x1, y1) = (at(0, 0), at(0, 1), at(1, 0), at(1, 1));
+                    let rows: Vec<Json> = (y0..y1).map(|y| json!((x0..x1).map(|x| Self::tile(x, y)).collect::<String>())).collect();
+                    Ok(json!({"x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows, "belts": []}))
+                }
+                other => FluidSupplyBridge { wells: vec![] }.call(other, args),
+            }
+        }
+    }
+
+    #[test]
+    fn water_comes_from_behind_the_bus_when_the_near_shore_is_closed_in() {
+        use crate::core::{BoxI, Settings};
+        use crate::perception::scanner::PerceptionEngine;
+        use crate::rules::TechState;
+        use std::sync::{Arc, RwLock};
+
+        let dir = std::env::temp_dir().join(format!("fai-fluid-across-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::world::WorldStore::new(&dir, "nauvis");
+        let mut tx = crate::world::WorldTransaction::new("lease");
+        tx.lease_districts.push(crate::world::DistrictLease {
+            district_id: "bus-test".into(),
+            kind: "bus".into(),
+            bounds: BoxI::new(0, 0, 60, 40),
+            ports: vec![],
+            allow_internal_traversal: false,
+            metadata: Default::default(),
+        });
+        store.commit(&tx, None).unwrap();
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            state_file: dir.join("world_state.json"),
+            ..Settings::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            Arc::new(LakesBridge),
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), Some("bus-test".into()), None);
+        let mut sup = Supplier::new(ctx.clone()).unwrap();
+        let mut fl = FluidSupplier::new(ctx, &mut sup);
+        let target = (30, 60);
+        assert!(fl.pump_sites(target, WATER).unwrap().iter().all(|(pump, _)| pump.y >= 87));
+        let result = fl
+            .supply("water-test", WATER, target, 10.0, &[], "instant", "small-electric-pole", 0.0, 1, &[], false)
+            .unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        let pumps: Vec<_> = fl.sup.recs["water-test"].entities.iter().filter(|e| e.name == "offshore-pump").cloned().collect();
+        assert_eq!(pumps.len(), 1);
+        assert!(pumps[0].y < 0, "pump at {:?}", pumps[0].tile());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

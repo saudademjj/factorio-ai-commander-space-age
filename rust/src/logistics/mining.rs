@@ -15,7 +15,7 @@ use crate::geometry::templates::base::{add, inserter_tiles, is_belt, is_splitter
 use crate::geometry::templates::bus_tap::{cross_entities, BusGeom, GROUP, GROUP_PITCH};
 use crate::geometry::templates::mining::{build_two_row_mine, drill_kw, drill_rate, drills_for, left_of, mining_area, orient, right_of, MineSpec, ORIENTATIONS};
 use crate::geometry::templates::sa_mining::{big_drill_rate, big_drills_for, big_mining_area, build_big_mine, BigMineSpec, BIG_DRILL, BIG_DRILL_KW};
-use crate::perception::scanner::{is_free_ch, Grid};
+use crate::perception::scanner::{is_free_ch, Grid, GRID_CHUNK};
 use crate::rules::gamedata::GameData;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -4229,10 +4229,21 @@ impl Supplier {
         if area.is_empty() {
             return Ok(0);
         }
-        let (x0, x1) = (area.iter().map(|t| t.0).min().unwrap(), area.iter().map(|t| t.0).max().unwrap());
-        let (y0, y1) = (area.iter().map(|t| t.1).min().unwrap(), area.iter().map(|t| t.1).max().unwrap());
-        let rows = self.resource_rows((x0, y0, x1 + 1, y1 + 1), item)?;
-        Ok(area.iter().filter(|t| rows.get(t) == Some(&b'O')).count() as i64)
+        // One line can draw on fields hundreds of tiles apart, and the game answers at most
+        // 256 x 256 tiles per request: look only at the squares that hold mining area.
+        let mut squares: HashMap<Tile, (i64, i64, i64, i64)> = HashMap::new();
+        let (x0, y0) = (area.iter().map(|t| t.0).min().unwrap(), area.iter().map(|t| t.1).min().unwrap());
+        for &(x, y) in &area {
+            let b = squares.entry(((x - x0) / GRID_CHUNK, (y - y0) / GRID_CHUNK)).or_insert((x, y, x + 1, y + 1));
+            *b = (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1));
+        }
+        let mut left = 0;
+        for b in squares.into_values() {
+            let rows = self.resource_rows(b, item)?;
+            left += area.iter().filter(|t| b.0 <= t.0 && t.0 < b.2 && b.1 <= t.1 && t.1 < b.3)
+                .filter(|t| rows.get(t) == Some(&b'O')).count() as i64;
+        }
+        Ok(left)
     }
 
     /// 一次 RCON 同时核对采矿区的目标矿储量与异种固体矿污染格（防混矿）。
@@ -6083,6 +6094,9 @@ mod fulgora_scrap_lifetime_tests {
                     let y0 = area[0][1].as_i64().unwrap();
                     let x1 = area[1][0].as_i64().unwrap();
                     let y1 = area[1][1].as_i64().unwrap();
+                    if (x1 - x0) * (y1 - y0) > 65536 {
+                        return Err(Error::Command("区域必须非空且不超过 65536 格".into()));
+                    }
                     let mut rows = Vec::new();
                     for y in y0..y1 {
                         let mut row = String::new();
@@ -6901,6 +6915,15 @@ mod fulgora_scrap_lifetime_tests {
             m.info
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ore_left_counts_fields_far_apart() {
+        let mut scans = ScrapScans::iron();
+        let drills = [(0, 0), (900, -700)].map(|(x, y)| Entity::new("electric-mining-drill", x, y, 3, 3, 0));
+        scans.ore = HashMap::from([((1, 1), 500), ((2, 1), 500), ((901, -699), 500), ((450, -350), 500)]);
+        let ctx = scans.context();
+        assert_eq!(Supplier::new(ctx).unwrap().ore_left(&drills, "iron-ore").unwrap(), 3);
     }
 
     #[test]
