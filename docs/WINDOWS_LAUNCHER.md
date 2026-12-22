@@ -16,7 +16,7 @@ with the exact on-screen label in brackets.
    (「Factorio 程式」), or pick it with **Browse** (「瀏覽…」).
 2. Enter your key in one of **DeepSeek API Key**, **Gemini API Key**, or **Claude API Key** (whichever field you
    fill in is the provider the launcher uses; leave the other two empty). Checking **Remember key and RCON password**
-   (「记住密钥与 RCON 密码（仅限当前 Windows 账号，三个 API 填哪个用哪个）」) lets this Windows account start
+   (「记住密钥与 RCON 密码（仅限当前 Windows 账号）」) lets this Windows account start
    directly next time; keys are encrypted with Windows user-scope DPAPI.
 3. Optionally choose an existing save ZIP in **Source save** (「來源存檔」). The first time, the launcher copies it
    into its data folder and keeps using that copy. Leave it empty to create a new map. If the save needs other mods,

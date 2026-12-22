@@ -80,7 +80,7 @@ The default model is `anthropic/claude-sonnet-5.6`. For this official address, t
 
 ## Local OpenAI-compatible server
 
-For Ollama, replace the example model with one available on your server. For vLLM, replace the URL and model with your server's OpenAI-compatible endpoint and served model name. The address is relative to the machine running the agent. For a keyless server, omit `FAI_LLM_API_KEY` and remove any existing `api_key` entry from `[agent]` in `server/config.toml`. An empty `FAI_LLM_API_KEY` is ignored and does not clear a configured key. If the endpoint requires a bearer token, use only a key issued for that endpoint.
+For Ollama, replace the example model with one available on your server. For vLLM, replace the URL and model with your server's OpenAI-compatible endpoint and served model name. The address is relative to the machine running the agent. For a keyless server, remove any `api_key` entry from `[agent]` in `server/config.toml`, or set `FAI_LLM_API_KEY` to an empty value, which clears that entry. Leave the variable unset, not empty, when you want the key from `config.toml`. If the endpoint requires a bearer token, use only a key issued for that endpoint.
 
 ```toml
 [agent]
@@ -105,7 +105,7 @@ For a custom address that requires a key, configure both on the same layer:
 | Environment | `FAI_LLM_BASE_URL` and `FAI_LLM_API_KEY` |
 | Command line | `--base-url` and `--api-key` |
 
-When an override changes the URL, the agent drops a key from an earlier layer. For example, an environment key is not reused when `--base-url` supplies a different custom address without `--api-key`. The rule prevents a credential intended for one address from being sent to another. Prefer environment variables over placing a real key in a shell command or a tracked file. Use an `https://` URL for remote endpoints that require a key.
+When an override changes the URL, the agent drops a key from an earlier layer. For example, an environment key is not reused when `--base-url` supplies a different custom address without `--api-key`. The rule prevents a credential intended for one address from being sent to another. Prefer environment variables over placing a real key in a shell command or a tracked file. Remote endpoints that require a key need an `https://` URL: the agent refuses to send a key over `http://` to any address other than `localhost`, `127.0.0.0/8` or `::1`, including addresses on your own network.
 
 The CLI also accepts `--provider` and `--model`. For a keyless local server you can run:
 

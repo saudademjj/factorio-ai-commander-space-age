@@ -18,7 +18,8 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        CreateFontW, DeleteObject, GetSysColorBrush, SetBkMode, COLOR_WINDOW, HFONT, TRANSPARENT,
+        CreateFontW, DeleteObject, GetMonitorInfoW, GetSysColorBrush, MonitorFromRect, SetBkMode,
+        COLOR_WINDOW, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -30,8 +31,8 @@ use windows_sys::Win32::{
             EM_LIMITTEXT,
         },
         HiDpi::{
-            AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow,
-            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         },
         Input::KeyboardAndMouse::EnableWindow,
         Shell::ShellExecuteW,
@@ -139,14 +140,7 @@ pub(super) fn run() -> Result<()> {
         if RegisterClassW(&registry) == 0 {
             return Err(win_error("无法注册启动器窗口"));
         }
-        let dpi = GetDpiForSystem().max(96);
-        let mut size = RECT {
-            left: 0,
-            top: 0,
-            right: scale(WIDTH, dpi),
-            bottom: scale(HEIGHT, dpi),
-        };
-        AdjustWindowRectExForDpi(&mut size, WINDOW_STYLE, 0, 0, dpi);
+        // `build` sets the size, once the monitor is known.
         CreateWindowExW(
             0,
             class.as_ptr(),
@@ -154,8 +148,8 @@ pub(super) fn run() -> Result<()> {
             WINDOW_STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            size.right - size.left,
-            size.bottom - size.top,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
             0,
             0,
             handle,
@@ -214,6 +208,13 @@ fn scale(value: i32, dpi: u32) -> i32 {
     (value * dpi as i32 + 48) / 96
 }
 
+/// The window cannot be resized or scrolled, so on a small or highly scaled screen the layout uses
+/// a lower DPI than the monitor's, the highest at which `WIDTH` x `HEIGHT` fits in `room`.
+fn layout_dpi(dpi: u32, room: (i32, i32)) -> u32 {
+    let fit = (room.0 * 96 / WIDTH).min(room.1 * 96 / HEIGHT);
+    dpi.min(fit.max(48) as u32)
+}
+
 impl Window {
     fn build(&mut self, initial: &str) -> Result<()> {
         let group = Group::Common;
@@ -269,7 +270,7 @@ impl Window {
         self.control(
             REMEMBER,
             "BUTTON",
-            "记住密钥与 RCON 密码（仅限当前 Windows 账号，三个 API 填哪个用哪个）",
+            "记住密钥与 RCON 密码（仅限当前 Windows 账号）",
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
             0,
             [162, 269, 510, 30],
@@ -426,8 +427,11 @@ impl Window {
             }
             Err(error) => self.status(&error.to_string()),
         }
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
-        self.position(dpi);
+        unsafe {
+            let mut area: RECT = zeroed();
+            GetWindowRect(self.hwnd, &mut area);
+            self.place(GetDpiForWindow(self.hwnd).max(96), area, true);
+        }
         self.set_mode();
         self.buttons(false);
         Ok(())
@@ -516,6 +520,38 @@ impl Window {
             Group::Local,
             0,
         )
+    }
+
+    /// Sizes the window for the monitor that `area` is on and keeps its top left corner, unless
+    /// `inside` is set and it would stick out of the work area.
+    unsafe fn place(&mut self, dpi: u32, area: RECT, inside: bool) {
+        let mut frame: RECT = zeroed();
+        AdjustWindowRectExForDpi(&mut frame, WINDOW_STYLE, 0, 0, dpi);
+        let (frame_width, frame_height) = (frame.right - frame.left, frame.bottom - frame.top);
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..zeroed()
+        };
+        let known = GetMonitorInfoW(MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST), &mut monitor) != 0;
+        let work = monitor.rcWork;
+        let layout = if known {
+            let room = (
+                work.right - work.left - frame_width,
+                work.bottom - work.top - frame_height,
+            );
+            layout_dpi(dpi, room)
+        } else {
+            dpi
+        };
+        let width = scale(WIDTH, layout) + frame_width;
+        let height = scale(HEIGHT, layout) + frame_height;
+        let (mut left, mut top) = (area.left, area.top);
+        if known && inside {
+            left = left.min(work.right - width).max(work.left);
+            top = top.min(work.bottom - height).max(work.top);
+        }
+        SetWindowPos(self.hwnd, 0, left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        self.position(layout);
     }
 
     fn position(&mut self, dpi: u32) {
@@ -923,17 +959,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 WM_TIMER => destroy = window.poll(),
                 WM_CLOSE => destroy = window.close(),
                 WM_DPICHANGED => {
-                    let size = &*(lp as *const RECT);
-                    SetWindowPos(
-                        hwnd,
-                        0,
-                        size.left,
-                        size.top,
-                        size.right - size.left,
-                        size.bottom - size.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    window.position(u32::from(wp as u16));
+                    // Moving it here could push it back to the other monitor during a drag.
+                    window.place(u32::from(wp as u16), *(lp as *const RECT), false);
                 }
                 _ => unreachable!(),
             }
@@ -947,5 +974,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         0
     } else {
         DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_shrinks_only_when_the_window_would_not_fit() {
+        // Room left by a 48 px taskbar and a 31 px title bar, both scaled.
+        let room = |width: i32, height: i32, dpi: u32| (width - scale(16, dpi), height - scale(48 + 31, dpi));
+        for (width, height, dpi) in [(1366, 768, 96), (1920, 1080, 120), (2560, 1440, 144)] {
+            assert_eq!(layout_dpi(dpi, room(width, height, dpi)), dpi, "{width}x{height} at {dpi} dpi");
+        }
+        for (width, height, dpi) in [(1920, 1080, 144), (1920, 1080, 168), (1280, 720, 96)] {
+            let room = room(width, height, dpi);
+            let layout = layout_dpi(dpi, room);
+            assert!(layout < dpi, "{width}x{height} at {dpi} dpi");
+            assert!(scale(WIDTH, layout) <= room.0 && scale(HEIGHT, layout) <= room.1);
+            assert!(scale(HEIGHT, layout + 1) >= room.1, "smaller than needed");
+        }
     }
 }

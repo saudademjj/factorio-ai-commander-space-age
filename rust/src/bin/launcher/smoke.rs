@@ -62,7 +62,8 @@ fn windows_launcher_starts_and_attaches_without_paid_api() {
 
     prefs.save = original.to_string_lossy().into_owned();
     let mut game =
-        LocalGame::start(&prefs, &home, &bundle, &AtomicBool::new(false), |_| {}).unwrap();
+        LocalGame::start(&prefs, &home, &bundle, &AtomicBool::new(false), |_| {}, || Ok(()))
+            .unwrap();
     let rcon = game.rcon.clone();
     let admins = super::super::game::local_admins(Path::new(&prefs.factorio));
     let outcome = || {
@@ -471,4 +472,87 @@ fn preferences_remember_round_trips_multi_provider_keys() {
     assert_eq!(after["future_provider_key"], json!([1, 2, 3]));
 
     let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_failed_start_keeps_the_settings_and_a_refused_one_does_not_touch_them() {
+    let root = std::env::temp_dir().join(format!(
+        "fai-launcher-start-{:016x}",
+        rand::random::<u64>()
+    ));
+    let game = root.join("game");
+    fs::create_dir_all(game.join("bin/x64")).unwrap();
+    fs::create_dir_all(game.join("data/base")).unwrap();
+    fs::write(game.join("bin/x64/factorio.exe"), "").unwrap();
+    fs::write(
+        game.join("data/base/info.json"),
+        r#"{"name":"base","version":"2.1.0"}"#,
+    )
+    .unwrap();
+    // Starts with the given key and returns the error and the key saved afterwards.
+    let start = |home: &Path, key: &str, change: &dyn Fn(&mut Preferences)| {
+        let (api_base, server) = serve_once(
+            "/models",
+            &[],
+            "200 OK",
+            json!({"data": [{"id": DEEPSEEK_DEFAULT_MODEL}]}).to_string(),
+        );
+        let mut preferences = Preferences::default();
+        preferences.remember = true;
+        preferences.factorio = game.to_string_lossy().into_owned();
+        change(&mut preferences);
+        let request = Request {
+            preferences,
+            home: home.to_owned(),
+            bundle: root.join("no-mod"),
+            keys: ApiKeys {
+                deepseek: key.into(),
+                ..ApiKeys::default()
+            },
+            remote_password: "rcon-pw".into(),
+        };
+        let (tx, _rx) = mpsc::channel();
+        let agent = game.join("bin/x64/factorio.exe");
+        let error = supervise(request, &AtomicBool::new(false), &tx, &agent, &api_base)
+            .unwrap_err()
+            .to_string();
+        server.join().unwrap();
+        let saved = Preferences::load(home).unwrap().credentials().unwrap().0;
+        (error, saved.deepseek)
+    };
+
+    let wrong_path = |prefs: &mut Preferences| prefs.factorio = r"C:\no\factorio.exe".into();
+    let (error, saved) = start(&root.join("wrong-path"), "key-1", &wrong_path);
+    assert!(error.contains("主程序"), "{error}");
+    assert_eq!(saved, "key-1");
+
+    let busy = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let busy_port = busy.local_addr().unwrap().port();
+    let home = root.join("busy-port");
+    let (error, saved) = start(&home, "key-1", &|prefs| prefs.game_port = busy_port);
+    assert!(error.contains(&busy_port.to_string()), "{error}");
+    assert_eq!(saved, "key-1");
+
+    // The same session is now open in another launcher window.
+    let folder = fs::read_dir(home.join("servers")).unwrap().next().unwrap();
+    let _local = lock_session(&folder.unwrap().path()).unwrap();
+    let (error, saved) = start(&home, "key-2", &|prefs| prefs.game_port = busy_port);
+    assert!(error.contains("数据目录"), "{error}");
+    assert_eq!(saved, "key-1");
+
+    let remote = |prefs: &mut Preferences| {
+        prefs.mode = Mode::Remote;
+        prefs.remote_save = "busy".into();
+    };
+    let directory = session_dir(
+        &home,
+        Mode::Remote,
+        &["127.0.0.1", &Preferences::default().remote_port.to_string(), "busy"],
+    );
+    let _remote = lock_session(&directory).unwrap();
+    let (error, saved) = start(&home, "key-3", &remote);
+    assert!(error.contains("数据目录"), "{error}");
+    assert_eq!(saved, "key-1");
+
+    let _ = fs::remove_dir_all(&root);
 }
