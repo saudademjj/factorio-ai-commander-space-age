@@ -2337,7 +2337,9 @@ fn place_power(
         &[96, 176, 256]
     };
     let ocean_modes: &[bool] = if can_pave_ocean { &[false, true] } else { &[false] };
-    let mut best: Option<((bool, i64, usize), Layout)> = None;
+    // A site across Fulgora's oil sea may be out of reach for power poles.
+    let stay_on_land = crate::rules::surface_ctx::canonical_planet(&surface) == "fulgora";
+    let mut best: Option<((u8, i64, usize), Layout)> = None;
     let mut checked = HashSet::new();
     let mut soft = vec![];
     let grid_link = if steam && crate::rules::surface_ctx::canonical_planet(&surface) == "nauvis"
@@ -2347,7 +2349,7 @@ fn place_power(
         let mut blocked = districts.clone();
         blocked.extend(factory);
         blocked.extend(bus_corridor);
-        best = link.select((x,y),&layouts,&blocked,&banned,mode,next)?.map(|l| ((false,0,0),l));
+        best = link.select((x,y),&layouts,&blocked,&banned,mode,next)?.map(|l| ((0,0,0),l));
         Some(link)
     } else { None };
     for &allow_ocean in ocean_modes {
@@ -2359,6 +2361,7 @@ fn place_power(
                     *cell = b'M';
                 }
             }
+            let land = stay_on_land.then(|| grid.land_around((x, y)));
             let edge = radius - 8;
             let mut shortlist = BinaryHeap::new();
             for (rotation, layout) in layouts.iter().enumerate() {
@@ -2373,7 +2376,8 @@ fn place_power(
                         }
                         let in_production_area = soft.iter().chain(&districts).any(|district| district.overlaps(&footprint))
                             || bus_corridor.is_some_and(|corridor| corridor.overlaps(&footprint));
-                        let score = (in_production_area, dx * dx + dy * dy, rotation);
+                        let overseas = land.as_ref().is_some_and(|land| !land.contains(&at));
+                        let score = (2 * u8::from(overseas) + u8::from(in_production_area), dx * dx + dy * dy, rotation);
                         let candidate = (score, at);
                         if best.as_ref().is_some_and(|(previous, _)| score >= *previous)
                             || shortlist.len() == 32 && shortlist.peek().is_some_and(|worst| candidate >= *worst)
@@ -2426,7 +2430,7 @@ fn place_power(
                     break;
                 }
             }
-            if best.as_ref().is_some_and(|((in_production_area, _, _), _)| !in_production_area) { break; }
+            if best.as_ref().is_some_and(|((drawbacks, _, _), _)| *drawbacks == 0) { break; }
         }
         if best.is_some() { break; }
     }

@@ -319,6 +319,19 @@
           ],
           "description": "[create_district] 领地总线原点 Y（与 origin_x 成对填写；留空自动选址）; [init_bus] 主总线原点 Y（与 origin_x 成对填写；留空自动选址）"
          },
+         "width": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 32,
+            "maximum": 1000
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[create_district] 自动选址时总线原点往东要留的空地格数（不能和 origin_x、origin_y 同填；plan_factory 报放不下时会给出建议值）"
+         },
          "initial_lanes": {
           "anyOf": [
            {
@@ -366,7 +379,7 @@
        }
       ],
       "default": null,
-      "description": "按 action 严格校验（未知键报错，*必填）：switch_surface={}; list_districts={}; create_district={bus_id?, origin_x?, origin_y?, initial_lanes?, belt?}; switch_district={bus_id?}; init_bus={origin_x?, origin_y?, initial_lanes?, supply?, belt?}"
+      "description": "按 action 严格校验（未知键报错，*必填）：switch_surface={}; list_districts={}; create_district={bus_id?, origin_x?, origin_y?, width?, initial_lanes?, belt?}; switch_district={bus_id?}; init_bus={origin_x?, origin_y?, initial_lanes?, supply?, belt?}"
      }
     },
     "required": [

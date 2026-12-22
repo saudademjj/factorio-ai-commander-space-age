@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - Nauvis production-science and utility-science districts now get their own planned sites. Ground is held for both once the orbital district has its site, and each site is checked again when its district is built. The cost of a site includes the belt that carries its science packs to the orbital bus. Blue-science, military and orbital sites are still chosen first, without regard to the late ones.
+- `world_context(create_district)` takes an optional `width`: the free tiles the automatic site must have east of the bus origin. When a plan does not fit its district, the error states the width to ask for.
 
 ### Changed
 
@@ -16,6 +17,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- On Fulgora, a lightning power station is now placed on the same island as the factory when there is room. It used to go to the nearest free spot, even across the oil sea where no power line could reach it.
+- Linking power grids on Fulgora no longer hides a failure. When a grid that lacks power cannot be joined to another one, the result says `separate_grids` with the reason.
+- Plans on Fulgora no longer choose recipes that need calcite when none is on hand. Utility science used to ask for calcite and iron ore from another planet, just to cast a few pipes.
 - A power pole that stands where a new belt has to go is replaced by two poles, one on each side of the belt, when no single tile keeps the line connected. Placement used to give up there.
 - When no shore on the near side of a bus can be piped to an inlet, for example because modules close it in, water is now taken from a shore behind the bus. Shore spots whose outlet lies inside a module are skipped.
 - A planned ore field that is rich enough but too short for one mine with all its drills is now worked by several smaller mines. Planning used to give up on it. Site costs count one belt for each of those mines, and one for every 15 items per second.

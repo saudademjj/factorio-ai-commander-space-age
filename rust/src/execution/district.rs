@@ -374,6 +374,18 @@ pub(crate) fn init(
     supply: &IndexMap<String, f64>,
     belt: Option<&str>,
 ) -> Result<Json> {
+    init_sized(ctx, origin, lanes, supply, belt, None)
+}
+
+/// `init` that only accepts a site with `width` free tiles east of the bus origin.
+pub(crate) fn init_sized(
+    ctx: &LogisticsContext,
+    origin: Option<Tile>,
+    lanes: &[String],
+    supply: &IndexMap<String, f64>,
+    belt: Option<&str>,
+    width: Option<i64>,
+) -> Result<Json> {
     let store = store(ctx)?;
     let surface = ctx.surface();
     let id = ctx.active_district_id();
@@ -393,7 +405,7 @@ pub(crate) fn init(
     }
     let (x, y) = match origin.or(planned) {
         Some(origin) => origin,
-        None => auto_origin(ctx, store, &surface, &id)?,
+        None => auto_origin(ctx, store, &surface, &id, width)?,
     };
     let planet = canonical_planet(&surface);
     let slot_gap = if matches!(planet.as_str(), "fulgora" | "vulcanus") { 2 } else { 4 };
@@ -436,7 +448,9 @@ fn projected_width(id: &str, current: i64) -> i64 {
     current.max(crate::logistics::reserve::width(id) + 12)
 }
 
-fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &str) -> Result<Tile> {
+fn auto_origin(
+    ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &str, width: Option<i64>,
+) -> Result<Tile> {
     let (zones, _) = ctx.zones()?;
     let (x, y) = zones
         .first()
@@ -522,7 +536,22 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
             (160, 36, 60, false),
         ],
     };
-    let prefer_full_rank = (matches!(planet.as_str(), "nauvis" | "vulcanus") && !is_nauvis_main)
+    let sized;
+    let sizes = match width {
+        None => sizes,
+        Some(width) => {
+            let mut strips = Vec::new();
+            for &(_, north, south, allow_ore) in sizes {
+                let strip = (width as usize, north, south, allow_ore);
+                if !strips.contains(&strip) {
+                    strips.push(strip);
+                }
+            }
+            sized = strips;
+            sized.as_slice()
+        }
+    };
+    let prefer_full_rank = width.is_some() || (matches!(planet.as_str(), "nauvis" | "vulcanus") && !is_nauvis_main)
         || (planet == "fulgora" && existing_fulgora_bus.is_none());
     let windows: &[i64] = match planet.as_str() {
         "nauvis" if is_nauvis_main => &[256, 512, 1024],
@@ -546,6 +575,7 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
             }
             let lease_w = initial_bus_width(surface).max(w as i64);
             let lease_w = if project { projected_width(id, lease_w) } else { lease_w };
+            let lease_w = width.map_or(lease_w, |width| lease_w.max(width + 12));
             let found = if allow_ore {
                 nearest_site_matching(&grid, center, (w, n, s), &obstacles, lease_w, is_free_ch)
             } else {
@@ -565,6 +595,11 @@ fn auto_origin(ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &s
     }
     if let Some((_, at)) = fallback {
         return Ok(at);
+    }
+    if let Some(width) = width {
+        return Err(Error::Command(format!(
+            "在 ({}, {}) 附近找不到连续 {width} 格宽的空地，请减小 width 或把计划拆小", center.0, center.1
+        )));
     }
     if project {
         let width = crate::logistics::reserve::width(id);
@@ -1072,11 +1107,20 @@ mod tests {
             Some(crate::rules::TechState::everything()),
         ));
         let ctx = LogisticsContext::new(settings, perception, Some(store), None, None);
-        let picked = auto_origin(&ctx, crate::execution::district::store(&ctx).unwrap(), "vulcanus", "bus-vulcanus-bootstrap").unwrap();
+        let picked = auto_origin(&ctx, crate::execution::district::store(&ctx).unwrap(), "vulcanus", "bus-vulcanus-bootstrap", None).unwrap();
         assert!(
             picked.1 <= -260 && picked.1 >= -380,
             "vulcanus must prefer the 360-wide plain over the 140-wide pocket in the 512 window: got {picked:?}"
         );
+        let sized = |width| auto_origin(
+            &ctx, crate::execution::district::store(&ctx).unwrap(), "vulcanus", "bus-vulcanus-bootstrap", Some(width),
+        );
+        assert!(picked.0 + 390 > 200, "the default site leaves less than 390 tiles: got {picked:?}");
+        let wide = sized(390).unwrap();
+        assert!((-380..-260).contains(&wide.1) && wide.0 >= -200 && wide.0 + 390 <= 200,
+            "all 390 tiles must lie in the plain: got {wide:?}");
+        let error = sized(500).unwrap_err().to_string();
+        assert!(error.contains("500"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1134,7 +1178,7 @@ mod tests {
             Some(crate::rules::TechState::everything()),
         ));
         let ctx = LogisticsContext::new(settings, perception, Some(store), None, None);
-        let picked = auto_origin(&ctx, crate::execution::district::store(&ctx).unwrap(), "nauvis", "bus-main").unwrap();
+        let picked = auto_origin(&ctx, crate::execution::district::store(&ctx).unwrap(), "nauvis", "bus-main", None).unwrap();
         assert!(
             picked.0 >= -40 && picked.1 >= -40 && picked.1 <= 70,
             "bus-main must stay near starter power instead of jumping 380 tiles away: got {picked:?}"
