@@ -746,7 +746,7 @@ mod tests {
         assert_eq!(oil["legs"].as_array().unwrap().len(), 4);
         let routes = oil["routes"].as_array().unwrap();
         let last = routes.last().unwrap();
-        assert_eq!(last["inlet"], json!([366, 13]));
+        assert_eq!(last["inlet"], json!([344, 13]));
         assert_ne!(last["exit"], oil["root"]);
         assert!(last["exit"].is_array());
         for v in routes {

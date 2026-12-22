@@ -3265,6 +3265,17 @@ impl Compiler {
             }
         }
         let mut remaining = solved.steps;
+        // Nauvis assemblers make gears and cable next to their consumers instead of on the bus.
+        let mut inline = if planet == "nauvis" && !self.beacons {
+            let kept = |name: &str| match name.strip_prefix("lane:") {
+                Some(item) => dedicated_lanes.contains_key(item),
+                None => name == product || dedicated_lanes.contains_key(name)
+                    || cargo.is_some_and(|cargo| cargo.contains_key(name)),
+            };
+            super::direct_feed::inline(&mut remaining, &kept, &self.tier, &self.data)
+        } else {
+            IndexMap::new()
+        };
         let needs_gleba_nutrients_head = planet == "gleba"
             && self.mine
             && !self.available.get("nutrients").is_some_and(|r| *r > 1e-6)
@@ -3311,6 +3322,10 @@ impl Compiler {
                 self.plan.warnings.push(format!("{} 循环需要先供应一批 {}", step.recipe, item));
             }
             ready.extend(step.outputs.keys().cloned());
+            if let Some(entry) = inline.shift_remove(&step.recipe) {
+                self.direct_module(step, entry, product, final_output, &raw)?;
+                continue;
+            }
             let split = (step.outputs.len() == 1)
                 .then(|| step.outputs.iter().next())
                 .flatten()
@@ -4521,6 +4536,57 @@ impl Compiler {
                 .map(|s| s.id.clone())
                 .collect();
             self.add(step, planned, &[s.recipe.clone()]);
+        }
+        Ok(())
+    }
+
+    /// A consumer with its own gear or cable machines, as one module or several equal ones.
+    fn direct_module(
+        &mut self, s: Step, entry: super::direct_feed::Inline, target: &str, final_output: bool,
+        raw: &HashSet<String>,
+    ) -> Result<()> {
+        let super::direct_feed::Inline { module, feeder } = entry;
+        if self.mine {
+            for (ingredient, &rate) in s.inputs.iter().filter(|(item, _)| raw.contains(*item)) {
+                self.ensure_raw_lane(ingredient, rate)?;
+            }
+        }
+        let item = module.product.clone();
+        let parts = module.split(&self.data)
+            .ok_or_else(|| Error::Command(format!("{item} 无法拆成直接递料产线")))?;
+        for part in parts {
+            let share = part.machines as f64 / module.machines as f64;
+            let params = json!(part);
+            let planned = production::layout("module", &params, &self.data)?;
+            let mut step = PlanStep::new(
+                &format!("s{}-{}", self.plan.steps.len() + 1, item),
+                "module",
+                &format!("{item} {:.3}/s", part.rate),
+            );
+            step.item = Some(item.clone());
+            step.rate = part.rate;
+            step.params = super::district::map(params);
+            if item == target && final_output {
+                step.params.insert("_to_end".into(), json!(true));
+            }
+            if self.meters {
+                step.params.insert("_meter_rate".into(), json!(step.rate));
+                if !self.tech.researched("circuit-network") {
+                    step.params.insert("_techs".into(), json!(["circuit-network"]));
+                }
+            } else if item == target && final_output {
+                step.params.insert("_no_meter".into(), json!(true));
+            }
+            step.inputs = s.inputs.iter().map(|(k, v)| (k.clone(), v * share)).collect();
+            step.outputs = s.outputs.iter().map(|(k, v)| (k.clone(), v * share)).collect();
+            step.power_kw = s.power_kw * part.machines as f64 / s.machines as f64
+                + self.data.machine_of(&feeder.machine).and_then(|m| m.power_w).unwrap_or_default()
+                    * part.feeders() as f64 / 1000.0;
+            step.needs = self.plan.steps.iter()
+                .filter(|st| st.outputs.keys().any(|i| step.inputs.contains_key(i)))
+                .map(|st| st.id.clone())
+                .collect();
+            self.add(step, planned, &[s.recipe.clone(), feeder.recipe.clone()]);
         }
         Ok(())
     }
@@ -8267,5 +8333,71 @@ mod lab_guard_partial_spare_tests {
             evaluate_research_lab_guard(&report, "logistics-2", true, 6, false, true, 0.3, false),
             ScienceGuardDecision::Reject(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod direct_module_planning_tests {
+    use super::*;
+    use crate::geometry::bus_layout::BusManager;
+
+    fn compile(goals: &[(&str, f64)], surface: &str, inserter: &str) -> Compiler {
+        let mut compiler = Compiler {
+            data: crate::rules::gamedata::bundled_space_age(), tech: Arc::new(TechState::everything()),
+            bus: None, plan: Plan::new("p1", goals[0].0, goals[0].1),
+            tier: Tiers { inserter: inserter.into(), ..Tiers::default() },
+            available: IndexMap::new(), mine: true, modules: "none".into(),
+            meters: true, beacons: false, assembler: "assembling-machine-2".into(),
+            furnace: "stone-furnace".into(), surface: surface.into(), recipe_overrides: IndexMap::new(),
+            exclude_recipes: Vec::new(), instant_research: false, has_landing_pad: false,
+        };
+        for (product, rate) in goals {
+            compiler.production(product, *rate, true).unwrap();
+        }
+        compiler
+    }
+
+    const EARLY: &[(&str, f64)] = &[("automation-science-pack", 0.2), ("logistic-science-pack", 0.2)];
+
+    #[test]
+    fn district_plan_builds_on_a_bus_without_gear_or_cable_lanes() {
+        for inserter in ["inserter", "fast-inserter"] {
+            let compiler = compile(EARLY, "nauvis", inserter);
+            let steps = &compiler.plan.steps;
+            let direct = steps.iter().filter(|s| s.params.contains_key("feeder")).count();
+            assert_eq!(direct, 4, "{:?}", steps.iter().map(|s| &s.id).collect::<Vec<_>>());
+            let mut bus = BusManager::create(
+                0, 0, &[], "transport-belt", 6, 4, "small-electric-pole", &IndexMap::new(),
+                compiler.data.clone(), true,
+            ).unwrap();
+            for step in steps.iter().filter(|s| takes_bus_slot(&s.kind)) {
+                for input in step.inputs.keys().filter(|i| *i != "coal") {
+                    let made = steps.iter().any(|s| step.needs.contains(&s.id) && s.outputs.contains_key(input));
+                    assert!(made || input.ends_with("-ore"), "{} lacks {input}", step.id);
+                }
+                let mut lay = production::layout(&step.kind, &json!(step.params), &compiler.data).unwrap();
+                if let Some(rate) = step.params.get("_meter_rate") {
+                    lay.info.insert("meter_rate".into(), rate.clone());
+                }
+                let added = bus.add_module(&lay, Some(&step.id), &step.kind, None)
+                    .unwrap_or_else(|e| panic!("{}: {e}", step.id));
+                assert!(added.report.ok(), "{}: {:?}", step.id, added.report);
+                if step.params.contains_key("feeder") {
+                    assert!(added.module.external.is_empty(), "{}: {:?}", step.id, added.module.external);
+                    assert!(added.module.info.contains_key("meter"), "{}: {:?}", step.id, added.warnings);
+                }
+            }
+            assert!(bus.state.lanes.iter().all(|l| l.item != "iron-gear-wheel" && l.item != "copper-cable"));
+        }
+    }
+
+    #[test]
+    fn a_gear_order_and_other_planets_keep_the_ordinary_modules() {
+        let gears = compile(&[("iron-gear-wheel", 0.5)], "nauvis", "inserter");
+        assert!(gears.plan.steps.iter().any(|s| s.outputs.contains_key("iron-gear-wheel")));
+        for surface in ["vulcanus", "gleba"] {
+            let plan = compile(&[("inserter", 0.2)], surface, "inserter").plan;
+            assert!(plan.steps.iter().all(|s| !s.params.contains_key("feeder")), "{surface}");
+        }
     }
 }

@@ -924,6 +924,9 @@ pub fn layout(kind: &str, spec: &Json, data: &GameData) -> Result<Layout> {
         "depot" => super::platform::build_depot(&serde_json::from_value(spec.clone())?, data),
         "export_depot" => super::platform::build_export_depot(&serde_json::from_value(spec.clone())?, data),
         "landing" => super::landing::build_landing(&serde_json::from_value(spec.clone())?, data),
+        "module" if super::direct::is_direct(spec) => {
+            super::direct::build(serde_json::from_value(spec.clone())?, data)
+        }
         "module" => chain(serde_json::from_value(spec.clone())?, data),
         "lab_chain" => labs(serde_json::from_value(spec.clone())?, data),
         "sa_biolab" => super::biolab::build(&serde_json::from_value(spec.clone())?, data),

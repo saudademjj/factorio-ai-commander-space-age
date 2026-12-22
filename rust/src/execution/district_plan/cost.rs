@@ -10,47 +10,48 @@ pub(super) fn reserve_for(rate: f64) -> u64 {
     (rate * HOURS * 3600. - 1e-6).ceil() as u64
 }
 
-// Relative inlet positions from completed first batches, like P6/P10/P11.
+// Relative inlet positions from completed first batches, like P6/P10/P11,
+// moved west by the room that direct modules save.
 // Use the forecast's count (including both legs of a mixed ore/fuel line).
 // A new recipe with extra ports reuses the nearest known module group.
 fn offsets(id: &str, item: &str, platform: bool) -> &'static [Tile] {
     match (id, item, platform) {
-        (BLUE, "iron-ore", _) => &[(14, 10), (78, 14), (209, 16)],
-        (BLUE, "copper-ore", _) => &[(4, 10), (51, 10), (175, 14)],
+        (BLUE, "iron-ore", _) => &[(14, 10), (51, 14), (141, 16)],
+        (BLUE, "copper-ore", _) => &[(4, 10), (36, 10), (126, 14)],
         (BLUE, "coal", _) => &[
             (4, 10),
             (14, 10),
-            (51, 10),
-            (78, 14),
-            (175, 14),
-            (209, 16),
-            (258, 10),
+            (36, 10),
+            (51, 14),
+            (126, 14),
+            (141, 16),
+            (175, 10),
         ],
-        (BLUE, CRUDE, _) => &[(163, 13)],
-        (BLUE, "water", _) => &[(324, 9)],
-        (MILITARY, "iron-ore", _) => &[(15, 11), (86, 15), (190, 15)],
-        (MILITARY, "copper-ore", _) => &[(4, 11), (57, 11), (173, 11)],
-        (MILITARY, "coal", _) => &[(213, 10)],
-        (MILITARY, "stone", _) => &[(270, 15)],
-        (ORBIT, "iron-ore", false) => &[(84, 27)],
+        (BLUE, CRUDE, _) => &[(114, 13)],
+        (BLUE, "water", _) => &[(237, 9)],
+        (MILITARY, "iron-ore", _) => &[(15, 11), (60, 15), (142, 15)],
+        (MILITARY, "copper-ore", _) => &[(4, 11), (43, 11), (125, 11)],
+        (MILITARY, "coal", _) => &[(165, 10)],
+        (MILITARY, "stone", _) => &[(222, 15)],
+        (ORBIT, "iron-ore", false) => &[(65, 27)],
         (ORBIT, "copper-ore", false) => &[(40, 36)],
-        (ORBIT, "coal", false) => &[(138, 10)],
+        (ORBIT, "coal", false) => &[(117, 10)],
         (ORBIT, CRUDE, false) => &[(7, 13), (17, 13), (27, 13)],
         (ORBIT, "water", false) => &[
             (5, 13),
             (15, 13),
             (25, 13),
-            (70, 5),
-            (114, 6),
-            (126, 6),
-            (272, 9),
-            (285, 9),
+            (51, 5),
+            (93, 6),
+            (105, 6),
+            (250, 9),
+            (263, 9),
         ],
-        (ORBIT, "iron-ore", true) => &[(426, 24)],
-        (ORBIT, "copper-ore", true) => &[(379, 16)],
-        (ORBIT, "coal", true) => &[(379, 16), (426, 24), (496, 10)],
-        (ORBIT, CRUDE, true) => &[(366, 13)],
-        (ORBIT, "water", true) => &[(364, 13), (409, 6), (468, 5), (595, 9), (609, 9)],
+        (ORBIT, "iron-ore", true) => &[(385, 24)],
+        (ORBIT, "copper-ore", true) => &[(357, 16)],
+        (ORBIT, "coal", true) => &[(357, 16), (385, 24), (436, 10)],
+        (ORBIT, CRUDE, true) => &[(344, 13)],
+        (ORBIT, "water", true) => &[(342, 13), (387, 6), (420, 5), (531, 9), (538, 9)],
         _ => &[(150, 10)],
     }
 }
@@ -401,11 +402,11 @@ mod tests {
     #[test]
     fn material_roots_pay_for_one_trunk_each() {
         let coal = estimate(BLUE, "coal", 7, 0, &[200, 100, 250, 400, 70, 50, 100]);
-        assert_eq!((coal.lines, coal.length), (2, 101 + 78 + 51 + 91));
+        assert_eq!((coal.lines, coal.length), (2, 101 + 51 + 51 + 57));
         let iron = estimate(BLUE, "iron-ore", 3, 0, &[200, 100, 150]);
         assert_eq!((iron.lines, iron.length), (3, 453));
         let oil = estimate(ORBIT, CRUDE, 3, 1, &[500, 400, 300, 20]);
-        assert_eq!((oil.lines, oil.length), (1, 21 + 359));
+        assert_eq!((oil.lines, oil.length), (1, 21 + 337));
         let water = estimate(ORBIT, "water", 8, 5, &[30; 13]);
         assert_eq!(water.lines, 1);
         let fuel = estimate(ORBIT, "coal", 1, 3, &[10, 15, 20, 30]);

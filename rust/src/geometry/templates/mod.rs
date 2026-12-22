@@ -4,6 +4,7 @@ pub(crate) mod biolab;
 pub(crate) mod bots;
 pub mod bus_tap;
 pub mod chemical;
+pub mod direct;
 pub mod fluids;
 pub mod meter;
 pub(crate) mod nuclear;

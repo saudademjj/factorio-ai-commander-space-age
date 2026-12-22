@@ -629,17 +629,19 @@ fn checked_east(id: &str) -> usize {
 // Completed C1 old_end ledger, checked against C1 new_end, C2 new,
 // C3 old and both B3 endings. Use the widest sequence (p6 starts
 // with 9 instead of 6); depths are the maximum module heights.
+// Gear and cable modules are left out and their consumers take the
+// widths of the direct modules that replaced them.
 const P6: &[i64] = &[
-    9, 6, 8, 11, 6, 8, 11, 11, 8, 11, 11, 11, 6, 11, 15, 11, 11, 8, 8, 2, 7, 11, 15, 11, 5, 15, 8,
+    9, 6, 8, 6, 11, 8, 8, 7, 11, 6, 11, 11, 8, 8, 2, 7, 9, 15, 9, 5, 15, 8,
 ];
 const P10: &[i64] = &[
-    7, 7, 8, 15, 7, 8, 13, 11, 8, 11, 11, 15, 7, 13, 8, 2, 15, 7, 11, 13, 15, 15, 12,
+    7, 7, 13, 7, 13, 8, 8, 7, 15, 7, 13, 8, 2, 15, 7, 11, 13, 15, 15, 12,
 ];
 const P11: &[i64] = &[
-    6, 6, 6, 13, 15, 4, 13, 15, 8, 8, 2, 7, 7, 15, 5, 5, 7, 7, 7, 13, 15, 5, 8, 9, 9, 9, 9, 13,
+    6, 6, 6, 13, 4, 13, 13, 8, 8, 2, 7, 7, 14, 5, 5, 7, 7, 7, 13, 15, 5, 8, 9, 9, 9, 9, 13,
 ];
 const P12: &[i64] = &[
-    6, 11, 15, 8, 11, 15, 8, 4, 4, 8, 2, 7, 11, 15, 11, 9, 15, 5, 8, 9, 11, 11, 9, 11, 6,
+    6, 11, 8, 11, 8, 4, 4, 8, 2, 7, 9, 15, 9, 9, 8, 5, 8, 9, 11, 11, 9, 11, 6,
 ];
 
 struct Expansion {
@@ -654,9 +656,9 @@ struct Expansion {
 impl Expansion {
     fn new(id: &str) -> Self {
         let (widths, depth, lanes) = match id {
-            BLUE => (P6, 10, 21),
-            MILITARY => (P10, 9, 18),
-            ORBIT => (P11, 30, 30),
+            BLUE => (P6, 10, 16),
+            MILITARY => (P10, 9, 15),
+            ORBIT => (P11, 30, 27),
             _ => unreachable!(),
         };
         let bus = crate::geometry::bus_layout::BusState::new(0, 0);
@@ -1588,7 +1590,7 @@ mod tests {
         let mut grid = Grid::new(-12, -36, 450, 60);
         grid.cells.fill(b'B');
         for row in grid.cells.chunks_exact_mut(grid.w) {
-            row[12..312].fill(b'.');
+            row[12..225].fill(b'.');
         }
         grid
     }
@@ -1600,14 +1602,14 @@ mod tests {
             sources: Sources::default(),
             existing: vec![],
         };
-        candidates(BLUE, &survey, &[], (0, 0), &Rates::new(), 300).unwrap()
+        candidates(BLUE, &survey, &[], (0, 0), &Rates::new(), 213).unwrap()
     }
 
     #[test]
     fn long_module_cliff_excludes_site() {
         let mut g = extension_grid();
         let row = 42 * g.w;
-        g.cells[row + 312..row + 386].fill(b'X');
+        g.cells[row + 225..row + 299].fill(b'X');
         assert!(blue_candidates(g).is_empty());
     }
 
@@ -1615,13 +1617,13 @@ mod tests {
     fn off_slot_water_and_short_detours_are_allowed() {
         let mut g = extension_grid();
         let row = 60 * g.w;
-        g.cells[row + 312..row + 412].fill(b'~');
-        g.cells[42 * g.w + 328] = b'~';
+        g.cells[row + 225..row + 325].fill(b'~');
+        g.cells[42 * g.w + 241] = b'~';
         assert_eq!(blue_candidates(g.clone()).len(), 1);
         let row = 35 * g.w;
-        g.cells[row + 312..row + 316].fill(b'~');
+        g.cells[row + 225..row + 229].fill(b'~');
         assert_eq!(blue_candidates(g.clone()).len(), 1);
-        g.cells[row + 316] = b'~';
+        g.cells[row + 229] = b'~';
         assert!(blue_candidates(g).is_empty());
     }
 
@@ -1630,12 +1632,12 @@ mod tests {
         let mut g = extension_grid();
         let place = blue_candidates(g.clone()).pop().unwrap();
         let row = 60 * g.w;
-        g.cells[row + 312..row + 412].fill(b'~');
+        g.cells[row + 225..row + 325].fill(b'~');
         assert!(invalid(BLUE, &place, &[], |_| Ok(g.clone()))
             .unwrap()
             .is_none());
         let row = 51 * g.w;
-        g.cells[row + 312..row + 386].fill(b'X');
+        g.cells[row + 225..row + 299].fill(b'X');
         assert!(invalid(BLUE, &place, &[], |_| Ok(g)).unwrap().is_some());
     }
 
@@ -2216,8 +2218,8 @@ mod tests {
         );
         let (orbit, ports) = forecast(ORBIT, &data, &tech).unwrap();
         assert_eq!(ports[CRUDE].len(), 4);
-        assert_eq!(ports["coal"][0].member, "s13-raw:in");
-        assert_eq!(ports["coal"].last().unwrap().member, "s13-raw:in");
+        assert_eq!(ports["coal"][0].member, "s12-raw:in");
+        assert_eq!(ports["coal"].last().unwrap().member, "s11-raw:in");
         assert_eq!(
             forecast(MILITARY, &data, &tech).unwrap().1["iron-ore"][0].member,
             "s3-iron-plate:in_a"
