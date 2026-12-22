@@ -386,13 +386,14 @@ impl Session {
                 let value = if call.name == "chat_player" {
                     if sent_chat {
                         json!({"sent":false,"note":"本轮已回复玩家"})
+                    } else if uncertain_chat {
+                        json!({"sent":false,"note":"本轮消息发送结果不确定，避免重复回复玩家"})
                     } else {
                         let (value, delivery) =
                             self.send_chat(rt, call.args["message"].as_str().unwrap_or(""));
                         match delivery {
                             ChatDelivery::Sent => {
                                 sent_chat = true;
-                                uncertain_chat = false;
                             }
                             ChatDelivery::Skipped => {}
                             ChatDelivery::Uncertain => {
@@ -464,6 +465,7 @@ impl Session {
         } else if result.get("sent") == Some(&Json::Bool(false)) && result.get("error").is_none() {
             (result, ChatDelivery::Skipped)
         } else {
+            self.last_chat = message;
             (result, ChatDelivery::Uncertain)
         }
     }
@@ -1025,7 +1027,8 @@ mod tests {
         let (rcon_port, sent, rcon_stop, rcon_server) = spawn_fake_chat_rcon(true);
         let (base_url, llm_server) = spawn_scripted_llm(vec![
             json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
-                {"id":"c1","type":"function","function":{"name":"chat_player","arguments":"{\"message\":\"开始建绿瓶。\"}"}}
+                {"id":"c1","type":"function","function":{"name":"chat_player","arguments":"{\"message\":\"开始建绿瓶。\"}"}},
+                {"id":"c2","type":"function","function":{"name":"chat_player","arguments":"{\"message\":\"同批次重试消息。\"}"}}
             ]}}],"usage":{"total_tokens":5}}),
             json!({"choices":[{"message":{"role":"assistant","content":"备用回退回复。"}}],"usage":{"total_tokens":5}}),
         ]);
@@ -1033,24 +1036,34 @@ mod tests {
         let rt = make_test_runtime(rcon_port);
         let tasks = Tasks::start(rt.clone());
         let reply = session.turn(&rt, Some(&tasks), "通知玩家").unwrap();
+        // A later turn repeating the same message is deduplicated locally without touching RCON.
+        let (dup_result, dup_delivery) = session.send_chat(&rt, "开始建绿瓶。");
         rcon_stop.store(true, Ordering::Release);
         let llm_requests = llm_server.join().unwrap();
         rcon_server.join().unwrap();
 
         assert_eq!(reply, "备用回退回复。");
+        assert_eq!(dup_delivery, super::ChatDelivery::Skipped);
+        assert_eq!(dup_result["sent"], false);
+        assert_eq!(session.last_chat, "开始建绿瓶。");
         let recorded = sent.lock().unwrap();
         assert!(!recorded.is_empty());
         assert!(
             recorded.iter().all(|m| m == "开始建绿瓶。"),
-            "fallback should not auto-resend after uncertain bridge failure, got: {recorded:?}"
+            "same-batch retry and fallback should not send after uncertain bridge failure, got: {recorded:?}"
         );
         let second_round_msgs = llm_requests[1]["messages"].as_array().unwrap();
-        let tool_result: serde_json::Value = second_round_msgs
+        let tool_results: Vec<serde_json::Value> = second_round_msgs
             .iter()
-            .find(|m| m["role"] == "tool")
+            .filter(|m| m["role"] == "tool")
             .map(|m| serde_json::from_str(m["content"].as_str().unwrap()).unwrap())
-            .unwrap();
-        assert!(tool_result.get("error").is_some(), "expected error in tool result: {tool_result}");
-        assert!(tool_result.get("sent").is_none());
+            .collect();
+        assert!(
+            tool_results[0].get("error").is_some(),
+            "expected error in first tool result: {}",
+            tool_results[0]
+        );
+        assert!(tool_results[0].get("sent").is_none());
+        assert_eq!(tool_results[1]["sent"], false);
     }
 }
