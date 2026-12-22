@@ -221,17 +221,26 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// 为 `factorio_ai_bridge_<version>.zip` 生成按数字版本号递增的排序键；
-/// 无法解析为纯数字版本号的后缀排在标准数字版本之前，并按文件名稳定排序。
-fn mod_zip_version_key(name: &str) -> (Option<Vec<u64>>, &str) {
+/// 仅接受标准三段纯十进制数字版本（`major.minor.patch`），其余非标准后缀排在前面并按文件名稳定排序。
+fn mod_zip_version_key(name: &str) -> (Option<[u64; 3]>, &str) {
     let prefix = format!("{MOD_NAME}_");
     let parsed = name
         .strip_prefix(&prefix)
         .and_then(|rest| rest.strip_suffix(".zip"))
-        .filter(|ver| !ver.is_empty())
         .and_then(|ver| {
-            ver.split('.')
-                .map(|part| part.parse::<u64>().ok())
-                .collect::<Option<Vec<u64>>>()
+            let mut parts = ver.split('.');
+            let parse_part = |part: &str| {
+                (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| part.parse::<u64>().ok())
+                    .flatten()
+            };
+            let major = parse_part(parts.next()?)?;
+            let minor = parse_part(parts.next()?)?;
+            let patch = parse_part(parts.next()?)?;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some([major, minor, patch])
         });
     (parsed, name)
 }
@@ -1055,12 +1064,20 @@ mod tests {
             format!("{MOD_NAME}_0.2.09.zip"),
             format!("{MOD_NAME}_dev.zip"),
             format!("{MOD_NAME}_0.2.10-rc1.zip"),
+            format!("{MOD_NAME}_+9.0.0.zip"),
+            format!("{MOD_NAME}_99.zip"),
+            format!("{MOD_NAME}_1.2.zip"),
+            format!("{MOD_NAME}_1.2.3.4.zip"),
         ];
         names.sort_by(|a, b| mod_zip_version_key(a).cmp(&mod_zip_version_key(b)));
         assert_eq!(
             names,
             vec![
+                format!("{MOD_NAME}_+9.0.0.zip"),
                 format!("{MOD_NAME}_0.2.10-rc1.zip"),
+                format!("{MOD_NAME}_1.2.3.4.zip"),
+                format!("{MOD_NAME}_1.2.zip"),
+                format!("{MOD_NAME}_99.zip"),
                 format!("{MOD_NAME}_dev.zip"),
                 format!("{MOD_NAME}_0.2.09.zip"),
                 format!("{MOD_NAME}_0.2.9.zip"),
@@ -1097,6 +1114,9 @@ mod tests {
         write_mod_zip(&mods.join(format!("{MOD_NAME}_0.2.9.zip")), "0.2.9");
         write_mod_zip(&mods.join(format!("{MOD_NAME}_0.2.10.zip")), "0.2.10");
         write_mod_zip(&mods.join(format!("{MOD_NAME}_dev.zip")), "0.2.1");
+        write_mod_zip(&mods.join(format!("{MOD_NAME}_+9.0.0.zip")), "+9.0.0");
+        write_mod_zip(&mods.join(format!("{MOD_NAME}_99.zip")), "99");
+        write_mod_zip(&mods.join(format!("{MOD_NAME}_1.2.3.4.zip")), "1.2.3.4");
 
         let cfg = dir.join("config.toml");
         std::fs::write(&cfg, "build_mode = \"ghost\"\n").unwrap();
