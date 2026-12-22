@@ -36,6 +36,7 @@ All notable changes to this project are documented here. The format follows
 - Large replies from the game no longer fail when they are split next to a space, and a request that ends in `]` is quoted correctly.
 - A warning on one planet no longer holds back or repeats the same warning on another. Events left over from a full batch wait for their normal delay instead of waking the agent at once, and a job that is still blocked keeps its wake-up when it is left over.
 - `fai doctor` picks the newest mod ZIP by version number, so `0.2.10` counts as newer than `0.2.9`.
+- The agent no longer repeats its last reply in game chat when it has already sent it with a tool. A message that never reached the game can be sent again, and one that may have arrived is not sent twice.
 
 ## [0.3.0] - 2026-12-23
 
