@@ -5,6 +5,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
+This patch release replaces retired default models. The game mod is unchanged: it is still `factorio_ai_bridge` 0.2.8, so saves and servers need no change.
+
+### Fixed
+
+- The default models for Anthropic, Gemini and OpenRouter were retired or deprecated. They are now `claude-sonnet-5-6`, `gemini-3.8-flash` and `anthropic/claude-sonnet-5.6`.
+- Requests to Anthropic no longer send `temperature`, which current Claude models reject. Thinking from earlier turns is no longer sent back to Claude, directly or through OpenRouter, because that fails once old history is trimmed. Refused and cut-off replies are reported and none of their tool calls run.
+
 ## [0.3.0] - 2026-12-23
 
 This release brings joint planning of Nauvis districts, a compact red science start, electric smelting, and the repairs made while playing the first 14 of 16 Space Age campaign stages.
@@ -86,7 +95,8 @@ First public version of the Rust implementation.
 - `docs/BENCHMARKS.md` and `bench/mcp-bench.sh`: startup time, memory and install size compared with the
   Python version, with steps to reproduce.
 
-[Unreleased]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/saudademjj/factorio-ai-commander-space-age/releases/tag/v0.2.0

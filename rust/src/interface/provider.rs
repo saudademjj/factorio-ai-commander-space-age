@@ -28,13 +28,13 @@ const OPENAI: Origin = Origin {
 const ANTHROPIC: Origin = Origin {
     protocol: Protocol::Anthropic,
     url: "https://api.anthropic.com",
-    model: "claude-sonnet-4-5",
+    model: "claude-sonnet-5-6",
     keys: &["ANTHROPIC_API_KEY"],
 };
 const GEMINI: Origin = Origin {
     protocol: Protocol::Gemini,
     url: "https://generativelanguage.googleapis.com/v1beta",
-    model: "gemini-2.5-pro",
+    model: "gemini-3.8-flash",
     keys: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
 };
 const DEEPSEEK: Origin = Origin {
@@ -46,7 +46,7 @@ const DEEPSEEK: Origin = Origin {
 const OPENROUTER: Origin = Origin {
     protocol: Protocol::OpenAi,
     url: "https://openrouter.ai/api/v1",
-    model: "anthropic/claude-sonnet-4",
+    model: "anthropic/claude-sonnet-5.6",
     keys: &["OPENROUTER_API_KEY"],
 };
 const OPENCODE: Origin = Origin {
@@ -253,6 +253,8 @@ impl Provider {
         tools: &[Json],
         max_tokens: u64,
     ) -> Result<Completion> {
+        let history = self.replay(history);
+        let history: &[&Json] = &history.iter().collect::<Vec<_>>();
         let mut request = self.client.post(self.endpoint.as_str());
         let payload = match self.protocol {
             Protocol::OpenAi => {
@@ -278,8 +280,7 @@ impl Provider {
                     request = request.set("x-api-key", &self.key);
                 }
                 request = request.set("anthropic-version", "2023-06-01");
-                json!({"model":self.model,"system":system,"messages":history,"max_tokens":max_tokens,"temperature":self.temperature,
-                    "tools":tools.iter().map(|t| json!({"name":t["name"],"description":t["description"],"input_schema":t["inputSchema"]})).collect::<Vec<_>>()})
+                self.anthropic_body(system, history, tools, max_tokens)
             }
             Protocol::Gemini => {
                 if !self.key.is_empty() {
@@ -305,6 +306,40 @@ impl Provider {
         }
         let data = response.into_json()?;
         self.decode(data, estimated_usage)
+    }
+
+    /// Claude's thinking is only valid after the exact messages that preceded it, and the agent drops
+    /// its oldest turns. Send thinking for the current turn only, which is never trimmed.
+    fn replay(&self, history: &[&Json]) -> Vec<Json> {
+        let mut messages: Vec<Json> = history.iter().map(|message| (*message).clone()).collect();
+        // OpenRouter serves Claude over the OpenAI protocol. Other models there keep their reasoning.
+        let claude = match self.protocol {
+            Protocol::Anthropic => true,
+            Protocol::OpenAi => self.model.to_ascii_lowercase().contains("claude"),
+            Protocol::Gemini => false,
+        };
+        if !claude {
+            return messages;
+        }
+        // Tool results are either not user messages, or their content is not a plain string.
+        let turn = messages
+            .iter()
+            .rposition(|m| m["role"] == "user" && m["content"].is_string())
+            .unwrap_or(0);
+        for message in messages[..turn].iter_mut().filter_map(Json::as_object_mut) {
+            message.remove("reasoning");
+            message.remove("reasoning_details");
+            if let Some(blocks) = message.get_mut("content").and_then(Json::as_array_mut) {
+                blocks.retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
+            }
+        }
+        messages
+    }
+
+    /// Claude 4.7 and later reject sampling parameters, so `agent.temperature` is not sent.
+    fn anthropic_body(&self, system: &str, history: &[&Json], tools: &[Json], max_tokens: u64) -> Json {
+        json!({"model":self.model,"system":system,"messages":history,"max_tokens":max_tokens,
+            "tools":tools.iter().map(|t| json!({"name":t["name"],"description":t["description"],"input_schema":t["inputSchema"]})).collect::<Vec<_>>()})
     }
 
     fn decode(&self, data: Json, estimate: u64) -> Result<Completion> {
@@ -339,6 +374,10 @@ impl Provider {
             }
             Protocol::Anthropic => {
                 let blocks = &data["content"];
+                if data["stop_reason"] == "refusal" {
+                    let category = data["stop_details"]["category"].as_str().unwrap_or("未注明类别");
+                    return Err(Error::Command(format!("模型拒绝了本次请求（{category}）")));
+                }
                 for block in blocks.as_array().into_iter().flatten() {
                     match block["type"].as_str() {
                         Some("text") => {
@@ -354,9 +393,19 @@ impl Provider {
                         _ => {}
                     }
                 }
+                // Thinking counts toward max_tokens. A reply cut off there can hold only thinking or a
+                // partial tool call: run nothing, but still return its usage for the token budgets.
+                let last = blocks.as_array().and_then(|blocks| blocks.last());
+                let content = if data["stop_reason"] == "max_tokens" && last.is_none_or(|b| b["type"] != "text") {
+                    calls.clear();
+                    text.push("模型输出达到 token 上限，本轮已中断。可调大 agent.max_tokens。");
+                    json!([{"type":"text","text":text.join("\n").trim()}])
+                } else {
+                    blocks.clone()
+                };
                 let usage = &data["usage"];
                 (
-                    json!({"role":"assistant","content":blocks}),
+                    json!({"role":"assistant","content":content}),
                     [
                         "input_tokens",
                         "output_tokens",
@@ -404,6 +453,153 @@ impl Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    fn keyed(provider: &str, base_url: &str) -> Provider {
+        let settings = AgentSettings {
+            provider: provider.into(),
+            base_url: base_url.into(),
+            api_key: "fixture".into(),
+            ..Default::default()
+        };
+        Provider::new(&settings, |_| None).unwrap()
+    }
+
+    #[test]
+    fn built_in_defaults_are_not_retired_models() {
+        for (provider, base_url, model) in [
+            ("anthropic", "", "claude-sonnet-5-6"),
+            ("gemini", "", "gemini-3.8-flash"),
+            ("auto", "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-5.6"),
+        ] {
+            assert_eq!(keyed(provider, base_url).model, model);
+        }
+        assert!(keyed("gemini", "").endpoint.path().ends_with("/models/gemini-3.8-flash:generateContent"));
+    }
+
+    #[test]
+    fn anthropic_body_has_only_accepted_parameters() {
+        let provider = keyed("anthropic", "");
+        let prompt = provider.user("hi");
+        let tools = [json!({"name":"t","description":"d","inputSchema":{"type":"object"}})];
+        assert_eq!(
+            provider.anthropic_body("sys", &[&prompt], &tools, 512),
+            json!({"model":"claude-sonnet-5-6","system":"sys","max_tokens":512,
+                "messages":[{"role":"user","content":"hi"}],
+                "tools":[{"name":"t","description":"d","input_schema":{"type":"object"}}]})
+        );
+    }
+
+    #[test]
+    fn anthropic_replays_thinking_unchanged_within_the_current_turn_only() {
+        let provider = keyed("anthropic", "");
+        let round = |id: &str| {
+            let content = json!([
+                {"type":"thinking","thinking":"","signature":format!("sig-{id}")},
+                {"type":"tool_use","id":id,"name":"t","input":{}}
+            ]);
+            let reply = provider
+                .decode(json!({"stop_reason":"tool_use","content":content,"usage":{"output_tokens":3}}), 0)
+                .unwrap();
+            assert_eq!(reply.message["content"], content);
+            let results = provider.results(&reply.calls, vec![json!({"ok":true})]);
+            [reply.message, results[0].clone()]
+        };
+        let (first, second) = (provider.user("first"), provider.user("second"));
+        let (old, new) = (round("old"), round("new"));
+        let history = [&first, &old[0], &old[1], &second, &new[0], &new[1]];
+        let sent = provider.replay(&history);
+        assert_eq!(sent[1]["content"], json!([{"type":"tool_use","id":"old","name":"t","input":{}}]));
+        for i in [0, 2, 3, 4, 5] {
+            assert_eq!(&sent[i], history[i]);
+        }
+    }
+
+    /// Sends one request to a local OpenAI-compatible server and returns the messages it received.
+    fn messages_sent(model: &str, history: &[&Json]) -> Vec<Json> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let settings = AgentSettings {
+            provider: "openai".into(),
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: model.into(),
+            ..Default::default()
+        };
+        let server = std::thread::spawn(move || {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            let reply = json!({"choices":[{"message":{"role":"assistant","content":"ok"}}]}).to_string();
+            write!(
+                stream.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply.len(),
+                reply
+            )
+            .unwrap();
+            serde_json::from_slice::<Json>(&body).unwrap()
+        });
+        let provider = Provider::new(&settings, |_| None).unwrap();
+        assert_eq!(provider.complete("sys", history, &[], 512).unwrap().text, "ok");
+        server.join().unwrap()["messages"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn claude_over_openrouter_gets_reasoning_from_the_current_turn_only() {
+        let round = |id: &str| {
+            let calls = json!([{"id":id,"type":"function","function":{"name":"t","arguments":"{}"}}]);
+            [
+                json!({"role":"assistant","content":null,"tool_calls":calls,"reasoning":"why",
+                    "reasoning_details":[{"type":"reasoning.text","text":"why","signature":format!("sig-{id}")}]}),
+                json!({"role":"tool","tool_call_id":id,"name":"t","content":"{}"}),
+            ]
+        };
+        let (first, second) = (json!({"role":"user","content":"first"}), json!({"role":"user","content":"second"}));
+        let (old, new) = (round("old"), round("new"));
+        let history = [&first, &old[0], &old[1], &second, &new[0], &new[1]];
+
+        // The system prompt comes first.
+        let sent = messages_sent("anthropic/claude-sonnet-5.6", &history);
+        assert_eq!(sent[2], json!({"role":"assistant","content":null,"tool_calls":old[0]["tool_calls"]}));
+        for i in [0, 2, 3, 4, 5] {
+            assert_eq!(&sent[i + 1], history[i]);
+        }
+
+        let sent = messages_sent("deepseek/deepseek-v4", &history);
+        assert_eq!(sent[1..].iter().collect::<Vec<_>>(), history);
+    }
+
+    #[test]
+    fn anthropic_refusal_and_cut_off_replies_run_no_tools() {
+        let provider = keyed("anthropic", "");
+        let call = json!({"type":"tool_use","id":"a","name":"t","input":{}});
+        let refusal = json!({"stop_reason":"refusal","stop_details":{"category":"cyber"},"content":[call]});
+        assert!(provider.decode(refusal, 0).err().unwrap().to_string().contains("cyber"));
+
+        let thinking = json!({"type":"thinking","thinking":"","signature":"s"});
+        for content in [json!([thinking]), json!([thinking, call])] {
+            let cut = json!({"stop_reason":"max_tokens","content":content,"usage":{"output_tokens":9}});
+            let reply = provider.decode(cut, 0).unwrap();
+            assert!(reply.calls.is_empty());
+            assert!(reply.text.contains("agent.max_tokens"));
+            assert_eq!(reply.message["content"], json!([{"type":"text","text":reply.text}]));
+            assert_eq!(reply.usage, 9);
+        }
+
+        let partial = json!({"stop_reason":"max_tokens","content":[{"type":"text","text":"half"}]});
+        assert_eq!(provider.decode(partial, 0).unwrap().text, "half");
+    }
 
     #[test]
     fn deepseek_selects_its_official_model_and_credential_even_with_other_keys() {
