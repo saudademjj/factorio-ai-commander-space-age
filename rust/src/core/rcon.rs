@@ -894,11 +894,41 @@ mod tests {
 
     #[test]
     fn download_chunked_preserves_literal_tab_and_newline_only_chunks() {
-        // Build a valid JSON response whose pretty formatting contains a literal '\n' and '\t' across chunk boundaries.
+        // First verify send_once(raw_chunk=true) returns the exact literal bytes for
+        // newline-only, tab-only, and spaces-only chunks without normalizing them.
+        let (port, server) = start_fake_rcon(vec![
+            b"\n\n".to_vec(),
+            b"\n\r\n".to_vec(),
+            b"\t\r\n".to_vec(),
+            b"   \n".to_vec(),
+            b"  lead\n".to_vec(),
+            b"trail  \r\n".to_vec(),
+        ]);
+        let bridge = FactorioBridge::new(RconSettings {
+            host: "127.0.0.1".into(),
+            port,
+            password: "pw".into(),
+            empty_retries: 2,
+            ..Default::default()
+        });
+        {
+            let mut g = bridge.lock();
+            assert_eq!(bridge.send_once(&mut g, "{}", true).unwrap(), "\n");
+            assert_eq!(bridge.send_once(&mut g, "{}", true).unwrap(), "\n");
+            assert_eq!(bridge.send_once(&mut g, "{}", true).unwrap(), "\t");
+            assert_eq!(bridge.send_once(&mut g, "{}", true).unwrap(), "   ");
+            assert_eq!(bridge.send_once(&mut g, "{}", true).unwrap(), "  lead");
+            assert_eq!(bridge.send_once(&mut g, "{}", true).unwrap(), "trail  ");
+        }
+        bridge.close();
+        server.join().unwrap();
+        assert_eq!(bridge.stats().empty_retries, 0);
+
+        // Also verify end-to-end download_chunked succeeds across literal newline/tab/space chunks.
         let p1 = "{\"ok\":true,\"data\":{\"v\":1}";
-        let p2 = "\n"; // line-break-only chunk -> "\n\n" on the wire
-        let p3 = "\t"; // tab-only chunk -> "\t\r\n" on the wire
-        let p4 = "   "; // spaces-only chunk -> "   \n" on the wire
+        let p2 = "\n";
+        let p3 = "\t";
+        let p4 = "   ";
         let p5 = "}";
         let full_len = p1.len() + p2.len() + p3.len() + p4.len() + p5.len();
         let header = json!({
