@@ -332,6 +332,19 @@
           ],
           "description": "[create_district] 自动选址时总线原点往东要留的空地格数（不能和 origin_x、origin_y 同填；plan_factory 报放不下时会给出建议值）"
          },
+         "depth": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 120
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[create_district] 自动选址时总线原点往南要留的空地格数（不能和 origin_x、origin_y 同填；plan_factory 报放不下时会给出建议值）"
+         },
          "initial_lanes": {
           "anyOf": [
            {
@@ -379,7 +392,7 @@
        }
       ],
       "default": null,
-      "description": "按 action 严格校验（未知键报错，*必填）：switch_surface={}; list_districts={}; create_district={bus_id?, origin_x?, origin_y?, width?, initial_lanes?, belt?}; switch_district={bus_id?}; init_bus={origin_x?, origin_y?, initial_lanes?, supply?, belt?}"
+      "description": "按 action 严格校验（未知键报错，*必填）：switch_surface={}; list_districts={}; create_district={bus_id?, origin_x?, origin_y?, width?, depth?, initial_lanes?, belt?}; switch_district={bus_id?}; init_bus={origin_x?, origin_y?, initial_lanes?, supply?, belt?}"
      }
     },
     "required": [

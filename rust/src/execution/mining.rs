@@ -689,7 +689,7 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
                 if !unpowered_poles.is_empty() {
                     let linked = super::power::link_anchors(&scoped, mode, 256.0, &unpowered_poles)?;
                     let ok = linked["ok"] == true;
-                    if !ok {
+                    if !ok || linked["power_state"] == "separate_grids" {
                         power_link_failed.insert(did.clone());
                     }
                     if ok {

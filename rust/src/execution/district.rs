@@ -374,7 +374,7 @@ pub(crate) fn init(
     supply: &IndexMap<String, f64>,
     belt: Option<&str>,
 ) -> Result<Json> {
-    init_sized(ctx, origin, lanes, supply, belt, None)
+    init_sized(ctx, origin, lanes, supply, belt, None, None)
 }
 
 /// `init` that only accepts a site with `width` free tiles east of the bus origin.
@@ -385,6 +385,7 @@ pub(crate) fn init_sized(
     supply: &IndexMap<String, f64>,
     belt: Option<&str>,
     width: Option<i64>,
+    depth: Option<i64>,
 ) -> Result<Json> {
     let store = store(ctx)?;
     let surface = ctx.surface();
@@ -403,9 +404,17 @@ pub(crate) fn init_sized(
     if origin.is_some() && planned.is_some() && origin != planned {
         return Err(Error::Command(format!("工业区 {id} 已规划在 {planned:?}，指定位置与规划不符")));
     }
+    if planned.is_some() {
+        let reserved = crate::logistics::reserve::width(&id);
+        if width.is_some_and(|width| width > reserved) || depth.is_some_and(|depth| depth > 60) {
+            return Err(Error::Command(format!(
+                "工业区 {id} 的规划用地宽 {reserved} 格、深 60 格，放不下要求的 width 或 depth，请把计划拆小"
+            )));
+        }
+    }
     let (x, y) = match origin.or(planned) {
         Some(origin) => origin,
-        None => auto_origin(ctx, store, &surface, &id, width)?,
+        None => auto_origin(ctx, store, &surface, &id, width, depth)?,
     };
     let planet = canonical_planet(&surface);
     let slot_gap = if matches!(planet.as_str(), "fulgora" | "vulcanus") { 2 } else { 4 };
@@ -449,7 +458,7 @@ fn projected_width(id: &str, current: i64) -> i64 {
 }
 
 fn auto_origin(
-    ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &str, width: Option<i64>,
+    ctx: &LogisticsContext, store: &WorldStore, surface: &str, id: &str, width: Option<i64>, depth: Option<i64>,
 ) -> Result<Tile> {
     let (zones, _) = ctx.zones()?;
     let (x, y) = zones
@@ -537,12 +546,17 @@ fn auto_origin(
         ],
     };
     let sized;
-    let sizes = match width {
-        None => sizes,
-        Some(width) => {
+    let sizes = match (width, depth) {
+        (None, None) => sizes,
+        (width, depth) => {
             let mut strips = Vec::new();
-            for &(_, north, south, allow_ore) in sizes {
-                let strip = (width as usize, north, south, allow_ore);
+            for &(default, north, south, allow_ore) in sizes {
+                let south = depth.map_or(south, |depth| south.max(depth as usize));
+                let strip = (width.map_or(default, |width| width as usize), north, south, allow_ore);
+                // A plan that states its depth is a whole factory, whose lanes need room as well.
+                if depth.is_some() && north < 20 {
+                    continue;
+                }
                 if !strips.contains(&strip) {
                     strips.push(strip);
                 }
@@ -561,6 +575,7 @@ fn auto_origin(
     };
     let can_overlay_ice = planet == "aquilo" && ctx.tech().recipe_enabled("concrete");
     let mut fallback = None;
+    let mut widest = None;
     for &size in windows {
         let (x, y) = (center.0 - size / 2, center.1 - size / 2);
         let mut grid = ctx.scan_grid(x, y, x + size, y + size)?;
@@ -592,13 +607,32 @@ fn auto_origin(
                 break;
             }
         }
+        widest = Some(grid);
     }
     if let Some((_, at)) = fallback {
         return Ok(at);
     }
+    // No clear ground of the asked size, but cliffs only cost explosives. Modules may have
+    // to skip past some of them, so a site with the room for that comes first.
+    if let Some(grid) = widest.filter(|_| {
+        width.is_some() && planet == "vulcanus" && ctx.tech().recipe_enabled("cliff-explosives")
+    }) {
+        let cliffs = cell_sums(&grid, |cell| cell == b'X');
+        for spare in [MAX_DETOUR, 0] {
+            for &(w, n, s, _) in sizes {
+                let w = w + spare as usize;
+                let lease_w = initial_bus_width(surface).max(w as i64 + 12);
+                let free = |c| is_free_ch(c) || c == b'X';
+                if let Some(at) = best_site(&grid, center, (w, n, s), &obstacles, lease_w, free, Some(&cliffs)) {
+                    return Ok(at);
+                }
+            }
+        }
+    }
     if let Some(width) = width {
+        let depth = depth.map(|depth| format!("、{depth} 格深")).unwrap_or_default();
         return Err(Error::Command(format!(
-            "在 ({}, {}) 附近找不到连续 {width} 格宽的空地，请减小 width 或把计划拆小", center.0, center.1
+            "在 ({}, {}) 附近找不到连续 {width} 格宽{depth}的空地，请减小 width 或把计划拆小", center.0, center.1
         )));
     }
     if project {
@@ -673,24 +707,47 @@ fn nearest_site_matching(
     lease_width: i64,
     cell_free: impl Fn(u8) -> bool,
 ) -> Option<Tile> {
+    best_site(grid, center, (width, north, south), obstacles, lease_width, cell_free, None)
+}
+
+/// Sums of the matching cells above and left of each corner.
+fn cell_sums(grid: &Grid, matches: impl Fn(u8) -> bool) -> Vec<u32> {
+    let stride = grid.w + 1;
+    let mut sums = vec![0u32; stride * (grid.h + 1)];
+    for (y, row) in grid.cells.chunks_exact(grid.w).enumerate() {
+        let mut count = 0;
+        for (x, &cell) in row.iter().enumerate() {
+            count += u32::from(matches(cell));
+            sums[(y + 1) * stride + x + 1] = sums[y * stride + x + 1] + count;
+        }
+    }
+    sums
+}
+
+/// The nearest free site. With `cliffs`, each cliff tile in it counts as two tiles of distance.
+fn best_site(
+    grid: &Grid,
+    center: Tile,
+    (width, north, south): (usize, usize, usize),
+    obstacles: &[BoxI],
+    lease_width: i64,
+    cell_free: impl Fn(u8) -> bool,
+    cliffs: Option<&[u32]>,
+) -> Option<Tile> {
     let height = north.saturating_add(south);
     if grid.w == 0 || grid.h == 0 || grid.h < height || grid.w < width {
         return None;
     }
     let stride = grid.w + 1;
-    let mut blocked = vec![0u32; stride * (grid.h + 1)];
-    for (y, row) in grid.cells.chunks_exact(grid.w).enumerate() {
-        let mut count = 0;
-        for (x, &cell) in row.iter().enumerate() {
-            count += u32::from(!cell_free(cell));
-            blocked[(y + 1) * stride + x + 1] = blocked[y * stride + x + 1] + count;
-        }
-    }
+    let blocked = cell_sums(grid, |cell| !cell_free(cell));
     let mut best = None;
     for y in (0..=grid.h - height).step_by(2) {
         for x in (0..=grid.w - width).step_by(2) {
-            let at = |x, y| blocked[y * stride + x];
-            if at(x + width, y + height) + at(x, y) != at(x + width, y) + at(x, y + height) {
+            let inside = |sums: &[u32]| {
+                let at = |x, y| sums[y * stride + x];
+                at(x + width, y + height) + at(x, y) - at(x + width, y) - at(x, y + height)
+            };
+            if inside(&blocked) != 0 {
                 continue;
             }
             let (bx, by) = (grid.x0 + x as i64, grid.y0 + (y + north) as i64);
@@ -698,7 +755,8 @@ fn nearest_site_matching(
             if obstacles.iter().any(|b| b.overlaps(&lease)) {
                 continue;
             }
-            let score = (bx + width as i64 / 2 - center.0).pow(2) + (by - center.1).pow(2);
+            let distance = (bx + width as i64 / 2 - center.0).pow(2) + (by - center.1).pow(2);
+            let score = (distance as f64).sqrt() + 2.0 * f64::from(cliffs.map_or(0, inside));
             if best.is_none_or(|(distance, _)| score < distance) {
                 best = Some((score, (bx, by)));
             }
@@ -996,6 +1054,23 @@ mod tests {
     }
 
     #[test]
+    fn blasted_site_avoids_dense_cliffs() {
+        let mut grid = Grid::new(0, 0, 100, 200);
+        grid.cells.fill(b'.');
+        for x in (0..100).step_by(4) {
+            for y in 0..60 {
+                grid.cells[y * 100 + x] = b'X';
+            }
+        }
+        grid.cells[150 * 100 + 50] = b'X';
+        let free = |c| is_free_ch(c) || c == b'X';
+        let cliffs = cell_sums(&grid, |cell| cell == b'X');
+        let near = best_site(&grid, (50, 20), (100, 10, 10), &[], 100, free, None).unwrap();
+        let sparse = best_site(&grid, (50, 20), (100, 10, 10), &[], 100, free, Some(&cliffs)).unwrap();
+        assert_eq!((near.1, sparse.1), (20, 70), "the cliffs end at y=60");
+    }
+
+    #[test]
     fn nearest_site_wide_corridor_skips_narrow_shore_and_overlapping_district() {
         // 700x280 dry map with an eastern lake blocking y=200..280 at x=169..400,
         // and an existing district blocking x=300..500 at y=0..70 -> a wide 560-tile
@@ -1058,7 +1133,9 @@ mod tests {
     #[test]
     fn vulcanus_auto_origin_prefers_wide_plain_over_narrow_512_pocket() {
         use std::sync::{Arc, RwLock};
-        struct VulcanusSiteMockBridge;
+        struct VulcanusSiteMockBridge {
+            cliff: bool,
+        }
         impl crate::core::Bridge for VulcanusSiteMockBridge {
             fn call(&self, cmd: &str, args: Json) -> Result<Json> {
                 match cmd {
@@ -1078,7 +1155,11 @@ mod tests {
                                 // is a wide 360+ dry plain visible in the 768/1024 window.
                                 let in_narrow_pocket = (-60..80).contains(&x) && (-40..40).contains(&y);
                                 let in_wide_plain = (-200..200).contains(&x) && (-380..-260).contains(&y);
-                                row.push(if in_narrow_pocket || in_wide_plain { '.' } else { 'L' });
+                                row.push(match in_narrow_pocket || in_wide_plain {
+                                    true if self.cliff && in_wide_plain && (0..3).contains(&x) => 'X',
+                                    true => '.',
+                                    false => 'L',
+                                });
                             }
                             rows.push(row);
                         }
@@ -1100,20 +1181,23 @@ mod tests {
             ..Default::default()
         }));
         let store = WorldStore::new(&dir, "vulcanus");
-        let perception = Arc::new(crate::perception::PerceptionEngine::new(
-            settings.clone(),
-            Arc::new(VulcanusSiteMockBridge),
-            Some(crate::rules::gamedata::bundled_space_age()),
-            Some(crate::rules::TechState::everything()),
-        ));
-        let ctx = LogisticsContext::new(settings, perception, Some(store), None, None);
-        let picked = auto_origin(&ctx, crate::execution::district::store(&ctx).unwrap(), "vulcanus", "bus-vulcanus-bootstrap", None).unwrap();
+        let context = |cliff, tech| {
+            let perception = Arc::new(crate::perception::PerceptionEngine::new(
+                settings.clone(),
+                Arc::new(VulcanusSiteMockBridge { cliff }),
+                Some(crate::rules::gamedata::bundled_space_age()),
+                Some(tech),
+            ));
+            LogisticsContext::new(settings.clone(), perception, Some(store.clone()), None, None)
+        };
+        let ctx = context(false, crate::rules::TechState::everything());
+        let picked = auto_origin(&ctx, crate::execution::district::store(&ctx).unwrap(), "vulcanus", "bus-vulcanus-bootstrap", None, None).unwrap();
         assert!(
             picked.1 <= -260 && picked.1 >= -380,
             "vulcanus must prefer the 360-wide plain over the 140-wide pocket in the 512 window: got {picked:?}"
         );
         let sized = |width| auto_origin(
-            &ctx, crate::execution::district::store(&ctx).unwrap(), "vulcanus", "bus-vulcanus-bootstrap", Some(width),
+            &ctx, crate::execution::district::store(&ctx).unwrap(), "vulcanus", "bus-vulcanus-bootstrap", Some(width), None,
         );
         assert!(picked.0 + 390 > 200, "the default site leaves less than 390 tiles: got {picked:?}");
         let wide = sized(390).unwrap();
@@ -1121,6 +1205,19 @@ mod tests {
             "all 390 tiles must lie in the plain: got {wide:?}");
         let error = sized(500).unwrap_err().to_string();
         assert!(error.contains("500"), "{error}");
+
+        let deep = |ctx: &LogisticsContext, depth| auto_origin(
+            ctx, crate::execution::district::store(ctx).unwrap(), "vulcanus", "bus-vulcanus-bootstrap", Some(390), Some(depth),
+        );
+        let (_, y) = deep(&ctx, 80).unwrap();
+        assert!(y - 20 >= -380 && y + 80 <= -260, "80 tiles south of the bus must lie in the plain: got {y}");
+        let error = deep(&ctx, 115).unwrap_err().to_string();
+        assert!(error.contains("115"), "{error}");
+
+        let blast = context(true, crate::rules::TechState::everything());
+        let (x, y) = deep(&blast, 40).unwrap();
+        assert!((-380..-260).contains(&y) && x >= -200 && x + 390 <= 200, "a cliff can be blown up: got {:?}", (x, y));
+        assert!(deep(&context(true, crate::rules::TechState::default()), 40).is_err(), "no explosives yet");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1178,7 +1275,7 @@ mod tests {
             Some(crate::rules::TechState::everything()),
         ));
         let ctx = LogisticsContext::new(settings, perception, Some(store), None, None);
-        let picked = auto_origin(&ctx, crate::execution::district::store(&ctx).unwrap(), "nauvis", "bus-main", None).unwrap();
+        let picked = auto_origin(&ctx, crate::execution::district::store(&ctx).unwrap(), "nauvis", "bus-main", None, None).unwrap();
         assert!(
             picked.0 >= -40 && picked.1 >= -40 && picked.1 <= 70,
             "bus-main must stay near starter power instead of jumping 380 tiles away: got {picked:?}"
