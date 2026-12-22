@@ -25,6 +25,13 @@ fn all_network_poles(net: &Json) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// Whether the pole centred at `(x, y)` is one of `anchors`. Anchors are recorded by the top
+/// left tile of a pole. For a 2x2 pole that is not the tile its centre falls in.
+fn is_anchor(anchors: &HashSet<Tile>, (x, y): (f64, f64)) -> bool {
+    let tile = |x: f64, y: f64| (x.floor() as i64, y.floor() as i64);
+    anchors.contains(&tile(x, y)) || anchors.contains(&tile(x - 0.5, y - 0.5))
+}
+
 fn connectable_network_poles(net: &Json) -> Vec<(f64, f64)> {
     let free: Vec<(f64, f64)> = net
         .list_of("poles")
@@ -183,7 +190,7 @@ pub(super) fn anchors_power_status(
         let touches_anchor = net.list_of("poles").iter().any(|p| {
             p[0].as_f64()
                 .zip(p[1].as_f64())
-                .is_some_and(|(x, y)| anchor_set.contains(&(x.floor() as i64, y.floor() as i64)))
+                .is_some_and(|at| is_anchor(&anchor_set, at))
         });
         if !touches_anchor {
             continue;
@@ -461,14 +468,13 @@ pub(super) fn plan_next_anchor_link(
     }
     let data = ctx.data();
     let pole_candidates = relay_pole_candidates(ctx, &data);
-    let tile = |(x, y): (f64, f64)| -> Tile { (x.floor() as i64, y.floor() as i64) };
     let mut last_reason = None;
     for net in networks
         .iter()
         .filter(|n| n.i64_or("gen_ready", 0) <= 0 || n.i64_or("starved", 0) > 0)
     {
         let all_from = all_network_poles(net);
-        if !all_from.iter().any(|&p| anchor_set.contains(&tile(p))) {
+        if !all_from.iter().any(|&p| is_anchor(&anchor_set, p)) {
             continue;
         }
         let from = connectable_network_poles(net);
@@ -547,8 +553,7 @@ fn link_selected(
                 && (anchors.is_some() || n.i64_or("gen_total", 0) == 0))
     }) {
         let all_from = all_network_poles(net);
-        let tile = |(x, y): (f64, f64)| -> Tile { (x.floor() as i64, y.floor() as i64) };
-        if anchors.is_some_and(|anchors| !all_from.iter().any(|&p| anchors.contains(&tile(p)))) {
+        if anchors.is_some_and(|anchors| !all_from.iter().any(|&p| is_anchor(anchors, p))) {
             continue;
         }
         let from = connectable_network_poles(net);
@@ -744,7 +749,6 @@ pub(super) fn merge_generator_grids(
         .bridge()
         .call("pole_networks", json!({"surface": surface}))?;
     let networks = view.list_of("networks");
-    let tile = |(x, y): (f64, f64)| -> Tile { (x.floor() as i64, y.floor() as i64) };
     let mut target_sources: Vec<(&Json, Vec<(f64, f64)>)> = Vec::new();
     let mut gen_nets: Vec<(&Json, Vec<(f64, f64)>)> = Vec::new();
     for net in networks {
@@ -752,8 +756,8 @@ pub(super) fn merge_generator_grids(
         if all_poles.is_empty() {
             continue;
         }
-        let touches_gen = all_poles.iter().any(|&p| gen_anchor_set.contains(&tile(p)));
-        let touches_dist = all_poles.iter().any(|&p| district_anchors.contains(&tile(p)));
+        let touches_gen = all_poles.iter().any(|&p| is_anchor(&gen_anchor_set, p));
+        let touches_dist = all_poles.iter().any(|&p| is_anchor(&district_anchors, p));
         let connectable = connectable_network_poles(net);
         if touches_dist {
             target_sources.push((net, connectable.clone()));
@@ -2382,10 +2386,11 @@ mod tests {
             .expect("bus has pole");
         // Put net 1 pole on the actual bus pole tile so district_pole_anchors matches net 1.
         let (bx, by) = bus_pole.center();
+        // A solar field stands on 2x2 substations, reported by the corner in their middle.
         let nets = json!({
             "networks": [
                 {"id": 1, "poles": [[bx, by]], "gen_ready": 14, "consumers": 200, "starved": 0},
-                {"id": 2, "poles": [[bx + 24.0, by]], "gen_ready": 40, "consumers": 10, "starved": 0}
+                {"id": 2, "poles": [[bx + 24.5, by + 0.5]], "gen_ready": 40, "consumers": 10, "starved": 0}
             ]
         });
         let bridge = Arc::new(RelayMockBridge::new(HashMap::new(), HashSet::new(), nets));
@@ -2401,7 +2406,9 @@ mod tests {
         let standard = link(&ctx, "instant", 400.0, false, true).unwrap();
         assert!(standard.list_of("links").is_empty(), "idle grids are untouched by standard link");
 
-        let gen_anchor = ((bx + 24.0).floor() as i64, by.floor() as i64);
+        let gen_anchor = crate::geometry::templates::base::Entity::new("substation", bx.floor() as i64 + 24, by.floor() as i64, 2, 2, 0);
+        assert_eq!(gen_anchor.center(), (bx + 24.5, by + 0.5));
+        let gen_anchor = gen_anchor.tile();
         let merged = merge_generator_grids(&ctx, "instant", 512.0, &[gen_anchor]).unwrap();
         assert_eq!(merged["ok"], true, "merge failed: {merged}");
         assert_eq!(merged["power_state"], "merged");
