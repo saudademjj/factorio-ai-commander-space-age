@@ -20,6 +20,8 @@ use std::sync::OnceLock;
 
 pub const DEEPSEEK_API_URL: &str = "https://api.deepseek.com";
 pub const DEEPSEEK_DEFAULT_MODEL: &str = "deepseek-flash";
+/// Upper bound in seconds that fits signed 32-bit millisecond timer / socket APIs on all platforms.
+pub(crate) const MAX_DURATION_SECS: u64 = 2_147_483;
 
 pub fn repo_root() -> PathBuf {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -490,7 +492,12 @@ fn need_positive_duration_s(v: &Value, loc: &str) -> Result<f64> {
     if !secs.is_finite() || secs <= 0.0 {
         return Err(verr(loc, "Input should be greater than 0"));
     }
-    if std::time::Duration::try_from_secs_f64(secs).is_err() {
+    let dur = std::time::Duration::try_from_secs_f64(secs)
+        .map_err(|_| verr(loc, "Input duration is out of supported range"))?;
+    if dur.is_zero() {
+        return Err(verr(loc, "Input should be greater than 0"));
+    }
+    if dur > std::time::Duration::from_secs(MAX_DURATION_SECS) {
         return Err(verr(loc, "Input duration is out of supported range"));
     }
     Ok(secs)
@@ -500,7 +507,9 @@ fn need_non_negative_duration_s(v: &Value, loc: &str) -> Result<f64> {
     if !secs.is_finite() || secs < 0.0 {
         return Err(verr(loc, "Input should be greater than or equal to 0"));
     }
-    if std::time::Duration::try_from_secs_f64(secs).is_err() {
+    let dur = std::time::Duration::try_from_secs_f64(secs)
+        .map_err(|_| verr(loc, "Input duration is out of supported range"))?;
+    if dur > std::time::Duration::from_secs(MAX_DURATION_SECS) {
         return Err(verr(loc, "Input duration is out of supported range"));
     }
     Ok(secs)
@@ -802,17 +811,26 @@ mod tests {
     fn validates_timeout_and_duration_bounds() {
         for bad in [
             json!({"agent": {"timeout_s": 0.0}}),
+            json!({"agent": {"timeout_s": 1e-12}}),
             json!({"agent": {"timeout_s": -5.0}}),
+            json!({"agent": {"timeout_s": 1e10}}),
             json!({"agent": {"timeout_s": 1e30}}),
             json!({"rcon": {"connect_timeout_s": 0.0}}),
+            json!({"rcon": {"connect_timeout_s": 1e-12}}),
+            json!({"rcon": {"connect_timeout_s": 1e10}}),
             json!({"rcon": {"connect_timeout_s": 1e30}}),
             json!({"rcon": {"timeout_s": -1.0}}),
+            json!({"rcon": {"timeout_s": 1e-12}}),
+            json!({"rcon": {"timeout_s": 1e10}}),
             json!({"rcon": {"timeout_s": 1e30}}),
             json!({"rcon": {"reconnect_max_backoff_s": 0.0}}),
+            json!({"rcon": {"reconnect_max_backoff_s": 1e-12}}),
             json!({"rcon": {"reconnect_max_backoff_s": 1e30}}),
             json!({"watch": {"poll_interval_s": 0.0}}),
+            json!({"watch": {"poll_interval_s": 1e-12}}),
             json!({"watch": {"poll_interval_s": 1e30}}),
             json!({"watch": {"missing_materials_rewake_s": -0.1}}),
+            json!({"watch": {"missing_materials_rewake_s": 1e10}}),
             json!({"watch": {"missing_materials_rewake_s": 1e30}}),
         ] {
             assert!(

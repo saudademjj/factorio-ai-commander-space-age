@@ -225,7 +225,9 @@ impl Provider {
             return Err(Error::Value("无效的 agent.timeout_s".into()));
         }
         let timeout = Duration::try_from_secs_f64(cfg.timeout_s)
-            .map_err(|_| Error::Value("无效的 agent.timeout_s".into()))?;
+            .ok()
+            .filter(|d| !d.is_zero() && *d <= Duration::from_secs(crate::core::config::MAX_DURATION_SECS))
+            .ok_or_else(|| Error::Value("无效的 agent.timeout_s".into()))?;
         Ok(Self {
             protocol,
             endpoint,
@@ -519,7 +521,7 @@ mod tests {
 
     #[test]
     fn rejects_non_positive_or_overflowing_agent_timeout() {
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e30] {
+        for bad in [0.0, 1e-12, -1.0, f64::NAN, f64::INFINITY, 1e10, 1e30] {
             let settings = AgentSettings {
                 provider: "openai".into(),
                 base_url: "http://127.0.0.1:11434/v1".into(),
