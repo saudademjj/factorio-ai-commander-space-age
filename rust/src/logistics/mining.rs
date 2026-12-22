@@ -410,6 +410,47 @@ fn xy(v: Option<&Json>) -> Option<(f64, f64)> {
     }
 }
 
+/// What surrounds a pole that has to move.
+struct PoleSite<'a> {
+    supply: f64,
+    wire: f64,
+    neighbours: Vec<(f64, f64, f64)>,
+    consumers: Vec<Box4>,
+    others: Vec<(f64, f64, f64)>,
+    free: &'a dyn Fn(Tile) -> bool,
+}
+
+/// A line with a pole every 7 tiles leaves a 7.5-tile wire almost no slack, so a belt along the
+/// pole's column can take every tile it could move to. A pole on each side of the belt still works.
+#[allow(clippy::too_many_arguments)]
+fn pick_pole_pair(
+    old: Tile,
+    supply: f64,
+    wire: f64,
+    neighbours: &[(f64, f64, f64)],
+    consumers: &[Box4],
+    others: &[(f64, f64, f64)],
+    blocked: &HashSet<Tile>,
+    free: &dyn Fn(Tile) -> bool,
+    radius: i64,
+) -> Option<(Tile, Tile)> {
+    let mut firsts: Vec<Tile> = (-radius..=radius)
+        .flat_map(|dx| (-radius..=radius).map(move |dy| (old.0 + dx, old.1 + dy)))
+        .filter(|t| *t != old && !blocked.contains(t) && free(*t))
+        .collect();
+    firsts.sort_by_key(|t| ((t.0 - old.0).abs() + (t.1 - old.1).abs(), *t));
+    firsts.into_iter().find_map(|first| {
+        let (x, y) = (first.0 as f64 + 0.5, first.1 as f64 + 0.5);
+        let mut near = neighbours.to_vec();
+        near.push((x, y, wire));
+        let mut all = others.to_vec();
+        all.push((x, y, supply));
+        let mut taken = blocked.clone();
+        taken.insert(first);
+        pick_pole_spot(old, supply, wire, &near, consumers, &all, &taken, free, radius).map(|second| (first, second))
+    })
+}
+
 /// 给挡在进料口必经格上的自家 1×1 电杆找个新位置（邻杆仍连成一张网、原供电设备仍有电），找不到返回 None。
 pub fn pick_pole_spot(
     old: Tile,
@@ -3490,6 +3531,25 @@ impl Supplier {
     // ---- 预检冲突的处理（挡口的自家电杆、成片悬崖、同一个口反复失败）----
 
     fn pole_spot(&self, name: &str, old: Tile, blocked: &HashSet<Tile>) -> Result<Option<Tile>> {
+        self.with_pole_site(name, old, |s| {
+            pick_pole_spot(old, s.supply, s.wire, &s.neighbours, &s.consumers, &s.others, blocked, s.free, POLE_MOVE_RADIUS)
+        })
+    }
+
+    /// Two poles that take over from `old` where no single tile can. `moved` maps poles of the
+    /// same change to their new places.
+    pub(crate) fn pole_pair(&self, name: &str, old: Tile, blocked: &HashSet<Tile>, moved: &IndexMap<Tile, Entity>) -> Result<Option<(Tile, Tile)>> {
+        self.with_pole_site(name, old, |s| {
+            for pole in s.neighbours.iter_mut().chain(s.others.iter_mut()) {
+                if let Some(new) = moved.get(&(pole.0.floor() as i64, pole.1.floor() as i64)) {
+                    (pole.0, pole.1) = new.center();
+                }
+            }
+            pick_pole_pair(old, s.supply, s.wire, &s.neighbours, &s.consumers, &s.others, blocked, s.free, POLE_MOVE_RADIUS)
+        })
+    }
+
+    fn with_pole_site<T>(&self, name: &str, old: Tile, pick: impl FnOnce(&mut PoleSite) -> Option<T>) -> Result<Option<T>> {
         let data = self.data();
         let Some(spec) = data.poles.get(name) else { return Ok(None) };
         if spec.size != (1, 1) {
@@ -3526,7 +3586,7 @@ impl Supplier {
         }
         let r = POLE_MOVE_RADIUS;
         let g = self.scan_grid_cached(old.0 - r - 1, old.1 - r - 1, old.0 + r + 2, old.1 + r + 2)?;
-        Ok(pick_pole_spot(old, spec.supply_distance, reach, &neighbours, &consumers, &others, blocked, &|t| is_free_ch(g.at(t)), POLE_MOVE_RADIUS))
+        Ok(pick(&mut PoleSite { supply: spec.supply_distance, wire: reach, neighbours, consumers, others, free: &|t| is_free_ch(g.at(t)) }))
     }
 
     /// 冲突点周围整段悬崖（外包框外再让 CLIFF_PAD 格）。
@@ -5380,6 +5440,21 @@ mod tests {
             pick_pole_spot(old, 2.5, 7.5, &neighbours, &[], &[], &blocked, &free, POLE_MOVE_RADIUS),
             Some((384, -116))
         );
+    }
+
+    #[test]
+    fn a_pole_under_a_crossing_belt_becomes_two() {
+        // Poles every 7 tiles along y = -167; a belt comes down the column of the middle one.
+        let old = (-389, -167);
+        let line = [(-395.5, -166.5, 7.5), (-381.5, -166.5, 7.5)];
+        let belt: HashSet<Tile> = (-172..-160).map(|y| (-389, y)).collect();
+        assert_eq!(pick_pole_spot(old, 2.5, 7.5, &line, &[], &[], &belt, &|_| true, POLE_MOVE_RADIUS), None);
+        let (a, b) = pick_pole_pair(old, 2.5, 7.5, &line, &[], &[], &belt, &|_| true, POLE_MOVE_RADIUS).unwrap();
+        assert!(!belt.contains(&a) && !belt.contains(&b) && a != b);
+        let (west, east) = if a.0 < b.0 { (a, b) } else { (b, a) };
+        assert!(dist_i((-396, -167), west) <= 7.5 && dist_i(west, east) <= 7.5 && dist_i(east, (-382, -167)) <= 7.5);
+        // Nothing to stand on beside the belt: still no answer.
+        assert_eq!(pick_pole_pair(old, 2.5, 7.5, &line, &[], &[], &belt, &|_| false, POLE_MOVE_RADIUS), None);
     }
 
     #[test]
