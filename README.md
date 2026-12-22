@@ -22,10 +22,18 @@
 
 Type `@ai build 30/min red science` in game chat, or connect from Claude Code, Cursor, or any other MCP client. An in-game engineer works out the ratios, routes the belts, and places the machines without cheats. Everything ships as native Rust binaries (`fai`, `fai-mcp`, and a few helpers) plus the `factorio_ai_bridge` Lua mod, with no runtime to install.
 
+<div align="center">
+
+<img src="docs/assets/compact-red-science.webp" alt="Time-lapse of the AI engineer building a compact red science line beside an iron ore field, then the finished line feeding four labs" width="100%" />
+
+<sub>v0.3.0 on an empty map, built by the AI from one chat message: about 48 minutes of game time sped up, then the finished line at normal speed. Lab research was queued by hand.</sub>
+
+</div>
+
 ## What's new in v0.3.0
 
 - **Districts planned together.** Blue science, military and orbital districts on Nauvis are planned as a group before the first one is built. Sites are priced by surveyed ore, water and crude oil routes, and each pending district is planned again before construction starts.
-- **A compact start.** `@ai build 30/min red science` on a fresh map builds a small line next to the ore, keeps it fueled, and can take it down once the main bus delivers red science.
+- **A compact start.** Ask for a compact line, for example `@ai build a compact 30/min red science line`, and the AI builds a small one next to the ore, keeps it fueled, and can take it down once the main bus delivers red science.
 - **Electric smelting.** New smelting lines use electric furnaces once they are researched and the grid can carry them. Existing coal lines can be rebuilt in place.
 - **Repairs on other planets.** Lab spoilage, surplus stone on Vulcanus and stalled recycling loops on Fulgora can be cleared, and freighters check their supplies before departure.
 

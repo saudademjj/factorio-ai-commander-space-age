@@ -28,6 +28,16 @@ Practical prompts for in-game chat (`@ai ...`) and MCP clients, organized by pro
 
 - **Check beforehand**: verify iron and copper plate output is enough (ask `@ai check ratios for 30/min red and green science` first to run `calc_ratio` without placing anything). Start with `ghost` mode if you want to preview the footprint.
 
+For a small first line beside the ore, before there is a main bus, say so in the request:
+
+```text
+@ai build a compact 30/min red science line
+```
+
+![Time-lapse of a compact red science line being built beside an iron ore field, then running at normal speed](assets/compact-red-science.webp)
+
+Without "compact", the same request may produce a larger line fed from a main bus.
+
 ### 3. Complete a trigger technology without cheats
 
 ```text
