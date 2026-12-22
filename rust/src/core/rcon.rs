@@ -570,10 +570,17 @@ impl FactorioBridge {
     fn send_once(&self, g: &mut Inner, request_json: &str) -> Result<String> {
         let command = self.encode_command(request_json);
         let retries = self.settings.empty_retries;
+        // 命令一旦发出过，之后重连失败也说明不了游戏没执行。
+        let mut sent = false;
         for attempt in 0..=retries {
             let mut body = None;
             for conn_try in 0..2 {
-                self.ensure_connected(g)?;
+                self.ensure_connected(g).map_err(|e| match e {
+                    Error::Rcon(m) if !sent => Error::RconConnect(m),
+                    Error::RconAuth(m) if sent => Error::Rcon(m),
+                    e => e,
+                })?;
+                sent = true;
                 let t0 = Instant::now();
                 let response = g.conn.execute(&command);
                 let dt = t0.elapsed().as_secs_f64();
@@ -655,7 +662,11 @@ impl FactorioBridge {
             self.upload_chunked(&mut g, &rid, &body)?
         };
         if let Some((id, parts, bytes)) = resp.chunked.clone() {
-            resp = self.download_chunked(&mut g, &rid, &id, parts, bytes)?;
+            // 游戏已经执行过请求，此后断线不能再报成“从未发出”。
+            resp = self.download_chunked(&mut g, &rid, &id, parts, bytes).map_err(|e| match e {
+                Error::RconConnect(m) | Error::RconAuth(m) => Error::Rcon(m),
+                e => e,
+            })?;
         }
         drop(g);
         if let Some(r) = &resp.rid {

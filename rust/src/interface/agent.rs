@@ -49,7 +49,9 @@ const MAX_PLAYER_GOALS: usize = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChatDelivery {
     Sent,
+    /// The game did not print it, so it may be sent again.
     Skipped,
+    /// The command went out but no usable reply came back.
     Uncertain,
 }
 
@@ -470,12 +472,21 @@ impl Session {
                 self.last_chat = message;
                 (result, ChatDelivery::Uncertain)
             }
-            Err(err @ (Error::Command(_) | Error::Value(_) | Error::Key(_) | Error::Type(_))) => {
-                (super::tools::error(err), ChatDelivery::Skipped)
-            }
             Err(err) => {
-                self.last_chat = message;
-                (super::tools::error(err), ChatDelivery::Uncertain)
+                let unsent = match &err {
+                    Error::Command(_) | Error::Value(_) | Error::Key(_) | Error::Type(_) => true,
+                    Error::RconConnect(_) | Error::RconAuth(_) => true,
+                    // The mod itself answered that the command failed.
+                    Error::Bridge { cmd, .. } => cmd == "chat_reply",
+                    _ => false,
+                };
+                let delivery = if unsent {
+                    ChatDelivery::Skipped
+                } else {
+                    self.last_chat = message;
+                    ChatDelivery::Uncertain
+                };
+                (super::tools::error(err), delivery)
             }
         }
     }
@@ -1075,6 +1086,67 @@ mod tests {
         );
         assert!(tool_results[0].get("sent").is_none());
         assert_eq!(tool_results[1]["sent"], false);
+    }
+
+    /// Sends "全新消息" to a one-connection RCON server that fails in the given way.
+    /// Returns the error, the delivery, and the message kept for deduplication.
+    fn failed_chat(failure: &'static str) -> (String, super::ChatDelivery, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rt = make_test_runtime(listener.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            if failure == "refused" {
+                return;
+            }
+            let mut sock = listener.accept().unwrap().0;
+            // Later connections are refused.
+            drop(listener);
+            let mut header = [0u8; 4];
+            while sock.read_exact(&mut header).is_ok() {
+                let mut data = vec![0u8; i32::from_le_bytes(header) as usize];
+                sock.read_exact(&mut data).unwrap();
+                let auth = data[4] == 3;
+                if !auth && failure == "lost" {
+                    return;
+                }
+                let id = if failure == "password" { [0xff; 4] } else { [data[0], data[1], data[2], data[3]] };
+                let body: &[u8] = if auth { b"" } else { br#"{"ok":false,"err":"rejected"}"# };
+                let mut out = ((body.len() + 10) as i32).to_le_bytes().to_vec();
+                out.extend_from_slice(&id);
+                out.extend_from_slice(&(if auth { 2i32 } else { 0 }).to_le_bytes());
+                out.extend_from_slice(body);
+                out.extend_from_slice(&[0, 0]);
+                sock.write_all(&out).unwrap();
+            }
+        });
+        if failure == "refused" {
+            server.join().unwrap();
+        }
+        let (base_url, _llm) = spawn_scripted_llm(vec![]);
+        let mut session = make_test_session(base_url, "上一条消息");
+        let (result, delivery) = session.send_chat(&rt, "全新消息");
+        (result["error"].as_str().unwrap().into(), delivery, session.last_chat)
+    }
+
+    #[test]
+    fn chat_that_never_reached_the_game_can_be_sent_again() {
+        for (failure, expected) in [
+            ("refused", "RconError: 连不上 RCON"),
+            ("password", "RconAuthError: "),
+            ("rejected", "BridgeError: chat_reply: rejected"),
+        ] {
+            let (error, delivery, last_chat) = failed_chat(failure);
+            assert!(error.starts_with(expected), "{failure}: {error}");
+            assert_eq!(delivery, super::ChatDelivery::Skipped, "{failure}");
+            assert_eq!(last_chat, "上一条消息", "{failure}");
+        }
+    }
+
+    #[test]
+    fn chat_stays_uncertain_when_reconnecting_fails_after_sending() {
+        let (error, delivery, last_chat) = failed_chat("lost");
+        assert!(error.starts_with("RconError: 连不上 RCON"), "{error}");
+        assert_eq!(delivery, super::ChatDelivery::Uncertain);
+        assert_eq!(last_chat, "全新消息");
     }
 
     #[test]
