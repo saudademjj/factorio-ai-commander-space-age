@@ -5,12 +5,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Space Age campaign build `fixed-v113` (2026-12-17)
+## [0.3.0] - 2026-12-23
 
-- Freighters check supplies before departure and can borrow stock reserved for other ships parked at the same home planet.
-- `plan_logistics` with `kind="check_mines"` checks the current district in detail and reports depleted or underperforming mines elsewhere. Set `spec.all=true` for a full check across districts. With `repair=true`, this also expands the repair scope.
-- Repairs clear lab spoilage, drain surplus stone into lava on Vulcanus and unblock scrap recycling loops on Fulgora.
-- The campaign reached the end of stage 14 on this source snapshot. See the [campaign notes](README.md) for the four experimental branches and their playtest limits.
+This release brings joint planning of Nauvis districts, a compact red science start, electric smelting, and the repairs made while playing the first 14 of 16 Space Age campaign stages.
+
+### Upgrading from 0.2.1
+
+- Replace the program and the mod together. The mod is now `factorio_ai_bridge` 0.2.8, and the Windows launcher refuses to connect to a server that still runs 0.2.7. Run `fai setup`, or put `factorio_ai_bridge_0.2.8.zip` in the `mods` folder. Either way, delete any `factorio_ai_bridge_0.2.7.zip` left there. In multiplayer, every player needs the same mod version.
+- Back up the save and the `server/` folder first.
 
 ### Added
 
@@ -22,10 +24,14 @@ All notable changes to this project are documented here. The format follows
 - Nauvis blue-science, military and orbital districts are now planned together before the first of them is leased. Demand is forecast from the research, silo and depot inputs. Sites are ranked by material flow times distance, including detours around other planned districts, by the capacity of the oil field each district is assigned, and by width. The plan is kept in the ledger and checked again before each district is built. If it no longer holds, the planner tries a single-district plan, then the nearest valid origin, and records why.
 - Before a district is reserved, its expansion is simulated with the same rule construction uses: the modules of every later batch must fit within the 64-tile detour limit around water and cliffs, and the bus lanes must not cross more than 4 tiles of open water before landfill.
 - Nauvis districts keep a soft reserve to the east. Supply belts and pipes route around planned districts, and a reserve is released when nothing needs it any more.
+- `plan_logistics` with `kind="check_mines"` checks the current district in detail and reports depleted or underperforming mines elsewhere. Set `spec.all=true` for a full check across districts. With `repair=true`, this also expands the repair scope.
+- [`docs/LLM_PROVIDERS.md`](https://github.com/saudademjj/factorio-ai-commander-space-age/blob/main/docs/LLM_PROVIDERS.md) covers setup for each LLM provider, token limits and switching between providers (#22 by [suirindo](https://github.com/suirindo), #29).
+- More unit tests for command-line argument parsing (#21 by [Aadithya-kl](https://github.com/Aadithya-kl)).
 - `cargo run --example site_plan` scores Nauvis sites offline from a ledger and a chunk survey, without connecting to the game.
 
 ### Changed
 
+- Freighters check supplies before departure and can borrow stock reserved for other ships parked at the same home planet.
 - Smelting plans use electric furnaces by default once they are researched and the grid has headroom for them, counting requested modules and beacons. The plan warns when its electric furnaces need more power than is spare. The tech state is refreshed before planning.
 - Both furnace columns of a smelting module can take ore and coal from one external inlet through a splitter, so one mine serves the module. Modules with beacons, heated rows, bus inputs, one column, or more input than one belt carries keep two inlets.
 - Mining supply keeps a pocket in front of every unfed external inlet, so poles, belts and drills no longer block the inlets of neighbouring lines.
@@ -47,6 +53,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Repairs clear lab spoilage, drain surplus stone into lava on Vulcanus and unblock scrap recycling loops on Fulgora.
 - Planning room checks no longer treat a pipeline that the program laid for another district as a wall: bus lanes jump it and modules go around it.
 - Retrofitting an output meter reserves the tiles of existing supply buildings first, so a matching pole already in place no longer stops the retrofit. The mod's placement check can report which planned entities already exist.
 - `space_ops` `plan_platform` stops before building anything when the silo's district cannot grow far enough for the supply lines, and names the next step.
@@ -79,6 +86,7 @@ First public version of the Rust implementation.
 - `docs/BENCHMARKS.md` and `bench/mcp-bench.sh`: startup time, memory and install size compared with the
   Python version, with steps to reproduce.
 
-[Unreleased]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/saudademjj/factorio-ai-commander-space-age/releases/tag/v0.2.0
