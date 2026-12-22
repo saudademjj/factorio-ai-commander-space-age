@@ -2213,6 +2213,7 @@ mod tests {
         (lava.rate, lava.target) = (125.0, Some("molten-iron".into()));
         assert_eq!(foundries_for_output(&lava, &data).unwrap(), 1);
         for (machines, rate, both) in [(2, 14.0, false), (2, 16.0, true), (3, 19.17, true), (4, 28.0, true)] {
+            let machines = foundries_for_output(&spec(machines, rate, fast), &data).unwrap();
             let layout = build_foundry_row(&spec(machines, rate, fast), &data).unwrap();
             assert!(layout.collisions().is_empty(), "{:?}", layout.collisions());
             let power = check_power(&layout, &data, &[]);

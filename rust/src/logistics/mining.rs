@@ -52,6 +52,10 @@ const MINE_LIFE_MIN_H: f64 = 2.0;
 const NEST_ROUTE_CLEAR: i64 = 36;
 pub const RESERVE_TRIES: usize = 3;
 pub const LOW_LIFE_H: f64 = 2.0;
+/// A line whose drills run dry is topped up once it would drop below this share of its load.
+const FADE_FLOOR: f64 = 0.95;
+/// Square side for ore queries: 40 x 40 tiles always fit the game's 2000 rows per answer.
+const ORE_SQUARE: i64 = 40;
 pub const GATE_REACH: f64 = 8.0;
 pub const TAP_DETOUR: (f64, f64) = (1.5, 20.0);
 pub const NEST_CLUSTERS: usize = 6;
@@ -186,10 +190,9 @@ fn inspect_mining_area_purity(
     area: &HashSet<Tile>,
     item: &str,
     data: &GameData,
-) -> (i64, Vec<Tile>) {
-    let mut seen_target: HashSet<Tile> = HashSet::new();
+) -> (HashMap<Tile, i64>, Vec<Tile>) {
     let mut seen_foreign: HashSet<Tile> = HashSet::new();
-    let mut total = 0i64;
+    let mut ore = HashMap::new();
     let mut foreign = Vec::new();
     for e in entities {
         let (Some(x), Some(y)) = (e.get("x").and_then(as_f64), e.get("y").and_then(as_f64)) else {
@@ -201,19 +204,62 @@ fn inspect_mining_area_purity(
         }
         let name = e.get("name").and_then(Value::as_str).unwrap_or("");
         if name == item {
-            if seen_target.insert(t) {
-                total += e
-                    .get("amount")
-                    .filter(|v| truthy(v))
-                    .and_then(as_i64)
-                    .unwrap_or(0);
-            }
+            ore.entry(t).or_insert_with(|| e.get("amount").filter(|v| truthy(v)).and_then(as_i64).unwrap_or(0));
         } else if !name.is_empty() && !data.is_fluid(name) && seen_foreign.insert(t) {
             foreign.push(t);
         }
     }
     foreign.sort_unstable();
-    (total, foreign)
+    (ore, foreign)
+}
+
+struct Fade {
+    dry: usize,
+    fading: usize,
+    live_rate: f64,
+    top_up: f64,
+}
+
+/// Ore each drill can count on. A tile within reach of several drills is shared equally.
+fn drill_reserves(areas: &[Vec<Tile>], ore: &HashMap<Tile, i64>) -> Vec<f64> {
+    let mut users: HashMap<Tile, f64> = HashMap::new();
+    for t in areas.iter().flatten() {
+        *users.entry(*t).or_insert(0.0) += 1.0;
+    }
+    areas.iter().map(|a| a.iter().map(|t| ore.get(t).copied().unwrap_or(0) as f64 / users[t]).sum()).collect()
+}
+
+/// `lives` holds (rate per second, hours of ore left) per drill. Reports a line that loses
+/// drills within `LOW_LIFE_H` and then no longer carries its load. The top-up replaces every
+/// drill that will not last `MINE_LIFE_H`, so one repair covers the drills that follow.
+fn fading(lives: &[(f64, f64)], needed: f64) -> Option<Fade> {
+    let rate_after = |h: f64| lives.iter().filter(|l| l.1 >= h).map(|l| l.0).sum::<f64>();
+    let fading = lives.iter().filter(|l| l.1 < LOW_LIFE_H).count();
+    if fading == 0 || rate_after(LOW_LIFE_H) + 1e-6 >= needed * FADE_FLOOR {
+        return None;
+    }
+    Some(Fade {
+        dry: lives.iter().filter(|l| l.1 <= 0.0).count(),
+        fading,
+        live_rate: rate_after(f64::MIN_POSITIVE),
+        top_up: needed - rate_after(MINE_LIFE_H),
+    })
+}
+
+/// Hours until so many drills have run dry that the mine no longer carries its load. The
+/// whole reserve divided by the rate (`lifetime_ticks`) is longer than this on most fields.
+fn full_rate_hours(lives: &[(f64, f64)], needed: f64) -> f64 {
+    let mut left: f64 = lives.iter().map(|l| l.0).sum();
+    let floor = needed.min(left) * FADE_FLOOR;
+    let mut order = lives.to_vec();
+    order.sort_by(|a, b| a.1.total_cmp(&b.1));
+    for (rate, hours) in order {
+        left -= rate;
+        if left + 1e-6 < floor {
+            return hours;
+        }
+    }
+    0.0
 }
 
 /// 计算旧送料腿上允许并入新矿场带的全部候选格（兼容地下带出口后的直带，且自动去重）。
@@ -660,6 +706,7 @@ fn add_mine_life_fields(obj: &mut Map, mine: &Layout) {
         "needed_rate",
         "rate_shortfall",
         "lifetime_ticks",
+        "full_rate_ticks",
         "required_ticks",
         "clearable_tiles",
     ] {
@@ -1920,8 +1967,9 @@ impl Supplier {
                 }
             };
             let drills: Vec<Entity> = m.entities.iter().filter(|e| e.role == "drill").cloned().collect();
-            let (reserve, contaminated) = self.ore_amount_and_purity(&drills, &spec.resource)
+            let (ore, contaminated) = self.ore_amount_and_purity(&drills, &spec.resource)
                 .map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?;
+            let reserve: i64 = ore.values().sum();
             if !contaminated.is_empty() {
                 // 采矿区存在重叠/邻接异种矿（即使 resource_grid 同格被标成 O），坚决拒选并避开污染格。
                 rejected_mixed = true;
@@ -1937,6 +1985,10 @@ impl Supplier {
                 continue;
             }
             self.annotate_mine_life(&mut m, reserve, needed_rate, need);
+            if let Some(lives) = self.drill_lives(&drills, &spec.resource, &ore) {
+                let hours = full_rate_hours(&lives, needed_rate);
+                m.info.insert("full_rate_ticks".into(), json!((hours * 216_000.0).floor() as i64));
+            }
             let key = |l: &Layout| (
                 info_f(&l.info, "site_score") >= UNREACHABLE_BELT_EST,
                 info_b(&l.info, "demolisher_warn"),
@@ -4324,10 +4376,10 @@ impl Supplier {
     }
 
     /// 一次 RCON 同时核对采矿区的目标矿储量与异种固体矿污染格（防混矿）。
-    fn ore_amount_and_purity(&self, drills: &[Entity], item: &str) -> Result<(i64, Vec<Tile>)> {
+    fn ore_amount_and_purity(&self, drills: &[Entity], item: &str) -> Result<(HashMap<Tile, i64>, Vec<Tile>)> {
         let area: HashSet<Tile> = drills.iter().flat_map(|e| self.mining_area(e)).collect();
         if area.is_empty() {
-            return Ok((0, Vec::new()));
+            return Ok((HashMap::new(), Vec::new()));
         }
         let (x0, x1) = (area.iter().map(|t| t.0).min().unwrap(), area.iter().map(|t| t.0).max().unwrap());
         let (y0, y1) = (area.iter().map(|t| t.1).min().unwrap(), area.iter().map(|t| t.1).max().unwrap());
@@ -4336,25 +4388,38 @@ impl Supplier {
         Ok(inspect_mining_area_purity(lua_list(r.get("entities").unwrap_or(&Value::Null)), &area, item, &data))
     }
 
-    /// 这几台采矿机采矿范围里 item 矿的储量（各格 amount 之和，重叠的格只算一次）。
-    pub fn ore_amount(&self, drills: &[Entity], item: &str) -> Result<i64> {
-        let area: HashSet<Tile> = drills.iter().flat_map(|e| self.mining_area(e)).collect();
-        if area.is_empty() {
-            return Ok(0);
+    /// (rate per second, hours of ore left) of each drill; None for a drill without a known rate.
+    fn drill_lives(&self, drills: &[Entity], item: &str, ore: &HashMap<Tile, i64>) -> Option<Vec<(f64, f64)>> {
+        let areas: Vec<Vec<Tile>> = drills.iter().map(|e| self.mining_area(e)).collect();
+        drills.iter().zip(drill_reserves(&areas, ore)).map(|(drill, reserve)| {
+            let rate = self.drill_rate(item, &drill.name).ok().filter(|r| *r > 0.0)?;
+            Some((rate, reserve / rate / 3600.0))
+        }).collect()
+    }
+
+    /// Ore amount of every `item` tile these drills can reach. Asked square by square: one
+    /// line can draw on fields far apart, and the game cuts an answer off at 2000 tiles.
+    fn ore_under(&self, areas: &[Vec<Tile>], item: &str) -> Result<HashMap<Tile, i64>> {
+        let area: HashSet<Tile> = areas.iter().flatten().copied().collect();
+        let mut squares: std::collections::BTreeMap<Tile, (i64, i64, i64, i64)> = Default::default();
+        let x0 = area.iter().map(|t| t.0).min().unwrap_or(0);
+        let y0 = area.iter().map(|t| t.1).min().unwrap_or(0);
+        for &(x, y) in &area {
+            let b = squares.entry(((x - x0) / ORE_SQUARE, (y - y0) / ORE_SQUARE)).or_insert((x, y, x + 1, y + 1));
+            *b = (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1));
         }
-        let (x0, x1) = (area.iter().map(|t| t.0).min().unwrap(), area.iter().map(|t| t.0).max().unwrap());
-        let (y0, y1) = (area.iter().map(|t| t.1).min().unwrap(), area.iter().map(|t| t.1).max().unwrap());
-        let r = self.c.bridge().call("resource_entities", json!({"area": [[x0, y0], [x1 + 1, y1 + 1]], "name": item, "limit": 2000, "surface": self.c.surface()}))?;
-        let mut seen: HashSet<Tile> = HashSet::new();
-        let mut total = 0i64;
-        for e in lua_list(r.get("entities").unwrap_or(&Value::Null)) {
-            let (Some(x), Some(y)) = (e.get("x").and_then(as_f64), e.get("y").and_then(as_f64)) else { continue };
-            let t = (x.floor() as i64, y.floor() as i64);
-            if area.contains(&t) && seen.insert(t) {
-                total += e.get("amount").filter(|v| truthy(v)).and_then(as_i64).unwrap_or(0);
+        let mut out = HashMap::new();
+        for (x0, y0, x1, y1) in squares.into_values() {
+            let r = self.c.bridge().call("resource_entities", json!({"area": [[x0, y0], [x1, y1]], "name": item, "limit": 2000, "surface": self.c.surface()}))?;
+            for e in lua_list(r.get("entities").unwrap_or(&Value::Null)) {
+                let (Some(x), Some(y)) = (e.get("x").and_then(as_f64), e.get("y").and_then(as_f64)) else { continue };
+                let t = (x.floor() as i64, y.floor() as i64);
+                if area.contains(&t) {
+                    out.entry(t).or_insert_with(|| e.get("amount").filter(|v| truthy(v)).and_then(as_i64).unwrap_or(0));
+                }
             }
         }
-        Ok(total)
+        Ok(out)
     }
 
     fn drill_power_rows(&self, drills: &[Entity]) -> Option<Vec<Json>> {
@@ -4413,7 +4478,8 @@ impl Supplier {
     }
 
     /// Mine-line health rows: `(low, short_lived)`. `low` keeps the legacy rule
-    /// (remaining life < LOW_LIFE_H); `short_lived` reports reserve below the required
+    /// (remaining life < LOW_LIFE_H) and adds lines whose drills run dry one by one, with the
+    /// `top_up_rate` that restores them; `short_lived` reports reserve below the required
     /// lifetime (remaining research scrap for scrap), load > cap, or an isolated network.
     pub fn running_life_reports(&self) -> Result<(Vec<Json>, Vec<Json>)> {
         let mut lows = Vec::new();
@@ -4461,7 +4527,9 @@ impl Supplier {
                     }
                     None => reserve_drills = drills.clone(),
                 }
-                let left = self.ore_amount(&reserve_drills, &item)?;
+                let areas: Vec<Vec<Tile>> = reserve_drills.iter().map(|e| self.mining_area(e)).collect();
+                let ore = self.ore_under(&areas, &item)?;
+                let left: i64 = ore.values().sum();
                 let power_issue = isolated_drills > 0;
                 if feed.parent.is_some() || (left <= 0 && !power_issue && missing_drills == 0) {
                     continue;
@@ -4484,7 +4552,15 @@ impl Supplier {
                 let short_lived = short_by_reserve || short_by_rate || power_issue;
                 let hours = left as f64 / use_ / 3600.0;
                 let legacy_low = hours < LOW_LIFE_H;
-                if !legacy_low && !short_lived {
+                // The ore of a field is no use to a drill that cannot reach it: edge drills
+                // stop hours before the field is empty, and the line slowly loses rate.
+                let research_scrap = item == "scrap" && self.research_scrap_need().is_some();
+                let fade = if legacy_low || power_issue || research_scrap {
+                    None
+                } else {
+                    self.drill_lives(&reserve_drills, &item, &ore).and_then(|lives| fading(&lives, needed_rate))
+                };
+                if !legacy_low && !short_lived && fade.is_none() {
                     continue;
                 }
                 let mut row = json!({
@@ -4517,7 +4593,14 @@ impl Supplier {
                         _ => "rate",
                     });
                 }
-                if legacy_low {
+                if let Some(f) = &fade {
+                    row["drills"] = json!(areas.len());
+                    row["dry_drills"] = json!(f.dry);
+                    row["fading_drills"] = json!(f.fading);
+                    row["live_rate"] = json!(py_round(f.live_rate, 4));
+                    row["top_up_rate"] = json!(py_round(f.top_up, 4));
+                }
+                if legacy_low || fade.is_some() {
                     lows.push(row.clone());
                 }
                 if short_lived {
@@ -4559,6 +4642,12 @@ impl Supplier {
             }
         }
         Ok(out)
+    }
+
+    /// Capacity of a line as its drills stand now; returns the value it replaces.
+    pub(crate) fn set_feed_cap(&mut self, sid: &str, item: &str, cap: f64) -> Option<f64> {
+        let feed = self.recs.get_mut(sid)?.feeds.get_mut(item)?;
+        Some(std::mem::replace(&mut feed.cap, cap))
     }
 
     /// 新矿场的带子能并进旧送料腿的位置：(新带最后一节的格子, 它的朝向)。
@@ -5546,8 +5635,8 @@ mod tests {
             // 流体原油不视为固体杂矿
             json!({"name": "crude-oil", "x": 12.5, "y": 10.5, "amount": 30000}),
         ];
-        let (reserve, foreign) = inspect_mining_area_purity(&entities, &area, "iron-ore", &data);
-        assert_eq!(reserve, 9000);
+        let (ore, foreign) = inspect_mining_area_purity(&entities, &area, "iron-ore", &data);
+        assert_eq!(ore.values().sum::<i64>(), 9000);
         assert_eq!(foreign, vec![(11, 10)]);
     }
 
@@ -7717,6 +7806,83 @@ mod fulgora_scrap_lifetime_tests {
                 "short-lived report should still exist: {result}"
             );
         }
+    }
+
+    #[test]
+    fn drill_life_counts_each_drill_by_itself() {
+        let areas = vec![vec![(0, 0), (1, 0)], vec![(1, 0), (2, 0)], vec![(9, 9)]];
+        let ore = HashMap::from([((0, 0), 100), ((1, 0), 60), ((2, 0), 10)]);
+        assert_eq!(drill_reserves(&areas, &ore), vec![130.0, 40.0, 0.0]);
+        // Ten drills of 0.5/s for a load of 5/s: two are dry, one lasts 5 h, seven 20 h.
+        let mut lives = vec![(0.5, 20.0); 7];
+        lives.extend([(0.5, 0.0), (0.5, 0.0), (0.5, 5.0)]);
+        let f = fading(&lives, 5.0).unwrap();
+        assert_eq!((f.dry, f.fading, f.live_rate, f.top_up), (2, 2, 4.0, 1.5));
+        assert!(fading(&lives, 4.0).is_none(), "the drills that last still carry this load");
+        assert!(fading(&[(0.5, 3.0); 4], 5.0).is_none(), "nothing runs dry within two hours");
+        assert_eq!(full_rate_hours(&[(0.5, 1.0), (0.5, 3.0), (0.5, 9.0), (0.5, 9.0)], 1.5), 3.0);
+        assert_eq!(full_rate_hours(&[(0.5, 6.0); 4], 9.0), 6.0, "a mine that was never big enough");
+    }
+
+    /// Ten drills in a row, `dry` of them without ore, on a line that needs all ten.
+    fn fading_iron_line(scans: &mut ScrapScans, dry: i64) -> SupplyRec {
+        let mut rec = seed_iron_line("iron-fade", 5.0, 5.0, Entity::new("electric-mining-drill", -90, 40, 3, 3, 0));
+        rec.entities.retain(|e| e.role != "drill");
+        for i in 0..10 {
+            let mut drill = Entity::new("electric-mining-drill", -90 + 6 * i, 40, 3, 3, 0);
+            drill.role = "drill".into();
+            if i >= dry {
+                seed_old_ore(scans, &drill, 60_000);
+            }
+            rec.entities.push(drill);
+        }
+        rec.mines = vec![json!({"item": "iron-ore", "drills": 10})];
+        for y in 0..3 {
+            for x in 30..=60 {
+                scans.ore.insert((x, y), 9_000);
+            }
+        }
+        scans.clusters = vec![cluster("iron-ore", [28, 0, 62, 10], 31 * 3 * 9_000, (45.0, 1.5))];
+        rec
+    }
+
+    #[test]
+    fn check_tops_up_a_line_whose_edge_drills_ran_dry() {
+        let mut scans = ScrapScans::iron();
+        let rec = fading_iron_line(&mut scans, 3);
+        let (builds, results) = run_check_world(&scans, rec, 3);
+        let low = results[0]["low"].as_array().unwrap();
+        assert_eq!(low.len(), 1, "{}", results[0]);
+        assert!(low[0]["hours"].as_f64().unwrap() > LOW_LIFE_H, "the field as a whole still lasts: {}", low[0]);
+        assert_eq!((&low[0]["dry_drills"], &low[0]["live_rate"], &low[0]["top_up_rate"]), (&json!(3), &json!(3.5), &json!(1.5)), "{}", low[0]);
+        let repaired = results[0]["repaired"].as_array().unwrap();
+        assert_eq!(repaired[0]["ok"], true, "{}", results[0]);
+        assert_eq!(repaired[0]["drills"], 3, "only the lost rate is added: {}", repaired[0]);
+        assert_eq!(builds, 1, "one top-up settles it: {results:?}");
+        assert!(results[2]["low"].as_array().unwrap().is_empty(), "{}", results[2]);
+    }
+
+    #[test]
+    fn check_leaves_a_line_alone_while_all_drills_last() {
+        let mut scans = ScrapScans::iron();
+        let rec = fading_iron_line(&mut scans, 0);
+        let (builds, results) = run_check_world(&scans, rec, 1);
+        assert_eq!(builds, 0, "{results:?}");
+        assert!(results[0]["low"].as_array().unwrap().is_empty(), "{}", results[0]);
+    }
+
+    #[test]
+    fn topping_up_adds_to_the_rate_that_is_left() {
+        let mut scans = ScrapScans::iron();
+        let rec = fading_iron_line(&mut scans, 3);
+        let mut supplier = Supplier::new(scans.context()).unwrap();
+        supplier.recs.insert(rec.id.clone(), rec);
+        assert_eq!(supplier.set_feed_cap("iron-fade", "iron-ore", 3.5), Some(5.0));
+        let out = supplier.extend("iron-fade", "iron-ore", &[], "instant", "transport-belt", "small-electric-pole",
+            "electric-mining-drill", Some(1.5), 3, 6, true).unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        assert!(out["full_rate_ticks"].as_i64().unwrap() > 0, "{out}");
+        assert_eq!(supplier.recs["iron-fade"].feeds["iron-ore"].cap, 5.0);
     }
 
     #[test]

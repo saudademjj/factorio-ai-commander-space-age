@@ -1046,7 +1046,9 @@ fn check_room(
         (district::lease_east(owner, did, bus, &widths)?, PLATFORM_ROOM_ADVICE.to_string())
     } else {
         let needed = 4 + widths.iter().map(|width| width + bus.slot_gap).sum::<i64>();
-        (district::room_east(owner, did, bus, &widths, depth)?, format!("{ROOM_ADVICE}。新工业区可填 width={needed}、depth={depth}，自动选址会找够大的空地"))
+        // Modules start below the bus, while a district's depth counts from its origin.
+        let south = depth + bus.geom().slot_y() - bus.b;
+        (district::room_east(owner, did, bus, &widths, depth)?, format!("{ROOM_ADVICE}。新工业区可填 width={needed}、depth={south}，自动选址会找够大的空地"))
     };
     match room {
         Ok(()) => Ok(()),

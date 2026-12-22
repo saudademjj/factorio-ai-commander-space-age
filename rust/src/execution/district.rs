@@ -615,14 +615,14 @@ fn auto_origin(
     // No clear ground of the asked size, but cliffs only cost explosives. Modules may have
     // to skip past some of them, so a site with the room for that comes first.
     if let Some(grid) = widest.filter(|_| {
-        width.is_some() && planet == "vulcanus" && ctx.tech().recipe_enabled("cliff-explosives")
+        (width.is_some() || depth.is_some()) && planet == "vulcanus" && ctx.tech().recipe_enabled("cliff-explosives")
     }) {
         let cliffs = cell_sums(&grid, |cell| cell == b'X');
         for spare in [MAX_DETOUR, 0] {
-            for &(w, n, s, _) in sizes {
+            for &(w, n, s, allow_ore) in sizes {
                 let w = w + spare as usize;
                 let lease_w = initial_bus_width(surface).max(w as i64 + 12);
-                let free = |c| is_free_ch(c) || c == b'X';
+                let free = |c| c == b'X' || if allow_ore { is_free_ch(c) } else { is_site_free_ch(c) };
                 if let Some(at) = best_site(&grid, center, (w, n, s), &obstacles, lease_w, free, Some(&cliffs)) {
                     return Ok(at);
                 }
@@ -1156,7 +1156,7 @@ mod tests {
                                 let in_narrow_pocket = (-60..80).contains(&x) && (-40..40).contains(&y);
                                 let in_wide_plain = (-200..200).contains(&x) && (-380..-260).contains(&y);
                                 row.push(match in_narrow_pocket || in_wide_plain {
-                                    true if self.cliff && in_wide_plain && (0..3).contains(&x) => 'X',
+                                    true if self.cliff && in_wide_plain && [-60, 60].contains(&x) => 'X',
                                     true => '.',
                                     false => 'L',
                                 });
@@ -1218,6 +1218,9 @@ mod tests {
         let (x, y) = deep(&blast, 40).unwrap();
         assert!((-380..-260).contains(&y) && x >= -200 && x + 390 <= 200, "a cliff can be blown up: got {:?}", (x, y));
         assert!(deep(&context(true, crate::rules::TechState::default()), 40).is_err(), "no explosives yet");
+        // No clear strip between the cliffs is wide enough, whether or not a width is given.
+        let (_, y) = auto_origin(&blast, crate::execution::district::store(&blast).unwrap(), "vulcanus", "bus-vulcanus-bootstrap", None, Some(40)).unwrap();
+        assert!(y - 20 >= -380 && y + 40 <= -260, "a depth alone may also use cliffs: got {y}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
