@@ -194,6 +194,25 @@ impl EventWatcher {
         Ok(n)
     }
 
+    fn wake_channel(&self, kind: &str, data: &Map) -> Option<(String, String)> {
+        let wake_kind = if kind == "job_still_blocked" {
+            "job_blocked"
+        } else if self.s.wake_types.iter().any(|w| w == kind)
+            || kind == "player_chat"
+            || kind.starts_with("task_")
+        {
+            kind
+        } else {
+            return None;
+        };
+        let surf = data.get("surface").filter(|v| truthy(v)).map(as_str_lossy);
+        let cd_key = match surf {
+            Some(s) if s != "nauvis" => format!("{wake_kind}:{s}"),
+            _ => wake_kind.to_string(),
+        };
+        Some((wake_kind.to_string(), cd_key))
+    }
+
     fn ingest(&self, ev: &Json) {
         let t = as_str_lossy(ev.key("type").unwrap_or(&Value::Null));
         let key = merge_key(ev);
@@ -218,14 +237,9 @@ impl EventWatcher {
             );
             g.order.push(key.clone());
         }
-        if self.s.wake_types.contains(&t) || t == "player_chat" || t.starts_with("task_") {
-            g.wake_types.insert(t.clone());
-            let surf = data.get("surface").filter(|v| truthy(v)).map(as_str_lossy);
-            let cd_key = match surf {
-                Some(s) if s != "nauvis" => format!("{}:{}", t, s),
-                _ => t.clone(),
-            };
-            g.wake_cd_keys.insert(cd_key, t.clone());
+        if let Some((wake_kind, cd_key)) = self.wake_channel(&t, &data) {
+            g.wake_types.insert(wake_kind.clone());
+            g.wake_cd_keys.insert(cd_key, wake_kind);
             if g.first_pending.is_none() {
                 g.first_pending = Some(now);
             }
@@ -261,12 +275,6 @@ impl EventWatcher {
             }
             self.inner.lock().unwrap().blocked.insert(jid, now);
             self.ingest(&json!({"type": "job_still_blocked", "tick": 0, "prio": 1, "data": {"id": jid, "missing": st.key("missing").cloned().unwrap_or(Value::Null)}}));
-            let mut g = self.inner.lock().unwrap();
-            g.wake_types.insert("job_blocked".into());
-            g.wake_cd_keys.insert("job_blocked".into(), "job_blocked".into());
-            if g.first_pending.is_none() {
-                g.first_pending = Some(now);
-            }
         }
     }
 
@@ -298,34 +306,45 @@ impl EventWatcher {
     /// 取走合并后的事件（聊天和高优先级在前），并清掉唤醒标记；exclude_types 里的留在缓冲里。
     pub fn take(&self, max_events: usize, exclude_types: &[&str]) -> Json {
         let now = (self.clock)();
-        let mut g = self.inner.lock().unwrap();
-        let mut evs: Vec<MergedEvent> = g.order.iter().filter_map(|k| g.events.get(k).cloned()).collect();
-        evs.sort_by(|a, b| b.prio.cmp(&a.prio).then(a.last_tick.cmp(&b.last_tick)));
-        let kept: Vec<MergedEvent> = evs.iter().filter(|e| exclude_types.contains(&e.kind.as_str())).cloned().collect();
-        let cand: Vec<MergedEvent> = evs.iter().filter(|e| !exclude_types.contains(&e.kind.as_str())).cloned().collect();
-        let taken: Vec<MergedEvent> = cand.iter().take(max_events).cloned().collect();
-        let rest: Vec<MergedEvent> = cand.iter().skip(max_events).cloned().chain(kept.iter().cloned()).collect();
-        g.events = rest.iter().map(|e| (e.key.clone(), e.clone())).collect();
-        g.order = rest.iter().map(|e| e.key.clone()).collect();
-        let remaining_types: BTreeSet<&str> = rest.iter().map(|e| e.kind.as_str()).collect();
-        for (key, kind) in std::mem::take(&mut g.wake_cd_keys) {
-            if remaining_types.contains(kind.as_str()) {
-                g.wake_cd_keys.insert(key, kind);
-            } else {
-                g.last_wake.insert(key, now);
+        let out = {
+            let mut g = self.inner.lock().unwrap();
+            let mut evs: Vec<MergedEvent> = g.order.iter().filter_map(|k| g.events.get(k).cloned()).collect();
+            evs.sort_by(|a, b| b.prio.cmp(&a.prio).then(a.last_tick.cmp(&b.last_tick)));
+            let kept: Vec<MergedEvent> = evs.iter().filter(|e| exclude_types.contains(&e.kind.as_str())).cloned().collect();
+            let cand: Vec<MergedEvent> = evs.iter().filter(|e| !exclude_types.contains(&e.kind.as_str())).cloned().collect();
+            let taken: Vec<MergedEvent> = cand.iter().take(max_events).cloned().collect();
+            let rest: Vec<MergedEvent> = cand.iter().skip(max_events).cloned().chain(kept.iter().cloned()).collect();
+            g.events = rest.iter().map(|e| (e.key.clone(), e.clone())).collect();
+            g.order = rest.iter().map(|e| e.key.clone()).collect();
+
+            let mut remaining_wake_types = BTreeSet::new();
+            let mut remaining_cd_keys: IndexMap<String, String> = IndexMap::new();
+            for e in &rest {
+                if let Some((wake_kind, cd_key)) = self.wake_channel(&e.kind, &e.data) {
+                    remaining_wake_types.insert(wake_kind.clone());
+                    remaining_cd_keys.insert(cd_key, wake_kind);
+                }
             }
-        }
-        g.wake_types.retain(|kind| remaining_types.contains(kind.as_str()));
-        if !g.wake_types.is_empty() {
-            self.wake.set();
-        } else {
-            g.first_pending = None;
+            for (cd_key, _) in std::mem::take(&mut g.wake_cd_keys) {
+                if !remaining_cd_keys.contains_key(&cd_key) {
+                    g.last_wake.insert(cd_key, now);
+                }
+            }
+            g.wake_cd_keys = remaining_cd_keys;
+            g.wake_types = remaining_wake_types;
             self.wake.clear();
-        }
-        let mut out = json!({"events": taken.iter().map(|e| e.brief()).collect::<Vec<_>>(), "more": cand.len() - taken.len()});
-        if !kept.is_empty() {
-            out["deferred"] = json!(kept.len());
-        }
+            if g.wake_types.is_empty() {
+                g.first_pending = None;
+            } else if !taken.is_empty() || g.first_pending.is_none() {
+                g.first_pending = Some(now);
+            }
+            let mut out = json!({"events": taken.iter().map(|e| e.brief()).collect::<Vec<_>>(), "more": cand.len() - taken.len()});
+            if !kept.is_empty() {
+                out["deferred"] = json!(kept.len());
+            }
+            out
+        };
+        self.decide_wake();
         out
     }
 
@@ -369,5 +388,194 @@ impl EventWatcher {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::rcon::BridgeStats;
+    use std::collections::VecDeque;
+
+    struct StubBridge {
+        replies: Mutex<VecDeque<(String, Json)>>,
+    }
+
+    impl StubBridge {
+        fn new(replies: Vec<(&str, Json)>) -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::new(
+                    replies
+                        .into_iter()
+                        .map(|(cmd, val)| (cmd.to_string(), val))
+                        .collect(),
+                ),
+            })
+        }
+    }
+
+    impl Bridge for StubBridge {
+        fn call(&self, cmd: &str, _args: Json) -> crate::core::Result<Json> {
+            let mut q = self.replies.lock().unwrap();
+            if let Some(pos) = q.iter().position(|(c, _)| c == cmd) {
+                return Ok(q.remove(pos).unwrap().1);
+            }
+            if cmd == "events_summary" {
+                return Ok(json!({"pending": 0}));
+            }
+            Ok(json!({}))
+        }
+        fn raw(&self, _command: &str) -> crate::core::Result<String> {
+            Ok(String::new())
+        }
+        fn stats(&self) -> BridgeStats {
+            BridgeStats::default()
+        }
+        fn close(&self) {}
+    }
+
+    fn make_watcher(bridge: Arc<dyn Bridge>, settings: WatchSettings) -> (EventWatcher, Arc<Mutex<f64>>) {
+        let now = Arc::new(Mutex::new(100.0_f64));
+        let clk = now.clone();
+        let watcher = EventWatcher::with_clock(
+            bridge,
+            settings,
+            Box::new(move || *clk.lock().unwrap()),
+        );
+        (watcher, now)
+    }
+
+    #[test]
+    fn per_surface_cooldown_is_recorded_when_only_one_planet_is_taken() {
+        let mut settings = WatchSettings::default();
+        settings.coalesce_window_s = 0.0;
+        let (w, now) = make_watcher(StubBridge::new(vec![]), settings);
+
+        w.ingest(&json!({"type": "low_power", "tick": 10, "prio": 1, "data": {"surface": "nauvis"}}));
+        w.ingest(&json!({"type": "low_power", "tick": 20, "prio": 1, "data": {"surface": "vulcanus"}}));
+        w.decide_wake();
+        assert!(w.wake.is_set());
+
+        // Take only nauvis (earlier tick); vulcanus stays buffered.
+        let batch = w.take(1, &[]);
+        assert_eq!(batch["events"].as_array().unwrap().len(), 1);
+        assert_eq!(batch["events"][0]["surface"], "nauvis");
+        assert_eq!(batch["more"], 1);
+        {
+            let g = w.inner.lock().unwrap();
+            assert_eq!(g.last_wake.get("low_power").copied(), Some(100.0));
+            assert!(!g.last_wake.contains_key("low_power:vulcanus"));
+            assert!(g.wake_cd_keys.contains_key("low_power:vulcanus"));
+            assert!(!g.wake_cd_keys.contains_key("low_power"));
+        }
+        // Vulcanus is not on cooldown and coalesce_window_s == 0, so wake is re-evaluated as ready.
+        assert!(w.wake.is_set());
+
+        // Consume vulcanus as well; now both surfaces are on cooldown.
+        let batch2 = w.take(10, &[]);
+        assert_eq!(batch2["events"][0]["surface"], "vulcanus");
+        assert!(!w.wake.is_set());
+
+        // A new nauvis low_power within 60s must stay suppressed by nauvis cooldown.
+        *now.lock().unwrap() = 110.0;
+        w.ingest(&json!({"type": "low_power", "tick": 30, "prio": 1, "data": {"surface": "nauvis"}}));
+        w.decide_wake();
+        assert!(!w.wake.is_set());
+
+        // After 60s, nauvis wakes again.
+        *now.lock().unwrap() = 160.0;
+        w.decide_wake();
+        assert!(w.wake.is_set());
+    }
+
+    #[test]
+    fn job_still_blocked_retains_wake_signal_when_deferred_or_truncated() {
+        let mut settings = WatchSettings::default();
+        settings.coalesce_window_s = 0.0;
+        settings.missing_materials_rewake_s = 10.0;
+        let bridge = StubBridge::new(vec![
+            ("job_status", json!({"state": "blocked", "missing": {"iron-plate": 20}})),
+        ]);
+        let (w, now) = make_watcher(bridge, settings);
+
+        // Register blocked job at t=100, take initial job_blocked.
+        w.ingest(&json!({"type": "job_blocked", "tick": 1, "prio": 1, "data": {"id": 42}}));
+        let _ = w.take(10, &[]);
+        assert!(!w.wake.is_set());
+
+        // Advance past missing_materials_rewake_s so check_blocked emits job_still_blocked.
+        *now.lock().unwrap() = 120.0;
+        w.check_blocked();
+        w.decide_wake();
+        assert!(w.wake.is_set());
+
+        // Defer job_still_blocked via exclude_types; wake must remain active.
+        let deferred = w.take(10, &["job_still_blocked"]);
+        assert_eq!(deferred["events"].as_array().unwrap().len(), 0);
+        assert_eq!(deferred["deferred"], 1);
+        assert_eq!(w.summary()["wake"], json!(["job_blocked"]));
+        assert!(w.wake.is_set());
+
+        // Truncate via max_events=1 behind a higher-priority event; job_still_blocked remains buffered and wakeable.
+        w.ingest(&json!({"type": "player_chat", "seq": 1, "tick": 2, "prio": 10, "data": {"text": "hi"}}));
+        let truncated = w.take(1, &[]);
+        assert_eq!(truncated["events"][0]["type"], "player_chat");
+        assert_eq!(truncated["more"], 1);
+        assert_eq!(w.summary()["wake"], json!(["job_blocked"]));
+        assert!(w.wake.is_set());
+    }
+
+    #[test]
+    fn truncated_backlog_respects_cooldown_and_coalesce_while_chat_and_tasks_wake_immediately() {
+        let mut settings = WatchSettings::default();
+        settings.coalesce_window_s = 3.0;
+        let (w, now) = make_watcher(StubBridge::new(vec![]), settings);
+
+        // Establish low_power cooldown at t=100.
+        w.ingest(&json!({"type": "low_power", "tick": 1, "prio": 1, "data": {"surface": "nauvis"}}));
+        *now.lock().unwrap() = 103.0;
+        w.decide_wake();
+        assert!(w.wake.is_set());
+        let _ = w.take(10, &[]);
+
+        // At t=110 (still inside 60s low_power cooldown), buffer low_power + player_chat.
+        *now.lock().unwrap() = 110.0;
+        w.ingest(&json!({"type": "low_power", "tick": 2, "prio": 1, "data": {"surface": "nauvis"}}));
+        w.ingest(&json!({"type": "player_chat", "seq": 1, "tick": 3, "prio": 10, "data": {"text": "ping"}}));
+        w.decide_wake();
+        assert!(w.wake.is_set());
+
+        // Taking only player_chat leaves low_power in backlog; cooldown must prevent immediate re-wake.
+        let batch = w.take(1, &[]);
+        assert_eq!(batch["events"][0]["type"], "player_chat");
+        assert_eq!(batch["more"], 1);
+        assert!(!w.wake.is_set());
+
+        // Test coalesce window throttling for zero-cooldown events truncated by max_events.
+        *now.lock().unwrap() = 200.0;
+        let _ = w.take(10, &[]);
+        w.ingest(&json!({"type": "research_finished", "tick": 10, "prio": 2, "data": {"tech": "steel-processing"}}));
+        w.ingest(&json!({"type": "research_finished", "tick": 11, "prio": 2, "data": {"tech": "automation-2"}}));
+        *now.lock().unwrap() = 203.0;
+        w.decide_wake();
+        assert!(w.wake.is_set());
+
+        let first = w.take(1, &[]);
+        assert_eq!(first["events"].as_array().unwrap().len(), 1);
+        assert_eq!(first["more"], 1);
+        // Must wait coalesce_window_s before re-waking for the remaining research_finished event.
+        assert!(!w.wake.is_set());
+        *now.lock().unwrap() = 206.0;
+        w.decide_wake();
+        assert!(w.wake.is_set());
+        let _ = w.take(10, &[]);
+
+        // A remaining task_* event after truncation still wakes immediately without waiting coalesce_window_s.
+        *now.lock().unwrap() = 220.0;
+        w.ingest(&json!({"type": "player_chat", "seq": 2, "tick": 20, "prio": 10, "data": {"text": "first"}}));
+        w.ingest(&json!({"type": "task_done", "tick": 21, "prio": 5, "data": {"task": "t1"}}));
+        let top = w.take(1, &[]);
+        assert_eq!(top["events"][0]["type"], "player_chat");
+        assert!(w.wake.is_set());
     }
 }
