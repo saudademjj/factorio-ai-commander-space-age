@@ -28,8 +28,6 @@ All notable changes to this project are documented here. The format follows
 - The acid-steam power station on Vulcanus no longer runs out of calcite. Its use was put at a tenth of the real figure, so one drill was planned where three are needed. The station ran down the calcite on its belt, stopped, and could not start again, because its own drills had no power. Large stations also get a second neutralisation plant when one inserter cannot feed the first fast enough.
 - A solar field that is built away from the factory now joins its power grid. Its substations cover 2 x 2 tiles and were not recognised as the new plant, so the grids counted as joined and the panels stood idle.
 - Plans on Fulgora no longer choose recipes that need calcite when none is on hand. Utility science used to ask for calcite and iron ore from another planet, just to cast a few pipes.
-- The default models for Anthropic, Gemini and OpenRouter were retired or deprecated. They are now `claude-sonnet-5-6`, `gemini-3.8-flash` and `anthropic/claude-sonnet-5.6`.
-- Requests to Anthropic no longer send `temperature`, which current Claude models reject. Thinking from earlier turns is no longer sent back to Claude, directly or through OpenRouter, because that fails once old history is trimmed. Refused and cut-off replies are reported and none of their tool calls run.
 - A power pole that stands where a new belt has to go is replaced by two poles, one on each side of the belt, when no single tile keeps the line connected. Placement used to give up there.
 - When no shore on the near side of a bus can be piped to an inlet, for example because modules close it in, water is now taken from a shore behind the bus. Shore spots whose outlet lies inside a module are skipped.
 - A planned ore field that is rich enough but too short for one mine with all its drills is now worked by several smaller mines. Planning used to give up on it. Site costs count one belt for each of those mines, and one for every 15 items per second.
@@ -40,6 +38,15 @@ All notable changes to this project are documented here. The format follows
 - A warning on one planet no longer holds back or repeats the same warning on another. Events left over from a full batch wait for their normal delay instead of waking the agent at once, and a job that is still blocked keeps its wake-up when it is left over.
 - `fai doctor` picks the newest mod ZIP by version number, so `0.2.10` counts as newer than `0.2.9`.
 - The agent no longer repeats its last reply in game chat when it has already sent it with a tool. A message that never reached the game can be sent again, and one that may have arrived is not sent twice.
+
+## [0.3.1] - 2026-12-23
+
+This patch release replaces retired default models. The game mod is unchanged: it is still `factorio_ai_bridge` 0.2.8, so saves and servers need no change.
+
+### Fixed
+
+- The default models for Anthropic, Gemini and OpenRouter were retired or deprecated. They are now `claude-sonnet-5-6`, `gemini-3.8-flash` and `anthropic/claude-sonnet-5.6`.
+- Requests to Anthropic no longer send `temperature`, which current Claude models reject. Thinking from earlier turns is no longer sent back to Claude, directly or through OpenRouter, because that fails once old history is trimmed. Refused and cut-off replies are reported and none of their tool calls run.
 
 ## [0.3.0] - 2026-12-23
 
@@ -122,7 +129,8 @@ First public version of the Rust implementation.
 - `docs/BENCHMARKS.md` and `bench/mcp-bench.sh`: startup time, memory and install size compared with the
   Python version, with steps to reproduce.
 
-[Unreleased]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/saudademjj/factorio-ai-commander-space-age/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/saudademjj/factorio-ai-commander-space-age/releases/tag/v0.2.0
