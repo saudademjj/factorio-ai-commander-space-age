@@ -72,6 +72,20 @@ fn is_pipe_err(e: &Error) -> bool {
     matches!(e, Error::Named(n, _) if n == "PipeRouteError")
 }
 
+/// Length of a pipe that has to round the west or the east end of a bus.
+fn around_bus(from: Tile, to: Tile, (west, east): (i64, i64)) -> i64 {
+    let past = |end: i64| (from.0 - end).abs() + (to.0 - end).abs();
+    past(west).min(past(east)) + (from.1 - to.1).abs()
+}
+
+#[test]
+fn a_shore_near_an_end_of_the_bus_beats_one_straight_behind_it() {
+    let (port, ends) = ((-514, -161), (-832, -434));
+    assert_eq!(around_bus(port, (-431, -215), ends), 137);
+    assert!(around_bus(port, (-431, -215), ends) < around_bus(port, (-551, -220), ends));
+    assert!(around_bus((-800, -161), (-840, -215), ends) < around_bus((-800, -161), (-780, -215), ends));
+}
+
 fn water_detour(start: Tile, end: Tile, length: i64) -> bool {
     let direct = (start.0-end.0).abs() + (start.1-end.1).abs() + 1;
     length > direct + 24.max(direct / 2)
@@ -993,6 +1007,13 @@ impl<'a> FluidSupplier<'a> {
         };
         let own = self.c.with_snap(|snap| snap.spatial.districts.get(&self.c.active_district_id()).map(|d| d.bounds)).flatten();
         let modules = self.module_boxes();
+        // A pipe to a shore behind the bus has to go around one end of what is kept clear.
+        let ends = matches!(wanted, Shores::AcrossBus).then(|| {
+            let boxes = self.sup.keepout();
+            let kept = &boxes[..boxes.len().min(if self.c.bus_state(None).is_some() { 3 } else { 1 })];
+            Some((kept.iter().map(|b| b.0).min()?, kept.iter().map(|b| b.2).max()?))
+        }).flatten();
+        let away = |o: Tile| ends.map_or_else(|| dist_i(o, target), |ends| around_bus(target, o, ends) as f64);
         let scan_group = |group: &[Json], require_safe: Option<bool>| -> Result<Vec<(Entity, Tile)>> {
             let mut sites: Vec<((f64, f64), Entity, Tile)> = Vec::new();
             let mut picked: Vec<Tile> = Vec::new();
@@ -1003,8 +1024,9 @@ impl<'a> FluidSupplier<'a> {
                     continue;
                 }
                 // Stop at 6 shore bins once we already have buildable sites; if earlier bins are
-                // blocked (e.g. inside a bus district), keep scanning up to 24 bins.
-                if picked.len() >= 24 || (picked.len() >= 6 && !sites.is_empty()) {
+                // blocked (e.g. inside a bus district), keep scanning up to 24 bins. Behind the bus
+                // the nearest bins are not the best ones, so look at all 24.
+                if picked.len() >= 24 || (picked.len() >= 6 && !sites.is_empty() && ends.is_none()) {
                     break;
                 }
                 picked.push((sx, sy));
@@ -1029,7 +1051,7 @@ impl<'a> FluidSupplier<'a> {
                             // A pipe cannot leave the footprint of a module.
                             if LogisticsContext::pump_ok(&g, p, d) && is_free_ch(g.at(o)) && !forb.contains(&o)
                                 && !modules.iter().any(|m| m.0 <= o.0 && o.0 < m.2 && m.1 <= o.1 && o.1 < m.3) {
-                                let key = if is_safe { (0.0, dist_i(o, target)) } else { (-nd, dist_i(o, target)) };
+                                let key = if is_safe { (0.0, away(o)) } else { (-nd, away(o)) };
                                 sites.push((key, make(&data, "offshore-pump", p.0, p.1, d)?.role(&fluid_role(fluid)), o));
                             }
                         }
@@ -1057,6 +1079,8 @@ impl<'a> FluidSupplier<'a> {
         let mut last_shores: Vec<Json> = Vec::new();
         let mut last_near: Vec<Json> = Vec::new();
         for radius in [64, 128, 256] {
+            // Of the shores behind the bus the nearest is seldom the one with the shortest way round.
+            if ends.is_some() && radius < 128 { continue; }
             let (shores, near) = self.shores_in_radius(target, fluid, radius)?;
             let near_safe: Vec<Json> = match wanted {
                 Shores::Near => near.iter().filter(|s| maybe_safe(s)).cloned().collect(),
@@ -1462,11 +1486,15 @@ impl<'a> FluidSupplier<'a> {
                     let mut best = None;
                     let mut across = true;
                     let mut compare = fluid == WATER && canonical_planet(&self.c.surface()) == "nauvis";
+                    let mut tried: Vec<Tile> = Vec::new();
                     while let Some((pump, o)) = sites.pop_front() {
+                        tried.push(o);
                         let goals: HashSet<Tile> = [o].into_iter().collect();
                         for first in [None, Some(FIRST_WATER)] {
+                            let mut routed = false;
                             let res: Result<(Vec<Entity>, Vec<Entity>)> = (|| {
                                 let path = self.route_leg(fluid, target, &goals, world, std::slice::from_ref(&pump), avoid, first)?;
+                                routed = true;
                                 let mut combined = vec![pump.clone()];
                                 combined.extend(path.iter().cloned());
                                 if let Some(issue) = self.extent_issues(world, &combined).into_iter().next() {
@@ -1489,7 +1517,7 @@ impl<'a> FluidSupplier<'a> {
                                         compare = false;
                                         if let Some(bus) = self.c.bus_state(None) {
                                             for alt in self.shore_candidates(target, fluid, Shores::SameSide(bus.b))? {
-                                                if alt.1 != o && !sites.iter().any(|p|p.1==alt.1) {
+                                                if !tried.contains(&alt.1) && !sites.iter().any(|p|p.1==alt.1) {
                                                     sites.push_back(alt);
                                                 }
                                             }
@@ -1503,6 +1531,9 @@ impl<'a> FluidSupplier<'a> {
                                 Err(ex) if is_supply_err(&ex) => last = ex.to_string(),
                                 Err(ex) => return Err(ex),
                             }
+                            // Pumps are set on a finished route, so asking for them earlier
+                            // repeats the whole search and cannot open a closed shore.
+                            if !routed { break; }
                         }
                         // Shores on this side of the bus may all be closed in by modules.
                         if sites.is_empty() && best.is_none() && std::mem::take(&mut across) {
@@ -1756,7 +1787,12 @@ impl<'a> FluidSupplier<'a> {
         for attempt in 0..attempts {
             let mut world = self.world_entities();
             world.extend(extra_world.iter().cloned());
-            let (planned, info) = match self.plan(fluid, target, rate, reserve, anchors, pole, &world, &avoid, allow_expand) {
+            // A shore east of the bus may be the only near one. Room to grow that the district
+            // has given back must not send the pipe around the other end.
+            let relaxed = self.sup.relax_east_reserve(fluid == WATER && super::reserve::released(&self.c));
+            let planned = self.plan(fluid, target, rate, reserve, anchors, pole, &world, &avoid, allow_expand);
+            self.sup.relax_east_reserve(relaxed);
+            let (planned, info) = match planned {
                 Ok(v) => v,
                 Err(ex) if is_supply_err(&ex) => return Ok(json!({"ok": false, "id": sid, "reason": ex.to_string(), "attempt": attempt + 1})),
                 Err(ex) => return Err(ex),

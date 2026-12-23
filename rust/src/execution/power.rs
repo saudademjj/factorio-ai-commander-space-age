@@ -726,24 +726,36 @@ fn link_selected(
     Ok(out)
 }
 
-/// Unify newly constructed generator networks (e.g. Stage 11's standalone steam expansion)
-/// with existing AI district power grids even when the existing grid currently reports
-/// `starved == 0` (idle between research stages). Without this, expansion power stays on an
-/// isolated pole network until brownout occurs.
+/// Join power plants that stand apart from the factory: those of the plan that just ran (`own`)
+/// and every plant finished earlier. A plant built before its factory has no grid to join, and
+/// `link` stops at the nearest one, so the others were left out until a brownout although the
+/// power budget already counted them.
 pub(super) fn merge_generator_grids(
     ctx: &LogisticsContext,
     mode: &str,
     max_gap: f64,
-    generator_anchors: &[Tile],
+    own: &[Tile],
 ) -> Result<Json> {
-    if mode == "ghost" || generator_anchors.is_empty() {
+    let finished: Vec<Tile> = ctx
+        .with_snap(|snap| {
+            snap.plans.values().flat_map(|record| &record.plan.steps)
+                .filter(|step| is_generator_step(&step.kind) && step.status == "done")
+                .filter_map(|step| serde_json::from_value::<Vec<Tile>>(step.params.get("_anchors")?.clone()).ok())
+                .flatten()
+                .collect()
+        })
+        .unwrap_or_default();
+    let own: HashSet<Tile> = own.iter().copied().collect();
+    let gen_anchor_set: HashSet<Tile> = finished.into_iter().chain(own.iter().copied()).collect();
+    if mode == "ghost" || gen_anchor_set.is_empty() {
         return Ok(json!({"ok": true, "links": [], "power_state": "skipped"}));
     }
+    // On Fulgora an island may keep the grid that serves it.
+    let islands = crate::rules::surface_ctx::canonical_planet(&ctx.surface()) == "fulgora";
     let district_anchors: HashSet<Tile> = district_pole_anchors(ctx).into_iter().collect();
     if district_anchors.is_empty() {
         return Ok(json!({"ok": true, "links": [], "power_state": "no_district_grid"}));
     }
-    let gen_anchor_set: HashSet<Tile> = generator_anchors.iter().copied().collect();
     let surface = ctx.surface();
     let view = ctx
         .bridge()
@@ -762,7 +774,9 @@ pub(super) fn merge_generator_grids(
         if touches_dist {
             target_sources.push((net, connectable.clone()));
         }
-        if touches_gen && !touches_dist {
+        let keeps_apart = islands && net.i64_or("consumers", 0) > 0
+            && !all_poles.iter().any(|&p| is_anchor(&own, p));
+        if touches_gen && !touches_dist && !keeps_apart {
             gen_nets.push((net, connectable));
         }
     }
@@ -861,15 +875,8 @@ pub(super) fn merge_generator_grids(
         }
         links.push(row);
     }
-    let ok = links.iter().all(|r| {
-        r["error"].is_null()
-            && r["reason"].is_null()
-            && r["skipped"].is_null()
-            && !matches!(
-                r["state"].as_str(),
-                Some("blocked" | "failed" | "cancelled" | "gone" | "done_with_conflicts")
-            )
-    });
+    // A line that is still being built, or whose job is gone, has not joined anything yet.
+    let ok = links.iter().all(|link| link["state"] == "done");
     Ok(json!({"ok": ok, "links": links, "power_state": if links.is_empty() { "already_unified" } else { "merged" }}))
 }
 
@@ -2416,6 +2423,61 @@ mod tests {
         assert_eq!(merged["links"][0]["state"], "done");
         assert!(!bridge.built.lock().unwrap().is_empty(), "must place relay poles to unify idle grids");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The plants (by network) that join the factory when a plan with the plants `own` is finished.
+    fn joined_plants(surface: &str, own: i64) -> Vec<i64> {
+        let tmp = std::env::temp_dir().join(format!("fai-idle-plants-{surface}-{own}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = crate::world::WorldStore::new(&tmp, surface);
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut bus = crate::geometry::bus_layout::BusManager::create(
+            0, 0, &[], "transport-belt", 6, 4, "small-electric-pole", &indexmap::IndexMap::new(), data.clone(), true,
+        ).unwrap();
+        bus.state.poles.push(crate::geometry::templates::base::make(&data, "small-electric-pole", 4, 4, 0).unwrap());
+        let (bx, by) = bus.full_layout().unwrap().entities.iter()
+            .find(|e| data.poles.contains_key(&e.name)).expect("bus has pole").center();
+        let (x, y) = (bx.floor() as i64, by.floor() as i64);
+        let plant = |id: &str, status: &str, dx: i64| {
+            let mut step = crate::world::PlanStep::new(id, "solar", "");
+            step.status = status.into();
+            step.params.insert("_anchors".into(), json!([[x + dx, y]]));
+            step
+        };
+        let mut plan = crate::world::Plan::new("p1", "direct:power:power", 60.0);
+        plan.steps = vec![plant("s1", "done", 24), plant("s2", "done", -24), plant("s3", "pending", 60), plant("s4", "done", -60)];
+        let mut tx = WorldTransaction::new("seed");
+        tx.district_data_updates.insert("bus-main".into(), json!({"bus_state": bus.to_value()}));
+        store.commit(&tx, Some(surface)).unwrap();
+        store.save_plan(&plan, Some(surface), "running").unwrap();
+
+        // Solar fields stand on 2x2 substations, reported by the corner in their middle.
+        // Network 3 feeds a mine, 4 is not finished and 5 has run out of fuel.
+        let nets = json!({"networks": [
+            {"id": 1, "poles": [[bx, by]], "gen_ready": 120, "consumers": 200, "starved": 0},
+            {"id": 2, "poles": [[bx + 24.5, by + 0.5]], "gen_ready": 120, "consumers": 0, "starved": 0},
+            {"id": 3, "poles": [[bx - 23.5, by + 0.5]], "gen_ready": 40, "consumers": 10, "starved": 0},
+            {"id": 4, "poles": [[bx + 60.5, by + 0.5]], "gen_ready": 120, "consumers": 0, "starved": 0},
+            {"id": 5, "poles": [[bx - 59.5, by + 0.5]], "gen_ready": 0, "consumers": 9, "starved": 9}
+        ]});
+        let bridge = Arc::new(RelayMockBridge::new(HashMap::new(), HashSet::new(), nets));
+        let settings = Arc::new(RwLock::new(Settings { surface: surface.into(), ..Settings::default() }));
+        let perception = Arc::new(PerceptionEngine::new(settings.clone(), bridge, Some(data), Some(TechState::everything())));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), Some("bus-main".into()), None);
+
+        let merged = merge_generator_grids(&ctx, "instant", 512.0, &[(x + own, y)]).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(merged["ok"], true, "{merged}");
+        merged.list_of("links").iter().map(|link| link["from_net"].as_i64().unwrap()).collect()
+    }
+
+    #[test]
+    fn plants_built_before_the_factory_join_its_grid() {
+        assert_eq!(joined_plants("nauvis", 1000), [2, 3, 5]);
+        // An island keeps the grid that serves it, unless the plan that just ran built its plant.
+        assert_eq!(joined_plants("fulgora", 1000), [2]);
+        assert_eq!(joined_plants("fulgora", -24), [2, 3]);
     }
 
     #[test]

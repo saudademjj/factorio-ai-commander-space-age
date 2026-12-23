@@ -7,7 +7,7 @@ use crate::core::utils::{py_round, py_round0, Error, Json, Result};
 use crate::rules::gamedata::{GameData, BEACON};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 pub const FOUNDRY: &str = "foundry";
 pub const EMP: &str = "electromagnetic-plant";
@@ -710,6 +710,62 @@ pub fn foundries_for_output(spec: &SaSpec, data: &GameData) -> Result<i64> {
         }
     }
     Ok(n)
+}
+
+/// Most machines one planned row holds; larger counts are split into several rows.
+pub const ROW_MACHINES: i64 = 18;
+
+/// Machines a row needs before its inserters can move `spec.rate`. These machines are fast,
+/// but each has only a few inserters, so the recipe time alone promises too much. The
+/// inserters are counted in the finished row, by the belt they take from.
+pub fn machines_for_arms(
+    spec: &SaSpec,
+    machine: &str,
+    data: &GameData,
+    build: fn(&SaSpec, &GameData) -> Result<Layout>,
+) -> Result<i64> {
+    let (so_in, _, so_out, fl_out, _) = recipe_io(&spec.recipe, data)?;
+    let mut made = so_out.iter().chain(&fl_out);
+    let main = match &spec.target {
+        Some(target) => made.find(|item| item.0 == *target),
+        None => made.next(),
+    };
+    let Some(main) = main else { return Ok(spec.machines) };
+    let effect = spec.effect(data, machine)?;
+    let crafts = spec.rate / (main.1 * effect.out_mult()).max(1e-9);
+    let loads: Vec<f64> = so_in.chunks(2).map(|belt| belt.iter().map(|item| item.1).sum()).collect();
+    let unload = so_out.iter().map(|item| item.1).sum::<f64>() * effect.out_mult();
+    let mut machines = spec.machines;
+    // More machines mean less work for each, so some rows then place fewer output inserters.
+    for _ in 0..8 {
+        let mut row = spec.clone();
+        row.machines = machines.min(ROW_MACHINES);
+        row.rate = spec.rate * row.machines as f64 / machines as f64;
+        let layout = build(&row, data)?;
+        let mut feeds: BTreeMap<i64, f64> = BTreeMap::new();
+        let mut unloading = 0.0;
+        for arm in &layout.entities {
+            let Some(inserter) = data.inserters.get(&arm.name) else { continue };
+            let rate = inserter.items_per_s(spec.inserter_stack) / row.machines as f64;
+            match arm.role.as_str() {
+                "in" if arm.d == N => *feeds.entry(arm.y - inserter.reach).or_default() += rate,
+                "in" if arm.d == S => *feeds.entry(arm.y + inserter.reach).or_default() += rate,
+                "out" => unloading += rate,
+                _ => {}
+            }
+        }
+        debug_assert_eq!(feeds.len(), loads.len(), "{}: one feed belt for every two solids", spec.recipe);
+        let mut need = machines;
+        let work = feeds.values().copied().zip(loads.iter().copied()).chain((unload > 0.0).then_some((unloading, unload)));
+        for (rate, load) in work {
+            need = need.max((crafts * load / rate.max(1e-9) - 1e-9).ceil() as i64);
+        }
+        if need == machines {
+            break;
+        }
+        machines = need;
+    }
+    Ok(machines)
 }
 
 pub fn build_foundry_row(spec: &SaSpec, data: &GameData) -> Result<Layout> {
@@ -2192,6 +2248,53 @@ mod tests {
             let out = flow.port_items.get("out").cloned().unwrap_or_default();
             assert!(out.contains(&recipe.to_string()), "{recipe} out port missing product: {out:?}");
         }
+    }
+
+    #[test]
+    fn fast_machines_get_enough_inserters_for_the_rate() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        type Row = fn(&SaSpec, &GameData) -> Result<Layout>;
+        let count = |recipe: &str, machine: &str, row: Row, machines: i64, rate: f64| {
+            let mut spec = SaSpec::new(recipe);
+            (spec.machines, spec.rate) = (machines, rate);
+            machines_for_arms(&spec, machine, &data, row).unwrap()
+        };
+        // Two long-handed inserters bring 2.4 items per second, one fast inserter takes 2.4 away.
+        for (recipe, rate, want) in [
+            ("electronic-circuit", 0.9, 1), ("electronic-circuit", 2.0, 3), ("electronic-circuit", 6.0, 7),
+            ("copper-cable", 2.4, 1), ("copper-cable", 12.0, 5),
+            ("processing-unit", 0.15, 1), ("processing-unit", 0.3, 2), ("superconductor", 1.2, 1),
+        ] {
+            assert_eq!(count(recipe, EMP, build_emp_row, 1, rate), want, "{recipe} at {rate}/s");
+        }
+        assert_eq!(count("copper-cable", EMP, build_emp_row, 9, 12.0), 9, "never fewer than the recipe time needs");
+        assert_eq!(count("plastic-bar", CRYO, build_cryogenic_row, 1, 1.0), 1);
+        assert_eq!(count("plastic-bar", CRYO, build_cryogenic_row, 1, 4.0), 2);
+
+        // Every recipe these rows can hold: each belt of ingredients has its own inserters.
+        let mut checked = 0;
+        for (machine, row) in [(EMP, build_emp_row as Row), (CRYO, build_cryogenic_row), ("chemical-plant", build_chem_fluid_row)] {
+            for recipe in data.recipes.keys() {
+                for aquilo in [false, true] {
+                    let mut spec = SaSpec::new(recipe);
+                    (spec.rate, spec.aquilo_heat) = (0.0001, aquilo);
+                    if check_machine_recipe(machine, recipe, &data).is_err() || row(&spec, &data).is_err() {
+                        continue;
+                    }
+                    assert_eq!(machines_for_arms(&spec, machine, &data, row).unwrap(), 1, "{machine} {recipe}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 60, "{checked}");
+
+        let mut spec = SaSpec::new("electronic-circuit");
+        (spec.machines, spec.rate) = (3, 2.0);
+        let layout = build_emp_row(&spec, &data).unwrap();
+        assert!(layout.collisions().is_empty(), "{:?}", layout.collisions());
+        assert!((layout.info["rate"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+        let flow = simulate_flow(&layout, &data, None);
+        assert!(flow.issues.is_empty(), "{:?}", flow.issues);
     }
 
     #[test]
