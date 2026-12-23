@@ -14,7 +14,7 @@ use crate::geometry::routers::belt_router::{FxSet, RouteError, Router};
 use crate::geometry::templates::base::{add, inserter_tiles, is_belt, is_splitter, is_ug, make, opposite, Entity, Layout, BELTS, E, N, S, W};
 use crate::geometry::templates::bus_tap::{cross_entities, BusGeom, GROUP, GROUP_PITCH};
 use crate::geometry::templates::mining::{build_two_row_mine, drill_kw, drill_rate, drills_for, left_of, mining_area, orient, right_of, MineSpec, ORIENTATIONS};
-use crate::geometry::templates::sa_mining::{big_drill_rate, big_drills_for, big_mining_area, build_big_mine, BigMineSpec, BIG_DRILL, BIG_DRILL_KW};
+use crate::geometry::templates::sa_mining::{big_drill_rate, big_drills_for, big_mining_area, build_big_mine, build_two_row_big_mine, BigMineSpec, BIG_DRILL, BIG_DRILL_KW};
 use crate::perception::scanner::{is_free_ch, Grid, GRID_CHUNK};
 use crate::rules::gamedata::GameData;
 use indexmap::IndexMap;
@@ -32,6 +32,12 @@ pub const FUEL_ITEMS: [&str; 3] = ["coal", "wood", "solid-fuel"];
 pub const SITE_WINDOW: i64 = 96;
 const MINE_RADIUS: i64 = 512;
 const WIDE_MINE_RADIUS: i64 = 768;
+/// Start of the reason given when belts reach only a field that runs out early.
+pub(crate) const SHORT_FIELD: &str = "传送带只能接到短期矿场";
+
+fn big_mine_spec(spec: &MineSpec) -> BigMineSpec {
+    BigMineSpec { drills: spec.drills, belt: spec.belt.clone(), pole: spec.pole.clone(), ..BigMineSpec::new(&spec.resource) }
+}
 pub const ROUTE_PADS: [i64; 2] = [24, 64];
 pub const MAX_EXPAND: u64 = 600000;
 pub const WIDE_PAD: i64 = 24;
@@ -1630,7 +1636,7 @@ impl Supplier {
             drill_rate(resource, drill, &self.data())
         }
     }
-    fn drills_for(&self, resource: &str, rate: f64, drill: &str) -> Result<i64> {
+    pub(crate) fn drills_for(&self, resource: &str, rate: f64, drill: &str) -> Result<i64> {
         if drill == BIG_DRILL {
             Ok(big_drills_for(resource, rate, &self.data()))
         } else {
@@ -1681,7 +1687,7 @@ impl Supplier {
     /// Required reserve for a replacement mine at `needed_rate`: for scrap during
     /// electromagnetic-science research it is the total scrap still needed to finish the
     /// research; otherwise the historical `MINE_LIFE_H` horizon at the required rate.
-    fn required_reserve_for_rate(&self, resource: &str, needed_rate: f64) -> f64 {
+    pub(crate) fn required_reserve_for_rate(&self, resource: &str, needed_rate: f64) -> f64 {
         if resource == "scrap" {
             if let Some(need) = self.research_scrap_need() {
                 return need.max(1.0);
@@ -1777,13 +1783,24 @@ impl Supplier {
     }
     fn build_mine(&self, spec: &MineSpec) -> Result<Layout> {
         if spec.drill == BIG_DRILL {
-            let mut b = BigMineSpec::new(&spec.resource);
-            b.drills = spec.drills;
-            b.belt = spec.belt.clone();
-            b.pole = spec.pole.clone();
-            return build_big_mine(&b, &self.data());
+            return build_big_mine(&big_mine_spec(spec), &self.data());
         }
         crate::geometry::templates::mining::build_mine(spec, &self.data())
+    }
+
+    fn build_two_rows(&self, spec: &MineSpec) -> Result<Layout> {
+        if spec.drill == BIG_DRILL {
+            return build_two_row_big_mine(&big_mine_spec(spec), &self.data());
+        }
+        build_two_row_mine(spec, &self.data())
+    }
+
+    fn needs_both_lanes(&self, spec: &MineSpec) -> bool {
+        let data = self.data();
+        spec.drills >= 2
+            && data.resources.get(&spec.resource).is_some_and(|r| r.fluid.is_none())
+            && data.belts.get(&spec.belt).zip(self.drill_rate(&spec.resource, &spec.drill).ok())
+                .is_some_and(|(belt, each)| spec.drills as f64 * each > belt.items_per_s / 2.0 + 1e-6)
     }
 
     /// 有多处安全矿时，在储量和送料距离之间按 0.2.7 的选址规则取舍。
@@ -1915,18 +1932,32 @@ impl Supplier {
         &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, preferred: bool,
     ) -> std::result::Result<Layout, MineSearchErr> {
         if self.skip_full_footprint_first {
-            return self.find_mine_with_coverage_classified(spec, near, avoid, radius, false, preferred);
+            return self.find_mine_with_coverage_classified(spec, near, avoid, radius, false, preferred, false);
         }
-        match self.find_mine_with_coverage_classified(spec, near, avoid, radius, true, preferred) {
+        // A row of drills fills only the lane on its own side of the belt.
+        if self.needs_both_lanes(spec) {
+            for full in [true, false] {
+                match self.find_mine_with_coverage_classified(spec, near, avoid, radius, full, preferred, true) {
+                    // A single row may still find a safe field that lasts when this one does not.
+                    Ok(mine) if info_f(&mine.info, "full_rate_ticks") >= info_f(&mine.info, "required_ticks")
+                        && info_f(&mine.info, "site_score") < UNREACHABLE_BELT_EST
+                        && !info_b(&mine.info, "nest_warn")
+                        && !info_b(&mine.info, "demolisher_warn") => return Ok(mine),
+                    Err(err) if !is_supply_err(&err.error) => return Err(err),
+                    _ => {}
+                }
+            }
+        }
+        match self.find_mine_with_coverage_classified(spec, near, avoid, radius, true, preferred, false) {
             Err(err) if mine_does_not_fit(&err.error) => {
-                self.find_mine_with_coverage_classified(spec, near, avoid, radius, false, preferred)
+                self.find_mine_with_coverage_classified(spec, near, avoid, radius, false, preferred, false)
             }
             result => result,
         }
     }
 
     fn find_mine_with_coverage_classified(
-        &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, require_full_footprint: bool, preferred:bool,
+        &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, require_full_footprint: bool, preferred:bool, two_rows: bool,
     ) -> std::result::Result<Layout, MineSearchErr> {
         let needed_rate = self.target_rate(spec).map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?;
         let need = self.required_reserve_for(spec).map_err(|e| MineSearchErr::new(FallbackKind::Reserve, e))?;
@@ -1956,7 +1987,7 @@ impl Supplier {
             }
             let mut av = avoid.clone();
             av.extend(skip.iter().copied());
-            let mut m = match self.find_mine_once_classified(spec, near, &av, radius, false, require_full_footprint, preferred) {
+            let mut m = match self.find_mine_once_classified(spec, near, &av, radius, false, require_full_footprint, preferred, two_rows) {
                 Ok(m) => m,
                 Err(e) => {
                     if !is_supply_err(&e.error) || best.is_none() {
@@ -2073,9 +2104,10 @@ impl Supplier {
 
     /// 在矿簇里找一处送料带最短（按绕开禁区估的带长）的位置，返回世界坐标布局。
     fn find_mine_once_classified(
-        &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, gen_tried: bool, require_full_footprint: bool, preferred:bool,
+        &self, spec: &MineSpec, near: Tile, avoid: &TS, radius: i64, gen_tried: bool, require_full_footprint: bool, preferred:bool, two_rows: bool,
     ) -> std::result::Result<Layout, MineSearchErr> {
-        let mut templates = vec![self.build_mine(spec).map_err(|e| MineSearchErr::new(FallbackKind::Space, e))?];
+        let build = if two_rows { self.build_two_rows(spec) } else { self.build_mine(spec) };
+        let mut templates = vec![build.map_err(|e| MineSearchErr::new(FallbackKind::Space, e))?];
         if !require_full_footprint && spec.drills >= 2 && spec.drill != BIG_DRILL
             && self.data().resources.get(&spec.resource).is_some_and(|r| r.fluid.is_none())
         {
@@ -2113,7 +2145,7 @@ impl Supplier {
         let gen_r = (radius - 64).max(448).min(WIDE_MINE_RADIUS);
         if cl.is_empty() {
             if can_generate && self.c.ensure_chunks(near.0 - gen_r, near.1 - gen_r, near.0 + gen_r, near.1 + gen_r) > 0 {
-                return self.find_mine_once_classified(spec, near, avoid, radius, true, require_full_footprint, preferred);
+                return self.find_mine_once_classified(spec, near, avoid, radius, true, require_full_footprint, preferred, two_rows);
             }
             return Err(MineSearchErr::new(FallbackKind::Reserve, supply_err(format!("{} 格内找不到 {} 矿", radius, spec.resource))));
         }
@@ -2320,8 +2352,15 @@ impl Supplier {
                     for ox in (wx0 - sx0)..=(wx1 - sx1) {
                         // A drill can collect ore within its mining radius even if some
                         // tiles under its footprint have already been mined out.
+                        let mut weakest = 0i64;
                         let has_ore = if require_full_footprint {
                             rel_body.iter().all(|&(x, y)| is_target((x + ox, y + oy)))
+                        } else if two_rows {
+                            // At the edge of a field, one of the rows would soon run dry.
+                            let tiles = |area: &Vec<Tile>| area.iter().filter(|&&(x, y)| is_target((x + ox, y + oy))).count();
+                            let half = rel_areas[0].len() / 2;
+                            weakest = rel_areas.iter().map(|area| tiles(area).min(half)).min().unwrap_or(0) as i64;
+                            weakest * 3 >= rel_areas[0].len() as i64
                         } else {
                             rel_areas.iter().all(|area| area.iter().any(|&(x, y)| is_target((x + ox, y + oy))))
                         };
@@ -2376,7 +2415,7 @@ impl Supplier {
                             }
                             total
                         } else {
-                            0
+                            weakest
                         };
                         let clears = if prefer_rich {
                             si.rel_footprint_unique
@@ -2407,7 +2446,7 @@ impl Supplier {
                                         }
                                     }
                                 } else {
-                                    score < b.0
+                                    rich > b.1 || (rich == b.1 && score < b.0)
                                 };
                                 if !better {
                                     continue;
@@ -2447,7 +2486,7 @@ impl Supplier {
                 && can_generate
                 && self.c.ensure_chunks(near.0 - gen_r, near.1 - gen_r, near.0 + gen_r, near.1 + gen_r) > 0
             {
-                return self.find_mine_once_classified(spec, near, avoid, radius, true, require_full_footprint, preferred);
+                return self.find_mine_once_classified(spec, near, avoid, radius, true, require_full_footprint, preferred, two_rows);
             }
             lay.info.insert("site_score".into(), json!(score));
             lay.info.insert("cluster_box".into(), json!(bx));
@@ -2481,7 +2520,7 @@ impl Supplier {
             return Ok(m);
         }
         if can_generate && self.c.ensure_chunks(near.0 - gen_r, near.1 - gen_r, near.0 + gen_r, near.1 + gen_r) > 0 {
-            return self.find_mine_once_classified(spec, near, avoid, radius, true, require_full_footprint, preferred);
+            return self.find_mine_once_classified(spec, near, avoid, radius, true, require_full_footprint, preferred, two_rows);
         }
         let kind = if had_far { FallbackKind::Route } else { FallbackKind::Space };
         let tr = if tried.is_empty() { "(无)".to_string() } else { format!("[{}]", tried.iter().map(|s| py_str_repr(s)).collect::<Vec<_>>().join(", ")) };
@@ -4057,6 +4096,15 @@ impl Supplier {
                     } else {
                         None
                     };
+                    if let Some((_, Some(field))) = &lasting_field {
+                        let reserve = info_f(&mine.info, "reserve");
+                        if opt.lasting && reserve < info_f(&mine.info, "required_reserve") {
+                            return Err(supply_err(format!(
+                                "{SHORT_FIELD}（{item} 约 {reserve:.0} 件）；持久矿场约 {} 件",
+                                field["amount"]
+                            )));
+                        }
+                    }
                     let port = mine.ports.iter().find(|p| p.kind == "out").cloned().unwrap();
                     planned.extend(mine.entities.iter().cloned());
                     planned.extend(path.iter().cloned());
@@ -5337,11 +5385,14 @@ pub struct SupplyOpts {
     pub share: bool,
     pub keep_free: HashSet<Tile>,
     pub port_access: Option<TS>,
+    /// Build nothing on a field that runs out early while a lasting one lies out of reach of
+    /// belts; the reason then starts with [`SHORT_FIELD`].
+    pub lasting: bool,
 }
 
 impl Default for SupplyOpts {
     fn default() -> Self {
-        SupplyOpts { drill: "electric-mining-drill".into(), attempts: 3, inserter: "inserter".into(), reserve: IndexMap::new(), tappable: true, share: true, keep_free: HashSet::new(), port_access: None }
+        SupplyOpts { drill: "electric-mining-drill".into(), attempts: 3, inserter: "inserter".into(), reserve: IndexMap::new(), tappable: true, share: true, keep_free: HashSet::new(), port_access: None, lasting: false }
     }
 }
 
@@ -6134,6 +6185,7 @@ mod fulgora_scrap_lifetime_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, RwLock};
 
+    #[derive(Clone)]
     struct ScrapScans {
         surface: String,
         resource: String,
@@ -7408,6 +7460,77 @@ mod fulgora_scrap_lifetime_tests {
             shorts.iter().any(|r| r["id"] == "p2:s1-recycle:in" && r["reserve"] == 68_203),
             "short_lived report must also list it: {shorts:?}"
         );
+    }
+
+    #[test]
+    fn a_mine_faster_than_one_lane_has_drills_on_both_sides() {
+        let mut scans = ScrapScans::fulgora();
+        scans.research = json!({});
+        scans.ore = (0..40).flat_map(|y| (0..40).map(move |x| ((x, y), 5_000))).collect();
+        scans.clusters = vec![cluster("scrap", [0, 0, 40, 40], 8_000_000, (20.0, 20.0))];
+        let supplier = Supplier::new(scans.context()).unwrap();
+        // A fast belt takes 15 per second on each lane.
+        for (drill, drills, sides) in [(BIG_DRILL, 3, 1), (BIG_DRILL, 4, 2), ("electric-mining-drill", 4, 1)] {
+            let spec = MineSpec { drill: drill.into(), belt: "fast-transport-belt".into(), ..MineSpec::new("scrap", drills) };
+            let mine = supplier.find_mine(&spec, (-10, 20), &TS::default()).unwrap();
+            let faces: HashSet<i64> = mine.entities.iter().filter(|e| e.role == "drill").map(|e| e.d).collect();
+            assert_eq!(faces.len(), sides, "{drill} {drills}");
+        }
+        // Ten tiles are too narrow for two rows that stand on ore, but both rows reach it.
+        for (amount, sides) in [(5_000, 2), (100, 1)] {
+            scans.ore = (0..40).flat_map(|y| (15..25).map(move |x| ((x, y), amount))).collect();
+            let supplier = Supplier::new(scans.context()).unwrap();
+            let spec = MineSpec { drill: BIG_DRILL.into(), belt: "fast-transport-belt".into(), ..MineSpec::new("scrap", 4) };
+            let mine = supplier.find_mine_uncached(&spec, (-10, 20), &TS::default()).unwrap();
+            let faces: HashSet<i64> = mine.entities.iter().filter(|e| e.role == "drill").map(|e| e.d).collect();
+            assert_eq!(faces.len(), sides, "{amount}: {:?}", mine.info);
+        }
+        // A near field with room for both rows does not win over a narrow one that lasts.
+        scans.ore = (0..40).flat_map(|y| (0..30).map(move |x| ((x, y), 100)).chain((60..66).map(move |x| ((x, y), 50_000)))).collect();
+        scans.clusters = vec![
+            cluster("scrap", [0, 0, 30, 40], 120_000, (15.0, 20.0)),
+            cluster("scrap", [60, 0, 66, 40], 12_000_000, (63.0, 20.0)),
+        ];
+        let supplier = Supplier::new(scans.context()).unwrap();
+        let spec = MineSpec { drill: BIG_DRILL.into(), belt: "fast-transport-belt".into(), ..MineSpec::new("scrap", 4) };
+        let mine = supplier.find_mine_uncached(&spec, (-10, 20), &TS::default()).unwrap();
+        assert_eq!(mine.info["short_lived"], json!(false), "{:?}", mine.info);
+    }
+
+    #[test]
+    fn a_short_field_is_refused_while_a_lasting_one_lies_across_the_sea() {
+        let mut scans = ScrapScans::fulgora();
+        scans.research = json!({});
+        for y in 0..12 {
+            for x in 1..=14 {
+                scans.ore.insert((x, y), 400);
+            }
+            for x in 120..138 {
+                scans.ore.insert((x, y), 9_000);
+            }
+        }
+        let near = cluster("scrap", [0, 0, 20, 12], 67_200, (8.0, 6.0));
+        let far = cluster("scrap", [115, 0, 145, 12], 1_944_000, (129.0, 6.0));
+        scans.oil_columns = Some((40, 51));
+        let supply = |clusters: Vec<Json>, lasting: bool| {
+            let mut scans = scans.clone();
+            scans.clusters = clusters;
+            scans.builds = Default::default();
+            let mut supplier = Supplier::new(scans.context()).unwrap();
+            let opts = SupplyOpts { lasting, ..Default::default() };
+            let out = supplier.supply("p1:s1:in", &["scrap".into()], (-10, 6), W, 5.0, None, &[(-12, 6)],
+                "instant", "transport-belt", "small-electric-pole", opts).unwrap();
+            (out, scans.builds.load(Ordering::Relaxed))
+        };
+        let (out, builds) = supply(vec![near.clone(), far.clone()], true);
+        assert!(out["reason"].as_str().unwrap_or("").starts_with(SHORT_FIELD), "{out}");
+        assert_eq!((&out["ok"], builds), (&json!(false), 0));
+        // The short field is used as the last resort, or when there is no better one.
+        for (clusters, lasting) in [(vec![near.clone(), far], false), (vec![near], true)] {
+            let (out, builds) = supply(clusters, lasting);
+            assert_eq!((&out["ok"], builds), (&json!(true), 1), "{out}");
+            assert_eq!(out["mines"][0]["short_lived"], true, "{out}");
+        }
     }
 
     #[test]

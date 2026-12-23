@@ -6,7 +6,7 @@ use crate::geometry::{
     templates::{base::{add1, opposite}, production},
 };
 use crate::logistics::base::dist_i;
-use crate::logistics::mining::{is_supply_err, Supplier, SupplyOpts, FUEL_ITEMS};
+use crate::logistics::mining::{is_supply_err, Supplier, SupplyOpts, FUEL_ITEMS, SHORT_FIELD};
 use crate::logistics::rail_direct::{RailOpts, RailSupplier};
 use crate::logistics::LogisticsContext;
 use crate::rules::gamedata::GameData;
@@ -131,7 +131,7 @@ struct Executor<'a> {
 }
 
 impl Executor<'_> {
-    fn belt_once(&mut self, p: &MiningPort) -> Result<Json> {
+    fn belt_once(&mut self, p: &MiningPort, lasting: bool) -> Result<Json> {
         // A recorded external inlet can sit just inside the protected lane
         // rows. Reserve only its own approach, facing out of the inlet.
         let outward = (!self.setup.power).then(|| opposite(p.direction));
@@ -143,6 +143,7 @@ impl Executor<'_> {
             tappable: !self.setup.power,
             keep_free: keep_free(&self.rail.c, &self.rail.sup, p.at),
             port_access: self.rail.c.district_port_access(p.at, outward),
+            lasting,
             ..Default::default()
         };
         known_failure(
@@ -163,14 +164,15 @@ impl Executor<'_> {
         )
     }
 
-    fn belt(&mut self, p: &MiningPort) -> Result<Json> {
-        let first = self.belt_once(p)?;
+    fn belt(&mut self, p: &MiningPort, lasting: bool) -> Result<Json> {
+        let first = self.belt_once(p, lasting)?;
         if first["ok"] == true {
             return Ok(first);
         }
         let reason = first["reason"].as_str().unwrap_or_default();
         let blocked_by_envelope = reason.contains("不连通")
             || reason.contains("放不下")
+            || reason.starts_with(SHORT_FIELD)
             || reason.contains("找不到路线");
         if blocked_by_envelope
             && self.tight_pending_bus_area.is_some()
@@ -182,7 +184,7 @@ impl Executor<'_> {
             let saved = self.rail.sup.pending_bus_area;
             self.rail.sup.clear_cached_failure(&p.supply_id);
             self.rail.sup.pending_bus_area = self.tight_pending_bus_area;
-            let retry = self.belt_once(p);
+            let retry = self.belt_once(p, lasting);
             self.rail.sup.pending_bus_area = saved;
             if let Ok(ref res) = retry {
                 if res["ok"] == true {
@@ -193,7 +195,7 @@ impl Executor<'_> {
         Ok(first)
     }
 
-    fn train(&mut self, p: &MiningPort, force_ore: bool) -> Result<Json> {
+    fn train(&mut self, p: &MiningPort, force_ore: bool, lasting: bool) -> Result<Json> {
         let [item] = p.items.as_slice() else {
             return known_failure(
                 super::mining_rail::supply(
@@ -210,6 +212,7 @@ impl Executor<'_> {
         };
         let opts = RailOpts {
             drill: self.setup.drill.clone(),
+            lasting,
             ..Default::default()
         };
         known_failure(
@@ -313,7 +316,7 @@ impl Executor<'_> {
         if order == RouteOrder::RailThenBelt {
             let force_ore = p.items.len() == 1
                 || candidate.is_some_and(|(item, _)| !FUEL_ITEMS.contains(&item));
-            let mut r = self.train(p, force_ore)?;
+            let mut r = self.train(p, force_ore, false)?;
             if r["ok"] == true {
                 let (item, d) = candidate.unwrap();
                 add_escalation(
@@ -328,7 +331,7 @@ impl Executor<'_> {
             if self.rail_started(&p.supply_id) {
                 return Ok(r);
             }
-            let belt = self.belt(p)?;
+            let belt = self.belt(p, false)?;
             if belt["ok"] == true {
                 return Ok(belt);
             }
@@ -336,12 +339,31 @@ impl Executor<'_> {
                 "铁路：{}；传送带：{}",r["reason"].as_str().unwrap_or_default(),
                 belt["reason"].as_str().unwrap_or_default())}));
         }
-        let r = self.belt(p)?;
+        // A train can fetch from a lasting field that belts cannot reach, across a sea for example.
+        // The field that runs out early stays the last resort.
+        let single = p.items.len() == 1;
+        let mut r = self.belt(p, single && order == RouteOrder::BeltThenRail)?;
+        let short = r["reason"].as_str().filter(|why| why.starts_with(SHORT_FIELD)).map(String::from);
+        if let Some(why) = short {
+            let mut rail = self.train(p, true, true)?;
+            if rail["ok"] == true {
+                add_escalation(&mut rail, &format!("{why}，改由铁路供应"));
+                return Ok(rail);
+            }
+            if self.rail_started(&p.supply_id) {
+                return Ok(rail);
+            }
+            self.rail.sup.clear_cached_failure(&p.supply_id);
+            r = self.belt(p, false)?;
+            if r["ok"] == true {
+                r["rail_error"] = rail["reason"].clone();
+            }
+        }
         if r["ok"] == true || order == RouteOrder::BeltOnly {
             return Ok(r);
         }
         let belt_error = r["reason"].as_str().unwrap_or_default();
-        let mut rail = self.train(p, true)?;
+        let mut rail = self.train(p, true, false)?;
         if rail["ok"] == true {
             add_escalation(
                 &mut rail,
@@ -509,9 +531,11 @@ pub(super) fn execute_locked(
             "load_station",
             "unload_station",
             "rail_length",
+            "train_rate",
             "train",
             "escalated_to_rail",
             "escalation_reason",
+            "rail_error",
             "cached",
             "note",
             "moved_poles",

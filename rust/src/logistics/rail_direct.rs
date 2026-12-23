@@ -7,7 +7,10 @@ use crate::core::utils::{as_f64, as_i64, lua_list, py_repr, py_round, py_round0,
 use crate::geometry::routers::belt_router::FxSet;
 use crate::geometry::routers::rail_router::{place_track_signals, poles_along_rail_checked, route_rail, RailPath, TileTerrain, RAIL_BUDGET};
 use crate::geometry::templates::base::{make, opposite, Entity, Layout, E, N, W};
+use crate::geometry::templates::mining::drill_kw;
+use crate::geometry::templates::rail_network::train_cargo_capacity;
 use crate::geometry::templates::rail::{build_fluid_station, build_train_station, rolling_stock_entities, FluidStationSpec, StationSpec, LOCOMOTIVE, RAIL_RAMP, STRAIGHT_RAIL};
+use crate::geometry::upgrade_math::entity_kw;
 use crate::perception::scanner::Grid;
 use crate::rules::surface_ctx::canonical_planet;
 use crate::world::DeferredHook;
@@ -18,6 +21,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 pub const RAIL_MAX_RADIUS: i64 = 2048;
+/// A field with less is not worth a railway while a better one exists.
+const THIN_FIELD: f64 = 50000.0;
+/// A loading station on Fulgora has no other source, so 5 MJ have to last for the two minutes
+/// without lightning.
+const OUTPOST_KW_PER_ACCUMULATOR: f64 = 40.0;
 pub const RAIL_TECHS: [&str; 2] = ["railway", "automated-rail-transportation"];
 pub const ELEVATED_TECH: &str = "elevated-rail";
 pub const FOUNDATION_TECH: &str = "foundation";
@@ -281,6 +289,8 @@ pub struct RailOpts {
     pub max_radius: i64,
     pub wagons: i64,
     pub min_dist: f64,
+    /// Accept only a field that lasts at the wanted rate. Otherwise such a field is just preferred.
+    pub lasting: bool,
     pub fuel: String,
     pub extra_avoid: Option<HashSet<Tile>>,
     pub elevated: String,
@@ -290,7 +300,7 @@ pub struct RailOpts {
 
 impl Default for RailOpts {
     fn default() -> Self {
-        RailOpts { drill: "electric-mining-drill".into(), max_radius: RAIL_MAX_RADIUS, wagons: 2, min_dist: 0.0, fuel: "auto".into(), extra_avoid: None, elevated: "auto".into(), allow_foundation: false, signals: false }
+        RailOpts { drill: "electric-mining-drill".into(), max_radius: RAIL_MAX_RADIUS, wagons: 2, min_dist: 0.0, lasting: false, fuel: "auto".into(), extra_avoid: None, elevated: "auto".into(), allow_foundation: false, signals: false }
     }
 }
 
@@ -391,7 +401,7 @@ impl RailSupplier {
     }
 
     /// 在 max_radius 格内挑选候选矿簇：避虫巢、避毁灭者领地、优先储量充足与总线同侧。
-    fn pick_clusters(&self, resource: &str, near: Tile, max_radius: i64, min_dist: f64) -> Result<Vec<Json>> {
+    fn pick_clusters(&self, resource: &str, near: Tile, max_radius: i64, min_dist: f64, needed: f64) -> Result<Vec<Json>> {
         let res = self.c.bridge().call("scan_resources", json!({"center": {"x": near.0, "y": near.1}, "radius": max_radius, "names": [resource], "limit": 16, "surface": self.c.surface()}))?;
         let clusters: Vec<Json> = lua_list(res.get("clusters").unwrap_or(&Value::Null)).iter().filter(|c| c.get("resource").and_then(|v| v.as_str()) == Some(resource)).cloned().collect();
         if clusters.is_empty() {
@@ -429,7 +439,7 @@ impl RailSupplier {
             let nd = if nests.is_empty() { f64::INFINITY } else { Supplier::nest_dist(bx, &nests) };
             let warn = if nd < clear { 1 } else { 0 };
             let demo_pen = if !demo.is_empty() && in_demo(bx) { 4 } else { 0 };
-            let thin = if c.get("amount").and_then(as_f64).unwrap_or(0.0) < 50000.0 { 1 } else { 0 };
+            let thin = if c.get("amount").and_then(as_f64).unwrap_or(0.0) < needed { 1 } else { 0 };
             let north = if cxy(c).1 < min_south - 20.0 { 1 } else { 0 };
             (demo_pen + warn * 2 + thin, north, c.get("dist").and_then(as_f64).unwrap_or(0.0))
         };
@@ -444,7 +454,7 @@ impl RailSupplier {
         let offshore = fl.is_offshore_fluid(fluid) || ["water", "lava", "heavy-oil", "ammoniacal-solution"].contains(&fluid);
         drop(fl);
         if let Some(v) = vent {
-            return self.pick_clusters(&v, near, max_radius, min_dist);
+            return self.pick_clusters(&v, near, max_radius, min_dist, THIN_FIELD);
         }
         if !offshore {
             return Err(supply_err(format!("流体 {} 不能直接野外采集，无法建远距流体铁路线", fluid)));
@@ -646,10 +656,24 @@ impl RailSupplier {
         if inserter == "inserter" && tech.recipe_enabled("fast-inserter") {
             inserter = "fast-inserter".into();
         }
+        // The train mostly waits for its inserters, and a bulk inserter moves twice as much.
+        if !is_fluid && data.inserters.contains_key("bulk-inserter") && tech.entity_enabled("bulk-inserter", &data) {
+            inserter = "bulk-inserter".into();
+        }
         let surf = self.c.surface().to_lowercase();
         let can_elev = o.elevated != "never" && self.has_elevated_tech();
         let prefer_elev = o.elevated == "always" || (o.elevated == "auto" && can_elev && ["fulgora", "vulcanus", "aquilo"].contains(&surf.as_str()));
-        let clusters = if is_fluid { self.pick_fluid_sources(item, target, o.max_radius, o.min_dist)? } else { self.pick_clusters(item, target, o.max_radius, o.min_dist)? };
+        let clusters = if is_fluid { self.pick_fluid_sources(item, target, o.max_radius, o.min_dist)? } else {
+            let needed = self.sup.required_reserve_for_rate(item, rate).max(THIN_FIELD);
+            let mut fields = self.pick_clusters(item, target, o.max_radius, o.min_dist, needed)?;
+            if o.lasting {
+                fields.retain(|field| field["amount"].as_f64().unwrap_or(0.0) >= needed);
+            }
+            if fields.is_empty() {
+                return Err(supply_err(format!("{} 格内没有储量达到 {needed:.0} 的 {item} 矿", o.max_radius)));
+            }
+            fields
+        };
         let idx = self.recs.len() + 1;
         let load_name = format!("FAI-{}-装-{}", item, idx);
         let unload_name = format!("FAI-{}-卸-{}", item, idx);
@@ -690,6 +714,7 @@ impl RailSupplier {
         let shared_chunks=RailChunks::default();
         let mut chosen: Option<Chosen> = None;
         let mut last_err = String::new();
+        let mut errors: Vec<String> = Vec::new();
         'clusters: for cluster in clusters.iter().take(3) {
             let ore_cx = py_round0(cluster["center"]["x"].as_f64().unwrap_or(0.0));
             let ore_cy = py_round0(cluster["center"]["y"].as_f64().unwrap_or(0.0));
@@ -785,9 +810,12 @@ impl RailSupplier {
                     }
                 }
             }
+            if !last_err.is_empty() {
+                errors.push(format!("矿 ({ore_cx}, {ore_cy})：{}", std::mem::take(&mut last_err)));
+            }
         }
         let Some(ch) = chosen else {
-            return Err(supply_err(if last_err.is_empty() { "找不到可铺设铁轨的车站与路线".to_string() } else { last_err }));
+            return Err(supply_err(if errors.is_empty() { "找不到可铺设铁轨的车站与路线".to_string() } else { errors.join("；") }));
         };
         let blocker = self.lazy_blocker(&ch.station_obs, false, &shared_chunks)?;
         let mut warnings: Vec<String> = Vec::new();
@@ -803,8 +831,19 @@ impl RailSupplier {
             }
         }
         let rpath = &ch.rpath;
+        let mut train_rate = None;
+        if !is_fluid {
+            let arms = ch.load_world.entities.iter().filter(|e| e.role == "wag_ins").count() as f64;
+            let hand = if inserter == "bulk-inserter" { 2 } else { 1 };
+            let per_s = arms * data.inserter_of(&inserter).map_or(0.0, |arm| arm.items_per_s(hand));
+            let carried = train_rate_of(train_cargo_capacity(item, o.wagons, &data, None)? as f64, per_s, rpath.length_tiles as f64);
+            if carried < rate {
+                warnings.push(format!("火车每秒约运 {carried:.1} 件，少于需要的 {rate:.1} 件（未计机械臂容量研究）"));
+            }
+            train_rate = Some(py_round(carried, 1));
+        }
         let is_elev = rpath.elevated_pieces > 0;
-        let rail_tiles: HashSet<Tile> = rpath.rails.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+        let rail_tiles: HashSet<Tile> = rpath.rails.iter().flat_map(occupied_tiles).collect();
         let u_poles: Vec<Tile> = ch.unload_world.entities.iter().filter(|e| data.poles.contains_key(&e.name)).map(|e| e.tile()).collect();
         let l_poles: Vec<Tile> = ch.load_world.entities.iter().filter(|e| data.poles.contains_key(&e.name)).map(|e| e.tile()).collect();
         let u_port = ch.unload_world.ports[0].clone();
@@ -834,21 +873,45 @@ impl RailSupplier {
                     None
                 };
                 let l_out = l_port.outside();
+                let refused: RefCell<HashSet<Tile>> = RefCell::default();
                 let mut blocked_power = |t: Tile| {
-                    pole_blocked(t)
+                    refused.borrow().contains(&t)
+                        || pole_blocked(t)
                         || ((t.0 - l_out.0).abs() <= 2 && (t.1 - l_out.1).abs() <= 2)
                         || cluster_box.is_some_and(|(x0, y0, x1, y1)| {
                             t.0 >= x0 && t.0 <= x1 && t.1 >= y0 && t.1 <= y1
                         })
                 };
-                remote_power_ents = build_fulgora_load_power(
-                    &l_poles,
-                    &pole,
-                    &data,
-                    &mut blocked_power,
-                    4,
-                );
-                blocker.take_err()?;
+                let each_kw = if o.drill == "big-mining-drill" { 300.0 } else { drill_kw(&o.drill) };
+                let drills = if is_fluid { 0 } else { self.sup.drills_for(item, rate, &o.drill)? };
+                let load_kw = drills as f64 * each_kw
+                    + ch.load_world.entities.iter().map(|e| match e.name.as_str() {
+                        "bulk-inserter" => 66.0, // 130 kW while it swings, about half of the time
+                        name => entity_kw(name, &data),
+                    }).sum::<f64>();
+                let needed = ((load_kw / OUTPOST_KW_PER_ACCUMULATOR).ceil() as usize).max(16);
+                // The edge of a cliff reaches into tiles that a scan shows as free, so ask the game.
+                for _ in 0..8 {
+                    remote_power_ents = build_fulgora_load_power(
+                        &l_poles,
+                        &pole,
+                        &data,
+                        &mut blocked_power,
+                        needed,
+                    );
+                    blocker.take_err()?;
+                    let check = self.c.bridge().call("check_placement", json!({
+                        "entities": self.c.to_specs(&remote_power_ents), "mode": mode, "surface": self.c.surface()}))?;
+                    let bad = conflicting_tiles(&remote_power_ents, &check);
+                    if bad.is_empty() {
+                        break;
+                    }
+                    refused.borrow_mut().extend(bad);
+                }
+                let placed = remote_power_ents.iter().filter(|e| e.name == "accumulator").count();
+                if (1..needed).contains(&placed) {
+                    warnings.push(format!("装货站需要 {needed} 个蓄电池，只放下 {placed} 个，无闪电时会停电"));
+                }
             }
             if remote_power_ents.is_empty() {
                 warnings.push(if is_elev { "跨海/跨熔岩高架段超出电杆拉线跨度，远程装货站需本地独立供电（如福尔戈拉避雷网+蓄电池）".into() } else { "沿轨电杆被水域/冰面截断无法贯通，远程装货站需本地独立供电（如阿奎罗本地加热塔/聚变电站）".into() });
@@ -1159,6 +1222,9 @@ impl RailSupplier {
         if is_fluid {
             out["unload_pipes"] = json!(u_conn.len());
         }
+        if let Some(carried) = train_rate {
+            out["train_rate"] = json!(carried);
+        }
         out["mine"] = mine_res;
         out["train"] = train_info;
         out["job_infra"] = job1.map(|j| json!(j)).unwrap_or(Value::Null);
@@ -1257,15 +1323,36 @@ impl PipeFix for Json {
     }
 }
 
-/// Build up to `max_clusters` local Fulgora lightning-rod + accumulator power
-/// clusters wired into an isolated remote rail loading station's poles so drills
+/// Items per second one train delivers: it is filled and emptied at `per_s`, and drives the
+/// track twice.
+fn train_rate_of(cargo: f64, per_s: f64, track: f64) -> f64 {
+    cargo / (2.0 * cargo / per_s + 2.0 * (5.0 + track / 45.0))
+}
+
+/// Tiles no other building can use. A ramp is 3.2 tiles wide, although its track takes two.
+fn occupied_tiles(e: &Entity) -> Vec<Tile> {
+    let side = i64::from(e.name == RAIL_RAMP);
+    let (sx, sy) = if e.w > e.h { (0, side) } else { (side, 0) };
+    (e.x - sx..e.x + e.w + sx).flat_map(|x| (e.y - sy..e.y + e.h + sy).map(move |y| (x, y))).collect()
+}
+
+/// Tiles of the entities that a `check_placement` reply refuses.
+fn conflicting_tiles(entities: &[Entity], reply: &Json) -> Vec<Tile> {
+    lua_list(&reply["conflicts"]).iter()
+        .filter_map(|c| entities.get(c["i"].as_u64()?.checked_sub(1)? as usize))
+        .flat_map(|e| e.tiles())
+        .collect()
+}
+
+/// Build local Fulgora lightning-rod + accumulator power clusters, until they hold
+/// `accumulators` or no ground is left, wired into an isolated remote rail loading station's poles so drills
 /// and station inserters run without cross-ocean electric pole links.
 fn build_fulgora_load_power(
     station_poles: &[Tile],
     pole: &str,
     data: &crate::rules::GameData,
     is_blocked: &mut impl FnMut(Tile) -> bool,
-    max_clusters: usize,
+    accumulators: usize,
 ) -> Vec<Entity> {
     let Some(ps) = data.poles.get(pole) else {
         return Vec::new();
@@ -1278,7 +1365,7 @@ fn build_fulgora_load_power(
     let rod_offsets = [(0, -1), (0, 1), (-1, 0), (1, 0)];
     let acc_offsets = [(-2, -2), (1, -2), (-2, 1), (1, 1)];
 
-    for _ in 0..max_clusters {
+    while out.iter().filter(|e| e.name == "accumulator").count() < accumulators {
         let mut cands: Vec<(i64, Tile)> = Vec::new();
         let mut seen: HashSet<Tile> = HashSet::new();
         for &(ax, ay) in &anchors {
@@ -1366,6 +1453,11 @@ mod progress_tests {
     struct Scans { count: AtomicUsize }
     impl Bridge for Scans {
         fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+            if cmd == "scan_resources" {
+                let field = |x: i64, amount: i64| json!({"resource":"scrap","amount":amount,"dist":x,
+                    "center":{"x":x,"y":0},"box":[x-9,-9,x+9,9]});
+                return Ok(json!({"clusters":[field(100,60_000),field(300,900_000),field(500,2_000_000)]}));
+            }
             if cmd != "scan_area" {return Ok(json!({"missing":0}));}
             self.count.fetch_add(1, Ordering::Relaxed);
             let x=args["area"][0][0].as_i64().unwrap();
@@ -1421,6 +1513,35 @@ mod progress_tests {
     }
 
     #[test]
+    fn a_train_is_as_fast_as_its_inserters() {
+        // Measured with twelve fast inserters, 4000 scrap and 230 tiles of track: 13.9 per second.
+        let fast = train_rate_of(4000.0, 28.8, 230.0);
+        assert!((13.0..14.5).contains(&fast), "{fast}");
+        assert!((24.0..26.0).contains(&train_rate_of(4000.0, 57.6, 230.0)));
+    }
+
+    #[test]
+    fn a_ramp_keeps_the_tiles_beside_its_track() {
+        let flat = occupied_tiles(&Entity::new(RAIL_RAMP, 364, 340, 16, 2, E));
+        assert_eq!(flat.len(), 64);
+        assert!(flat.contains(&(368, 339)) && flat.contains(&(368, 342)) && !flat.contains(&(363, 340)));
+        let upright = occupied_tiles(&Entity::new(RAIL_RAMP, 10, 0, 2, 16, N));
+        assert!(upright.contains(&(9, 0)) && upright.contains(&(12, 15)) && !upright.contains(&(10, 16)));
+        assert_eq!(occupied_tiles(&Entity::new(STRAIGHT_RAIL, 0, 0, 2, 2, N)).len(), 4);
+    }
+
+    #[test]
+    fn a_railway_goes_to_the_nearest_field_that_lasts() {
+        let settings=Arc::new(RwLock::new(Settings::default()));
+        let perception=Arc::new(PerceptionEngine::new(settings.clone(),Arc::new(Scans::default()),None,None));
+        let rail=RailSupplier::new(LogisticsContext::new(settings,perception,None,None,None),None).unwrap();
+        let order=|needed| rail.pick_clusters("scrap",(0,0),RAIL_MAX_RADIUS,0.0,needed).unwrap()
+            .iter().map(|field|field["dist"].as_i64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(order(THIN_FIELD),[100,300,500]);
+        assert_eq!(order(rail.sup.required_reserve_for_rate("scrap",27.8)),[300,500,100]);
+    }
+
+    #[test]
     fn fulgora_remote_load_power_wires_rods_and_accumulators_to_station_poles() {
         let data = crate::rules::gamedata::bundled_space_age();
         let station_poles = vec![(0, 0), (6, 0)];
@@ -1428,13 +1549,20 @@ mod progress_tests {
             (0, 0), (6, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0),
         ].into_iter().collect();
         let mut is_blocked = |t: Tile| blocked_set.contains(&t);
-        let ents = build_fulgora_load_power(&station_poles, "small-electric-pole", &data, &mut is_blocked, 4);
+        let ents = build_fulgora_load_power(&station_poles, "small-electric-pole", &data, &mut is_blocked, 16);
         let rods = ents.iter().filter(|e| e.name == "lightning-rod").count();
         let accs = ents.iter().filter(|e| e.name == "accumulator").count();
         let poles = ents.iter().filter(|e| e.name == "small-electric-pole").count();
-        assert_eq!(rods, 4);
-        assert_eq!(poles, 4);
-        assert!(accs >= 12, "expected at least 12 accumulators across 4 clusters, got {accs}");
+        assert_eq!(rods, poles);
+        assert!((16..20).contains(&accs), "{accs}");
+        let large = build_fulgora_load_power(&station_poles, "small-electric-pole", &data, &mut |t| blocked_set.contains(&t), 73);
+        assert!((73..77).contains(&large.iter().filter(|e| e.name == "accumulator").count()));
+        // What the game refuses is given up as a whole, the rest is kept.
+        let i = large.iter().position(|e| e.name == "accumulator").unwrap();
+        let refused = conflicting_tiles(&large, &json!({"conflicts":[{"i":i + 1,"reason":"cliff"}]}));
+        assert_eq!(refused, large[i].tiles().collect::<Vec<_>>());
+        assert_eq!(refused.len(), 4);
+        assert!(conflicting_tiles(&large, &json!({"conflicts":{}})).is_empty());
         // Every cluster pole must connect into the station pole network within wire_distance.
         let wire = data.poles["small-electric-pole"].wire_distance;
         let mut net = station_poles.clone();

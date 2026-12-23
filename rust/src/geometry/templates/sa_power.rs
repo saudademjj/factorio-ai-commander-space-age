@@ -354,10 +354,10 @@ fn lightning(spec: &SpacePower, data: &GameData) -> Result<Layout> {
     } else {
         ("lightning-rod", 1.5)
     };
-    // Fulgora daytime gap without lightning is ~50s; 5 MJ/accumulator at 0.08 MW/acc
-    // provides 62.5s of full-load buffer (25% margin) while keeping dry-island footprint compact.
-    const MW_PER_ACC: f64 = 0.08;
-    let accumulators = units(spec.target_mw / MW_PER_ACC, 4000)?.max(20);
+    // Lightning strikes from dusk to dawn, but thinly at both ends: in a running game the
+    // accumulators fed the grid alone for about 115 s of the 180 s day. 5 MJ at 40 kW last 125 s.
+    const MW_PER_ACC: f64 = 0.04;
+    let accumulators = units(spec.target_mw / MW_PER_ACC, 8000)?.max(20);
     let attractors = units(spec.target_mw / per_attractor, 150)?;
     let use_substation = spec.tiers.pole == SUBSTATION && data.poles.contains_key(SUBSTATION);
     let mut layout = Layout::default();
@@ -677,7 +677,8 @@ mod tests {
             }
             assert!(layout.info["max_mw"].as_f64().unwrap() >= mw - 1e-6);
             let (w, h) = layout.size();
-            assert!(w <= 36 && h <= 36, "{pole} mw={mw} too large: {w}x{h}");
+            assert!(w <= 48 && h <= 48, "{pole} mw={mw} too large: {w}x{h}");
+            assert!(counts[ACC] as f64 * 5.0 >= mw * 115.0, "{pole} mw={mw} does not last the day");
         }
     }
 
