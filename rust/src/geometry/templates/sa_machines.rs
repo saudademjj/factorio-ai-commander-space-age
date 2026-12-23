@@ -47,9 +47,9 @@ pub fn heating_kw_table(name: &str) -> f64 {
     }
 }
 
-type Amt = (String, f64);
+pub(super) type Amt = (String, f64);
 
-fn recipe_io(recipe: &str, data: &GameData) -> Result<(Vec<Amt>, Vec<Amt>, Vec<Amt>, Vec<Amt>, f64)> {
+pub(super) fn recipe_io(recipe: &str, data: &GameData) -> Result<(Vec<Amt>, Vec<Amt>, Vec<Amt>, Vec<Amt>, f64)> {
     let r = data.recipes.get(recipe).ok_or_else(|| sa_err(format!("没有配方 {}", recipe)))?;
     let f = |v: &[crate::rules::gamedata::Amount], k: &str| -> Vec<Amt> { v.iter().filter(|a| a.kind == k).map(|a| (a.name.clone(), a.amount)).collect() };
     Ok((f(&r.ingredients, "item"), f(&r.ingredients, "fluid"), f(&r.products, "item"), f(&r.products, "fluid"), r.time))

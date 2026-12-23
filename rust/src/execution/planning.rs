@@ -5137,6 +5137,7 @@ impl Compiler {
                     long_inserter: None,
                     acid_steam_engine: template == "vulcanus_acid_power" && !self.tech.recipe_enabled("steam-turbine"),
                     acid_startup_solar: template == "vulcanus_acid_power",
+                    acid_plants_by_inserter: template == "vulcanus_acid_power",
                 }))
             }
             _ => return Err(Error::Command(format!("发电模板 {kind} 尚未接入"))),
