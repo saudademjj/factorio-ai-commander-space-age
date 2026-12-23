@@ -284,10 +284,11 @@ pub fn build_train_station(spec: &StationSpec, data: &GameData) -> Result<Layout
             let mut pts: Vec<_> = ((9..=w0 + 5).rev()).map(|x| (x, 9, W)).collect();
             pts.extend(((w1 - 1 + 1..=w1 + 5).rev()).map(|x| (x, 9, W)));
             pts.push((w1 - 1, 9, S));
-            pts.extend(((9..=w1 - 1).rev()).map(|x| (x, 10, W)));
+            pts.extend(((8..=w1 - 1).rev()).map(|x| (x, 10, W)));
+            // Inserters fill only the far lane. The first wagon's belt joins the other one from
+            // the side, so that each wagon has a lane of its own.
+            pts.extend([(8, 9, S), (7, 10, N), (7, 9, W)]);
             chain(&pts, &mut ents)?;
-            ents.push(make(data, &splitter, 8, 9, W)?.role("balance"));
-            ents.push(make(data, &spec.belt, 7, 9, W)?.role("belt"));
             ports.push(port("out", W));
         } else {
             ents.push(make(data, &spec.belt, 7, 9, E)?.role("belt"));
@@ -451,3 +452,41 @@ pub fn build_fluid_station(spec: &FluidStationSpec, data: &GameData) -> Result<L
 }
 
 pub fn _unused(_: Value) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_wagon_unloads_onto_its_own_lane() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        for facing in [W, E] {
+            let mut spec = StationSpec::new("unload", "scrap", "drop");
+            spec.facing = facing;
+            let lay = build_train_station(&spec, &data).unwrap();
+            assert!(lay.collisions().is_empty());
+            let belts: std::collections::HashMap<_, _> = lay.entities.iter().filter(|e| e.role == "belt").map(|e| (e.tile(), e.d)).collect();
+            let step = |(x, y): (i64, i64), d: i64| match d { N => (x, y - 1), E => (x + 1, y), S => (x, y + 1), _ => (x - 1, y) };
+            // Follow the items of every chest to the port. -1 is the lane left of the belt's direction.
+            let mut lanes = std::collections::HashSet::new();
+            for arm in lay.entities.iter().filter(|e| e.role == "belt_ins") {
+                // An inserter points at the chest it takes from and drops on the far lane.
+                let into = (arm.d + 8) % 16;
+                let mut at = step(arm.tile(), into);
+                let mut lane = if (belts[&at] + 12) % 16 == into { -1 } else { 1 };
+                while at != (lay.ports[0].x, lay.ports[0].y) {
+                    let d = belts[&at];
+                    let next = step(at, d);
+                    let nd = belts[&next];
+                    let straight = belts.iter().any(|(&t, &td)| td == nd && step(t, td) == next);
+                    if nd != d && straight {
+                        lane = if (nd + 12) % 16 == d { 1 } else { -1 };
+                    }
+                    at = next;
+                }
+                lanes.insert(lane);
+            }
+            assert_eq!(lanes.len(), 2, "facing {facing}");
+        }
+    }
+}
