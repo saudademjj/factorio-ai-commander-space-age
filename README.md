@@ -37,7 +37,7 @@ Type `@ai build 30/min red science` in game chat, or connect from Claude Code, C
 - **Electric smelting.** New smelting lines use electric furnaces once they are researched and the grid can carry them. Existing coal lines can be rebuilt in place.
 - **Repairs on other planets.** Lab spoilage, surplus stone on Vulcanus and stalled recycling loops on Fulgora can be cleared, and freighters check their supplies before departure.
 
-[Download v0.3.0](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/tag/v0.3.0) · [Full changelog](CHANGELOG.md). Coming from 0.2.1? Update the program and the mod together: the mod is now 0.2.8.
+[Download v0.3.1](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/tag/v0.3.1) · [Full changelog](CHANGELOG.md). v0.3.1 is v0.3.0 with its retired default models replaced. Coming from 0.2.1? Update the program and the mod together: the mod is now 0.2.8.
 
 ## Space Age campaign
 
