@@ -36,7 +36,7 @@
 - **电炉冶炼**：研究出电炉且电网带得动时，新的冶炼线默认用电炉，旧的烧煤线也能原地改造。
 - **外星球修复**：可以清理科研腐烂物、排掉 Vulcanus 多余的石头、疏通 Fulgora 卡死的回收线，货船出发前也会先检查物资。
 
-[下载 v0.3.0](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/tag/v0.3.0) · [完整更新日志（英文）](CHANGELOG.md)。从 0.2.1 升级时，程序和模组要一起换，模组现在是 0.2.8。
+[下载 v0.3.1](https://github.com/saudademjj/factorio-ai-commander-space-age/releases/tag/v0.3.1) · [完整更新日志（英文）](CHANGELOG.md)。v0.3.1 在 v0.3.0 的基础上换掉了已停用的默认模型。从 0.2.1 升级时，程序和模组要一起换，模组现在是 0.2.8。
 
 ## 太空时代进度
 
