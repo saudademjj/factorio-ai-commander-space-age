@@ -201,8 +201,12 @@ pub fn solar_spec_for_kw(kw: f64, pole: &str, sun: Sun) -> Result<SolarSpec> {
 
 /// How many equal fields to build for `kw`, so that each stays within `BLOCK_CELLS`.
 pub fn solar_blocks(kw: f64, sun: Sun) -> Result<i64> {
+    if sun.strength <= 0.0 {
+        return solar_spec_for_kw(kw, SUBSTATION, sun).map(|_| 1);
+    }
     for blocks in 1..=64 {
-        let spec = solar_spec_for_kw(kw / blocks as f64, SUBSTATION, sun)?;
+        // One field that is too large on its own can still fit once it is split.
+        let Ok(spec) = solar_spec_for_kw(kw / blocks as f64, SUBSTATION, sun) else { continue };
         let (panels, storage) = cells_for(spec.panels, spec.accumulators);
         if panels + storage <= BLOCK_CELLS {
             return Ok(blocks);
@@ -230,6 +234,8 @@ mod tests {
         }
         let blocks = |planet: &str, mw: f64| solar_blocks(mw * 1000.0, Sun::on(planet, &data)).unwrap();
         assert_eq!((blocks("vulcanus", 10.0), blocks("vulcanus", 60.0), blocks("gleba", 8.0)), (1, 3, 3));
+        assert!(solar_spec_for_kw(100_000.0, SUBSTATION, Sun::on("gleba", &data)).is_err());
+        assert_eq!(blocks("gleba", 100.0), 30, "too large for one field, but not for several");
         assert!(solar_blocks(1e6, Sun::on("aquilo", &data)).is_err());
         assert!(solar_spec_for_kw(1000.0, SUBSTATION, Sun { strength: 0.0, day: 1.0 }).is_err());
         // A plan stored without its planet keeps the numbers it was made with.
