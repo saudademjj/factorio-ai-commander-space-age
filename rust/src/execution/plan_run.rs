@@ -639,7 +639,15 @@ pub(crate) fn run_locked(
         }
         if mode != "ghost" {
             let is_gleba = crate::rules::surface_ctx::canonical_planet(&surf) == "gleba";
-            let max_gap = if is_gleba { 512.0 } else { 400.0 };
+            let max_gap: f64 = if is_gleba { 512.0 } else { 400.0 };
+            let mut power_merge = Json::Null;
+            let mut merge_plants = |own: &[crate::core::Tile]| {
+                let merged = super::power::merge_generator_grids(ctx, mode, max_gap.max(512.0), own)
+                    .unwrap_or_else(|err| json!({"ok": false, "error": err.to_string(), "links": [], "power_state": "merge_error"}));
+                if !merged.list_of("links").is_empty() || merged["ok"] == false {
+                    power_merge = merged;
+                }
+            };
             if plan.product == "mall:bus" {
                 let anchors = ctx.bus_state(None).map(|bus| {
                     bus.poles.iter().map(crate::geometry::templates::base::Entity::tile).collect::<Vec<_>>()
@@ -662,23 +670,7 @@ pub(crate) fn run_locked(
                     .filter_map(|raw| serde_json::from_value::<Vec<crate::core::Tile>>(raw.clone()).ok())
                     .flatten()
                     .collect();
-                if !gen_anchors.is_empty() {
-                    match super::power::merge_generator_grids(ctx, mode, max_gap.max(512.0), &gen_anchors) {
-                        Ok(merged) => {
-                            if !merged.list_of("links").is_empty() || merged["ok"] == false {
-                                result["power_merge"] = merged;
-                            }
-                        }
-                        Err(err) => {
-                            result["power_merge"] = json!({
-                                "ok": false,
-                                "error": err.to_string(),
-                                "links": [],
-                                "power_state": "merge_error",
-                            });
-                        }
-                    }
-                }
+                merge_plants(&gen_anchors);
                 super::power::shield_fulgora_logistics(ctx, mode, false)?;
                 if crate::rules::surface_ctx::canonical_planet(&surf) == "aquilo" {
                     if let Some(ht) = plan.steps.iter().find(|s| s.kind == "heating_tower_power" && s.status == "done") {
@@ -707,11 +699,10 @@ pub(crate) fn run_locked(
                         result["power_link"] = first;
                     }
                 }
-                let merged = super::power::merge_finished_plants(ctx, mode, max_gap.max(512.0))
-                    .unwrap_or_else(|err| json!({"ok": false, "error": err.to_string(), "links": [], "power_state": "merge_error"}));
-                if !merged.list_of("links").is_empty() || merged["ok"] == false {
-                    result["power_merge"] = merged;
-                }
+                merge_plants(&[]);
+            }
+            if !power_merge.is_null() {
+                result["power_merge"] = power_merge;
             }
             if crate::rules::surface_ctx::canonical_planet(&surf) == "aquilo" {
                 if !plan.steps.iter().any(|s| s.kind == "heating_tower_power" && s.status == "done") {

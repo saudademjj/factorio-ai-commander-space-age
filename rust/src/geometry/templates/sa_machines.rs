@@ -725,14 +725,16 @@ pub fn machines_for_arms(
     build: fn(&SaSpec, &GameData) -> Result<Layout>,
 ) -> Result<i64> {
     let (so_in, _, so_out, fl_out, _) = recipe_io(&spec.recipe, data)?;
-    let Some(main) = so_out.first().or(fl_out.first()) else { return Ok(spec.machines) };
-    if spec.target.as_ref().is_some_and(|target| *target != main.0) {
-        return Ok(spec.machines);
-    }
+    let mut made = so_out.iter().chain(&fl_out);
+    let main = match &spec.target {
+        Some(target) => made.find(|item| item.0 == *target),
+        None => made.next(),
+    };
+    let Some(main) = main else { return Ok(spec.machines) };
     let effect = spec.effect(data, machine)?;
     let crafts = spec.rate / (main.1 * effect.out_mult()).max(1e-9);
     let loads: Vec<f64> = so_in.chunks(2).map(|belt| belt.iter().map(|item| item.1).sum()).collect();
-    let unload = so_out.first().map_or(0.0, |item| item.1 * effect.out_mult());
+    let unload = so_out.iter().map(|item| item.1).sum::<f64>() * effect.out_mult();
     let mut machines = spec.machines;
     // More machines mean less work for each, so some rows then place fewer output inserters.
     for _ in 0..8 {

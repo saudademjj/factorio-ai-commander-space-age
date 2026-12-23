@@ -7998,10 +7998,10 @@ mod research_bottleneck_guard_tests {
             let machines: i64 = comp.plan.steps.iter()
                 .filter(|s| s.kind == "sa_emp" && s.params["recipe"] == "electronic-circuit")
                 .map(|s| s.params["machines"].as_i64().unwrap()).sum();
-            (machines, comp.plan.warnings.iter().any(|w| w.contains("electronic-circuit 按机械臂吞吐增加电磁工厂")))
+            (machines, comp.plan.warnings.iter().find(|w| w.contains("按机械臂吞吐")).cloned())
         };
-        assert_eq!(plants(0.5), (1, false));
-        assert_eq!(plants(2.0), (3, true));
+        assert_eq!(plants(0.5), (1, None));
+        assert_eq!(plants(2.0), (3, Some("electronic-circuit 按机械臂吞吐增加电磁工厂 1 → 3".into())));
     }
 
     #[test]
