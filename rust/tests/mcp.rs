@@ -40,6 +40,15 @@ fn stdio_discovery_and_offline_dispatch() {
             "tools/call",
             json!({"name":"plan_logistics","arguments":{"kind":"mining","spec":{"bogus":1}}}),
         ),
+        (
+            "tools/call",
+            json!({"name":"plan_factory","arguments":{"goal_type":"modular_plan","spec":{
+                "goals":{"automation-science-pack":1.0,"logistic-science-pack":1.0},
+                "inputs":["iron-plate","copper-plate"],
+                "machine_tier":"assembling-machine-2",
+                "max_machines_per_module":8
+            }}}),
+        ),
     ];
     for (id, (method, params)) in calls.into_iter().enumerate() {
         writeln!(
@@ -69,7 +78,7 @@ fn stdio_discovery_and_offline_dispatch() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(replies.len(), 6);
+    assert_eq!(replies.len(), 7);
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
     let logistics = tools
@@ -106,4 +115,12 @@ fn stdio_discovery_and_offline_dispatch() {
     assert!(text(3).contains("没有后台任务"));
     assert_eq!(replies[4]["result"]["isError"], true);
     assert!(text(5).contains("未知键"));
+    let modular: Value = serde_json::from_str(text(6)).unwrap();
+    let mods = modular["modules"].as_array().unwrap();
+    assert!(mods.len() >= 3);
+    assert!(mods.iter().any(|m| m["primary_output"] == "iron-gear-wheel"));
+    assert!(mods.iter().any(|m| m["primary_output"] == "automation-science-pack"));
+    assert!(mods.iter().any(|m| m["primary_output"] == "logistic-science-pack"));
+    assert!(!modular["links"].as_array().unwrap().is_empty());
+    assert!(modular["summary"]["total_instances"].as_i64().unwrap() >= mods.len() as i64);
 }

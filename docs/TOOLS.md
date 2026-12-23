@@ -61,11 +61,11 @@ Pure calculation of machine counts, input rates, belt usage, module and beacon e
 
 ## `plan_factory`
 
-Plan or build production, research, nuclear, power, malls, robot cells, quality upcycling, smelting, module and beacon blocks, and molten foundries.
+Plan or build production, research, nuclear, power, malls, robot cells, quality upcycling, smelting, module and beacon blocks, modular subfactory decompositions, and molten foundries.
 
 | Parameter | Type | Required | Values |
 |---|---|---|---|
-| `goal_type` | string |  | `production`, `research`, `nuclear`, `mall`, `bot_cell`, `quality_upcycle`, `smelting`, `module`, `high_beacon`, `molten_foundry`, `power` |
+| `goal_type` | string |  | `production`, `research`, `nuclear`, `mall`, `bot_cell`, `quality_upcycle`, `smelting`, `module`, `modular_plan`, `high_beacon`, `molten_foundry`, `power` |
 | `spec` | null / object |  |  |
 
 ## `plan_logistics`
