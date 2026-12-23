@@ -18,7 +18,7 @@ use crate::geometry::{
         production::{self, Chain, Labs, Smelting, Stage, Steam, Tiers},
         sa_machines::{foundries_for_output, SaSpec},
         sa_power::SpacePower,
-        solar::{solar_spec_for_kw, SUBSTATION},
+        solar::{solar_blocks, solar_spec_for_kw, Sun, SUBSTATION},
     },
     upgrade_math::{power_capacity_w, POWER_HEADROOM},
 };
@@ -5113,10 +5113,16 @@ impl Compiler {
             }
             return Ok(());
         }
+        if kind == "solar" && crate::rules::surface_ctx::canonical_planet(&self.surface) != "nauvis" {
+            let blocks = solar_blocks(mw * 1000.0, Sun::on(&self.surface, &self.data))?;
+            if blocks > 1 {
+                return (0..blocks).try_for_each(|_| self.power(mw / blocks as f64, kind));
+            }
+        }
         let (step_kind, params) = match kind {
             "solar" => (
                 "solar",
-                json!(solar_spec_for_kw(mw * 1000.0, SUBSTATION)?),
+                json!(solar_spec_for_kw(mw * 1000.0, SUBSTATION, Sun::on(&self.surface, &self.data))?),
             ),
             "nuclear" => ("nuclear", json!(Nuclear::sized(mw,self.tier.clone(),false,false))),
             "vulcanus_acid" | "heating_tower" | "fulgora_lightning" | "fusion" => {
