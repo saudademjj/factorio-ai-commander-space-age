@@ -1938,8 +1938,11 @@ impl Supplier {
         if self.needs_both_lanes(spec) {
             for full in [true, false] {
                 match self.find_mine_with_coverage_classified(spec, near, avoid, radius, full, preferred, true) {
-                    // Drills at the edge of a field must keep up as long as the field has to last.
-                    Ok(mine) if full || info_f(&mine.info, "full_rate_ticks") >= info_f(&mine.info, "required_ticks") => return Ok(mine),
+                    // A single row may still find a safe field that lasts when this one does not.
+                    Ok(mine) if info_f(&mine.info, "full_rate_ticks") >= info_f(&mine.info, "required_ticks")
+                        && info_f(&mine.info, "site_score") < UNREACHABLE_BELT_EST
+                        && !info_b(&mine.info, "nest_warn")
+                        && !info_b(&mine.info, "demolisher_warn") => return Ok(mine),
                     Err(err) if !is_supply_err(&err.error) => return Err(err),
                     _ => {}
                 }
@@ -7482,6 +7485,16 @@ mod fulgora_scrap_lifetime_tests {
             let faces: HashSet<i64> = mine.entities.iter().filter(|e| e.role == "drill").map(|e| e.d).collect();
             assert_eq!(faces.len(), sides, "{amount}: {:?}", mine.info);
         }
+        // A near field with room for both rows does not win over a narrow one that lasts.
+        scans.ore = (0..40).flat_map(|y| (0..30).map(move |x| ((x, y), 100)).chain((60..66).map(move |x| ((x, y), 50_000)))).collect();
+        scans.clusters = vec![
+            cluster("scrap", [0, 0, 30, 40], 120_000, (15.0, 20.0)),
+            cluster("scrap", [60, 0, 66, 40], 12_000_000, (63.0, 20.0)),
+        ];
+        let supplier = Supplier::new(scans.context()).unwrap();
+        let spec = MineSpec { drill: BIG_DRILL.into(), belt: "fast-transport-belt".into(), ..MineSpec::new("scrap", 4) };
+        let mine = supplier.find_mine_uncached(&spec, (-10, 20), &TS::default()).unwrap();
+        assert_eq!(mine.info["short_lived"], json!(false), "{:?}", mine.info);
     }
 
     #[test]
