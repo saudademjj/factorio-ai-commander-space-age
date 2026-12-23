@@ -16,7 +16,10 @@ use crate::geometry::{
         planetary::{self, Agriculture, Captive, ScrapSort},
         platform::{build_depot, prepare_ground_supply, prepare_starter_ground_supply, DepotSpec, PlatformSupply, ROBOT},
         production::{self, Chain, Labs, Smelting, Stage, Steam, Tiers},
-        sa_machines::{foundries_for_output, SaSpec},
+        sa_machines::{
+            build_chem_fluid_row, build_cryogenic_row, build_emp_row, foundries_for_output, machines_for_arms, SaSpec,
+            ROW_MACHINES,
+        },
         sa_power::SpacePower,
         solar::{solar_blocks, solar_spec_for_kw, Sun, SUBSTATION},
     },
@@ -4373,6 +4376,26 @@ impl Compiler {
                 self.plan.warnings.push(format!("{} 按出货能力增加铸造厂 {} → {}", s.recipe, s.machines, count_total));
             }
         }
+        let row: Option<fn(&SaSpec, &GameData) -> Result<Layout>> = match kind {
+            "sa_emp" => Some(build_emp_row),
+            "sa_cryo" => Some(build_cryogenic_row),
+            "sa_chem_fluid" => Some(build_chem_fluid_row),
+            _ => None,
+        };
+        if let Some(row) = row {
+            let mut spec = SaSpec::new(&s.recipe);
+            (spec.machines, spec.rate, spec.target) = (s.machines, rate, Some(item.clone()));
+            (spec.belt, spec.inserter) = (self.tier.belt.clone(), self.tier.inserter.clone());
+            (spec.pole, spec.modules) = (self.tier.pole.clone(), s.modules.clone());
+            (spec.beacons, spec.beacon_modules) = (self.beacons, s.beacon_modules.clone());
+            spec.aquilo_heat = crate::rules::surface_ctx::canonical_planet(&self.surface) == "aquilo";
+            count_total = machines_for_arms(&spec, &s.machine, &data, row)?;
+            if count_total > s.machines {
+                self.plan.warnings.push(format!("{} 按机械臂吞吐增加{} {} → {}", s.recipe,
+                    if kind == "sa_emp" { "电磁工厂" } else if kind == "sa_cryo" { "低温工厂" } else { "化工厂" },
+                    s.machines, count_total));
+            }
+        }
         let max_machines = if farm_seed.is_some() {
             1
         } else if target == "platform-cargo" && kind == "module" && dual {
@@ -4380,7 +4403,7 @@ impl Compiler {
         } else if kind == "smelting" || (kind == "module" && dual) {
             24
         } else {
-            18
+            ROW_MACHINES
         };
         let groups = (count_total + max_machines - 1) / max_machines;
         for i in 0..groups {
@@ -7947,6 +7970,38 @@ mod research_bottleneck_guard_tests {
             || s.outputs.keys().any(|item| item.starts_with("molten-"))));
         assert!(!comp.plan.warnings.iter().any(|w| w.contains("星际进口")), "{:?}", comp.plan.warnings);
         assert!(steps.iter().any(|s| s.outputs.contains_key("pipe") && s.kind == "module"));
+    }
+
+    #[test]
+    fn electromagnetic_plants_are_counted_by_their_inserters() {
+        let plants = |rate: f64| {
+            let mut comp = Compiler {
+                data: crate::rules::gamedata::bundled_space_age(),
+                tech: Arc::new(TechState::everything()),
+                bus: None,
+                plan: Plan::new("p-circuits", "electronic-circuit", rate),
+                tier: Tiers { belt: "fast-transport-belt".into(), inserter: "fast-inserter".into(), ..Tiers::default() },
+                available: IndexMap::new(),
+                mine: true,
+                modules: "none".into(),
+                meters: false,
+                beacons: false,
+                assembler: "assembling-machine-3".into(),
+                furnace: "electric-furnace".into(),
+                surface: "vulcanus".into(),
+                recipe_overrides: IndexMap::new(),
+                exclude_recipes: Vec::new(),
+                instant_research: false,
+                has_landing_pad: true,
+            };
+            comp.production("electronic-circuit", rate, true).unwrap();
+            let machines: i64 = comp.plan.steps.iter()
+                .filter(|s| s.kind == "sa_emp" && s.params["recipe"] == "electronic-circuit")
+                .map(|s| s.params["machines"].as_i64().unwrap()).sum();
+            (machines, comp.plan.warnings.iter().any(|w| w.contains("electronic-circuit 按机械臂吞吐增加电磁工厂")))
+        };
+        assert_eq!(plants(0.5), (1, false));
+        assert_eq!(plants(2.0), (3, true));
     }
 
     #[test]
