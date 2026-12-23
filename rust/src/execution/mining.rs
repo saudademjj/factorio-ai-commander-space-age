@@ -7,7 +7,7 @@ use crate::logistics::{
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn belt_and_anchors(ctx: &LogisticsContext) -> Result<(String, Vec<Tile>)> {
     let data = ctx.data();
@@ -624,7 +624,16 @@ pub(crate) fn check(ctx: &LogisticsContext, repair: bool, mode: Option<&str>) ->
     check_scoped(ctx, repair, mode, false)
 }
 
+/// One call starts no further mine extension after this long. An old factory can have dozens of
+/// fading mines at about 40 s each, and callers give up on a call after 15 minutes. The rest is
+/// listed in `repair_deferred` and left to the next call.
+const REPAIR_BUDGET: Duration = Duration::from_secs(300);
+
 pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&str>, all: bool) -> Result<Json> {
+    check_within(ctx, repair, mode, all, REPAIR_BUDGET)
+}
+
+fn check_within(ctx: &LogisticsContext, repair: bool, mode: Option<&str>, all: bool, budget: Duration) -> Result<Json> {
     let t_check = Instant::now();
     let mode = mode.unwrap_or_else(|| ctx.perception.build_policy().0.as_str());
     let active = ctx.active_district_id();
@@ -781,7 +790,14 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
             let did = row["district"].as_str().unwrap_or(&active).to_owned();
             low_keys.insert((did, id, item));
         }
-        for row in depleted.iter().chain(&low) {
+        let mut deferred = Vec::new();
+        // The mines that run dry first come first.
+        let mut waiting: Vec<&Json> = low.iter().collect();
+        waiting.sort_by(|a, b| {
+            let hours = |r: &Json| r["hours"].as_f64().unwrap_or(0.0);
+            hours(a).total_cmp(&hours(b))
+        });
+        for row in depleted.iter().chain(waiting) {
             let id = row["id"].as_str().unwrap().to_owned();
             let item = row["item"].as_str().unwrap().to_owned();
             let did = row["district"].as_str().unwrap_or(&active).to_owned();
@@ -797,6 +813,11 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
             }
             if let Some(reason) = row_power_skip_reason(row, &did, &power_link_failed) {
                 mark_short_skipped(&mut result, &id, &item, &did, reason, None);
+                continue;
+            }
+            if !repaired.is_empty() && t_check.elapsed() >= budget {
+                mark_short_skipped(&mut result, &id, &item, &did, "deferred_to_next_check", None);
+                deferred.push(json!({"id": id, "item": item, "district": did}));
                 continue;
             }
             let Some((_, supplier)) = suppliers.iter_mut().find(|(d, _)| *d == did) else {
@@ -875,6 +896,11 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
                 continue;
             }
             seen.insert(key);
+            if !repaired.is_empty() && t_check.elapsed() >= budget {
+                mark_short_skipped(&mut result, &id, &item, &did, "deferred_to_next_check", None);
+                deferred.push(json!({"id": id, "item": item, "district": did}));
+                continue;
+            }
             let supply = extend_line_row(supplier, row, &active, mode, false)?;
             if supply["ok"] == true {
                 clear_supplier_caches(&suppliers);
@@ -894,6 +920,9 @@ pub(crate) fn check_scoped(ctx: &LogisticsContext, repair: bool, mode: Option<&s
         }
         repair_ms += elapsed_ms(t_repair);
         result["repaired"] = json!(repaired);
+        if !deferred.is_empty() {
+            result["repair_deferred"] = json!(deferred);
+        }
         if !repair_skipped_districts.is_empty() {
             result["repair_skipped_districts"] = json!(repair_skipped_districts);
         }
@@ -1137,12 +1166,13 @@ mod tests {
                     "job_status" => Ok(json!([{"id": 42, "label": "active", "state": "running"}])),
                     "resource_grid" => Ok(json!({"rows": []})),
                     "resource_entities" => Ok(json!({"entities": []})),
+                    "scan_resources" => Ok(json!({"clusters": [], "total_clusters": 0})),
                     other => Err(Error::Command(format!("unexpected check_mines mock call: {other}"))),
                 }
             }
         }
 
-        let run_check = |district_count: usize, all: bool, repair: bool| -> (Json, Vec<String>) {
+        let run_within = |district_count: usize, all: bool, repair: bool, budget: std::time::Duration| -> (Json, Vec<String>) {
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -1216,11 +1246,13 @@ mod tests {
                 Some("bus-active".into()),
                 None,
             );
-            let result = super::check_scoped(&ctx, repair, Some("instant"), all).unwrap();
+            let result = super::check_within(&ctx, repair, Some("instant"), all, budget).unwrap();
             let calls = bridge.calls.lock().unwrap().clone();
             let _ = std::fs::remove_dir_all(&dir);
             (result, calls)
         };
+
+        let run_check = |districts, all, repair| run_within(districts, all, repair, super::REPAIR_BUDGET);
 
         let (one, one_calls) = run_check(1, false, false);
         assert_eq!(one_calls.len(), 5, "1 district default calls: {one_calls:?}");
@@ -1249,6 +1281,14 @@ mod tests {
             "repair=true default must not start repairs outside the active district: {repair_calls:?}"
         );
         assert_eq!(one["checked_districts"], json!(["bus-active"]));
+
+        // Three mines outside the active district ran out. Every call works on at least one.
+        let (full, _) = run_check(4, true, true);
+        assert_eq!(full["repaired"].as_array().unwrap().len(), 3, "{full}");
+        assert!(full.get("repair_deferred").is_none(), "{full}");
+        let (short, _) = run_within(4, true, true, std::time::Duration::ZERO);
+        assert_eq!(short["repaired"].as_array().unwrap().len(), 1, "{short}");
+        assert_eq!(short["repair_deferred"].as_array().unwrap().len(), 2, "{short}");
     }
 
     #[test]
