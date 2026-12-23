@@ -281,14 +281,15 @@ pub fn build_train_station(spec: &StationSpec, data: &GameData) -> Result<Layout
     } else {
         let (w0, w1) = (wagon_xs[0], wagon_xs[1]);
         if spec.mode == "unload" {
-            let mut pts: Vec<_> = ((9..=w0 + 5).rev()).map(|x| (x, 9, W)).collect();
+            let mut pts: Vec<_> = ((10..=w0 + 5).rev()).map(|x| (x, 9, W)).collect();
             pts.extend(((w1 - 1 + 1..=w1 + 5).rev()).map(|x| (x, 9, W)));
             pts.push((w1 - 1, 9, S));
-            pts.extend(((8..=w1 - 1).rev()).map(|x| (x, 10, W)));
-            // Inserters fill only the far lane. The first wagon's belt joins the other one from
-            // the side, so that each wagon has a lane of its own.
-            pts.extend([(8, 9, S), (7, 10, N), (7, 9, W)]);
+            pts.extend(((10..=w1 - 1).rev()).map(|x| (x, 10, W)));
+            // Inserters fill only the far lane. One belt behind the splitter joins the other from
+            // the side, so that both lanes are filled, and both wagons feed each of them.
+            pts.extend([(8, 9, S), (8, 10, W), (7, 10, N), (7, 9, W)]);
             chain(&pts, &mut ents)?;
+            ents.push(make(data, &splitter, 9, 9, W)?.role("balance"));
             ports.push(port("out", W));
         } else {
             ents.push(make(data, &spec.belt, 7, 9, E)?.role("belt"));
@@ -458,7 +459,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_wagon_unloads_onto_its_own_lane() {
+    fn both_wagons_unload_onto_both_lanes() {
         let data = crate::rules::gamedata::bundled_space_age();
         for facing in [W, E] {
             let mut spec = StationSpec::new("unload", "scrap", "drop");
@@ -467,26 +468,34 @@ mod tests {
             assert!(lay.collisions().is_empty());
             let belts: std::collections::HashMap<_, _> = lay.entities.iter().filter(|e| e.role == "belt").map(|e| (e.tile(), e.d)).collect();
             let step = |(x, y): (i64, i64), d: i64| match d { N => (x, y - 1), E => (x + 1, y), S => (x, y + 1), _ => (x - 1, y) };
-            // Follow the items of every chest to the port. -1 is the lane left of the belt's direction.
-            let mut lanes = std::collections::HashSet::new();
-            for arm in lay.entities.iter().filter(|e| e.role == "belt_ins") {
-                // An inserter points at the chest it takes from and drops on the far lane.
-                let into = (arm.d + 8) % 16;
-                let mut at = step(arm.tile(), into);
-                let mut lane = if (belts[&at] + 12) % 16 == into { -1 } else { 1 };
-                while at != (lay.ports[0].x, lay.ports[0].y) {
+            let splitter = lay.entities.iter().find(|e| e.role == "balance").unwrap();
+            // Follows a lane until the belts end; -1 is the lane left of the belt's direction.
+            let follow = |mut at: (i64, i64), mut lane: i64| {
+                while let Some(&nd) = belts.get(&step(at, belts[&at])) {
                     let d = belts[&at];
                     let next = step(at, d);
-                    let nd = belts[&next];
-                    let straight = belts.iter().any(|(&t, &td)| td == nd && step(t, td) == next);
-                    if nd != d && straight {
+                    // Belts and the splitter alike keep the next belt straight.
+                    let behind = belts.iter().map(|(&t, &td)| (t, td)).chain(splitter.tiles().map(|t| (t, splitter.d)));
+                    if nd != d && behind.into_iter().any(|(t, td)| td == nd && step(t, td) == next) {
                         lane = if (nd + 12) % 16 == d { 1 } else { -1 };
                     }
                     at = next;
                 }
-                lanes.insert(lane);
-            }
-            assert_eq!(lanes.len(), 2, "facing {facing}");
+                (step(at, belts[&at]), lane)
+            };
+            let inputs: std::collections::HashSet<_> = lay.entities.iter().filter(|e| e.role == "belt_ins").map(|arm| {
+                // An inserter points at the chest it takes from and drops on the far lane.
+                let into = (arm.d + 8) % 16;
+                let at = step(arm.tile(), into);
+                follow(at, if (belts[&at] + 12) % 16 == into { -1 } else { 1 })
+            }).collect();
+            // Each wagon has its own input of the splitter, and both use the same lane there.
+            assert_eq!(inputs.iter().map(|i| i.0).collect::<std::collections::HashSet<_>>(), splitter.tiles().collect(), "facing {facing}");
+            let lane = inputs.iter().next().unwrap().1;
+            assert!(inputs.iter().all(|i| i.1 == lane));
+            let port = step((lay.ports[0].x, lay.ports[0].y), lay.ports[0].d);
+            let ends: std::collections::HashSet<_> = splitter.tiles().map(|t| follow(step(t, splitter.d), lane)).collect();
+            assert_eq!(ends, [(port, -1), (port, 1)].into(), "facing {facing}");
         }
     }
 }
