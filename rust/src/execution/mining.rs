@@ -3,6 +3,7 @@ use crate::geometry::{bus_layout::BusManager, templates::base::add1};
 use crate::logistics::{
     base::dist_i,
     mining::{is_supply_err, Supplier, SupplyOpts, SupplyRec},
+    rail_direct::RailSupplier,
     LogisticsContext,
 };
 use serde_json::json;
@@ -587,6 +588,40 @@ fn extend_line_row(
     Ok(supply)
 }
 
+/// Railway for a line that ran dry while belts reach no field that lasts. None when the line
+/// should be extended as usual.
+fn railway_instead(ctx: &LogisticsContext, supplier: &mut Supplier, row: &Json, active: &str, mode: &str) -> Result<Option<Json>> {
+    let id = row["id"].as_str().unwrap_or_default();
+    let item = row["item"].as_str().unwrap_or_default();
+    let did = row["district"].as_str().unwrap_or(active);
+    let scoped = ctx.with_district(did);
+    let mut rail = RailSupplier::new(scoped.clone(), None)?;
+    if let Some(mut out) = rail.resume_replacement(id, item, mode)? {
+        *supplier = Supplier::new(scoped)?;
+        out["district"] = json!(did);
+        return Ok(Some(out));
+    }
+    let probe = extend_line_row(supplier, row, active, mode, true)?;
+    if probe["ok"] == true && probe["short_lived"] != true {
+        return Ok(None);
+    }
+    let (belt, mut anchors) = belt_and_anchors(&scoped)?;
+    if let Some(rec) = rail.sup.recs.get(id) {
+        if let Ok(live) = super::power::ready_poles_near(&scoped, rec.target, 96.0) {
+            anchors.extend(live);
+        }
+    }
+    let drill = if scoped.tech().entity_enabled("big-mining-drill", &scoped.data()) { "big-mining-drill" } else { "electric-mining-drill" };
+    let mut out = rail.replace_exhausted(id, item, &anchors, mode, &belt, drill)?;
+    if out["untouched"] == true {
+        return Ok(Some(out));
+    }
+    // The railway wrote the ledger through its own supplier.
+    *supplier = Supplier::new(scoped)?;
+    out["district"] = json!(did);
+    Ok(Some(out))
+}
+
 fn mark_short_skipped(result: &mut Json, id: &str, item: &str, did: &str, reason: &str, probe: Option<&Json>) {
     for key in ["short_lived", "low"] {
         if let Some(rows) = result.get_mut(key).and_then(Json::as_array_mut) {
@@ -777,6 +812,20 @@ fn check_within(ctx: &LogisticsContext, repair: bool, mode: Option<&str>, all: b
             }
         }
     }
+    // Before the mines: their repairs may use up the time, and they need the power.
+    let t_storage = Instant::now();
+    let mut storage = Vec::new();
+    for did in &inspected_districts {
+        match super::lightning_storage::check(&ctx.with_district(did), repair, mode) {
+            Ok(row) => storage.extend(row),
+            Err(ex) => storage.push(json!({"ok": false, "district": did, "error": ex.to_string()})),
+        }
+    }
+    if !storage.is_empty() {
+        clear_supplier_caches(&suppliers);
+        result["lightning_storage"] = json!(storage);
+    }
+    let storage_ms = elapsed_ms(t_storage);
     let needs_repair = !depleted.is_empty() || !low.is_empty() || !short_lived.is_empty();
     if repair && needs_repair {
         let t_repair = Instant::now();
@@ -797,7 +846,7 @@ fn check_within(ctx: &LogisticsContext, repair: bool, mode: Option<&str>, all: b
             let hours = |r: &Json| r["hours"].as_f64().unwrap_or(0.0);
             hours(a).total_cmp(&hours(b))
         });
-        for row in depleted.iter().chain(waiting) {
+        for (row, exhausted) in depleted.iter().map(|r| (r, true)).chain(waiting.into_iter().map(|r| (r, false))) {
             let id = row["id"].as_str().unwrap().to_owned();
             let item = row["item"].as_str().unwrap().to_owned();
             let did = row["district"].as_str().unwrap_or(&active).to_owned();
@@ -823,7 +872,19 @@ fn check_within(ctx: &LogisticsContext, repair: bool, mode: Option<&str>, all: b
             let Some((_, supplier)) = suppliers.iter_mut().find(|(d, _)| *d == did) else {
                 continue;
             };
-            let supply = extend_line_row(supplier, row, &active, mode, false)?;
+            // A row of `low` still has working drills; only a line without ore gives way to a railway.
+            let railway = if exhausted && mode == "instant" { railway_instead(ctx, supplier, row, &active, mode)? } else { None };
+            let settled = railway.as_ref().is_some_and(|r| r["ok"] == true || !r["state"].is_null());
+            let supply = match railway {
+                Some(built) if settled => built,
+                other => {
+                    let mut supply = extend_line_row(supplier, row, &active, mode, false)?;
+                    if let Some(failed) = other {
+                        supply["rail_error"] = failed["reason"].clone();
+                    }
+                    supply
+                }
+            };
             if supply["ok"] == true {
                 clear_supplier_caches(&suppliers);
             }
@@ -959,11 +1020,12 @@ fn check_within(ctx: &LogisticsContext, repair: bool, mode: Option<&str>, all: b
         "life_reports_ms": life_reports_ms,
         "repair_ms": repair_ms,
         "recycler_repair_ms": recycler_repair_ms,
+        "lightning_storage_ms": storage_ms,
     });
     crate::log_info!(
         "fai.mining",
-        "check_mines timing ms: total={:.1} inspect={:.1} shield_existing={:.1} power_repair={:.1} life_reports={:.1} repair={:.1} recycler_repair={:.1}",
-        total_ms, inspect_ms, shield_existing_ms, power_repair_ms, life_reports_ms, repair_ms, recycler_repair_ms
+        "check_mines timing ms: total={:.1} inspect={:.1} shield_existing={:.1} power_repair={:.1} life_reports={:.1} repair={:.1} recycler_repair={:.1} lightning_storage={:.1}",
+        total_ms, inspect_ms, shield_existing_ms, power_repair_ms, life_reports_ms, repair_ms, recycler_repair_ms, storage_ms
     );
     Ok(result)
 }

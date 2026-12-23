@@ -245,6 +245,9 @@ impl Executor<'_> {
     }
 
     fn port(&mut self, p: &MiningPort) -> Result<Json> {
+        if self.rail.replaced(&p.supply_id) {
+            return Ok(json!({"ok":true,"id":p.supply_id,"skipped":"已改由铁路供料"}));
+        }
         if let Some(record) = self.rail.sup.recs.get(&p.supply_id) {
             let Some(job) = record.job else {
                 return Ok(json!({"ok":false,"id":p.supply_id,"state":"unknown",

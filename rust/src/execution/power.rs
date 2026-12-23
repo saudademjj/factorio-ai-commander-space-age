@@ -18,7 +18,7 @@ use super::character::{self, Character};
 /// even when within `wire_distance`.
 const MAX_POLE_COPPER_WIRES: i64 = 5;
 
-fn all_network_poles(net: &Json) -> Vec<(f64, f64)> {
+pub(super) fn all_network_poles(net: &Json) -> Vec<(f64, f64)> {
     net.list_of("poles")
         .iter()
         .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
@@ -27,7 +27,7 @@ fn all_network_poles(net: &Json) -> Vec<(f64, f64)> {
 
 /// Whether the pole centred at `(x, y)` is one of `anchors`. Anchors are recorded by the top
 /// left tile of a pole. For a 2x2 pole that is not the tile its centre falls in.
-fn is_anchor(anchors: &HashSet<Tile>, (x, y): (f64, f64)) -> bool {
+pub(super) fn is_anchor(anchors: &HashSet<Tile>, (x, y): (f64, f64)) -> bool {
     let tile = |x: f64, y: f64| (x.floor() as i64, y.floor() as i64);
     anchors.contains(&tile(x, y)) || anchors.contains(&tile(x - 0.5, y - 0.5))
 }

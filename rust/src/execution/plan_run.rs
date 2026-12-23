@@ -34,8 +34,14 @@ pub(crate) fn record(ctx: &LogisticsContext, id: &str) -> Result<PlanRecord> {
 
 pub(crate) fn abandon(ctx: &LogisticsContext, id: &str) -> Result<Json> {
     let surface = ctx.surface();
+    let _lock = district::store(ctx)?.lock_game_mutation(Some(&surface))?;
+    abandon_locked(ctx, id)
+}
+
+/// `abandon` for a caller that already holds the game mutation lock.
+pub(super) fn abandon_locked(ctx: &LogisticsContext, id: &str) -> Result<Json> {
+    let surface = ctx.surface();
     let world = district::store(ctx)?;
-    let _lock = world.lock_game_mutation(Some(&surface))?;
     let current = record(ctx, id)?;
     if current.status == "done" {
         return Err(Error::Command(format!("计划 {id} 已完工")));

@@ -2341,7 +2341,9 @@ fn place_power(
     let stay_on_land = crate::rules::surface_ctx::canonical_planet(&surface) == "fulgora";
     let mut best: Option<((u8, i64, usize), Layout)> = None;
     let mut checked = HashSet::new();
-    let mut soft = vec![];
+    // A plant that nobody asked for takes no ground that is reserved or holds ore.
+    let unasked = step.params.get(super::lightning_storage::UNASKED) == Some(&json!(true));
+    let mut soft = if unasked { crate::logistics::reserve::areas(ctx, None) } else { vec![] };
     let grid_link = if steam && crate::rules::surface_ctx::canonical_planet(&surface) == "nauvis"
         && layouts[0].ports.iter().any(|p| p.name == "fuel" && p.items == ["coal"]) {
         soft = crate::logistics::reserve::areas(ctx,None);
@@ -2361,6 +2363,11 @@ fn place_power(
                     *cell = b'M';
                 }
             }
+            if unasked {
+                for cell in grid.cells.iter_mut().filter(|c| **c == b'R') {
+                    *cell = b'#';
+                }
+            }
             let land = stay_on_land.then(|| grid.land_around((x, y)));
             let edge = radius - 8;
             let mut shortlist = BinaryHeap::new();
@@ -2378,6 +2385,7 @@ fn place_power(
                             || bus_corridor.is_some_and(|corridor| corridor.overlaps(&footprint));
                         let overseas = land.as_ref().is_some_and(|land| !land.contains(&at));
                         let score = (2 * u8::from(overseas) + u8::from(in_production_area), dx * dx + dy * dy, rotation);
+                        if unasked && score.0 > 0 { continue; }
                         let candidate = (score, at);
                         if best.as_ref().is_some_and(|(previous, _)| score >= *previous)
                             || shortlist.len() == 32 && shortlist.peek().is_some_and(|worst| candidate >= *worst)

@@ -2,7 +2,7 @@
 
 use super::base::{dist_f, dist_i, host_capability, read_store_blob, register_deferred_hook, write_store_blob, Box4, CommitArgs, LogisticsContext};
 use super::fluid::{FluidSupplier, FIRST_WATER};
-use super::mining::{is_supply_err, supply_err, Supplier, SupplyOpts};
+use super::mining::{is_supply_err, supply_err, Supplier, SupplyOpts, SupplyRec};
 use crate::core::utils::{as_f64, as_i64, lua_list, py_repr, py_round, py_round0, py_tuple_repr, truthy, Error, Json, Map, Result, Tile};
 use crate::geometry::routers::belt_router::FxSet;
 use crate::geometry::routers::rail_router::{place_track_signals, poles_along_rail_checked, route_rail, RailPath, TileTerrain, RAIL_BUDGET};
@@ -23,6 +23,13 @@ use std::collections::{HashMap, HashSet};
 pub const RAIL_MAX_RADIUS: i64 = 2048;
 /// A field with less is not worth a railway while a better one exists.
 const THIN_FIELD: f64 = 50000.0;
+/// A field with this many times the wanted reserve is worth a longer way: it saves the next railway.
+const RICH_FIELD: f64 = 4.0;
+/// The nearest fields looked at for one railway, most of them too small to last.
+const FIELDS_SCANNED: usize = 48;
+/// Fields tried for one railway, counted apart for rich ones and others. Many islands on Fulgora are
+/// too small for a station.
+const FIELDS_TRIED: usize = 8;
 /// A loading station on Fulgora has no other source, so 5 MJ have to last for the two minutes
 /// without lightning.
 const OUTPOST_KW_PER_ACCUMULATOR: f64 = 40.0;
@@ -105,7 +112,7 @@ pub struct RailProgress {
 }
 
 impl RailLineRec {
-    fn fully_submitted(&self) -> bool {
+    pub(crate) fn fully_submitted(&self) -> bool {
         match self.rust_progress {
             Some(p) => p.phase == RailPhase::Submitted,
             None => !self.mine_sid.is_empty() && self.train_pos.is_some(),
@@ -304,6 +311,22 @@ impl Default for RailOpts {
     }
 }
 
+/// A belt line whose drills all ran dry and whose belts were removed, with what is needed to put it back.
+struct RetiredLine {
+    rec: SupplyRec,
+    removed: Vec<Entity>,
+    undo: crate::world::WorldTransaction,
+}
+
+/// How long a line is left alone after no railway could be built for it.
+const REPLACE_RETRY_S: u64 = 3600;
+
+/// Lines without a possible railway, by state directory, surface and id.
+fn replace_failures() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
 pub struct RailSupplier {
     pub c: LogisticsContext,
     pub sup: Supplier,
@@ -428,6 +451,218 @@ impl RailSupplier {
         Ok(true)
     }
 
+    /// Feed the port of a line that ran dry by railway from a field that lasts. The old belts make
+    /// room for the station and its belt, and come back when no railway can be built.
+    pub(crate) fn replace_exhausted(&mut self, sid: &str, item: &str, anchors: &[Tile], mode: &str, belt: &str, drill: &str) -> Result<Json> {
+        let refuse = |why: String| Ok(json!({"ok": false, "id": sid, "item": item, "untouched": true, "reason": why}));
+        let tech = self.c.tech();
+        if !self.c.settings().rail_fallback || RAIL_TECHS.iter().any(|t| !tech.researched(t)) {
+            return refuse("铁路不可用".into());
+        }
+        if self.recs.contains_key(sid) || self.recs.values().any(|r| r.mine_sid == sid) {
+            return refuse("这条线已经用铁路".into());
+        }
+        let Some((target, d, rate)) = self.sup.recs.get(sid)
+            .and_then(|r| Some((r.target, r.d, r.feeds.get(item)?.load))) else { return refuse("没有这条送料线".into()) };
+        let root = self.c.store.as_ref().map(|s| s.state_root.to_string_lossy().to_string()).unwrap_or_default();
+        let key = format!("{root}|{}|{sid}", self.c.surface());
+        if replace_failures().lock().unwrap().get(&key).is_some_and(|at| at.elapsed().as_secs() < REPLACE_RETRY_S) {
+            return refuse("不久前已试过，修不成铁路".into());
+        }
+        let opts = RailOpts { drill: drill.into(), lasting: true, ..Default::default() };
+        match self.pick_fields(item, target, rate, &opts) {
+            Err(e) if is_supply_err(&e) => return refuse(e.to_string()),
+            other => other?,
+        };
+        let Some(line) = self.retire(sid, item, mode)? else {
+            return refuse("旧送料线仍在使用、被别的线分接，或施工状态不明".into());
+        };
+        let mut out = match self.supply(sid, item, target, d, rate, anchors, mode, belt, &opts) {
+            Err(e) if is_supply_err(&e) => json!({"ok": false, "id": sid, "item": item, "reason": e.to_string()}),
+            other => other?,
+        };
+        if out["ok"] == true {
+            out["retired_entities"] = json!(line.removed.len() + self.clear_dry_drills(sid, mode)?);
+            return Ok(out);
+        }
+        if out["state"].is_null() && self.recs.contains_key(sid) && !self.abandon(sid, mode)? {
+            // Part of the railway stands. A belt to the same port would get in its way.
+            out["state"] = json!("needs_reconciliation");
+        }
+        if !out["state"].is_null() {
+            return Ok(out);
+        }
+        replace_failures().lock().unwrap().insert(key, std::time::Instant::now());
+        // An earlier check may have taken the belts away already.
+        if line.removed.is_empty() {
+            return Ok(out);
+        }
+        let why = out["reason"].as_str().unwrap_or_default().to_owned();
+        out["restored"] = json!(self.restore(line, mode)?);
+        out["reason"] = json!(format!("{why}；{}", if out["restored"] == true { "旧送料线已放回" } else { "旧送料线没能放回" }));
+        Ok(out)
+    }
+
+    /// Take up the change to a railway where an earlier check stopped. None when no railway is on
+    /// record for this dry line, or when the line still has belts of its own.
+    pub(crate) fn resume_replacement(&mut self, sid: &str, item: &str, mode: &str) -> Result<Option<Json>> {
+        let Some(railway) = self.recs.get(sid).filter(|r| r.item == item) else { return Ok(None) };
+        if !railway.fully_submitted() {
+            // Once its jobs have ended, the half-built railway is taken down and the line starts afresh.
+            if self.abandon(sid, mode)? {
+                return Ok(None);
+            }
+            return Ok(Some(json!({"ok": false, "id": sid, "item": item, "state": "needs_reconciliation",
+                "reason": "铁路只修了一部分，没有另接传送带；请先核对它的施工任务"})));
+        }
+        if !self.sup.recs.get(sid).and_then(|r| r.feeds.get(item)).is_some_and(|f| f.tiles.is_empty()) {
+            return Ok(None);
+        }
+        let removed = self.clear_dry_drills(sid, mode)?;
+        Ok(Some(json!({"ok": true, "id": sid, "item": item, "skipped": "已改由铁路供料", "retired_entities": removed})))
+    }
+
+    /// Whether a railway took over from a belt line. Only the poles stay in the record of the line.
+    pub(crate) fn replaced(&self, sid: &str) -> bool {
+        self.recs.get(sid).is_some_and(|r| r.fully_submitted())
+            && self.sup.recs.get(sid).is_some_and(|r| r.fluid.is_none() && r.feeds.is_empty())
+    }
+
+    /// The pieces that nothing else in the ledger stands on or passes over. The game removes
+    /// everything in a box, so the others have to stay.
+    fn only_theirs(&self, sid: &str, pieces: Vec<Entity>) -> Result<Vec<Entity>> {
+        let Some(store) = &self.c.store else { return Ok(vec![]) };
+        let others: HashSet<Tile> = store.with_snapshot(Some(&self.c.surface()), |snap| {
+            snap.assets.assets.values().filter(|a| a.module_id != sid).flat_map(|a| a.tiles()).collect()
+        })?;
+        Ok(pieces.into_iter().filter(|e| !e.tiles().any(|t| others.contains(&t))).collect())
+    }
+
+    fn remove_from_game(&self, pieces: &[Entity], label: String, mode: &str) -> Result<bool> {
+        if pieces.is_empty() {
+            return Ok(true);
+        }
+        let boxes: Vec<Json> = pieces.iter().map(|e| json!([
+            [e.x as f64 + 0.1, e.y as f64 + 0.1], [(e.x + e.w) as f64 - 0.1, (e.y + e.h) as f64 - 0.1]
+        ])).collect();
+        let reply = self.c.bridge().call("build", json!({"entities": [], "remove_ai": boxes, "mode": mode,
+            "label": label, "atomic": true, "surface": self.c.surface()}))?;
+        Ok(reply["accepted"] == true)
+    }
+
+    /// The railway runs: take away the drills of the old line and keep only its poles on record.
+    /// Returns how many drills were removed.
+    fn clear_dry_drills(&mut self, sid: &str, mode: &str) -> Result<usize> {
+        let Some(store) = self.c.store.clone() else { return Ok(0) };
+        let surface = self.c.surface();
+        let drills = self.sup.recs[sid].entities.iter().filter(|e| e.role == "drill").cloned().collect();
+        let mut drills = self.only_theirs(sid, drills)?;
+        if !self.remove_from_game(&drills, format!("line-retire:{sid}"), mode)? {
+            drills.clear();
+        }
+        let tiles: Vec<Tile> = drills.iter().flat_map(Entity::tiles).collect();
+        let gone: HashSet<Tile> = tiles.iter().copied().collect();
+        let rec = self.sup.recs.get_mut(sid).unwrap();
+        rec.entities.retain(|e| !gone.contains(&e.tile()));
+        rec.feeds.clear();
+        rec.mines.clear();
+        let mut tx = crate::world::WorldTransaction::new(format!("clear_dry_drills:{sid}"));
+        tx.remove_assets = store.with_snapshot(Some(&surface), |snap| snap.asset_ledger().ai_asset_ids_at_tiles(&tiles))?;
+        tx.remove_assets.sort();
+        tx.remove_assets.dedup();
+        self.sup.stage_records(&mut tx.district_data_updates)?;
+        store.commit_tx(&tx, Some(&surface))?;
+        self.sup.clear_caches();
+        Ok(drills.len())
+    }
+
+    /// Remove the belts of a line that has no ore left. Its poles stay, since others may draw power
+    /// through them, and so do its drills: the game allows none where the ore is gone, so they could
+    /// not be put back. Returns None and changes nothing when the line is still in use.
+    fn retire(&mut self, sid: &str, item: &str, mode: &str) -> Result<Option<RetiredLine>> {
+        let (Some(store), Some(rec)) = (self.c.store.clone(), self.sup.recs.get(sid).cloned()) else { return Ok(None) };
+        let own_feed = rec.feeds.get(item).is_some_and(|f| f.parent.is_none());
+        if mode != "instant" || rec.fluid.is_some() || rec.items != [item] || !own_feed {
+            return Ok(None);
+        }
+        for (_, drills) in Supplier::legs(&rec) {
+            if self.sup.ore_left(&drills, item)? > 0 {
+                return Ok(None);
+            }
+        }
+        if let Some(job) = rec.job {
+            if !matches!(self.c.job_status(job)?["state"].as_str(), Some("done" | "done_with_conflicts" | "failed" | "cancelled" | "gone")) {
+                return Ok(None);
+            }
+        }
+        let surface = self.c.surface();
+        let data = self.c.data();
+        let (kept, removed): (Vec<Entity>, Vec<Entity>) = rec.entities.iter().cloned()
+            .partition(|e| e.role == "drill" || data.poles.contains_key(&e.name));
+        let removed = self.only_theirs(sid, removed)?;
+        let mut undo = crate::world::WorldTransaction::new(format!("restore_line:{sid}"));
+        let line = format!("cor:belt:{sid}");
+        let extra = format!("{line}:ext:");
+        let tapped = store.with_snapshot(Some(&surface), |snap| {
+            let tapped = snap.district_data.iter().filter(|(k, _)| k.starts_with("_logistics_supply:"))
+                .flat_map(|(_, lines)| lines.as_object().into_iter().flat_map(|m| m.values()))
+                .flat_map(|r| r["feeds"].as_object().into_iter().flat_map(|m| m.values()))
+                .any(|f| f["parent"][0] == sid);
+            undo.lease_corridors = snap.spatial.corridors.values()
+                .filter(|c| c.corridor_id == line || c.corridor_id.starts_with(&extra)).cloned().collect();
+            undo.connect_ports = snap.spatial.districts.values().flat_map(|d| &d.ports)
+                .filter(|p| p.connected_by.as_deref() == Some(line.as_str())).map(|p| (p.port_id.clone(), line.clone())).collect();
+            tapped
+        })?;
+        if tapped {
+            return Ok(None);
+        }
+        let tiles: HashSet<Tile> = removed.iter().flat_map(Entity::tiles).collect();
+        undo.upsert_assets = store.with_snapshot(Some(&surface), |snap| {
+            snap.assets.assets.values().filter(|a| a.module_id == sid && a.tiles().iter().any(|t| tiles.contains(t))).cloned().collect()
+        })?;
+        if !self.remove_from_game(&removed, format!("line-retire:{sid}"), mode)? {
+            return Ok(None);
+        }
+        // The dry drills and `mines` stay until the railway runs: the line still counts as exhausted,
+        // so an interrupted change is taken up by the next check.
+        let left = self.sup.recs.get_mut(sid).unwrap();
+        left.entities = kept;
+        for feed in left.feeds.values_mut() {
+            feed.tiles.clear();
+            feed.cap = 0.0;
+        }
+        let mut tx = crate::world::WorldTransaction::new(format!("retire_line:{sid}"));
+        tx.remove_assets = undo.upsert_assets.iter().map(|a| a.asset_id.clone()).collect();
+        tx.release_corridors = undo.lease_corridors.iter().map(|c| c.corridor_id.clone()).collect();
+        tx.connect_ports = undo.connect_ports.keys().map(|p| (p.clone(), String::new())).collect();
+        self.sup.stage_records(&mut tx.district_data_updates)?;
+        store.commit_tx(&tx, Some(&surface))?;
+        self.sup.clear_caches();
+        Ok(Some(RetiredLine { rec, removed, undo }))
+    }
+
+    /// Put a retired line back as it stood.
+    fn restore(&mut self, line: RetiredLine, mode: &str) -> Result<bool> {
+        let RetiredLine { mut rec, removed, mut undo } = line;
+        let Some(store) = self.c.store.clone() else { return Ok(false) };
+        let surface = self.c.surface();
+        if !removed.is_empty() {
+            let reply = self.c.bridge().call("build", json!({"entities": self.c.to_specs(&removed), "mode": mode,
+                "label": format!("supply:{}", rec.id), "atomic": true, "surface": surface}))?;
+            let Some(job) = reply["job"].as_i64().filter(|_| reply["accepted"] == true) else { return Ok(false) };
+            if self.c.wait_job(job, 30.0)?["state"] != "done" {
+                return Ok(false);
+            }
+            rec.job = Some(job);
+        }
+        self.sup.recs.insert(rec.id.clone(), rec);
+        self.sup.stage_records(&mut undo.district_data_updates)?;
+        store.commit_tx(&undo, Some(&surface))?;
+        self.sup.clear_caches();
+        Ok(true)
+    }
+
     pub fn built_entities(&self) -> Vec<Entity> {
         self.recs.values().flat_map(|r| r.entities.iter().cloned()).collect()
     }
@@ -469,7 +704,7 @@ impl RailSupplier {
 
     /// 在 max_radius 格内挑选候选矿簇：避虫巢、避毁灭者领地、优先储量充足与总线同侧。
     fn pick_clusters(&self, resource: &str, near: Tile, max_radius: i64, min_dist: f64, needed: f64) -> Result<Vec<Json>> {
-        let res = self.c.bridge().call("scan_resources", json!({"center": {"x": near.0, "y": near.1}, "radius": max_radius, "names": [resource], "limit": 16, "surface": self.c.surface()}))?;
+        let res = self.c.bridge().call("scan_resources", json!({"center": {"x": near.0, "y": near.1}, "radius": max_radius, "names": [resource], "limit": FIELDS_SCANNED, "surface": self.c.surface()}))?;
         let clusters: Vec<Json> = lua_list(res.get("clusters").unwrap_or(&Value::Null)).iter().filter(|c| c.get("resource").and_then(|v| v.as_str()) == Some(resource)).cloned().collect();
         if clusters.is_empty() {
             return Err(supply_err(format!("{} 格内找不到 {} 矿", max_radius, resource)));
@@ -512,6 +747,27 @@ impl RailSupplier {
         };
         usable.sort_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal));
         Ok(usable)
+    }
+
+    /// Fields for a railway that has to carry `rate`, the best first.
+    fn pick_fields(&self, item: &str, near: Tile, rate: f64, o: &RailOpts) -> Result<Vec<Json>> {
+        let needed = self.sup.required_reserve_for_rate(item, rate).max(THIN_FIELD);
+        let wanted = if o.lasting { needed * RICH_FIELD } else { needed };
+        let mut fields = self.pick_clusters(item, near, o.max_radius, o.min_dist, wanted)?;
+        let (mut rich, mut others) = (0, 0);
+        fields.retain(|field| {
+            let amount = field["amount"].as_f64().unwrap_or(0.0);
+            let count = if amount >= wanted { &mut rich } else { &mut others };
+            if o.lasting && amount < needed || *count >= FIELDS_TRIED {
+                return false;
+            }
+            *count += 1;
+            true
+        });
+        if fields.is_empty() {
+            return Err(supply_err(format!("{} 格内没有储量达到 {needed:.0} 的 {item} 矿", o.max_radius)));
+        }
+        Ok(fields)
     }
 
     fn pick_fluid_sources(&mut self, fluid: &str, near: Tile, max_radius: i64, min_dist: f64) -> Result<Vec<Json>> {
@@ -730,16 +986,8 @@ impl RailSupplier {
         let surf = self.c.surface().to_lowercase();
         let can_elev = o.elevated != "never" && self.has_elevated_tech();
         let prefer_elev = o.elevated == "always" || (o.elevated == "auto" && can_elev && ["fulgora", "vulcanus", "aquilo"].contains(&surf.as_str()));
-        let clusters = if is_fluid { self.pick_fluid_sources(item, target, o.max_radius, o.min_dist)? } else {
-            let needed = self.sup.required_reserve_for_rate(item, rate).max(THIN_FIELD);
-            let mut fields = self.pick_clusters(item, target, o.max_radius, o.min_dist, needed)?;
-            if o.lasting {
-                fields.retain(|field| field["amount"].as_f64().unwrap_or(0.0) >= needed);
-            }
-            if fields.is_empty() {
-                return Err(supply_err(format!("{} 格内没有储量达到 {needed:.0} 的 {item} 矿", o.max_radius)));
-            }
-            fields
+        let clusters = if is_fluid { self.pick_fluid_sources(item, target, o.max_radius, o.min_dist)?.into_iter().take(3).collect() } else {
+            self.pick_fields(item, target, rate, o)?
         };
         let idx = self.recs.len() + 1;
         let load_name = format!("FAI-{}-装-{}", item, idx);
@@ -780,9 +1028,9 @@ impl RailSupplier {
         }
         let shared_chunks=RailChunks::default();
         let mut chosen: Option<Chosen> = None;
-        let mut last_err = String::new();
         let mut errors: Vec<String> = Vec::new();
-        'clusters: for cluster in clusters.iter().take(3) {
+        'clusters: for cluster in &clusters {
+            let mut tried: Vec<String> = Vec::new();
             let ore_cx = py_round0(cluster["center"]["x"].as_f64().unwrap_or(0.0));
             let ore_cy = py_round0(cluster["center"]["y"].as_f64().unwrap_or(0.0));
             let b = lua_list(cluster.get("box").unwrap_or(&Value::Null));
@@ -799,7 +1047,7 @@ impl RailSupplier {
                 let (ux, uy) = match self.find_station_site(&unload_lay, ua, mode, &ko_boxes, &HashSet::new(), 140, 6) {
                     Ok(v) => v,
                     Err(e) if is_supply_err(&e) => {
-                        last_err = e.to_string();
+                        tried.push(e.to_string());
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -831,7 +1079,7 @@ impl RailSupplier {
                     let (lx, ly) = match self.find_station_site(&load_lay, la, mode, &av_boxes, &unload_tiles, 110, 4) {
                         Ok(v) => v,
                         Err(e) if is_supply_err(&e) => {
-                            last_err = e.to_string();
+                            tried.push(e.to_string());
                             continue;
                         }
                         Err(e) => return Err(e),
@@ -854,7 +1102,7 @@ impl RailSupplier {
                         rb.take_err()?;
                         match r {
                             Ok(p) => rpath = Some(p),
-                            Err(e) if is_rail_err(&e) => last_err = format!("地面铁轨寻路失败：{}", e),
+                            Err(e) if is_rail_err(&e) => tried.push(format!("地面铁轨寻路失败：{}", e)),
                             Err(e) => return Err(e),
                         }
                     }
@@ -867,7 +1115,7 @@ impl RailSupplier {
                         lt.take_err()?;
                         match r {
                             Ok(p) => rpath = Some(p),
-                            Err(e) if is_rail_err(&e) => last_err = format!("高架铁轨寻路失败：{}", e),
+                            Err(e) if is_rail_err(&e) => tried.push(format!("高架铁轨寻路失败：{}", e)),
                             Err(e) => return Err(e),
                         }
                     }
@@ -877,8 +1125,10 @@ impl RailSupplier {
                     }
                 }
             }
-            if !last_err.is_empty() {
-                errors.push(format!("矿 ({ore_cx}, {ore_cy})：{}", std::mem::take(&mut last_err)));
+            let mut seen = HashSet::new();
+            tried.retain(|why| seen.insert(why.clone()));
+            if !tried.is_empty() {
+                errors.push(format!("矿 ({ore_cx}, {ore_cy})：{}", tried.join("，")));
             }
         }
         let Some(ch) = chosen else {
@@ -1647,6 +1897,150 @@ mod progress_tests {
                 assert!(built.is_empty(), "case {n}");
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Answers for a line built by job 5, with the ore left below its drill and the fields around.
+    struct Worn { state: &'static str, rows: Vec<&'static str>, fields: Vec<Json>, built: std::sync::Mutex<Vec<Json>> }
+    impl Bridge for Worn {
+        fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+            Ok(match cmd {
+                "job_status" => json!({"id":args["id"],"state":if args["id"] == 5 { self.state } else { "done" }}),
+                "resource_grid" => json!({"rows": self.rows}),
+                "scan_resources" => json!({"clusters": self.fields, "total_clusters": self.fields.len()}),
+                "build" => {
+                    self.built.lock().unwrap().push(args);
+                    json!({"accepted":true,"job":9})
+                }
+                _ => json!({}),
+            })
+        }
+    }
+
+    #[test]
+    fn an_exhausted_line_makes_room_and_comes_back_unchanged() {
+        let cases = [("done", "", false, "instant", true), ("gone", "", false, "instant", true), ("running", "", false, "instant", false),
+            ("done", "", true, "instant", false), ("done", "", false, "ghost", false), ("done", "OOO", false, "instant", false)];
+        for (n, (state, ore, tapped, mode, retired)) in cases.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("fai-rail-retire-{n}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let store = crate::world::WorldStore::new(&dir, "nauvis");
+            let game = Arc::new(Worn { state, rows: vec![ore; 3], fields: vec![], built: Default::default() });
+            let settings = Arc::new(RwLock::new(Settings::default()));
+            let perception = Arc::new(PerceptionEngine::new(settings.clone(), game.clone(), None, None));
+            let ctx = LogisticsContext::new(settings, perception, Some(store.clone()), None, None);
+            let mut rail = RailSupplier::new(ctx.clone(), None).unwrap();
+            let mut drill = Entity::new("electric-mining-drill", 19, 0, 3, 3, N);
+            drill.role = "drill".into();
+            let mut entities: Vec<Entity> = (0..6).map(|y| Entity::new("fast-transport-belt", 0, y, 1, 1, N)).collect();
+            entities.extend([drill, Entity::new("small-electric-pole", 1, 0, 1, 1, N)]);
+            let line: SupplyRec = serde_json::from_value(json!({"id":"p1:s1:in","items":["scrap"],"target":[0,0],"d":0,
+                "entities":entities,"job":5,"mines":[{"item":"scrap","drills":1}],
+                "feeds":{"scrap":{"tiles":[[0,3]],"cap":1.0,"load":0.5,"parent":null,"tappable":true}}})).unwrap();
+            rail.sup.recs.insert("p1:s1:in".into(), line);
+            if tapped {
+                let tap: SupplyRec = serde_json::from_value(json!({"id":"p2:s1:in","items":["scrap"],"target":[9,0],"d":0,"job":5,
+                    "feeds":{"scrap":{"tiles":[],"cap":1.0,"load":0.5,"parent":["p1:s1:in","scrap"],"tappable":true}}})).unwrap();
+                rail.sup.recs.insert("p2:s1:in".into(), tap);
+            }
+            rail.sup.save().unwrap();
+            for (cor, part) in [("cor:belt:p1:s1:in", &entities[..3]), ("cor:belt:p1:s1:in:ext:2", &entities[3..])] {
+                ctx.commit_logistics_artifacts(CommitArgs { description: cor.into(), connector_id: cor.into(), module_id: "p1:s1:in".into(),
+                    corridor_id: Some(cor.into()), corridor_kind: Some("belt_trunk".into()), corridor_entities: part.to_vec(),
+                    built_entities: part.to_vec(), ..Default::default() }).unwrap();
+            }
+            let ledger = || store.with_snapshot(Some(&ctx.surface()), |s| {
+                let assets: std::collections::BTreeMap<_, _> = s.assets.assets.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let corridors: std::collections::BTreeMap<_, _> = s.spatial.corridors.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                json!([assets, corridors])
+            }).unwrap();
+            let before = ledger();
+            assert_eq!(before[1].as_object().unwrap().len(), 2);
+            let old = rail.sup.recs["p1:s1:in"].clone();
+            let taken = rail.retire("p1:s1:in", "scrap", mode).unwrap();
+            assert_eq!(taken.is_some(), retired, "case {n}");
+            assert_eq!(game.built.lock().unwrap().len(), usize::from(retired), "case {n}");
+            let Some(taken) = taken else {
+                assert_eq!(ledger(), before, "case {n}");
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            };
+            assert_eq!(game.built.lock().unwrap()[0]["remove_ai"].as_array().unwrap().len(), 6, "the pole and the drill stay");
+            let left = store.with_snapshot(Some(&ctx.surface()), |s| s.assets.assets.values().map(|a| a.name.clone()).collect::<std::collections::BTreeSet<_>>()).unwrap();
+            assert_eq!(left.into_iter().collect::<Vec<_>>(), ["electric-mining-drill", "small-electric-pole"]);
+            assert_eq!(ledger()[1], json!({}), "the way of the old belts is free");
+            // A change that stops here is found by the next check.
+            assert_eq!(rail.sup.depleted().unwrap().len(), 1);
+
+            assert!(rail.restore(taken, mode).unwrap());
+            assert_eq!(game.built.lock().unwrap()[1]["entities"].as_array().unwrap().len(), 6);
+            assert_eq!(ledger(), before);
+            let back = &RailSupplier::new(ctx.clone(), None).unwrap().sup.recs["p1:s1:in"];
+            assert_eq!((back.entities.len(), back.job, &back.feeds["scrap"].tiles), (old.entities.len(), Some(9), &old.feeds["scrap"].tiles));
+
+            // With the railway running only the pole stays on record.
+            let railway: RailLineRec = serde_json::from_value(json!({"id":"p1:s1:in","item":"scrap","load_station":"load","unload_station":"unload",
+                "load_at":[1,2],"unload_at":[3,4],"mine_sid":"p1:s1:in:mine","train_pos":[0.0,0.0]})).unwrap();
+            rail.recs.insert("p1:s1:in".into(), railway);
+            assert!(!rail.replaced("p1:s1:in"));
+            assert!(rail.resume_replacement("p1:s1:in", "scrap", mode).unwrap().is_none(), "the belts still stand");
+            rail.retire("p1:s1:in", "scrap", mode).unwrap().unwrap();
+            // A check that stopped before the train was ordered leaves the line alone, one that
+            // stopped later is finished.
+            let train = rail.recs["p1:s1:in"].train_pos.take();
+            let half = rail.resume_replacement("p1:s1:in", "scrap", mode).unwrap().unwrap();
+            assert_eq!((&half["ok"], &half["state"]), (&json!(false), &json!("needs_reconciliation")));
+            assert_eq!(rail.sup.depleted().unwrap().len(), 1);
+            rail.recs["p1:s1:in"].train_pos = train;
+            assert!(rail.resume_replacement("p1:s1:in", "coal", mode).unwrap().is_none());
+            let done = rail.resume_replacement("p1:s1:in", "scrap", mode).unwrap().unwrap();
+            assert_eq!((&done["ok"], &done["retired_entities"]), (&json!(true), &json!(1)));
+            let rec = &RailSupplier::new(ctx.clone(), None).unwrap().sup.recs["p1:s1:in"];
+            assert!(rec.entities.len() == 1 && rec.feeds.is_empty() && rec.mines.is_empty());
+            assert!(rail.sup.depleted().unwrap().is_empty() && rail.replaced("p1:s1:in"));
+            let left = store.with_snapshot(Some(&ctx.surface()), |s| s.assets.assets.values().map(|a| a.name.clone()).collect::<Vec<_>>()).unwrap();
+            assert_eq!(left, ["small-electric-pole"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_railway_goes_to_a_rich_field_before_a_near_one() {
+        let field = |x: i64, amount: i64| json!({"resource":"scrap","amount":amount,"dist":x,"center":{"x":x,"y":0},"box":[x - 9, -9, x + 9, 9]});
+        let game = Arc::new(Worn { state: "done", rows: vec![], built: Default::default(),
+            fields: vec![field(100, 60_000), field(200, 20_000), field(300, 900_000), field(400, 90_000_000)] });
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let perception = Arc::new(PerceptionEngine::new(settings.clone(), game, Some(crate::rules::gamedata::bundled_space_age()), None));
+        let rail = RailSupplier::new(LogisticsContext::new(settings, perception, None, None, None), None).unwrap();
+        let order = |lasting: bool| rail.pick_fields("scrap", (0, 0), 0.01, &RailOpts { lasting, ..Default::default() }).unwrap()
+            .iter().map(|f| f["center"]["x"].as_i64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(order(true), [300, 400, 100]);
+        assert_eq!(order(false), [100, 300, 400, 200]);
+        // Rich fields that no railway reaches do not use up the tries of the others.
+        let fields = (1..=12).map(|n| field(n * 100, if n % 6 == 0 { 60_000 } else { 900_000 })).collect();
+        let game = Arc::new(Worn { state: "done", rows: vec![], built: Default::default(), fields });
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let perception = Arc::new(PerceptionEngine::new(settings.clone(), game, Some(crate::rules::gamedata::bundled_space_age()), None));
+        let rail = RailSupplier::new(LogisticsContext::new(settings, perception, None, None, None), None).unwrap();
+        let fields = rail.pick_fields("scrap", (0, 0), 0.01, &RailOpts { lasting: true, ..Default::default() }).unwrap();
+        assert_eq!(fields.iter().map(|f| f["dist"].as_i64().unwrap()).collect::<Vec<_>>(), [100, 200, 300, 400, 500, 700, 800, 900, 600, 1200]);
+    }
+
+    #[test]
+    fn a_line_stays_when_no_lasting_field_is_known() {
+        let thin = json!({"resource":"scrap","amount":40000,"dist":90.0,"center":{"x":90,"y":0},"box":[80,-10,100,10]});
+        for fields in [vec![], vec![thin]] {
+            let game = Arc::new(Worn { state: "done", rows: vec![], fields, built: Default::default() });
+            let settings = Arc::new(RwLock::new(Settings::default()));
+            let perception = Arc::new(PerceptionEngine::new(settings.clone(), game.clone(),
+                Some(crate::rules::gamedata::bundled_space_age()), Some(crate::rules::TechState::everything())));
+            let mut rail = RailSupplier::new(LogisticsContext::new(settings, perception, None, None, None), None).unwrap();
+            rail.sup.recs.insert("p1:s1:in".into(), serde_json::from_value(json!({"id":"p1:s1:in","items":["scrap"],"target":[0,0],"d":0,"job":5,
+                "feeds":{"scrap":{"tiles":[[0,3]],"cap":1.0,"load":0.5,"parent":null,"tappable":true}}})).unwrap());
+            let out = rail.replace_exhausted("p1:s1:in", "scrap", &[], "instant", "transport-belt", "electric-mining-drill").unwrap();
+            assert_eq!(out["untouched"], true, "{out}");
+            assert!(out["reason"].as_str().unwrap().contains("格内"), "{out}");
+            assert!(rail.sup.recs["p1:s1:in"].feeds["scrap"].tiles == [(0, 3)] && game.built.lock().unwrap().is_empty());
         }
     }
 

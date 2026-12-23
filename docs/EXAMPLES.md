@@ -109,6 +109,7 @@ Without "compact", the same request may produce a larger line fed from a main bu
 ```
 
 - **Check beforehand**: confirm lightning rods/collectors are available and mark safe build islands with `[AI_ZONE]` so `plan_defense` and `plan_factory` stay inside powered islands.
+- **Later on**: when scrap or power runs short, ask for a mine check with repair (`plan_logistics` with `kind: "check_mines"`). In `instant` mode it builds a railway for a line that ran dry when belts reach no lasting field, and a lightning power station when the factory has outgrown its accumulators. In other modes it only reports the missing storage.
 
 ### 11. Gleba bio-processing
 

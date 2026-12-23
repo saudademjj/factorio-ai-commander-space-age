@@ -27,13 +27,13 @@ fai check-mod
 
 ## Mod missing or version mismatch
 
-- **Symptom**: `fai doctor` reports `factorio_ai_bridge` is missing, disabled, or running a different version than `0.2.8`, or multiplayer join fails with a mod mismatch.
+- **Symptom**: `fai doctor` reports `factorio_ai_bridge` is missing, disabled, or running a different version than `0.2.9`, or multiplayer join fails with a mod mismatch.
 - **Cause**: The mod zip/folder is not installed in the active Factorio `mods` directory, not enabled in `mod-list.json`, or the client and server have different copies.
 - **Fix**:
-  1. Run `fai setup` (or copy `mod/factorio_ai_bridge` / `factorio_ai_bridge_0.2.8.zip` from the release package into the Factorio `mods` directory).
-  2. Open Factorio -> **Mods** and ensure **Factorio AI Bridge** (`0.2.8`) is checked, then restart Factorio.
+  1. Run `fai setup` (or copy `mod/factorio_ai_bridge` / `factorio_ai_bridge_0.2.9.zip` from the release package into the Factorio `mods` directory).
+  2. Open Factorio -> **Mods** and ensure **Factorio AI Bridge** (`0.2.9`) is checked, then restart Factorio.
   3. For multiplayer, make sure both the host/dedicated server and every joining player have the exact same version enabled.
-  4. Confirm `fai-rcon ping` returns `"mod":"0.2.8"`.
+  4. Confirm `fai-rcon ping` returns `"mod":"0.2.9"`.
 
 ## Space Age DLC mismatch between save and launcher
 

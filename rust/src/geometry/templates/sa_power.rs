@@ -348,15 +348,19 @@ fn heating_towers(spec: &SpacePower, data: &GameData) -> Result<Layout> {
     Ok(layout)
 }
 
+/// Lightning strikes from dusk to dawn, but thinly at both ends: in a running game the
+/// accumulators fed the grid alone for about 115 s of the 180 s day.
+pub(crate) const LIGHTNING_GAP_S: f64 = 115.0;
+/// 5 MJ at 40 kW last 125 s.
+pub(crate) const MW_PER_ACC: f64 = 0.04;
+pub(crate) const ACC_J: f64 = 5e6;
+
 fn lightning(spec: &SpacePower, data: &GameData) -> Result<Layout> {
     let (attractor, per_attractor) = if spec.use_collector {
         ("lightning-collector", 3.0)
     } else {
         ("lightning-rod", 1.5)
     };
-    // Lightning strikes from dusk to dawn, but thinly at both ends: in a running game the
-    // accumulators fed the grid alone for about 115 s of the 180 s day. 5 MJ at 40 kW last 125 s.
-    const MW_PER_ACC: f64 = 0.04;
     let accumulators = units(spec.target_mw / MW_PER_ACC, 8000)?.max(20);
     let attractors = units(spec.target_mw / per_attractor, 150)?;
     let use_substation = spec.tiers.pole == SUBSTATION && data.poles.contains_key(SUBSTATION);

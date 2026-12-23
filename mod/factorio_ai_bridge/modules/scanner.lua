@@ -1186,7 +1186,37 @@ function S.pole_networks(args)
   return { networks = out }
 end
 
+--- 最近十分钟里最高的一分钟负荷（瓦），只算要靠雷电和蓄电池供的部分：
+--- 蓄电池充电不算，太阳能等别的发电机供的扣掉。停电的时段读数偏低，所以取最高的一分钟。
+local FLOW_SAMPLES, FLOW_WINDOW = 300, 30
+local function lightning_load(stats)
+  local precision = defines.flow_precision_index.ten_minutes
+  local load = {}
+  for i = 1, FLOW_SAMPLES do load[i] = 0 end
+  local function add(counts, category, sign, skip)
+    for name, _ in pairs(counts) do
+      local pr = prototypes.entity[name]
+      if not (pr and skip[pr.type]) then
+        local req = { name = name, category = category, precision_index = precision }
+        for i = 1, FLOW_SAMPLES do
+          req.sample_index = i
+          load[i] = load[i] + sign * stats.get_flow_count(req)
+        end
+      end
+    end
+  end
+  add(stats.input_counts, "input", 1, { accumulator = true })
+  add(stats.output_counts, "output", -1, { accumulator = true, ["lightning-attractor"] = true })
+  local sum, peak = 0, 0
+  for i = 1, FLOW_SAMPLES do
+    sum = sum + load[i] - (load[i - FLOW_WINDOW] or 0)
+    if i >= FLOW_WINDOW and sum > peak then peak = sum end
+  end
+  return peak / FLOW_WINDOW * 60
+end
+
 --- 发电/用电功率（瓦）：取每个电网一根电线杆的统计，五秒精度的最近一个样本。
+--- storage = 电网编号：另给这张电网的蓄电池总容量（焦）和雷电负荷（瓦）。
 function S.power_flow(args)
   args = args or {}
   local surf = util.surface(args.surface)
@@ -1207,7 +1237,16 @@ function S.power_flow(args)
         cons = cons + util.flow_count(stats, name, "input", precision)
       end
       -- get_flow_count 对电网返回每 tick 焦耳的平均值，乘 60 得瓦
-      out[#out + 1] = { id = nid, production_w = prod * 60, consumption_w = cons * 60 }
+      local row = { id = nid, production_w = prod * 60, consumption_w = cons * 60 }
+      if nid == args.storage then
+        local joules = 0
+        for _, acc in pairs(surf.find_entities_filtered { force = force, type = "accumulator" }) do
+          if acc.electric_network_id == nid then joules = joules + (acc.electric_buffer_size or 0) end
+        end
+        row.storage_j = joules
+        row.lightning_load_w = lightning_load(stats)
+      end
+      out[#out + 1] = row
     end
   end
   local res = { networks = out }
