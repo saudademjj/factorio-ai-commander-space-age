@@ -4305,6 +4305,7 @@ impl Supplier {
                 "needed_rate",
                 "rate_shortfall",
                 "lifetime_ticks",
+                "full_rate_ticks",
                 "required_ticks",
                 "lasting_field_error",
                 "nearest_lasting_field",
