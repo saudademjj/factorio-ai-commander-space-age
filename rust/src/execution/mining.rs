@@ -543,24 +543,34 @@ fn extend_line_row(
             anchors.extend(live);
         }
     }
+    // Drills run dry one by one: add what is missing and keep the ones still working.
+    let top_up = row["top_up_rate"].as_f64();
+    let add = top_up.is_some();
+    let old_cap = row["live_rate"].as_f64().filter(|_| add).and_then(|live| {
+        supplier.set_feed_cap(&id, &item, live)
+    });
     let res = if dry_run {
         supplier.probe_extend(
-            &id, &item, &anchors, mode, &belt, &pole, "electric-mining-drill", None, 3, 6, false,
+            &id, &item, &anchors, mode, &belt, &pole, "electric-mining-drill", top_up, 3, 6, add,
         )
     } else {
         // Probe first so a failed/exhausted search is memoized for this field/need and
         // reused by later checks, and so a successful plan is replayed by the real build.
         let probe = supplier.probe_extend(
-            &id, &item, &anchors, mode, &belt, &pole, "electric-mining-drill", None, 3, 6, false,
-        )?;
-        if probe["ok"] == true {
-            supplier.extend(
-                &id, &item, &anchors, mode, &belt, &pole, "electric-mining-drill", None, 3, 6, false,
-            )
-        } else {
-            Ok(probe)
+            &id, &item, &anchors, mode, &belt, &pole, "electric-mining-drill", top_up, 3, 6, add,
+        );
+        match probe {
+            Ok(probe) if probe["ok"] == true => supplier.extend(
+                &id, &item, &anchors, mode, &belt, &pole, "electric-mining-drill", top_up, 3, 6, add,
+            ),
+            other => other,
         }
     };
+    if let Some(cap) = old_cap {
+        if dry_run || !res.as_ref().is_ok_and(|r| r["ok"] == true) {
+            supplier.set_feed_cap(&id, &item, cap);
+        }
+    }
     let mut supply = match res {
         Ok(result) => result,
         Err(e) if is_supply_err(&e) => {

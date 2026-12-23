@@ -2,7 +2,7 @@ use super::{
     base::{Layout, Port, E, N, S, W},
     fluids::{fluid_role, PIPE, PTG},
     production::Tiers,
-    sa_machines::{add_heat_pipes, ensure_connected_power},
+    sa_machines::{add_heat_pipes, ensure_connected_power, recipe_io},
     solar::{ACC, CELL, SUBSTATION, SUB_AT},
 };
 use crate::core::{
@@ -33,6 +33,10 @@ pub(crate) struct SpacePower {
     pub acid_steam_engine: bool,
     #[serde(default)]
     pub acid_startup_solar: bool,
+    /// Give every plant only as much steam as one inserter can bring calcite for. Stations
+    /// planned before this was set keep the plants they were built with.
+    #[serde(default)]
+    pub acid_plants_by_inserter: bool,
 }
 
 fn yes() -> bool {
@@ -100,7 +104,23 @@ fn acid(spec: &SpacePower, data: &GameData) -> Result<Layout> {
     let columns = units(spec.target_mw / (2.0 * mw), 40)?;
     let generators = 2 * columns;
     let steam = generators as f64 * steam_per_second;
-    let plants = ((steam / 1800.0).ceil() as i64).max(1);
+    let recipe = if data.recipes.contains_key("acid-neutralisation") {
+        "acid-neutralisation"
+    } else {
+        "acid-neutralization"
+    };
+    let (calcite_in, _, _, steam_out, _) = recipe_io(recipe, data)?;
+    let per_calcite = match (steam_out.first(), calcite_in.first()) {
+        (Some(steam), Some(calcite)) if calcite.1 > 0.0 => steam.1 / calcite.1,
+        _ => return Err(Error::Key(recipe.into())),
+    };
+    let arm = spec.long_inserter.as_deref().unwrap_or("long-handed-inserter");
+    let mut per_plant: f64 = 1800.0;
+    if spec.acid_plants_by_inserter {
+        let rate = data.inserter_of(arm).ok_or_else(|| Error::Key(arm.into()))?.items_per_s(1);
+        per_plant = per_plant.min(rate * per_calcite);
+    }
+    let plants = ((steam / per_plant - 1e-9).ceil() as i64).max(1);
     let (xs, gaps) = wing_slots(columns);
     let plants_x: Vec<_> = (0..plants).map(|i| 3 + 4 * i).collect();
     let last_plant = *plants_x.last().unwrap();
@@ -119,7 +139,7 @@ fn acid(spec: &SpacePower, data: &GameData) -> Result<Layout> {
         "calcite",
         (0, 0),
         E,
-        steam / 10_000.0,
+        steam / per_calcite,
     );
     let acid = fluid_role("sulfuric-acid");
     let steam_role = fluid_role("steam");
@@ -134,11 +154,6 @@ fn acid(spec: &SpacePower, data: &GameData) -> Result<Layout> {
         W,
         steam / 10.0,
     );
-    let recipe = if data.recipes.contains_key("acid-neutralisation") {
-        "acid-neutralisation"
-    } else {
-        "acid-neutralization"
-    };
     for x in plants_x {
         layout.place_with(data, "chemical-plant", x, 3, N, "acid-steam", |e| {
             e.recipe = Some(recipe.into())
@@ -146,9 +161,7 @@ fn acid(spec: &SpacePower, data: &GameData) -> Result<Layout> {
         layout.place(data, PIPE, x, 2, N, &acid)?;
         layout.place(
             data,
-            spec.long_inserter
-                .as_deref()
-                .unwrap_or("long-handed-inserter"),
+            arm,
             x + 1,
             2,
             N,
@@ -553,6 +566,7 @@ mod tests {
             long_inserter: None,
             acid_steam_engine: true,
             acid_startup_solar: true,
+            acid_plants_by_inserter: false,
         };
         let layout = build("vulcanus_acid_power", &spec, &data).unwrap();
         let counts = layout.count();
@@ -561,6 +575,29 @@ mod tests {
         assert!(!counts.contains_key("steam-turbine"));
         assert!(layout.collisions().is_empty(), "{:?}", layout.collisions());
         assert!(layout.info["max_mw"].as_f64().unwrap() >= spec.target_mw);
+    }
+
+    #[test]
+    fn acid_station_asks_for_the_calcite_it_burns() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let station = |by_inserter: bool| {
+            let spec: SpacePower = serde_json::from_value(json!({
+                "target_mw": 41.0, "belt": "fast-transport-belt", "inserter": "fast-inserter", "pole": "medium-electric-pole",
+                "acid_steam_engine": true, "acid_plants_by_inserter": by_inserter,
+            })).unwrap();
+            build("vulcanus_acid_power", &spec, &data).unwrap()
+        };
+        let layout = station(true);
+        assert_eq!(layout.count()["steam-engine"], 46);
+        // 46 engines burn 1380 steam per second and one calcite makes 1000. A long-handed
+        // inserter moves 1.2 per second, so a single plant would leave engines without steam.
+        let calcite = layout.ports.iter().find(|port| port.name == "calcite").unwrap();
+        assert!((calcite.rate - 1.38).abs() < 1e-9, "{}", calcite.rate);
+        assert_eq!(layout.count()["chemical-plant"], 2);
+        assert!(layout.collisions().is_empty(), "{:?}", layout.collisions());
+        let power = check_power(&layout, &data, &[]);
+        assert!(power.components == 1 && power.unpowered.is_empty(), "{:?}", power.unpowered);
+        assert_eq!(station(false).count()["chemical-plant"], 1, "stations that stand are not rebuilt");
     }
 
     #[test]
@@ -580,6 +617,7 @@ mod tests {
                 long_inserter: None,
                 acid_steam_engine: false,
                 acid_startup_solar: false,
+                acid_plants_by_inserter: false,
                 tiers: Tiers {
                     pole: "medium-electric-pole".into(),
                     ..Default::default()
@@ -621,6 +659,7 @@ mod tests {
                 long_inserter: None,
                 acid_steam_engine: false,
                 acid_startup_solar: false,
+                acid_plants_by_inserter: false,
                 tiers: Tiers {
                     pole: pole.into(),
                     ..Default::default()
@@ -654,6 +693,7 @@ mod tests {
                 long_inserter: None,
                 acid_steam_engine: false,
                 acid_startup_solar: false,
+                acid_plants_by_inserter: false,
                 tiers: Tiers {
                     belt: "fast-transport-belt".into(),
                     inserter: "inserter".into(),

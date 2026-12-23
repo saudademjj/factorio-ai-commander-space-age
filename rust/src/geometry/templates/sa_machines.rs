@@ -47,9 +47,9 @@ pub fn heating_kw_table(name: &str) -> f64 {
     }
 }
 
-type Amt = (String, f64);
+pub(super) type Amt = (String, f64);
 
-fn recipe_io(recipe: &str, data: &GameData) -> Result<(Vec<Amt>, Vec<Amt>, Vec<Amt>, Vec<Amt>, f64)> {
+pub(super) fn recipe_io(recipe: &str, data: &GameData) -> Result<(Vec<Amt>, Vec<Amt>, Vec<Amt>, Vec<Amt>, f64)> {
     let r = data.recipes.get(recipe).ok_or_else(|| sa_err(format!("没有配方 {}", recipe)))?;
     let f = |v: &[crate::rules::gamedata::Amount], k: &str| -> Vec<Amt> { v.iter().filter(|a| a.kind == k).map(|a| (a.name.clone(), a.amount)).collect() };
     Ok((f(&r.ingredients, "item"), f(&r.ingredients, "fluid"), f(&r.products, "item"), f(&r.products, "fluid"), r.time))
@@ -2213,6 +2213,7 @@ mod tests {
         (lava.rate, lava.target) = (125.0, Some("molten-iron".into()));
         assert_eq!(foundries_for_output(&lava, &data).unwrap(), 1);
         for (machines, rate, both) in [(2, 14.0, false), (2, 16.0, true), (3, 19.17, true), (4, 28.0, true)] {
+            let machines = foundries_for_output(&spec(machines, rate, fast), &data).unwrap();
             let layout = build_foundry_row(&spec(machines, rate, fast), &data).unwrap();
             assert!(layout.collisions().is_empty(), "{:?}", layout.collisions());
             let power = check_power(&layout, &data, &[]);
