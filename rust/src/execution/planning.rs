@@ -2879,7 +2879,7 @@ impl Compiler {
             };
             let spec = ScrapSort { recyclers:count,input_item:item.into(),in_rate:Some(flow),
                 outputs:selected.iter().map(|(name,_)| (*name).into()).collect(),tiers:self.tier.clone(),
-                void_recyclers,modules:vec![],aquilo_heat:false };
+                void_recyclers,modules:vec![],aquilo_heat:false,both_lanes:true };
             let lay = planetary::recycler(&spec,&self.data)?;
             let mut step = PlanStep::new(&format!("s{}-recycle",self.plan.steps.len()+1),"sa_scrap_recycler",&format!("回收并分拣 {item}"));
             step.params=district::map(json!(spec));

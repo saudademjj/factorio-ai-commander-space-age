@@ -215,7 +215,7 @@ impl Executor<'_> {
             lasting,
             ..Default::default()
         };
-        known_failure(
+        let mut out = known_failure(
             self.rail.supply(
                 &p.supply_id,
                 item,
@@ -228,7 +228,12 @@ impl Executor<'_> {
                 &opts,
             ),
             &p.supply_id,
-        )
+        )?;
+        // A railway left half-built would block the port for every other route.
+        if out["ok"] == false && out["state"].is_null() && self.rail.abandon(&p.supply_id, self.mode)? {
+            out["reason"] = json!(format!("{}；已拆除未完工的铁路", out["reason"].as_str().unwrap_or_default()));
+        }
+        Ok(out)
     }
 
     fn rail_started(&self, supply_id: &str) -> bool {
@@ -283,7 +288,7 @@ impl Executor<'_> {
         } else {
             false
         };
-        if self.rail_started(&p.supply_id) || merge_pending {
+        if merge_pending || (self.rail_started(&p.supply_id) && !self.rail.abandon(&p.supply_id, self.mode)?) {
             // RailSupplier creates its final-state record when the first phase is submitted.
             // Neither a skip reported by that supplier nor a competing belt is safe here.
             return Ok(

@@ -361,6 +361,73 @@ impl RailSupplier {
         Ok(())
     }
 
+    /// Take down a railway that failed before its train was placed, so that another route can use
+    /// the port. Returns false and changes nothing when a job may still be running, or when the
+    /// ledger does not say what was built.
+    pub(crate) fn abandon(&mut self, sid: &str, mode: &str) -> Result<bool> {
+        let Some(store) = self.c.store.clone() else { return Ok(false) };
+        let Some(rec) = self.recs.get(sid) else { return Ok(false) };
+        let Some(progress) = rec.rust_progress else { return Ok(false) };
+        if mode != "instant" || rec.train_pos.is_some() || progress.job_infra.is_none()
+            || !matches!(progress.phase, RailPhase::Infrastructure | RailPhase::Mine)
+        {
+            return Ok(false);
+        }
+        let mine_sid = format!("{sid}:mine");
+        let mine = self.sup.recs.get(&mine_sid);
+        let settled = |state: &Json| matches!(state["state"].as_str(), Some("done" | "done_with_conflicts" | "failed" | "cancelled" | "gone"));
+        for job in [progress.job_infra, mine.and_then(|m| m.job)].into_iter().flatten() {
+            if !settled(&self.c.job_status(job)?) {
+                return Ok(false);
+            }
+        }
+        let jobs = self.c.bridge().call("job_status", json!({}))?;
+        for job in lua_list(&jobs) {
+            let unknown = job["label"] == format!("train:{sid}") || (mine.is_none() && job["label"] == format!("supply:{mine_sid}"));
+            if unknown && !matches!(job["state"].as_str(), Some("failed" | "cancelled")) {
+                return Ok(false);
+            }
+        }
+        let mut built = rec.entities.clone();
+        built.extend(mine.iter().flat_map(|m| m.entities.iter().cloned()));
+        let surface = self.c.surface();
+        // An elevated rail may pass over a belt of the factory. The game removes everything in a
+        // box, so a piece above something else stays.
+        let others: HashSet<Tile> = store.with_snapshot(Some(&surface), |snap| {
+            snap.assets.assets.values().filter(|a| a.module_id != sid && a.module_id != mine_sid).flat_map(|a| a.tiles()).collect()
+        })?;
+        built.retain(|e| !e.tiles().any(|t| others.contains(&t)));
+        let boxes: Vec<Json> = built.iter().map(|e| json!([
+            [e.x as f64 + 0.1, e.y as f64 + 0.1], [(e.x + e.w) as f64 - 0.1, (e.y + e.h) as f64 - 0.1]
+        ])).collect();
+        let reply = self.c.bridge().call("build", json!({"entities": [], "remove_ai": boxes, "mode": mode,
+            "label": format!("rail-abandon:{sid}"), "atomic": true, "surface": surface}))?;
+        if reply["accepted"] != true {
+            return Ok(false);
+        }
+        let tiles: Vec<Tile> = built.iter().flat_map(Entity::tiles).collect();
+        let mut tx = crate::world::WorldTransaction::new(format!("rail_abandon:{sid}"));
+        tx.remove_assets = store.with_snapshot(Some(&surface), |snap| snap.asset_ledger().ai_asset_ids_at_tiles(&tiles))?;
+        tx.remove_assets.sort();
+        tx.remove_assets.dedup();
+        let line = format!("cor:rail:{sid}");
+        tx.connect_ports = store.with_snapshot(Some(&surface), |snap| {
+            snap.spatial.districts.values().flat_map(|d| &d.ports).filter(|p| p.connected_by.as_deref() == Some(line.as_str()))
+                .map(|p| (p.port_id.clone(), String::new())).collect()
+        })?;
+        tx.release_corridors = vec![line, format!("cor:belt:{mine_sid}")];
+        self.recs.shift_remove(sid);
+        self.sup.forget(&mine_sid);
+        self.sup.stage_records(&mut tx.district_data_updates)?;
+        tx.district_data_updates.insert(self.store_key(), self.recs_json());
+        store.commit_tx(&tx, Some(&surface))?;
+        let journal = crate::world::journal::StepJournal::new(&store.path_for(Some(&surface)), sid, "rail-direct");
+        if journal.pending()?.is_some() {
+            journal.clear_after_reconciliation()?;
+        }
+        Ok(true)
+    }
+
     pub fn built_entities(&self) -> Vec<Entity> {
         self.recs.values().flat_map(|r| r.entities.iter().cloned()).collect()
     }
@@ -1510,6 +1577,77 @@ mod progress_tests {
         assert!(!loaded.fully_submitted());
         loaded.rust_progress.as_mut().unwrap().phase=RailPhase::Submitted;
         assert!(loaded.fully_submitted());
+    }
+
+    /// Answers for one game in which job 7 built the railway and job 8 its mine.
+    struct Failed { state: &'static str, extra: Option<Json>, built: std::sync::Mutex<Vec<Json>> }
+    impl Bridge for Failed {
+        fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+            Ok(match cmd {
+                "job_status" if args["id"].is_null() => json!(self.extra.iter().collect::<Vec<_>>()),
+                "job_status" => json!({"id":args["id"],"state":self.state}),
+                "build" => {
+                    self.built.lock().unwrap().push(args);
+                    json!({"accepted":true,"job":9})
+                }
+                _ => json!({}),
+            })
+        }
+    }
+
+    #[test]
+    fn a_railway_that_failed_half_built_is_taken_down() {
+        let cases = [
+            ("done_with_conflicts", RailPhase::Infrastructure, None, "instant", true),
+            ("done", RailPhase::Mine, None, "instant", true),
+            ("running", RailPhase::Infrastructure, None, "instant", false),
+            ("done", RailPhase::Stock, None, "instant", false),
+            ("done", RailPhase::Submitted, None, "instant", false),
+            ("done_with_conflicts", RailPhase::Infrastructure, None, "ghost", false),
+            ("done", RailPhase::Mine, Some(json!({"label":"train:p1:s1","state":"running"})), "instant", false),
+            ("done", RailPhase::Infrastructure, Some(json!({"label":"supply:p1:s1:mine","state":"done"})), "instant", false),
+        ];
+        for (n, (state, phase, extra, mode, taken_down)) in cases.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("fai-rail-abandon-{n}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let store = crate::world::WorldStore::new(&dir, "nauvis");
+            let game = Arc::new(Failed { state, extra, built: Default::default() });
+            let settings = Arc::new(RwLock::new(Settings::default()));
+            let perception = Arc::new(PerceptionEngine::new(settings.clone(), game.clone(), None, None));
+            let ctx = LogisticsContext::new(settings, perception, Some(store.clone()), None, None);
+            let mut rail = RailSupplier::new(ctx.clone(), None).unwrap();
+            let track = vec![Entity::new(STRAIGHT_RAIL, 0, 0, 2, 2, N), Entity::new("elevated-straight-rail", 10, 0, 2, 2, N)];
+            for (module, entities) in [("p1:s1", track.clone()), ("factory", vec![Entity::new("transport-belt", 11, 1, 1, 1, N)])] {
+                ctx.commit_logistics_artifacts(CommitArgs { description: module.into(), connector_id: module.into(),
+                    module_id: module.into(), built_entities: entities, ..Default::default() }).unwrap();
+            }
+            let mut line: RailLineRec = serde_json::from_value(json!({"id":"p1:s1","item":"scrap","load_station":"load",
+                "unload_station":"unload","load_at":[1,2],"unload_at":[3,4]})).unwrap();
+            line.entities = track;
+            line.rust_progress = Some(RailProgress { phase, job_infra: Some(7), job_mine: None, job_train: None });
+            rail.recs.insert("p1:s1".into(), line);
+            rail.save().unwrap();
+            let journal = crate::world::journal::StepJournal::new(&store.path_for(Some(&ctx.surface())), "p1:s1", "rail-direct");
+            journal.begin(&crate::world::journal::Intent { plan: "p1:s1".into(), step: "rail-direct".into(),
+                surface: ctx.surface(), mode: mode.into(), payload: None }).unwrap();
+
+            assert_eq!(rail.abandon("p1:s1", mode).unwrap(), taken_down, "case {n}");
+            let built = game.built.lock().unwrap();
+            assert_eq!(rail.recs.contains_key("p1:s1"), !taken_down, "case {n}");
+            assert_eq!(journal.pending().unwrap().is_some(), !taken_down, "case {n}");
+            assert_eq!(RailSupplier::new(ctx.clone(), None).unwrap().recs.len(), usize::from(!taken_down), "case {n}");
+            if taken_down {
+                // The elevated piece passes over a belt of the factory and stays.
+                assert_eq!(built.len(), 1);
+                assert_eq!(built[0]["remove_ai"], json!([[[0.1, 0.1], [1.9, 1.9]]]));
+                let left = store.with_snapshot(Some(&ctx.surface()), |snap| snap.assets.assets.values()
+                    .map(|a| a.name.clone()).collect::<std::collections::BTreeSet<_>>()).unwrap();
+                assert!(left.contains("transport-belt") && !left.contains(STRAIGHT_RAIL), "{left:?}");
+            } else {
+                assert!(built.is_empty(), "case {n}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

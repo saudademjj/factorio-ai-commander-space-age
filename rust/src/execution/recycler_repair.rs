@@ -188,6 +188,7 @@ pub(crate) fn repair_district(ctx: &LogisticsContext, mode: &str) -> Result<Vec<
             void_recyclers,
             modules: Vec::new(),
             aquilo_heat: false,
+            both_lanes: false,
         };
         let layout = match planetary::recycler(&spec, &data) {
             Ok(l) => l,

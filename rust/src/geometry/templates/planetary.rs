@@ -70,6 +70,10 @@ pub(crate) struct ScrapSort {
     pub modules: Vec<String>,
     #[serde(default)]
     pub aquilo_heat: bool,
+    /// Allows the wider layout that fills both lanes of the collection belt. Plans and modules
+    /// from before it have no room for it.
+    #[serde(default)]
+    pub both_lanes: bool,
 }
 
 /// Exact live recycling recipes for items that can be returned into the void loop.
@@ -210,6 +214,10 @@ pub(crate) fn void_return_chests(item: &str, rate: f64) -> i64 {
 /// than 30 slots and <= 256 buffered items cost at most 26+partial slots.
 pub(crate) const VOID_GATE_LIMIT: i64 = 256;
 
+/// Share of one lane that the products may take. In a test game, nine recyclers filled 90% of
+/// it and the one furthest downstream could not unload at all.
+const MIXED_LANE_SHARE: f64 = 0.6;
+
 pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
     let (per, recipe_yields) = yields(&spec.input_item)
         .ok_or_else(|| Error::Command(format!("没有 {} 的回收产率数据", spec.input_item)))?;
@@ -283,7 +291,13 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
     }
     let end = 4 + 3 * spec.outputs.len() as i64;
     col(&mut lay, end, 3, 7, N, "overflow")?;
-    let last = 5 + 2 * (spec.recyclers - 1);
+    // Every recycler drops on the same lane of the collection belt. When that lane would fill
+    // up, the products of the eastern recyclers move to the other lane in a gap of two columns.
+    let mixed = rate * recipe_yields.iter().map(|(_, n)| *n).sum::<f64>();
+    let east = if spec.both_lanes && mixed > cap / 2.0 * MIXED_LANE_SHARE { spec.recyclers / 2 } else { 0 };
+    let gap = 5 + 2 * (spec.recyclers - east);
+    let recycler_x = |index: i64| 5 + 2 * index + if index >= spec.recyclers - east { 2 } else { 0 };
+    let last = recycler_x(spec.recyclers - 1);
     let void_start = last + 3;
     let void_return = void_start + 2 * spec.void_recyclers;
     let return_chests = if spec.void_recyclers > 0 {
@@ -420,7 +434,7 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
     };
     row(&mut lay, main_row, 1, last + 1, E, "in")?;
     for index in 0..spec.recyclers {
-        let x = 5 + 2 * index;
+        let x = recycler_x(index);
         lay.place(data, &t.inserter, x, main_row + 1, N, "in")?;
         lay.place(data, &t.inserter, x + 1, main_row + 1, N, "in")?;
         lay.place_with(data, RECYCLER, x, main_row + 2, S, "recycler", |e| {
@@ -433,7 +447,16 @@ pub(crate) fn recycler(spec: &ScrapSort, data: &GameData) -> Result<Layout> {
         })?;
     }
     // A south-facing 2x4 recycler drops onto (x + 1, y + 4), so the collection belt must cover last + 1.
-    row(&mut lay, main_row + 6, 4, last + 1, W, "mixed")?;
+    if east > 0 {
+        row(&mut lay, main_row + 6, gap + 2, last + 1, W, "mixed")?;
+        lay.place(data, &t.belt, gap + 1, main_row + 6, N, "mixed")?;
+        lay.place(data, &t.belt, gap + 1, main_row + 5, W, "mixed")?;
+        // The empty belt behind keeps the next one straight, so that it is loaded from the side.
+        col(&mut lay, gap, main_row + 4, main_row + 5, S, "mixed")?;
+        row(&mut lay, main_row + 6, 4, gap, W, "mixed")?;
+    } else {
+        row(&mut lay, main_row + 6, 4, last + 1, W, "mixed")?;
+    }
     col(&mut lay, 3, main_row + 2, main_row + 6, N, "mixed")?;
     tunnel(&mut lay, data, &ug, (3, main_row + 1), (3, main_row - 1), N)?;
     lay.ports.push(input);
@@ -1077,6 +1100,7 @@ mod tests {
                 void_recyclers,
                 modules: vec![],
                 aquilo_heat: false,
+                both_lanes: false,
             };
             let layout = recycler(&spec, &data).unwrap_or_else(|e| panic!("{input_item}: {e}"));
             assert!(layout.collisions().is_empty(), "{input_item}: {:?}", layout.collisions());
@@ -1173,6 +1197,7 @@ mod tests {
             void_recyclers,
             modules: vec![],
             aquilo_heat: false,
+            both_lanes: false,
         };
         let layout = recycler(&spec, &crate::rules::gamedata::bundled_space_age()).unwrap();
         assert!(layout.collisions().is_empty(), "collisions: {:?}", layout.collisions());
@@ -1230,6 +1255,7 @@ mod tests {
             void_recyclers: 4,
             modules: vec![],
             aquilo_heat: false,
+            both_lanes: false,
         };
         let layout = recycler(&spec, &data).unwrap();
         assert!(layout.collisions().is_empty(), "collisions: {:?}", layout.collisions());
@@ -1311,6 +1337,52 @@ mod tests {
             let smelt_placed = bus.add_module(&smelt, Some("p1:s2"), "smelting", None)
                 .unwrap_or_else(|e| panic!("{plate} downstream of {ore}: {e}"));
             assert!(smelt_placed.report.ok(), "{plate} bus mount report: {:?}", smelt_placed.report);
+        }
+    }
+
+    #[test]
+    fn recyclers_spread_their_products_over_both_lanes() {
+        use crate::geometry::templates::base::check_power;
+        let data = crate::rules::gamedata::bundled_space_age();
+        for (item, rate, split) in [(SCRAP, 11.1, false), (SCRAP, 22.2, true), (SCRAP, 30.0, true), ("low-density-structure", 4.0, true)] {
+            let (per, products) = yields(item).unwrap();
+            let recyclers = (rate / per).ceil() as i64;
+            let spec = ScrapSort {
+                recyclers, input_item: item.into(), in_rate: Some(rate),
+                outputs: products.iter().map(|(name, _)| name.to_string()).collect(),
+                tiers: Tiers { belt: "fast-transport-belt".into(), inserter: "fast-inserter".into(), ..Default::default() },
+                void_recyclers: 3, modules: vec![], aquilo_heat: false, both_lanes: true,
+            };
+            let lay = recycler(&spec, &data).unwrap();
+            let old = recycler(&ScrapSort { both_lanes: false, ..serde_json::from_value(json!(spec)).unwrap() }, &data).unwrap();
+            let crosses = |l: &Layout| l.entities.iter().any(|e| e.role == "mixed" && e.d == S);
+            assert_eq!((crosses(&lay), crosses(&old)), (split, false), "{item} {rate}");
+            assert!(lay.collisions().is_empty(), "{item} {rate}: {:?}", lay.collisions());
+            assert!(check_power(&lay, &data, &[]).ok(), "{item} {rate}");
+            let belts: std::collections::HashMap<_, _> = lay.entities.iter()
+                .filter(|e| e.role == "mixed" && e.name == "fast-transport-belt").map(|e| (e.tile(), e.d)).collect();
+            let step = |(x, y): (i64, i64), d: i64| match d { N => (x, y - 1), E => (x + 1, y), S => (x, y + 1), _ => (x - 1, y) };
+            // Follow the products of each recycler to the end of the belt; -1 is its left lane.
+            let mut lanes = std::collections::BTreeMap::new();
+            for machine in lay.entities.iter().filter(|e| e.role == "recycler") {
+                let mut at = (machine.x + 1, machine.y + 4);
+                assert_eq!(belts[&at], W, "{item} {rate}");
+                let mut lane = 1;
+                while let Some(&nd) = belts.get(&step(at, belts[&at])) {
+                    let d = belts[&at];
+                    let next = step(at, d);
+                    if nd != d && belts.iter().any(|(&t, &td)| td == nd && step(t, td) == next) {
+                        lane = if (nd + 12) % 16 == d { 1 } else { -1 };
+                    }
+                    at = next;
+                }
+                assert_eq!(at.0, 3, "products leave through the riser");
+                *lanes.entry(lane).or_insert(0i64) += 1;
+            }
+            assert_eq!(lanes.len(), if split { 2 } else { 1 }, "{item} {rate}");
+            let busiest = *lanes.values().max().unwrap() as f64 / recyclers as f64;
+            let total: f64 = rate * products.iter().map(|(_, n)| *n).sum::<f64>();
+            assert!(total * busiest <= 15.0, "{item} {rate}: {total} {busiest}");
         }
     }
 }
