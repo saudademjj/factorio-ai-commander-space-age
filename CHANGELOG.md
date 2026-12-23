@@ -5,10 +5,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Upgrading from 0.3.1
+
+- Replace the program and the mod together. The mod is now `factorio_ai_bridge` 0.2.9, and the Windows launcher refuses to connect to a server that still runs 0.2.8. Run `fai setup`, or put `factorio_ai_bridge_0.2.9.zip` in the `mods` folder. Either way, delete any `factorio_ai_bridge_0.2.8.zip` left there. In multiplayer, every player needs the same mod version.
+
 ### Added
 
 - Nauvis production-science and utility-science districts now get their own planned sites. Ground is held for both once the orbital district has its site, and each site is checked again when its district is built. The cost of a site includes the belt that carries its science packs to the orbital bus. Blue-science, military and orbital sites are still chosen first, without regard to the late ones.
 - `world_context(create_district)` takes an optional `width` and `depth`: the free tiles the automatic site must have east and south of the bus origin. When a plan does not fit its district, the error states both. On Vulcanus, once cliff explosives are available, a site with cliffs is accepted when no clear ground of that size is near.
+- On Fulgora, `check_mines` checks whether the accumulators carry the factory through the day. Lightning strikes only around the night, so they feed the grid alone for about 115 of the 180 seconds of a day, and a factory that has outgrown them lost power every day without a word. The result now lists the load, the storage and the missing megawatts in `lightning_storage`. With repair and instant building, a lightning power station that closes the gap is built and joined to the grid of the factory, on free ground of the same island that no district has reserved. Without repair, or in another build mode, the row names the call that plans one.
 - The Windows launcher accepts a Gemini or Claude API key as well as a DeepSeek one. Fill in one of the three fields, and the agent uses that provider's default model.
 
 ### Changed
@@ -35,6 +40,8 @@ All notable changes to this project are documented here. The format follows
 - A mine check with repair stops starting new extensions after five minutes, begins with the mines that run dry first and lists the rest in `repair_deferred` for the next check. On an old factory one check could run for almost 20 minutes and time out.
 - Large recycling blocks deliver the planned rate. All recyclers dropped their products on one lane of the collection belt, so the last one in line could not unload and stood still. When one lane would fill up, half of them now use the other lane. Blocks that already stand keep their layout.
 - A railway whose construction fails before its train is placed is taken down again, and the ore comes from the nearer field instead. The half-built line used to stop the whole plan until someone reconciled it. This applies to instant building only. A piece of elevated rail that passes over other buildings is left in place.
+- A supply line that has run out of ore is fed by railway when belts reach no field that lasts. `check_mines` with repair could only extend it to another small field or give up, so a factory on Fulgora stopped once the scrap around it was gone. The railway leads to the same inlet, and the dry drills are removed only once it is built. If no railway can be built, the old belts are put back, the line is extended as before, and the result gives the reason in `rail_error`. This needs the railway techs and applies to instant building only. A line that other lines branch off from is still extended by belt. In a saved game, all 114 scrap drills had run dry and scrap flows again, most of it from a field of 11.9 million.
+- Railways find a field more often. The search looks at the 48 nearest fields instead of 16 and tries up to 16 of them instead of three, because many islands on Fulgora are too small for a station. When none works, the result gives every reason for each field.
 - Lightning power stations on Fulgora get twice as many accumulators. They were sized for 62 seconds without lightning, but the gap lasts about 115, so factories stood still for part of every day.
 - Solar fields are sized for the sunlight and the day length of their planet. Every planet used to be planned like Nauvis, so a field on Vulcanus came out four times too large and often found no site, and one on Gleba gave half of what was asked. Away from Nauvis a large field is split into blocks of at most 54 x 36 tiles, which fit between cliffs and lava.
 - Power plants that were built before their factory now all join its grid when the factory is finished. Only the nearest one was linked. The others stayed separate until something ran short of power, although planning already counted their output.

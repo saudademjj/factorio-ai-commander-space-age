@@ -28,7 +28,7 @@ with the exact on-screen label in brackets.
 5. Type `@ai`, a space, and your request in game chat. **Stop** (「停止」) stops the agent and asks the local
    server to save and shut down cleanly.
 
-The launcher enables the bundled AI Bridge 0.2.8 mod in its own server folder and makes RCON listen on `127.0.0.1`
+The launcher enables the bundled AI Bridge 0.2.9 mod in its own server folder and makes RCON listen on `127.0.0.1`
 only. **Game UDP port** (「遊戲 UDP 埠」) defaults to `34197` and **Local RCON port** (「本機 RCON 埠」) defaults
 to `27015`; both can be changed in the window.
 
@@ -38,7 +38,7 @@ to `27015`; both can be changed in the window.
    (「連接已有伺服器，只啟動 Agent」), enter **Host name / IP** (「主機名稱／IP」), **RCON TCP port**
    (「RCON TCP 埠」), **RCON password** (「RCON 密碼」), and fill in one of **DeepSeek API Key**, **Gemini API Key**,
    or **Claude API Key**.
-2. The Factorio host can run on Windows or another platform. It needs Factorio 2.1 with AI Bridge 0.2.8 loaded, and
+2. The Factorio host can run on Windows or another platform. It needs Factorio 2.1 with AI Bridge 0.2.9 loaded, and
    its RCON port must be reachable from the PC running the launcher, for example over a LAN, a private network, or
    an SSH tunnel. The server admin copies `mod/factorio_ai_bridge` from the ZIP into the server's mods folder,
    enables it, and loads the save.

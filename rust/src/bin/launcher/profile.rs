@@ -19,7 +19,7 @@ use windows_sys::Win32::{
     },
 };
 
-pub(super) const MOD_VERSION: &str = "0.2.8";
+pub(super) const MOD_VERSION: &str = "0.2.9";
 pub(super) const DEFAULT_GAME_PORT: u16 = 34197;
 pub(super) const DEFAULT_RCON_PORT: u16 = 27015;
 pub(super) const GEMINI_API_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
