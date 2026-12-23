@@ -32,6 +32,8 @@ pub const FUEL_ITEMS: [&str; 3] = ["coal", "wood", "solid-fuel"];
 pub const SITE_WINDOW: i64 = 96;
 const MINE_RADIUS: i64 = 512;
 const WIDE_MINE_RADIUS: i64 = 768;
+/// Start of the reason given when belts reach only a field that runs out early.
+pub(crate) const SHORT_FIELD: &str = "传送带只能接到短期矿场";
 pub const ROUTE_PADS: [i64; 2] = [24, 64];
 pub const MAX_EXPAND: u64 = 600000;
 pub const WIDE_PAD: i64 = 24;
@@ -1681,7 +1683,7 @@ impl Supplier {
     /// Required reserve for a replacement mine at `needed_rate`: for scrap during
     /// electromagnetic-science research it is the total scrap still needed to finish the
     /// research; otherwise the historical `MINE_LIFE_H` horizon at the required rate.
-    fn required_reserve_for_rate(&self, resource: &str, needed_rate: f64) -> f64 {
+    pub(crate) fn required_reserve_for_rate(&self, resource: &str, needed_rate: f64) -> f64 {
         if resource == "scrap" {
             if let Some(need) = self.research_scrap_need() {
                 return need.max(1.0);
@@ -4057,6 +4059,15 @@ impl Supplier {
                     } else {
                         None
                     };
+                    if let Some((_, Some(field))) = &lasting_field {
+                        let reserve = info_f(&mine.info, "reserve");
+                        if opt.lasting && reserve < info_f(&mine.info, "required_reserve") {
+                            return Err(supply_err(format!(
+                                "{SHORT_FIELD}（{item} 约 {reserve:.0} 件）；持久矿场约 {} 件",
+                                field["amount"]
+                            )));
+                        }
+                    }
                     let port = mine.ports.iter().find(|p| p.kind == "out").cloned().unwrap();
                     planned.extend(mine.entities.iter().cloned());
                     planned.extend(path.iter().cloned());
@@ -5337,11 +5348,14 @@ pub struct SupplyOpts {
     pub share: bool,
     pub keep_free: HashSet<Tile>,
     pub port_access: Option<TS>,
+    /// Build nothing on a field that runs out early while a lasting one lies out of reach of
+    /// belts; the reason then starts with [`SHORT_FIELD`].
+    pub lasting: bool,
 }
 
 impl Default for SupplyOpts {
     fn default() -> Self {
-        SupplyOpts { drill: "electric-mining-drill".into(), attempts: 3, inserter: "inserter".into(), reserve: IndexMap::new(), tappable: true, share: true, keep_free: HashSet::new(), port_access: None }
+        SupplyOpts { drill: "electric-mining-drill".into(), attempts: 3, inserter: "inserter".into(), reserve: IndexMap::new(), tappable: true, share: true, keep_free: HashSet::new(), port_access: None, lasting: false }
     }
 }
 
@@ -6134,6 +6148,7 @@ mod fulgora_scrap_lifetime_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, RwLock};
 
+    #[derive(Clone)]
     struct ScrapScans {
         surface: String,
         resource: String,
@@ -7408,6 +7423,42 @@ mod fulgora_scrap_lifetime_tests {
             shorts.iter().any(|r| r["id"] == "p2:s1-recycle:in" && r["reserve"] == 68_203),
             "short_lived report must also list it: {shorts:?}"
         );
+    }
+
+    #[test]
+    fn a_short_field_is_refused_while_a_lasting_one_lies_across_the_sea() {
+        let mut scans = ScrapScans::fulgora();
+        scans.research = json!({});
+        for y in 0..12 {
+            for x in 1..=14 {
+                scans.ore.insert((x, y), 400);
+            }
+            for x in 120..138 {
+                scans.ore.insert((x, y), 9_000);
+            }
+        }
+        let near = cluster("scrap", [0, 0, 20, 12], 67_200, (8.0, 6.0));
+        let far = cluster("scrap", [115, 0, 145, 12], 1_944_000, (129.0, 6.0));
+        scans.oil_columns = Some((40, 51));
+        let supply = |clusters: Vec<Json>, lasting: bool| {
+            let mut scans = scans.clone();
+            scans.clusters = clusters;
+            scans.builds = Default::default();
+            let mut supplier = Supplier::new(scans.context()).unwrap();
+            let opts = SupplyOpts { lasting, ..Default::default() };
+            let out = supplier.supply("p1:s1:in", &["scrap".into()], (-10, 6), W, 5.0, None, &[(-12, 6)],
+                "instant", "transport-belt", "small-electric-pole", opts).unwrap();
+            (out, scans.builds.load(Ordering::Relaxed))
+        };
+        let (out, builds) = supply(vec![near.clone(), far.clone()], true);
+        assert!(out["reason"].as_str().unwrap_or("").starts_with(SHORT_FIELD), "{out}");
+        assert_eq!((&out["ok"], builds), (&json!(false), 0));
+        // The short field is used as the last resort, or when there is no better one.
+        for (clusters, lasting) in [(vec![near.clone(), far], false), (vec![near], true)] {
+            let (out, builds) = supply(clusters, lasting);
+            assert_eq!((&out["ok"], builds), (&json!(true), 1), "{out}");
+            assert_eq!(out["mines"][0]["short_lived"], true, "{out}");
+        }
     }
 
     #[test]
