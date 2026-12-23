@@ -736,6 +736,40 @@ pub(super) fn merge_generator_grids(
     max_gap: f64,
     generator_anchors: &[Tile],
 ) -> Result<Json> {
+    merge_plants(ctx, mode, max_gap, generator_anchors, |_| true)
+}
+
+/// Join finished power plants that still stand apart from the factory. A plant built before its
+/// factory has no grid to join, and `link` stops at the nearest one, so the others were left
+/// out until a brownout although the power budget already counted them.
+pub(super) fn merge_finished_plants(ctx: &LogisticsContext, mode: &str, max_gap: f64) -> Result<Json> {
+    let anchors: Vec<Tile> = ctx
+        .with_snap(|snap| {
+            snap.plans.values().flat_map(|record| &record.plan.steps)
+                .filter(|step| is_generator_step(&step.kind) && step.status == "done")
+                .filter_map(|step| serde_json::from_value::<Vec<Tile>>(step.params.get("_anchors")?.clone()).ok())
+                .flatten()
+                .collect()
+        })
+        .unwrap_or_default();
+    let islands = crate::rules::surface_ctx::canonical_planet(&ctx.surface()) == "fulgora";
+    merge_plants(ctx, mode, max_gap, &anchors, |net| belongs_to_factory(net, islands))
+}
+
+/// `link` deals with a grid that is short of power. On Fulgora an island may keep its own grid,
+/// so only a plant that serves nothing is joined there.
+fn belongs_to_factory(net: &Json, islands: bool) -> bool {
+    net.i64_or("gen_ready", 0) > 0 && net.i64_or("starved", 0) == 0
+        && (!islands || net.i64_or("consumers", 0) == 0)
+}
+
+fn merge_plants(
+    ctx: &LogisticsContext,
+    mode: &str,
+    max_gap: f64,
+    generator_anchors: &[Tile],
+    wanted: impl Fn(&Json) -> bool,
+) -> Result<Json> {
     if mode == "ghost" || generator_anchors.is_empty() {
         return Ok(json!({"ok": true, "links": [], "power_state": "skipped"}));
     }
@@ -762,7 +796,7 @@ pub(super) fn merge_generator_grids(
         if touches_dist {
             target_sources.push((net, connectable.clone()));
         }
-        if touches_gen && !touches_dist {
+        if touches_gen && !touches_dist && wanted(net) {
             gen_nets.push((net, connectable));
         }
     }
@@ -2415,6 +2449,62 @@ mod tests {
         assert_eq!(merged.list_of("links").len(), 1);
         assert_eq!(merged["links"][0]["state"], "done");
         assert!(!bridge.built.lock().unwrap().is_empty(), "must place relay poles to unify idle grids");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_island_on_fulgora_keeps_the_grid_that_serves_it() {
+        let net = |consumers: i64| json!({"gen_ready": 6, "consumers": consumers, "starved": 0});
+        assert!(belongs_to_factory(&net(3), false) && !belongs_to_factory(&net(3), true));
+        assert!(belongs_to_factory(&net(0), true));
+    }
+
+    #[test]
+    fn plants_built_before_the_factory_join_its_grid() {
+        let tmp = std::env::temp_dir().join(format!("fai-idle-plants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = crate::world::WorldStore::new(&tmp, "nauvis");
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut bus = crate::geometry::bus_layout::BusManager::create(
+            0, 0, &[], "transport-belt", 6, 4, "small-electric-pole", &indexmap::IndexMap::new(), data.clone(), true,
+        ).unwrap();
+        bus.state.poles.push(crate::geometry::templates::base::make(&data, "small-electric-pole", 4, 4, 0).unwrap());
+        let (bx, by) = bus.full_layout().unwrap().entities.iter()
+            .find(|e| data.poles.contains_key(&e.name)).expect("bus has pole").center();
+        let (x, y) = (bx.floor() as i64, by.floor() as i64);
+        let plant = |id: &str, status: &str, dx: i64| {
+            let mut step = crate::world::PlanStep::new(id, "solar", "");
+            step.status = status.into();
+            step.params.insert("_anchors".into(), json!([[x + dx, y]]));
+            step
+        };
+        let mut plan = crate::world::Plan::new("p1", "direct:power:power", 60.0);
+        plan.steps = vec![plant("s1", "done", 24), plant("s2", "done", -24), plant("s3", "pending", 60), plant("s4", "done", -60)];
+        let mut tx = WorldTransaction::new("seed");
+        tx.district_data_updates.insert("bus-main".into(), json!({"bus_state": bus.to_value()}));
+        store.commit(&tx, Some("nauvis")).unwrap();
+        store.save_plan(&plan, Some("nauvis"), "running").unwrap();
+
+        // Solar fields stand on 2x2 substations, reported by the corner in their middle.
+        // Network 3 feeds a mine, 4 is not finished and 5 is short of power itself.
+        let nets = json!({"networks": [
+            {"id": 1, "poles": [[bx, by]], "gen_ready": 120, "consumers": 200, "starved": 0},
+            {"id": 2, "poles": [[bx + 24.5, by + 0.5]], "gen_ready": 120, "consumers": 0, "starved": 0},
+            {"id": 3, "poles": [[bx - 23.5, by + 0.5]], "gen_ready": 40, "consumers": 10, "starved": 0},
+            {"id": 4, "poles": [[bx + 60.5, by + 0.5]], "gen_ready": 120, "consumers": 0, "starved": 0},
+            {"id": 5, "poles": [[bx - 59.5, by + 0.5]], "gen_ready": 4, "consumers": 9, "starved": 9}
+        ]});
+        let bridge = Arc::new(RelayMockBridge::new(HashMap::new(), HashSet::new(), nets));
+        let settings = Arc::new(RwLock::new(Settings { surface: "nauvis".into(), ..Settings::default() }));
+        let perception = Arc::new(PerceptionEngine::new(settings.clone(), bridge, Some(data), Some(TechState::everything())));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), Some("bus-main".into()), None);
+
+        let merged = merge_finished_plants(&ctx, "instant", 512.0).unwrap();
+        assert_eq!(merged["ok"], true, "{merged}");
+        let joined: Vec<_> = merged.list_of("links").iter().map(|link| link["from_net"].as_i64().unwrap()).collect();
+        assert_eq!(joined, [2, 3], "{merged}");
+        assert!(merged.list_of("links").iter().all(|link| link["state"] == "done"), "{merged}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -707,6 +707,11 @@ pub(crate) fn run_locked(
                         result["power_link"] = first;
                     }
                 }
+                let merged = super::power::merge_finished_plants(ctx, mode, max_gap.max(512.0))
+                    .unwrap_or_else(|err| json!({"ok": false, "error": err.to_string(), "links": [], "power_state": "merge_error"}));
+                if !merged.list_of("links").is_empty() || merged["ok"] == false {
+                    result["power_merge"] = merged;
+                }
             }
             if crate::rules::surface_ctx::canonical_planet(&surf) == "aquilo" {
                 if !plan.steps.iter().any(|s| s.kind == "heating_tower_power" && s.status == "done") {
