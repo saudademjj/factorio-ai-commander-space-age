@@ -1206,6 +1206,11 @@ impl Supplier {
         v
     }
 
+    /// Keep only the built bus, its lease and pending area clear in the east. Returns the old setting.
+    pub(super) fn relax_east_reserve(&mut self, relax: bool) -> bool {
+        std::mem::replace(&mut self.relax_east_bus_reserve, relax)
+    }
+
     pub fn keepout(&self) -> Vec<(i64, i64, i64, i64)> {
         self.keepout_boxes(true)
     }

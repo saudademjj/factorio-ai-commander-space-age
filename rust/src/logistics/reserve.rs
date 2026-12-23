@@ -105,6 +105,17 @@ pub(crate) fn release_if_idle(
     Some(lease)
 }
 
+/// The district gave back its room to grow because no plan there still needs it.
+pub(crate) fn released(ctx: &LogisticsContext) -> bool {
+    let id = ctx.active_district_id();
+    ctx.with_snap(|s| s.spatial.districts.get(&id).is_some_and(|d| is_released(&d.metadata))).unwrap_or(false)
+}
+
+/// Only a release drops the planned end; a reserve that is used up keeps it.
+fn is_released(meta: &Map) -> bool {
+    meta.get(KEY).is_some_and(|v| v["area"].is_null() && v["end"].is_null())
+}
+
 // 以原算法的胜出位置为中心，保持同一档地形要求和至多六格偏移。
 pub(crate) fn nearby(
     at: Tile,
@@ -316,8 +327,15 @@ mod tests {
             plan_id:"p1".into(),product:"coal".into(),rate:1.,status:"running".into(),plan,pending_hooks:vec![]
         });
         assert!(release_if_idle(&s,"bus","p2").is_none());
+        assert!(!is_released(&s.spatial.districts["bus"].metadata));
         let changed=release_if_idle(&s,"bus","p1").unwrap();
         assert!(read(&changed.metadata,"bus",None).is_none());
+        assert!(is_released(&changed.metadata));
+        // No record at all, or a reserve that was used up, is not a release.
+        assert!(!is_released(&Map::new()));
+        let mut full=Map::new();
+        update(&mut full,true,BoxI::new(0,0,700,96),12,&[]);
+        assert!(read(&full,"bus",None).is_none() && !is_released(&full));
     }
 
     #[test]
