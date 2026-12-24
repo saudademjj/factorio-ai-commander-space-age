@@ -2,8 +2,9 @@ use super::{
     engine::{Event, Request, Worker},
     game::JoinGame,
     profile::{
-        app_home, build_mode_index, build_mode_label, bundled_mod, password, port, remote_host,
-        ApiKeys, Mode, Preferences, BUILD_MODES,
+        app_home, build_mode_index, build_mode_label, bundled_mod, detect_game_mod_list,
+        factorio_root_from_input, game_locale_index, game_locale_label, password, port,
+        remote_host, ApiKeys, Mode, Preferences, BUILD_MODES, GAME_LOCALES,
     },
 };
 use fai::core::{Error, Result};
@@ -61,6 +62,8 @@ const SPACE_AGE: u16 = 115;
 const BROWSE_FACTORIO: u16 = 116;
 const BROWSE_SAVE: u16 = 117;
 const BROWSE_MODS: u16 = 118;
+const DETECT_MODS: u16 = 119;
+const GAME_LOCALE: u16 = 124;
 const REMOTE_HOST: u16 = 120;
 const REMOTE_PORT: u16 = 121;
 const REMOTE_PASSWORD: u16 = 122;
@@ -282,7 +285,28 @@ impl Window {
         self.control(0, "STATIC", "本机开服", 0, 0, [24, 311, 120, 28], group, 0)?;
         self.path(FACTORIO, BROWSE_FACTORIO, "Factorio 主程序", 344)?;
         self.path(SAVE, BROWSE_SAVE, "来源存档", 386)?;
-        self.path(MOD_LIST, BROWSE_MODS, "其他模组列表", 428)?;
+        self.label("其他模组列表", 434, group)?;
+        self.edit(MOD_LIST, 162, 428, 336, 0, group)?;
+        self.control(
+            DETECT_MODS,
+            "BUTTON",
+            "自动获取",
+            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            0,
+            [506, 428, 85, 31],
+            group,
+            0,
+        )?;
+        self.control(
+            BROWSE_MODS,
+            "BUTTON",
+            "浏览…",
+            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            0,
+            [599, 428, 73, 31],
+            group,
+            0,
+        )?;
         self.label("游戏 UDP 端口", 476, group)?;
         self.edit(GAME_PORT, 162, 469, 130, ES_NUMBER as u32, group)?;
         self.control(
@@ -302,10 +326,41 @@ impl Window {
             "启用 Space Age（太空时代）",
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
             0,
-            [162, 509, 510, 29],
+            [162, 509, 218, 29],
             group,
             0,
         )?;
+        self.control(
+            0,
+            "STATIC",
+            "游戏语言",
+            0,
+            0,
+            [388, 513, 72, 26],
+            group,
+            0,
+        )?;
+        self.control(
+            GAME_LOCALE,
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
+            0,
+            [462, 507, 210, 240],
+            group,
+            0,
+        )?;
+        for (_, text) in GAME_LOCALES {
+            let text = wide(text);
+            unsafe {
+                SendMessageW(
+                    self.handle(GAME_LOCALE),
+                    CB_ADDSTRING,
+                    0,
+                    text.as_ptr() as LPARAM,
+                );
+            }
+        }
         self.control(
             0,
             "STATIC",
@@ -394,6 +449,12 @@ impl Window {
                 build_mode_index(&self.preferences.build_mode),
                 0,
             );
+            SendMessageW(
+                self.handle(GAME_LOCALE),
+                CB_SETCURSEL,
+                game_locale_index(&self.preferences.game_locale),
+                0,
+            );
             for id in [KEY_DEEPSEEK, KEY_GEMINI, KEY_CLAUDE, REMOTE_PASSWORD] {
                 SendMessageW(self.handle(id), EM_LIMITTEXT, 512, 0);
             }
@@ -477,7 +538,7 @@ impl Window {
             group,
             font,
             editable: style & WS_TABSTOP != 0
-                && !matches!(id, START | STOP | JOIN | LOGS | BUILD_MODE),
+                && !matches!(id, START | STOP | JOIN | LOGS | BUILD_MODE | GAME_LOCALE),
         });
         Ok(())
     }
@@ -654,6 +715,67 @@ impl Window {
         }
     }
 
+    fn game_locale(&self) -> &'static str {
+        let index = unsafe { SendMessageW(self.handle(GAME_LOCALE), CB_GETCURSEL, 0, 0) };
+        GAME_LOCALES
+            .get(usize::try_from(index).unwrap_or(0))
+            .map_or("auto", |(code, _)| *code)
+    }
+
+    fn on_game_locale_changed(&mut self) {
+        let locale = self.game_locale();
+        self.preferences.game_locale = locale.into();
+        if let Some(join) = &mut self.join {
+            join.locale = locale.into();
+            self.status(&format!(
+                "已选择游戏语言：{}（点击“加入游戏”时生效）",
+                game_locale_label(locale)
+            ));
+        } else {
+            self.status(&format!("已选择游戏语言：{}", game_locale_label(locale)));
+        }
+    }
+
+    fn detect_mods(&mut self) -> Result<()> {
+        let factorio = self.text(FACTORIO);
+        let found = detect_game_mod_list(&factorio)?;
+        self.set_text(MOD_LIST, &found.path.to_string_lossy());
+        if let Some(enabled) = found.space_age_enabled {
+            let has_space_age = factorio_root_from_input(&factorio)
+                .is_some_and(|root| root.join("data").join("space-age").is_dir());
+            if !enabled || has_space_age {
+                self.set_check(SPACE_AGE, enabled);
+            }
+        }
+        if !found.missing_mods.is_empty() {
+            let missing = found.missing_mods.join("、");
+            self.status(&format!(
+                "已获取 mod-list.json，但缺少以下已启用 Mod 文件：{missing}。"
+            ));
+        } else if found.enabled_mods.is_empty() {
+            self.status("已获取游戏 mod-list.json（当前未启用第三方 Mod，仅加载官方内容与 AI Bridge）。");
+        } else {
+            let preview: Vec<&str> = found
+                .enabled_mods
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            let suffix = if found.enabled_mods.len() > 3 {
+                " 等"
+            } else {
+                ""
+            };
+            self.status(&format!(
+                "已自动获取游戏 Mod 列表（{} 个已启用第三方 Mod：{}{}）。",
+                found.enabled_mods.len(),
+                preview.join("、"),
+                suffix
+            ));
+        }
+        Ok(())
+    }
+
     fn set_mode(&self) {
         let remote = self.mode() == Mode::Remote;
         for control in &self.controls {
@@ -714,6 +836,7 @@ impl Window {
                 prefs.game_port = port(&self.text(GAME_PORT), "游戏 UDP 端口")?;
                 prefs.local_rcon_port = port(&self.text(LOCAL_PORT), "本机 RCON 端口")?;
                 prefs.space_age = self.checked(SPACE_AGE);
+                prefs.game_locale = self.game_locale().into();
             }
             Mode::Remote => {
                 prefs.remote_host = remote_host(&self.text(REMOTE_HOST))?;
@@ -834,7 +957,9 @@ impl Window {
             START => self.start()?,
             STOP => self.stop(),
             JOIN => {
-                if let Some(game) = &self.join {
+                let locale = self.game_locale().into();
+                if let Some(game) = &mut self.join {
+                    game.locale = locale;
                     game.open()?;
                 }
             }
@@ -842,6 +967,7 @@ impl Window {
                 std::fs::create_dir_all(&self.data_folder)?;
                 open_folder(self.hwnd, &self.data_folder)?;
             }
+            DETECT_MODS => self.detect_mods()?,
             BROWSE_FACTORIO | BROWSE_SAVE | BROWSE_MODS => {
                 let (field, caption, filter) = match id {
                     BROWSE_FACTORIO => (
@@ -948,6 +1074,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         window.set_mode();
                     } else if id == BUILD_MODE && code == CBN_SELCHANGE as u16 {
                         window.on_build_mode_changed();
+                    } else if id == GAME_LOCALE && code == CBN_SELCHANGE as u16 {
+                        window.on_game_locale_changed();
                     } else if code == BN_CLICKED as u16 {
                         if let Err(error) = window.click(id) {
                             let message = error.to_string();

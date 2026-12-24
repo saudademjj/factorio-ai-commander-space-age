@@ -18,10 +18,12 @@ with the exact on-screen label in brackets.
    fill in is the provider the launcher uses; leave the other two empty). Checking **Remember key and RCON password**
    (「记住密钥与 RCON 密码（仅限当前 Windows 账号）」) lets this Windows account start
    directly next time; keys are encrypted with Windows user-scope DPAPI.
-3. Optionally choose an existing save ZIP in **Source save** (「來源存檔」). The first time, the launcher copies it
+3. Optionally choose an existing save ZIP in **Source save** (「来源存档」). The first time, the launcher copies it
    into its data folder and keeps using that copy. Leave it empty to create a new map. If the save needs other mods,
-   choose their `mod-list.json` in **Other mod list** (「其他模組清單」), and set **Enable Space Age**
-   (「啟用 Space Age」) to match the save.
+   click **Auto-detect** (「自动获取」) to pick up your Factorio `mod-list.json` automatically or choose it with
+   **Browse** (「浏览…」) in **Other mod list** (「其他模组列表」), set **Enable Space Age**
+   (「启用 Space Age（太空时代）」) to match the save, and optionally pick the client language in **Game language**
+   (「游戏语言」, defaults to system language).
 4. Press **Start server and agent** (「啟動伺服器與 Agent」). When the window shows it is ready, **Join game**
    (「加入遊戲」) opens your local Factorio with the same mod versions. Other players join with the same Factorio
    and mod versions through **Multiplayer -> Connect to address**, using this PC's address and the game UDP port.
