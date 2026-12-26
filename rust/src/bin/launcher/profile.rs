@@ -102,6 +102,15 @@ pub(super) fn versioned_mod_suffix(suffix: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+pub(super) fn valid_mod_dir(dir: &Path) -> bool {
+    let info = dir.join("info.json");
+    let Ok(raw) = fs::read_to_string(&info) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+        .is_ok_and(|value| value.is_object())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DetectedModList {
     pub path: PathBuf,
@@ -143,9 +152,12 @@ pub(super) fn detect_game_mod_list_in(mods_dir: &Path) -> Result<DetectedModList
     let mut enabled_set = HashSet::new();
     let mut space_age_enabled = None;
     for row in rows {
-        let Some(name) = row["name"].as_str().filter(|name| valid_mod_name(name)) else {
-            continue;
-        };
+        let name = row["name"]
+            .as_str()
+            .filter(|name| valid_mod_name(name))
+            .ok_or_else(|| {
+                Error::Value(format!("模组列表 {} 包含无效名称", list_path.display()))
+            })?;
         let enabled = row["enabled"] == true;
         if name == "space-age" {
             space_age_enabled = Some(enabled);
@@ -155,25 +167,27 @@ pub(super) fn detect_game_mod_list_in(mods_dir: &Path) -> Result<DetectedModList
         }
     }
     let mut found = HashSet::new();
-    if let Ok(entries) = fs::read_dir(mods_dir) {
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name();
-            let text = name.to_string_lossy();
-            if !(ft.is_dir() || (ft.is_file() && text.ends_with(".zip"))) {
-                continue;
-            }
-            for wanted in &enabled_set {
-                if text == wanted.as_str()
-                    || text == format!("{wanted}.zip")
-                    || text
-                        .strip_prefix(wanted.as_str())
-                        .is_some_and(versioned_mod_suffix)
-                {
-                    found.insert(wanted.clone());
-                }
+    for entry in fs::read_dir(mods_dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        let is_valid = if ft.is_dir() {
+            valid_mod_dir(&entry.path())
+        } else {
+            ft.is_file() && text.ends_with(".zip")
+        };
+        if !is_valid {
+            continue;
+        }
+        for wanted in &enabled_set {
+            if text == wanted.as_str()
+                || text == format!("{wanted}.zip")
+                || text
+                    .strip_prefix(wanted.as_str())
+                    .is_some_and(versioned_mod_suffix)
+            {
+                found.insert(wanted.clone());
             }
         }
     }
@@ -192,6 +206,11 @@ pub(super) fn detect_game_mod_list_in(mods_dir: &Path) -> Result<DetectedModList
 pub(super) fn detect_game_mod_list(factorio: &str) -> Result<DetectedModList> {
     let root = factorio_root_from_input(factorio);
     let detected = detect_factorio_paths(root.as_deref(), None);
+    if detected.portable {
+        if let Some(dir) = detected.mods_dir {
+            return detect_game_mod_list_in(&dir);
+        }
+    }
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(dir) = detected.mods_dir {
         candidates.push(dir);
@@ -458,6 +477,11 @@ impl Preferences {
             if let Ok(found) = detect_game_mod_list(&values.factorio) {
                 if !found.enabled_mods.is_empty() && found.missing_mods.is_empty() {
                     values.mod_list = found.path.to_string_lossy().into_owned();
+                    if let Some(enabled) = found.space_age_enabled {
+                        let has_space_age = factorio_root_from_input(&values.factorio)
+                            .is_some_and(|root| root.join("data").join("space-age").is_dir());
+                        values.space_age = enabled && has_space_age;
+                    }
                 }
             }
         }
@@ -513,6 +537,22 @@ impl Preferences {
             &home.join("launcher.json"),
             &serde_json::to_string_pretty(self)?,
         )
+    }
+
+    pub fn save_game_locale(&mut self, home: &Path, locale: &str) -> Result<()> {
+        let normalized = normalize_game_locale(locale);
+        self.game_locale = normalized.into();
+        let path = home.join("launcher.json");
+        let mut stored = match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str::<Self>(&text)
+                .map_err(|_| Error::Value(format!("无法读取配置文件 {}", path.display())))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.clone(),
+            Err(error) => return Err(error.into()),
+        };
+        stored.build_mode = normalize_build_mode(&stored.build_mode).into();
+        stored.game_locale = normalized.into();
+        fs::create_dir_all(home)?;
+        atomic_write_text(&path, &serde_json::to_string_pretty(&stored)?)
     }
 }
 

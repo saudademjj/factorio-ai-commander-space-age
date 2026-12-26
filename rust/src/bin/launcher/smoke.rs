@@ -572,6 +572,13 @@ fn detect_game_mod_list_reads_enabled_and_missing_mods_and_portable_install() {
     fs::create_dir_all(game.join("bin/x64")).unwrap();
     fs::create_dir_all(game.join("data/base")).unwrap();
     fs::create_dir_all(mods.join("my-helper")).unwrap();
+    fs::write(
+        mods.join("my-helper/info.json"),
+        r#"{"name":"my-helper","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    // An empty mod folder without info.json must be treated as missing.
+    fs::create_dir_all(mods.join("empty-mod")).unwrap();
     fs::write(game.join("bin/x64/factorio.exe"), "").unwrap();
     fs::write(
         game.join("data/base/info.json"),
@@ -584,7 +591,7 @@ fn detect_game_mod_list_reads_enabled_and_missing_mods_and_portable_install() {
     )
     .unwrap();
     fs::write(mods.join("rate-calculator_3.3.1.zip"), b"PK").unwrap();
-    // Write UTF-8 BOM mod-list.json with official, bridge, disabled, present, and missing mods.
+    // Write UTF-8 BOM mod-list.json with official, bridge, disabled, present, empty, and missing mods.
     let mod_list = format!(
         "\u{feff}{}",
         json!({
@@ -597,6 +604,7 @@ fn detect_game_mod_list_reads_enabled_and_missing_mods_and_portable_install() {
                 {"name": "disabled-mod", "enabled": false},
                 {"name": "rate-calculator", "enabled": true},
                 {"name": "my-helper", "enabled": true},
+                {"name": "empty-mod", "enabled": true},
                 {"name": "missing-mod", "enabled": true}
             ]
         })
@@ -609,17 +617,51 @@ fn detect_game_mod_list_reads_enabled_and_missing_mods_and_portable_install() {
     assert_eq!(
         found.enabled_mods,
         vec![
+            "empty-mod".to_string(),
             "missing-mod".to_string(),
             "my-helper".to_string(),
             "rate-calculator".to_string()
         ]
     );
-    assert_eq!(found.missing_mods, vec!["missing-mod".to_string()]);
+    assert_eq!(
+        found.missing_mods,
+        vec!["empty-mod".to_string(), "missing-mod".to_string()]
+    );
 
     // Portable detection through factorio.exe finds the same mod-list.json.
     let via_exe = detect_game_mod_list(&game.join("bin/x64/factorio.exe").to_string_lossy())
         .unwrap();
     assert_eq!(via_exe, found);
+
+    // Malformed mod names in mod-list.json must return a validation error.
+    let bad_mods = root.join("bad-mods");
+    fs::create_dir_all(&bad_mods).unwrap();
+    fs::write(
+        bad_mods.join("mod-list.json"),
+        json!({"mods": [{"name": "../escape", "enabled": true}]}).to_string(),
+    )
+    .unwrap();
+    assert!(detect_game_mod_list_in(&bad_mods).is_err());
+
+    // Portable install without its own mod-list.json must not fall back to roaming mods.
+    let portable_no_list = root.join("portable-empty");
+    fs::create_dir_all(portable_no_list.join("bin/x64")).unwrap();
+    fs::create_dir_all(portable_no_list.join("data/base")).unwrap();
+    fs::write(portable_no_list.join("bin/x64/factorio.exe"), "").unwrap();
+    fs::write(
+        portable_no_list.join("data/base/info.json"),
+        r#"{"name":"base","version":"2.1.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        portable_no_list.join("config-path.cfg"),
+        "use-system-read-write-data-directories=false\n",
+    )
+    .unwrap();
+    assert!(
+        detect_game_mod_list(&portable_no_list.join("bin/x64/factorio.exe").to_string_lossy())
+            .is_err()
+    );
 
     // Missing mod-list.json reports a clear error.
     let empty_mods = root.join("empty-mods");
@@ -680,14 +722,23 @@ fn apply_ini_locale_and_write_ini_update_locale_while_preserving_other_settings(
     assert!(text2.contains("[general]\nlocale=en\n"));
     assert!(text2.contains("[sound]\nmaster-volume=0.8\n"));
 
-    // Preferences round-trip persists game_locale and defaults legacy launcher.json to auto.
+    // Preferences round-trip persists game_locale, save_game_locale preserves keys, and legacy defaults to auto.
     let home = root.join("home");
     fs::create_dir_all(&home).unwrap();
     let mut prefs = Preferences::default();
+    prefs.remember = true;
     prefs.game_locale = "ja".into();
-    prefs.save(&home, &ApiKeys::default(), None).unwrap();
-    let loaded = Preferences::load(&home).unwrap();
+    let keys = ApiKeys {
+        deepseek: "ds-preserve-me".into(),
+        ..ApiKeys::default()
+    };
+    prefs.save(&home, &keys, None).unwrap();
+    let mut loaded = Preferences::load(&home).unwrap();
     assert_eq!(loaded.game_locale, "ja");
+    loaded.save_game_locale(&home, "zh-TW").unwrap();
+    let reloaded = Preferences::load(&home).unwrap();
+    assert_eq!(reloaded.game_locale, "zh-TW");
+    assert_eq!(reloaded.credentials().unwrap().0.deepseek, "ds-preserve-me");
 
     fs::write(home.join("launcher.json"), r#"{"mode":"local"}"#).unwrap();
     let legacy = Preferences::load(&home).unwrap();

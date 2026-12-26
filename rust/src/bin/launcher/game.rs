@@ -1,6 +1,6 @@
 use super::profile::{
-    game_locale_ini_value, lock_session, normalize_game_locale, session_dir, valid_mod_name,
-    versioned_mod_suffix, Mode, Preferences, MOD_VERSION, OFFICIAL_MODS,
+    game_locale_ini_value, lock_session, normalize_game_locale, session_dir, valid_mod_dir,
+    valid_mod_name, versioned_mod_suffix, Mode, Preferences, MOD_VERSION, OFFICIAL_MODS,
 };
 use fai::core::{
     cli::{detect_factorio_paths, generate_rcon_password, read_mod_info},
@@ -584,6 +584,9 @@ fn prepare_mods(
                 continue;
             }
             if entry.file_type()?.is_dir() {
+                if !valid_mod_dir(&entry.path()) {
+                    continue;
+                }
                 collect_files(&entry.path(), &PathBuf::from(&name), &mut files)?;
             } else if entry.file_type()?.is_file() && text.ends_with(".zip") {
                 files.push((entry.path(), PathBuf::from(&name)));

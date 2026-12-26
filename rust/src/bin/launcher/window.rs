@@ -724,9 +724,16 @@ impl Window {
 
     fn on_game_locale_changed(&mut self) {
         let locale = self.game_locale();
-        self.preferences.game_locale = locale.into();
+        let save_err = self.preferences.save_game_locale(&self.home, locale).err();
         if let Some(join) = &mut self.join {
             join.locale = locale.into();
+        }
+        if let Some(err) = save_err {
+            self.status(&format!(
+                "已选择游戏语言：{}（保存配置失败：{err}）",
+                game_locale_label(locale)
+            ));
+        } else if self.join.is_some() {
             self.status(&format!(
                 "已选择游戏语言：{}（点击“加入游戏”时生效）",
                 game_locale_label(locale)
@@ -740,20 +747,31 @@ impl Window {
         let factorio = self.text(FACTORIO);
         let found = detect_game_mod_list(&factorio)?;
         self.set_text(MOD_LIST, &found.path.to_string_lossy());
+        let mut unavailable_space_age = false;
         if let Some(enabled) = found.space_age_enabled {
             let has_space_age = factorio_root_from_input(&factorio)
                 .is_some_and(|root| root.join("data").join("space-age").is_dir());
-            if !enabled || has_space_age {
+            if enabled && !has_space_age {
+                self.set_check(SPACE_AGE, false);
+                unavailable_space_age = true;
+            } else {
                 self.set_check(SPACE_AGE, enabled);
             }
         }
+        let space_age_note = if unavailable_space_age {
+            "（该列表启用了 Space Age，但当前游戏目录未安装此 DLC，已取消勾选）"
+        } else {
+            ""
+        };
         if !found.missing_mods.is_empty() {
             let missing = found.missing_mods.join("、");
             self.status(&format!(
-                "已获取 mod-list.json，但缺少以下已启用 Mod 文件：{missing}。"
+                "已获取 mod-list.json，但缺少以下已启用 Mod 文件：{missing}。{space_age_note}"
             ));
         } else if found.enabled_mods.is_empty() {
-            self.status("已获取游戏 mod-list.json（当前未启用第三方 Mod，仅加载官方内容与 AI Bridge）。");
+            self.status(&format!(
+                "已获取游戏 mod-list.json（当前未启用第三方 Mod，仅加载官方内容与 AI Bridge）。{space_age_note}"
+            ));
         } else {
             let preview: Vec<&str> = found
                 .enabled_mods
@@ -767,7 +785,7 @@ impl Window {
                 ""
             };
             self.status(&format!(
-                "已自动获取游戏 Mod 列表（{} 个已启用第三方 Mod：{}{}）。",
+                "已自动获取游戏 Mod 列表（{} 个已启用第三方 Mod：{}{}）。{space_age_note}",
                 found.enabled_mods.len(),
                 preview.join("、"),
                 suffix
