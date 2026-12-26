@@ -280,6 +280,9 @@ impl LogisticsContext {
     pub fn tech(&self) -> Arc<TechState> {
         self.perception.tech()
     }
+    pub fn data_and_tech(&self) -> (Arc<GameData>, Arc<TechState>) {
+        self.perception.data_and_tech()
+    }
     pub fn surface(&self) -> String {
         let s = self.s.read().unwrap().surface.trim().to_string();
         if s.is_empty() {
@@ -432,8 +435,29 @@ impl LogisticsContext {
     // ---- L3 只读视图 ----
 
     pub fn bus_state(&self, district_id: Option<&str>) -> Option<BusState> {
-        let did = district_id.map(String::from).unwrap_or_else(|| self.active_district_id());
-        self.with_snap(|s| s.district_data.get(&did).and_then(|b| b.get("bus_state")).cloned()).flatten().and_then(|v| serde_json::from_value::<BusState>(v).ok())
+        let surface = self.surface();
+        self.bus_state_on(&surface, district_id)
+    }
+    pub fn bus_state_on(&self, surface: &str, district_id: Option<&str>) -> Option<BusState> {
+        let explicit = district_id
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(String::from)
+            .or_else(|| self.district_id.as_ref().filter(|d| !d.is_empty()).cloned());
+        self.store
+            .as_ref()
+            .and_then(|st| {
+                st.with_snapshot(Some(surface), |s| {
+                    let did = explicit.as_deref().unwrap_or(s.active_district.as_str());
+                    s.district_data
+                        .get(did)
+                        .and_then(|b| b.get("bus_state"))
+                        .cloned()
+                })
+                .ok()
+            })
+            .flatten()
+            .and_then(|v| serde_json::from_value::<BusState>(v).ok())
     }
     pub fn bus_entities(&self, district_id: Option<&str>) -> Vec<Entity> {
         let Some(st) = self.bus_state(district_id) else { return vec![] };

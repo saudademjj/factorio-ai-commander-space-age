@@ -1,5 +1,6 @@
 //! L4 纯函数布局几何与路径求解（不读写游戏、不碰状态）。
 pub mod bus_layout;
+pub mod modular_plan;
 pub mod module_fit;
 pub mod routers;
 pub mod solver;

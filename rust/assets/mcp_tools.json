@@ -498,7 +498,7 @@
   },
   {
    "name": "plan_factory",
-   "description": "规划或构建生产/科研/核电/发电/商业街/Bot 单元/品质洗炼/熔铸/高密插件塔：goal_type 可选 production/research/nuclear/mall/bot_cell/quality_upcycle/smelting/module/high_beacon/molten_foundry/power；内置研究瓶颈护栏（当前研究卡在某科技包时，若继续扩建已富余科技包或追加空转实验室会拦截并指明瓶颈与缺口，需覆盖时显式传 spec.force=true）；spec 按 goal_type 白名单强校验（未知键立即报错，详见 spec schema）。",
+   "description": "规划或构建生产/科研/核电/发电/商业街/Bot 单元/品质洗炼/熔铸/高密插件塔：goal_type 可选 production/research/nuclear/mall/bot_cell/quality_upcycle/smelting/module/modular_plan/high_beacon/molten_foundry/power；内置研究瓶颈护栏（当前研究卡在某科技包时，若继续扩建已富余科技包或追加空转实验室会拦截并指明瓶颈与缺口，需覆盖时显式传 spec.force=true）；spec 按 goal_type 白名单强校验（未知键立即报错，详见 spec schema）。",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -514,6 +514,7 @@
        "quality_upcycle",
        "smelting",
        "module",
+       "modular_plan",
        "high_beacon",
        "molten_foundry",
        "power"
@@ -650,7 +651,11 @@
          },
          "form": {
           "type": "string",
-          "enum": ["auto", "compact", "bus"],
+          "enum": [
+           "auto",
+           "compact",
+           "bus"
+          ],
           "default": "auto",
           "description": "[production] 母星红瓶每秒不超过 0.5 且无总线时优先小产线，已有总线或大产量用 bus"
          },
@@ -882,7 +887,7 @@
             "type": "null"
            }
           ],
-          "description": "[module] 指定机器名或速度倍率"
+          "description": "[module/modular_plan] 指定机器名或速度倍率"
          },
          "belt_tier": {
           "anyOf": [
@@ -894,7 +899,7 @@
             "type": "null"
            }
           ],
-          "description": "[module] 指定单带吞吐量（件/秒）"
+          "description": "[module/modular_plan] 指定单带吞吐量（件/秒）"
          },
          "machines": {
           "anyOf": [
@@ -966,6 +971,71 @@
          "force": {
           "type": "boolean",
           "description": "[production/research/module] 显式跳过研究瓶颈护栏（当前研究卡在其他科技包而本次规划扩建已富余科技包或追加空转实验室时会拦截；确需继续时设 true，默认 false）"
+         },
+         "goals": {
+          "anyOf": [
+           {
+            "type": "object",
+            "additionalProperties": {
+             "type": "number",
+             "exclusiveMinimum": 0
+            }
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[modular_plan] 多产物目标产率表 {产物名: 件/秒}（与 product 二选一或组合）"
+         },
+         "inputs": {
+          "anyOf": [
+           {
+            "type": "array",
+            "items": {
+             "type": "string",
+             "minLength": 1
+            }
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[modular_plan] 视为外部供给的原料/中间品列表（不填时默认沿用总线车道或向下求解到原矿）"
+         },
+         "max_machines_per_module": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "description": "[modular_plan] 单个标准模块允许的最大机器数（默认 12），超出自动增大 copies 横向复制"
+         },
+         "max_belt_utilization": {
+          "type": "number",
+          "minimum": 0.05,
+          "maximum": 1,
+          "description": "[modular_plan] 单个标准模块端口允许的最大传送带利用率（0.05..1，默认 0.95），超出自动增大 copies"
+         },
+         "copies": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 256
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[modular_plan] 手动指定每个模块的横向复制份数（不填则自动按机器数与传送带利用率推导）"
+         },
+         "grid_unit": {
+          "type": "integer",
+          "minimum": 8,
+          "maximum": 128,
+          "description": "[modular_plan] 网格区块对齐单位（默认 32 格即 1 个区块），用于估算每模块占用网格块数"
+         },
+         "co_locate": {
+          "type": "boolean",
+          "description": "[modular_plan] 是否将单一消费者本地中间品（如铜线→绿板）就地合并到同一模块（默认 true）"
          }
         }
        },
@@ -974,7 +1044,7 @@
        }
       ],
       "default": null,
-      "description": "按 goal_type 严格校验（未知键报错，*必填）：production={product*, district?, rate=1.0, reuse=true, labs=0, mine=true, modules='none', measure=true, power='steam', beacons=false, furnace?, oil_source='crude', solid_fuel='gas', allow_duplicate=false, allow_partial=false, force=false}; research={tech*, district?, labs?, reuse=true, mine=true, measure=true, power='steam', import=true, allow_partial=false, force=false}; nuclear={target_mw=160.0, reuse=true, mine=true, measure=true, reprocess?, smart_fuel=false}; mall={tier='mid', items?, cols=8, include_feeder=false, logistic_target=200, construction_target=100, build=false, build_mode?}; bot_cell={product*, rate=0.5, beacons=0, stock_limit?, quality?, build=false, build_mode?}; quality_upcycle={recipe*, target_quality='legendary', target_rate=0.05, output_cap=50, machine?, quality_module?, module_quality='normal', include_roboport=true, build=false, build_mode?}; smelting={resource*, target_belts=1.0, furnace_tier?, build_mode?, modules='none', beacons=false}; module={product*, target_rate?, rate?, machine_tier?, belt_tier?, build_mode?, modules='none', beacons=false, force=false}; high_beacon={recipe*, rate?, machines?, machine='assembling-machine-3', beacons_per_machine=8, feeding='belt', build=false, build_mode?}; molten_foundry={product*, rate=45.0, mode='auto', source='auto', beacons_per_machine=0, feeding='belt', build=false, build_mode?}; power={target_mw=36.0, build_mode?, kind='auto'}"
+      "description": "按 goal_type 严格校验（未知键报错，*必填）：production={product*, district?, rate=1.0, reuse=true, labs=0, mine=true, modules='none', measure=true, power='steam', beacons=false, furnace?, oil_source='crude', solid_fuel='gas', allow_duplicate=false, allow_partial=false, force=false}; research={tech*, district?, labs?, reuse=true, mine=true, measure=true, power='steam', import=true, allow_partial=false, force=false}; nuclear={target_mw=160.0, reuse=true, mine=true, measure=true, reprocess?, smart_fuel=false}; mall={tier='mid', items?, cols=8, include_feeder=false, logistic_target=200, construction_target=100, build=false, build_mode?}; bot_cell={product*, rate=0.5, beacons=0, stock_limit?, quality?, build=false, build_mode?}; quality_upcycle={recipe*, target_quality='legendary', target_rate=0.05, output_cap=50, machine?, quality_module?, module_quality='normal', include_roboport=true, build=false, build_mode?}; smelting={resource*, target_belts=1.0, furnace_tier?, build_mode?, modules='none', beacons=false}; module={product*, target_rate?, rate?, machine_tier?, belt_tier?, build_mode?, modules='none', beacons=false, force=false}; modular_plan={product?, rate?, goals?, inputs?, max_machines_per_module=12, max_belt_utilization=0.95, copies?, grid_unit=32, co_locate=true, machine_tier?, belt_tier?, modules='none', beacons=0}; high_beacon={recipe*, rate?, machines?, machine='assembling-machine-3', beacons_per_machine=8, feeding='belt', build=false, build_mode?}; molten_foundry={product*, rate=45.0, mode='auto', source='auto', beacons_per_machine=0, feeding='belt', build=false, build_mode?}; power={target_mw=36.0, build_mode?, kind='auto'}"
      }
     },
     "type": "object"

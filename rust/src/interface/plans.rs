@@ -5,7 +5,7 @@ use crate::world::WorldTransaction;
 use indexmap::IndexMap;
 use serde_json::json;
 
-const FACTORY: &[&str] = &["production", "research", "nuclear", "smelting", "module", "power", "mall", "bot_cell",
+const FACTORY: &[&str] = &["production", "research", "nuclear", "smelting", "module", "modular_plan", "power", "mall", "bot_cell",
     "quality_upcycle", "high_beacon", "molten_foundry"];
 const EXECUTE: &[&str] = &[
     "run",
@@ -44,6 +44,9 @@ pub(super) fn factory(rt: &Runtime, args: &Parsed) -> Result<Json> {
         return Err(Error::Command(format!("暂不支持建厂分支 {goal}")));
     }
     let spec = Json::Object(args.payload.clone());
+    if goal == "modular_plan" {
+        return plan_modular(rt, &spec);
+    }
     if goal == "mall" && spec["tier"] == "bus_seed" {
         return crate::execution::bootstrap::seed_workshop(&rt.logistics, &spec);
     }
@@ -76,6 +79,121 @@ pub(super) fn factory(rt: &Runtime, args: &Parsed) -> Result<Json> {
     preview["built"]=json!(run["left"].as_array().is_some_and(Vec::is_empty) && run["ok"] != false
         && run["in_progress"].is_null());
     Ok(preview)
+}
+
+fn plan_modular(rt: &Runtime, spec: &Json) -> Result<Json> {
+    use crate::geometry::{
+        modular_plan::{plan_modular_subfactory, ModularPlanRequest},
+        solver::Assembler,
+    };
+    let ctx = &rt.logistics;
+    let mut warnings = Vec::new();
+    if let Err(err) = ctx.perception.refresh_tech_if_stale(5.0) {
+        let reason: String = err.to_string().chars().take(60).collect();
+        warnings.push(format!("游戏未连接，按内置数据离线规划（{reason}）"));
+    }
+    let (data, tech) = ctx.data_and_tech();
+    let surface = ctx.surface();
+
+    let mut goals: IndexMap<String, f64> = IndexMap::new();
+    if let Some(obj) = spec.get("goals").and_then(Json::as_object) {
+        for (item, rate) in obj {
+            let val = rate
+                .as_f64()
+                .ok_or_else(|| Error::Command(format!("goals.{item} 必须是正数")))?;
+            goals.insert(item.clone(), val);
+        }
+    }
+    if let Some(product) = spec.get("product").and_then(Json::as_str) {
+        let trimmed = product.trim();
+        if !trimmed.is_empty() {
+            let rate = spec.get("rate").and_then(Json::as_f64).unwrap_or(1.0);
+            goals.entry(trimmed.to_owned()).or_insert(rate);
+        }
+    }
+    if goals.is_empty() {
+        return Err(Error::Command(
+            "modular_plan 需要指定 product 或 goals（目标产物与产率）".into(),
+        ));
+    }
+
+    let mut req = ModularPlanRequest::new(goals);
+    req.solve.assembler = match spec.get("machine_tier") {
+        Some(Json::String(s)) if s.trim().chars().all(|c| c.is_ascii_digit()) => {
+            Assembler::Name(format!("assembling-machine-{}", s.trim()))
+        }
+        Some(Json::String(s)) => Assembler::Name(s.clone()),
+        Some(Json::Number(n)) => Assembler::Speed(n.as_f64().unwrap()),
+        _ => Assembler::Name(tech.best("assembler", &data, None)),
+    };
+    req.solve.furnace = tech.best("furnace", &data, None);
+    req.solve.unlocked_machines = Some(
+        data.machines
+            .keys()
+            .chain(data.sa_machines.keys())
+            .filter(|machine| tech.entity_enabled(machine, &data))
+            .cloned()
+            .collect(),
+    );
+    req.solve.belt = spec
+        .get("belt_tier")
+        .and_then(Json::as_f64)
+        .unwrap_or_else(|| data.belts[&tech.best("belt", &data, None)].items_per_s);
+    req.solve.inputs = if let Some(arr) = spec.get("inputs").and_then(Json::as_array) {
+        arr.iter()
+            .filter_map(Json::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if let Some(bus) = ctx.bus_state_on(&surface, None) {
+        bus.lanes
+            .into_iter()
+            .map(|l| l.item)
+            .filter(|item| !req.goals.contains_key(item))
+            .collect()
+    } else {
+        vec![]
+    };
+    req.solve.modules = spec
+        .get("modules")
+        .and_then(Json::as_str)
+        .unwrap_or("none")
+        .to_owned();
+    let mut available: Vec<String> = data
+        .modules
+        .keys()
+        .filter(|name| tech.recipe_enabled(name))
+        .cloned()
+        .collect();
+    available.sort();
+    req.solve.module_items = available;
+    req.solve.beacons = match spec.get("beacons") {
+        Some(Json::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Json::Bool(true)) => 4,
+        _ => 0,
+    };
+    req.solve.surface = Some(surface);
+    if let Some(n) = spec.get("max_machines_per_module").and_then(Json::as_i64) {
+        req.max_machines_per_module = n;
+    }
+    if let Some(u) = spec.get("max_belt_utilization").and_then(Json::as_f64) {
+        req.max_belt_utilization = u;
+    }
+    if let Some(c) = spec.get("copies").and_then(Json::as_i64) {
+        req.copies_override = Some(c);
+    }
+    if let Some(g) = spec.get("grid_unit").and_then(Json::as_i64) {
+        req.grid_unit = g;
+    }
+    if let Some(co) = spec.get("co_locate").and_then(Json::as_bool) {
+        req.co_locate_single_consumer = co;
+    }
+
+    let mut plan = plan_modular_subfactory(&req, &data)
+        .map_err(|e| Error::Command(e.to_string()))?;
+    warnings.extend(plan.warnings);
+    plan.warnings = warnings;
+    serde_json::to_value(plan).map_err(|e| Error::Command(e.to_string()))
 }
 
 pub(super) fn defense(rt: &Runtime, args: &Parsed) -> Result<Json> {
