@@ -1,4 +1,7 @@
-use super::profile::{lock_session, session_dir, Mode, Preferences, MOD_VERSION};
+use super::profile::{
+    game_locale_ini_value, lock_session, normalize_game_locale, session_dir, valid_mod_dir,
+    valid_mod_name, versioned_mod_suffix, Mode, Preferences, MOD_VERSION, OFFICIAL_MODS,
+};
 use fai::core::{
     cli::{detect_factorio_paths, generate_rcon_password, read_mod_info},
     rcon::{RconConnection, MOD_NAME},
@@ -20,8 +23,6 @@ use std::{
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-const OFFICIAL_MODS: &[&str] = &["base", "space-age", "quality", "elevated-rails"];
-
 #[derive(Clone)]
 pub(super) struct JoinGame {
     pub executable: PathBuf,
@@ -30,12 +31,13 @@ pub(super) struct JoinGame {
     pub directory: PathBuf,
     pub port: u16,
     pub admin_user: Option<String>,
+    pub locale: String,
 }
 
 impl JoinGame {
     pub fn open(&self) -> Result<()> {
         let client_dir = self.directory.join("client");
-        let config = write_ini(&client_dir, &self.data)?;
+        let config = write_ini(&client_dir, &self.data, &self.locale)?;
         let player_data = client_dir.join("player-data.json");
         if let Some(ref name) = self.admin_user {
             if !player_data.is_file() {
@@ -177,7 +179,8 @@ impl LocalGame {
             stop,
         )?;
         let server_data = directory.join("game");
-        let config = write_ini(&server_data, &data)?;
+        let locale = normalize_game_locale(&values.game_locale);
+        let config = write_ini(&server_data, &data, locale)?;
         let settings = directory.join("server-settings.json");
         atomic_write_text(
             &settings,
@@ -262,6 +265,7 @@ impl LocalGame {
             directory: directory.clone(),
             port: values.game_port,
             admin_user: admins.into_iter().next(),
+            locale: locale.into(),
         };
         Ok(Self {
             process,
@@ -311,18 +315,78 @@ pub(super) fn supported_game(version: &str) -> bool {
     matches!((parts.next(), parts.next()), (Some("2"), Some("1")))
 }
 
-fn write_ini(directory: &Path, data: &Path) -> Result<PathBuf> {
+fn insert_before_trailing_blanks(out: &mut Vec<String>, line: String) {
+    let mut pos = out.len();
+    while pos > 0 && out[pos - 1].trim().is_empty() {
+        pos -= 1;
+    }
+    out.insert(pos, line);
+}
+
+pub(super) fn apply_ini_locale(content: &str, locale_value: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_general = false;
+    let mut saw_general = false;
+    let mut wrote_locale = false;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_general && !wrote_locale {
+                insert_before_trailing_blanks(&mut out, format!("locale={locale_value}"));
+                wrote_locale = true;
+            }
+            in_general = trimmed.eq_ignore_ascii_case("[general]");
+            if in_general {
+                saw_general = true;
+            }
+            out.push(line.to_string());
+            continue;
+        }
+        if in_general && !trimmed.starts_with(';') && !trimmed.starts_with('#') {
+            if let Some((key, _)) = trimmed.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("locale") {
+                    if !wrote_locale {
+                        out.push(format!("locale={locale_value}"));
+                        wrote_locale = true;
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_string());
+    }
+    if in_general && !wrote_locale {
+        insert_before_trailing_blanks(&mut out, format!("locale={locale_value}"));
+    } else if !saw_general {
+        if !out.is_empty() && !out.last().is_some_and(String::is_empty) {
+            out.push(String::new());
+        }
+        out.push("[general]".into());
+        out.push(format!("locale={locale_value}"));
+    }
+    let mut text = out.join("\n");
+    text.push('\n');
+    text
+}
+
+pub(super) fn write_ini(directory: &Path, data: &Path, game_locale: &str) -> Result<PathBuf> {
     fs::create_dir_all(directory)?;
     let ini = directory.join("config.ini");
-    if !ini.is_file() {
-        atomic_write_text(
-            &ini,
-            &format!(
-                "[path]\nread-data={}\nwrite-data={}\n",
-                ini_path(data)?,
-                ini_path(directory)?
-            ),
-        )?;
+    let locale_val = game_locale_ini_value(game_locale);
+    let base = match fs::read_to_string(&ini) {
+        Ok(existing) => existing,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => format!(
+            "[path]\nread-data={}\nwrite-data={}\n",
+            ini_path(data)?,
+            ini_path(directory)?
+        ),
+        Err(err) => return Err(err.into()),
+    };
+    let updated = apply_ini_locale(&base, locale_val);
+    if !ini.is_file() || updated != base {
+        atomic_write_text(&ini, &updated)?;
     }
     Ok(ini)
 }
@@ -520,6 +584,9 @@ fn prepare_mods(
                 continue;
             }
             if entry.file_type()?.is_dir() {
+                if !valid_mod_dir(&entry.path()) {
+                    continue;
+                }
                 collect_files(&entry.path(), &PathBuf::from(&name), &mut files)?;
             } else if entry.file_type()?.is_file() && text.ends_with(".zip") {
                 files.push((entry.path(), PathBuf::from(&name)));
@@ -600,25 +667,6 @@ fn prepare_mods(
         let _ = fs::remove_dir_all(&staged);
     }
     prepared
-}
-
-fn valid_mod_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-}
-
-fn versioned_mod_suffix(suffix: &str) -> bool {
-    let version = suffix.strip_prefix('_').unwrap_or("");
-    let version = version.strip_suffix(".zip").unwrap_or(version);
-    let parts: Vec<_> = version.split('.').collect();
-    parts.len() == 3
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn collect_files(
