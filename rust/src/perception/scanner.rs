@@ -328,8 +328,8 @@ fn apply_sync_dynamic(base: &StaticProtoCache, resp: &Json) -> Option<(Json, Jso
 pub struct PerceptionEngine {
     pub settings: Arc<RwLock<Settings>>,
     bridge: RwLock<Arc<dyn Bridge>>,
-    data: RwLock<Arc<GameData>>,
-    tech: RwLock<Arc<TechState>>,
+    game_state: RwLock<(Arc<GameData>, Arc<TechState>)>,
+    refresh_lock: Mutex<()>,
     /// When the tech state was last read from the game; a pinned state (`set_tech`) is never re-read.
     tech_synced_at: Mutex<Option<f64>>,
     tech_pinned: AtomicBool,
@@ -360,8 +360,11 @@ impl PerceptionEngine {
         PerceptionEngine {
             settings,
             bridge: RwLock::new(bridge),
-            data: RwLock::new(data.unwrap_or_else(bundled)),
-            tech: RwLock::new(Arc::new(tech.unwrap_or_else(TechState::everything))),
+            game_state: RwLock::new((
+                data.unwrap_or_else(bundled),
+                Arc::new(tech.unwrap_or_else(TechState::everything)),
+            )),
+            refresh_lock: Mutex::new(()),
             tech_synced_at: Mutex::new(None),
             tech_pinned: AtomicBool::new(false),
             live: RwLock::new(false),
@@ -387,20 +390,26 @@ impl PerceptionEngine {
         self.invalidate_margin_cache();
     }
     pub fn data(&self) -> Arc<GameData> {
-        self.data.read().unwrap().clone()
+        self.game_state.read().unwrap().0.clone()
     }
     pub fn set_data(&self, d: Arc<GameData>) {
-        *self.data.write().unwrap() = d;
+        self.game_state.write().unwrap().0 = d;
     }
     pub fn tech(&self) -> Arc<TechState> {
-        self.tech.read().unwrap().clone()
+        self.game_state.read().unwrap().1.clone()
+    }
+    pub fn data_and_tech(&self) -> (Arc<GameData>, Arc<TechState>) {
+        let state = self.game_state.read().unwrap();
+        (state.0.clone(), state.1.clone())
     }
     pub fn set_tech(&self, t: TechState) {
-        *self.tech.write().unwrap() = Arc::new(t);
+        self.game_state.write().unwrap().1 = Arc::new(t);
         self.tech_pinned.store(true, Ordering::Relaxed);
     }
-    fn store_synced_tech(&self, t: TechState) {
-        *self.tech.write().unwrap() = Arc::new(t);
+    fn store_synced_snapshot(&self, d: GameData, t: TechState) {
+        let mut state = self.game_state.write().unwrap();
+        state.0 = Arc::new(d);
+        state.1 = Arc::new(t);
         self.tech_pinned.store(false, Ordering::Relaxed);
         *self.tech_synced_at.lock().unwrap() = Some(mono());
     }
@@ -455,6 +464,7 @@ impl PerceptionEngine {
     /// 优先使用单次 `export_prototypes(kind="sync")` + 按 Mod/启动设置签名落盘的静态缓存；
     /// 对旧版 Mod 或测试假桥无缝回退到逐类导出。
     pub fn refresh_game_data(&self) -> Result<Json> {
+        let _refresh_guard = self.refresh_lock.lock().unwrap();
         self.invalidate_margin_cache();
         let b = self.bridge();
         // The Mod splits replies above `out_chunk_size` (16 KB by default) and each piece
@@ -598,8 +608,7 @@ impl PerceptionEngine {
             "sa_machines": d.sa_machines.len(),
             "surfaces": d.surfaces.len(),
         });
-        self.set_data(Arc::new(d));
-        self.store_synced_tech(t);
+        self.store_synced_snapshot(d, t);
         *self.live.write().unwrap() = true;
         Ok(out)
     }
@@ -731,8 +740,7 @@ impl PerceptionEngine {
     pub fn capability_profile(&self, surface: Option<&str>, build_mode: Option<BuildMode>, has_construction_network: Option<bool>) -> CapabilityProfile {
         let surf = self.surf(surface);
         let mode = build_mode.unwrap_or_else(|| self.build_policy().0);
-        let data = self.data();
-        let tech = self.tech();
+        let (data, tech) = self.data_and_tech();
         build_capability_profile(&surf, mode, &tech, Some(&data), Some(&planet_profile(&surf)), has_construction_network)
     }
 

@@ -10530,7 +10530,7 @@
       "kind": "float"
      },
      "constraints": {
-      "gt": 0,
+      "ge": 0.05,
       "le": 1.0
      },
      "alias": null,

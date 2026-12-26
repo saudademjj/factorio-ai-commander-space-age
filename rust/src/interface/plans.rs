@@ -88,12 +88,12 @@ fn plan_modular(rt: &Runtime, spec: &Json) -> Result<Json> {
     };
     let ctx = &rt.logistics;
     let mut warnings = Vec::new();
-    if let Err(err) = ctx.perception.ensure_live() {
+    if let Err(err) = ctx.perception.refresh_tech_if_stale(5.0) {
         let reason: String = err.to_string().chars().take(60).collect();
         warnings.push(format!("游戏未连接，按内置数据离线规划（{reason}）"));
     }
-    let data = ctx.data();
-    let tech = ctx.tech();
+    let (data, tech) = ctx.data_and_tech();
+    let surface = ctx.surface();
 
     let mut goals: IndexMap<String, f64> = IndexMap::new();
     if let Some(obj) = spec.get("goals").and_then(Json::as_object) {
@@ -127,6 +127,14 @@ fn plan_modular(rt: &Runtime, spec: &Json) -> Result<Json> {
         _ => Assembler::Name(tech.best("assembler", &data, None)),
     };
     req.solve.furnace = tech.best("furnace", &data, None);
+    req.solve.unlocked_machines = Some(
+        data.machines
+            .keys()
+            .chain(data.sa_machines.keys())
+            .filter(|machine| tech.entity_enabled(machine, &data))
+            .cloned()
+            .collect(),
+    );
     req.solve.belt = spec
         .get("belt_tier")
         .and_then(Json::as_f64)
@@ -137,7 +145,7 @@ fn plan_modular(rt: &Runtime, spec: &Json) -> Result<Json> {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .collect()
-    } else if let Some(bus) = ctx.bus_state(None) {
+    } else if let Some(bus) = ctx.bus_state_on(&surface, None) {
         bus.lanes
             .into_iter()
             .map(|l| l.item)
@@ -164,7 +172,7 @@ fn plan_modular(rt: &Runtime, spec: &Json) -> Result<Json> {
         Some(Json::Bool(true)) => 4,
         _ => 0,
     };
-    req.solve.surface = Some(ctx.surface());
+    req.solve.surface = Some(surface);
     if let Some(n) = spec.get("max_machines_per_module").and_then(Json::as_i64) {
         req.max_machines_per_module = n;
     }

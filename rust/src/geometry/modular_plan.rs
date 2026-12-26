@@ -23,6 +23,10 @@ const OIL_RECIPES: [&str; 5] = [
     "heavy-oil-cracking",
     "light-oil-cracking",
 ];
+const MIN_BELT_UTILIZATION: f64 = 0.05;
+const MAX_GOAL_RATE: f64 = 1_000_000.0;
+const MAX_AUTO_COPIES: i64 = 10_000;
+const MAX_MACHINES_PER_STEP: i64 = 100_000;
 
 #[derive(Debug, Clone)]
 pub struct ModularPlanRequest {
@@ -61,9 +65,9 @@ impl ModularPlanRequest {
             if item.trim().is_empty() {
                 return Err(Error::Value("modular_plan 目标产物名不能为空".into()));
             }
-            if !rate.is_finite() || *rate <= 0.0 {
+            if !rate.is_finite() || *rate <= 0.0 || *rate > MAX_GOAL_RATE {
                 return Err(Error::Value(format!(
-                    "modular_plan 目标 {item} 的产率必须是大于 0 的有限数"
+                    "modular_plan 目标 {item} 的产率必须在 (0, {MAX_GOAL_RATE}] 之间"
                 )));
             }
         }
@@ -73,12 +77,17 @@ impl ModularPlanRequest {
             ));
         }
         if !self.max_belt_utilization.is_finite()
-            || self.max_belt_utilization <= 0.0
+            || self.max_belt_utilization < MIN_BELT_UTILIZATION
             || self.max_belt_utilization > 1.0
         {
-            return Err(Error::Value(
-                "max_belt_utilization 必须在 (0, 1] 之间".into(),
-            ));
+            return Err(Error::Value(format!(
+                "max_belt_utilization 必须在 [{MIN_BELT_UTILIZATION}, 1] 之间"
+            )));
+        }
+        if !self.solve.belt.is_finite() || self.solve.belt < 1.0 || self.solve.belt > MAX_GOAL_RATE {
+            return Err(Error::Value(format!(
+                "belt_tier 必须在 [1, {MAX_GOAL_RATE}] 之间"
+            )));
         }
         if let Some(c) = self.copies_override {
             if !(1..=256).contains(&c) {
@@ -186,8 +195,26 @@ struct Group {
     steps: Vec<Step>,
 }
 
+fn step_fuel_item(step: &Step, default_fuel: &str, data: &GameData) -> Option<String> {
+    if step.fuel_per_s <= EPS {
+        return None;
+    }
+    let mach = data.machine_of(&step.machine)?;
+    if mach.fuel_categories.iter().any(|c| c == "nutrients") {
+        Some("nutrients".into())
+    } else if mach.fuel_categories.iter().any(|c| c == "food") {
+        Some("bioflux".into())
+    } else {
+        Some(default_fuel.to_owned())
+    }
+}
+
 impl Group {
-    fn net_flows(&self) -> (IndexMap<String, f64>, IndexMap<String, f64>, IndexMap<String, f64>) {
+    fn net_flows(
+        &self,
+        default_fuel: &str,
+        data: &GameData,
+    ) -> (IndexMap<String, f64>, IndexMap<String, f64>, IndexMap<String, f64>) {
         let mut prod: IndexMap<String, f64> = IndexMap::new();
         let mut cons: IndexMap<String, f64> = IndexMap::new();
         for s in &self.steps {
@@ -196,6 +223,9 @@ impl Group {
             }
             for (k, &v) in &s.inputs {
                 *cons.entry(k.clone()).or_insert(0.0) += v;
+            }
+            if let Some(fuel_item) = step_fuel_item(s, default_fuel, data) {
+                *cons.entry(fuel_item).or_insert(0.0) += s.fuel_per_s;
             }
         }
         let mut inputs = IndexMap::new();
@@ -254,6 +284,7 @@ fn can_co_locate(
     consumer: &Group,
     goals: &IndexMap<String, f64>,
     external_inputs: &BTreeSet<String>,
+    default_fuel: &str,
     data: &GameData,
     max_machines: i64,
 ) -> bool {
@@ -263,7 +294,10 @@ fn can_co_locate(
     if producer.steps.len() != 1 {
         return false;
     }
-    let (_, prod_out, _) = producer.net_flows();
+    if (producer.steps.len() + consumer.steps.len()) as i64 > max_machines {
+        return false;
+    }
+    let (_, prod_out, _) = producer.net_flows(default_fuel, data);
     if prod_out.len() != 1 {
         return false;
     }
@@ -281,6 +315,7 @@ fn build_groups(
     steps: &[Step],
     goals: &IndexMap<String, f64>,
     external_inputs: &[String],
+    default_fuel: &str,
     data: &GameData,
     co_locate: bool,
     max_machines: i64,
@@ -302,25 +337,40 @@ fn build_groups(
         }
     }
     if !oil_steps.is_empty() {
-        let primary = oil_steps
-            .iter()
-            .flat_map(|s| s.outputs.keys())
-            .find(|k| goals.contains_key(*k))
-            .cloned()
-            .unwrap_or_else(|| "petroleum-gas".into());
-        groups.push(Group {
-            id: "oil-refining".into(),
-            primary_output: primary,
-            role: "refining",
-            steps: oil_steps,
-        });
+        if (oil_steps.len() as i64) <= max_machines {
+            let primary = oil_steps
+                .iter()
+                .flat_map(|s| s.outputs.keys())
+                .find(|k| goals.contains_key(*k))
+                .cloned()
+                .unwrap_or_else(|| "petroleum-gas".into());
+            groups.push(Group {
+                id: "oil-refining".into(),
+                primary_output: primary,
+                role: "refining",
+                steps: oil_steps,
+            });
+        } else {
+            for step in oil_steps {
+                let primary = primary_output_of(&step, goals);
+                groups.push(Group {
+                    id: step.recipe.clone(),
+                    primary_output: primary,
+                    role: "refining",
+                    steps: vec![step],
+                });
+            }
+        }
     }
 
     if co_locate {
         let ext_set: BTreeSet<String> = external_inputs.iter().cloned().collect();
         loop {
             let mut merged_any = false;
-            let flows: Vec<_> = groups.iter().map(|g| g.net_flows()).collect();
+            let flows: Vec<_> = groups
+                .iter()
+                .map(|g| g.net_flows(default_fuel, data))
+                .collect();
             let mut merge_pair: Option<(usize, usize)> = None;
             'outer: for i in 0..groups.len() {
                 let (_, ref prod_out, _) = flows[i];
@@ -338,6 +388,7 @@ fn build_groups(
                         &groups[target],
                         goals,
                         &ext_set,
+                        default_fuel,
                         data,
                         max_machines,
                     ) {
@@ -372,7 +423,10 @@ fn build_groups(
 
     // Deterministic topological order: upstream producers before downstream consumers.
     let n = groups.len();
-    let flows: Vec<_> = groups.iter().map(|g| g.net_flows()).collect();
+    let flows: Vec<_> = groups
+        .iter()
+        .map(|g| g.net_flows(default_fuel, data))
+        .collect();
     let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut indeg = vec![0usize; n];
     for i in 0..n {
@@ -447,15 +501,12 @@ fn step_beacon_count(machines: i64, beacons: i64) -> i64 {
 }
 
 fn step_power_per_machine_kw(step: &Step, data: &GameData) -> f64 {
-    if step.machines > 0 {
+    if step.machines > 0 && step.power_kw > 0.0 {
         return step.power_kw / step.machines as f64;
     }
     let Some(mach) = data.machine_of(&step.machine) else {
         return 0.0;
     };
-    if mach.energy != "electric" {
-        return 0.0;
-    }
     let Some(pw) = mach.power_w.filter(|p| *p != 0.0) else {
         return 0.0;
     };
@@ -473,6 +524,28 @@ fn step_power_per_machine_kw(step: &Step, data: &GameData) -> f64 {
     pw * power_mult / 1000.0
 }
 
+fn checked_mul_i64(a: i64, b: i64) -> Result<i64> {
+    a.checked_mul(b)
+        .ok_or_else(|| Error::Value("modular_plan 计算规模超出安全整数范围".into()))
+}
+
+fn checked_add_i64(a: i64, b: i64) -> Result<i64> {
+    a.checked_add(b)
+        .ok_or_else(|| Error::Value("modular_plan 计算规模超出安全整数范围".into()))
+}
+
+fn bounded_ceil_copies(value: f64) -> Result<i64> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(Error::Value("modular_plan 推导复制份数失败（数值无效）".into()));
+    }
+    let ceiled = value.ceil().max(1.0);
+    if ceiled > MAX_AUTO_COPIES as f64 {
+        Ok(MAX_AUTO_COPIES)
+    } else {
+        Ok(ceiled as i64)
+    }
+}
+
 /// 将多产物目标拆解为一组可横向复制、带端口契约与占地估算的标准模块。
 pub fn plan_modular_subfactory(req: &ModularPlanRequest, data: &GameData) -> Result<ModularPlan> {
     req.validate()?;
@@ -483,12 +556,13 @@ pub fn plan_modular_subfactory(req: &ModularPlanRequest, data: &GameData) -> Res
     }
     let solved = solver::solve_cargo(&solve_req, &req.goals, data)?;
     let belt_cap = solve_req.belt.max(EPS);
-    let max_port_rate = belt_cap * req.max_belt_utilization;
+    let max_port_rate = (belt_cap * req.max_belt_utilization).max(EPS);
 
     let groups = build_groups(
         &solved.steps,
         &req.goals,
         &solve_req.inputs,
+        &solve_req.fuel,
         data,
         req.co_locate_single_consumer,
         req.max_machines_per_module,
@@ -516,32 +590,37 @@ pub fn plan_modular_subfactory(req: &ModularPlanRequest, data: &GameData) -> Res
     let mut total_grid_cells = 0i64;
 
     for (idx, g) in groups.iter().enumerate() {
-        let (in_map, out_map, internal_flows) = g.net_flows();
+        let (in_map, out_map, internal_flows) = g.net_flows(&solve_req.fuel, data);
         let copies = if let Some(forced) = req.copies_override {
             forced
         } else {
-            let by_machines = (g.total_machines_exact() / req.max_machines_per_module as f64)
-                .ceil()
-                .max(1.0) as i64;
-            let by_belt = in_map
-                .iter()
-                .chain(out_map.iter())
-                .filter(|(item, _)| !data.is_fluid(item))
-                .map(|(_, &rate)| ((rate / max_port_rate) - 1e-9).ceil().max(1.0) as i64)
-                .max()
-                .unwrap_or(1);
+            let by_machines =
+                bounded_ceil_copies(g.total_machines_exact() / req.max_machines_per_module as f64)?;
+            let mut by_belt = 1i64;
+            for (item, &rate) in in_map.iter().chain(out_map.iter()) {
+                if data.is_fluid(item) {
+                    continue;
+                }
+                let needed = bounded_ceil_copies((rate / max_port_rate) - 1e-9)?;
+                by_belt = by_belt.max(needed);
+            }
             let mut c = by_machines.max(by_belt).max(1);
             // If per-copy integer rounding still exceeds max_machines_per_module and splitting helps,
-            // increase copies until within budget (capped so a multi-step group with >max distinct recipes doesn't spin).
+            // increase copies until within budget (capped at MAX_AUTO_COPIES).
             let min_possible = g.steps.len() as i64;
             if min_possible <= req.max_machines_per_module {
-                while c < 256 {
-                    let rounded_sum: i64 = g
-                        .steps
-                        .iter()
-                        .map(|s| 1.max(((s.machines_exact / c as f64) - 1e-7).ceil() as i64))
-                        .sum();
-                    if rounded_sum <= req.max_machines_per_module {
+                while c < MAX_AUTO_COPIES {
+                    let mut rounded_sum = 0i64;
+                    let mut overflowed = false;
+                    for s in &g.steps {
+                        let exact = (s.machines_exact / c as f64) - 1e-7;
+                        if !exact.is_finite() || exact > MAX_MACHINES_PER_STEP as f64 {
+                            overflowed = true;
+                            break;
+                        }
+                        rounded_sum = rounded_sum.saturating_add(1.max(exact.ceil() as i64));
+                    }
+                    if !overflowed && rounded_sum <= req.max_machines_per_module {
                         break;
                     }
                     c += 1;
@@ -550,23 +629,35 @@ pub fn plan_modular_subfactory(req: &ModularPlanRequest, data: &GameData) -> Res
             c
         };
 
+        let mod_id = format!("mod-{:02}-{}", idx + 1, g.id);
         let mut recipes = Vec::with_capacity(g.steps.len());
         let mut unit_machines = 0i64;
         let mut unit_power = 0.0;
         for s in &g.steps {
             let exact_per_copy = s.machines_exact / copies as f64;
+            if !exact_per_copy.is_finite()
+                || exact_per_copy < 0.0
+                || exact_per_copy > MAX_MACHINES_PER_STEP as f64
+            {
+                return Err(Error::Value(format!(
+                    "模块 {mod_id} 配方 {} 所需机器数超出安全规划范围",
+                    s.recipe
+                )));
+            }
             let per_copy = 1.max((exact_per_copy - 1e-7).ceil() as i64);
-            let step_total = per_copy * copies;
+            let step_total = checked_mul_i64(per_copy, copies)?;
             let unit_beacons = step_beacon_count(per_copy, s.beacons);
-            let total_beacons = unit_beacons * copies;
+            let total_beacons = checked_mul_i64(unit_beacons, copies)?;
             let per_machine_kw = step_power_per_machine_kw(s, data);
             let step_unit_power =
                 per_machine_kw * per_copy as f64 + unit_beacons as f64 * BEACON_KW;
-            unit_machines += per_copy;
+            unit_machines = checked_add_i64(unit_machines, per_copy)?;
             unit_power += step_unit_power;
-            *total_machines.entry(s.machine.clone()).or_insert(0) += step_total;
+            let entry = total_machines.entry(s.machine.clone()).or_insert(0);
+            *entry = checked_add_i64(*entry, step_total)?;
             if total_beacons > 0 {
-                *total_machines.entry(BEACON.into()).or_insert(0) += total_beacons;
+                let beacon_entry = total_machines.entry(BEACON.into()).or_insert(0);
+                *beacon_entry = checked_add_i64(*beacon_entry, total_beacons)?;
             }
             recipes.push(ModuleRecipeSpec {
                 recipe: s.recipe.clone(),
@@ -578,6 +669,12 @@ pub fn plan_modular_subfactory(req: &ModularPlanRequest, data: &GameData) -> Res
                 modules: s.modules.clone(),
                 beacons: s.beacons,
             });
+        }
+        if req.copies_override.is_none() && unit_machines > req.max_machines_per_module {
+            warnings.push(format!(
+                "模块 {mod_id} 单份机器数 {unit_machines} 超出 max_machines_per_module={}（复制份数={copies}）",
+                req.max_machines_per_module
+            ));
         }
 
         let make_ports = |map: &IndexMap<String, f64>, warnings: &mut Vec<String>, mod_id: &str| {
@@ -608,12 +705,15 @@ pub fn plan_modular_subfactory(req: &ModularPlanRequest, data: &GameData) -> Res
                 .collect::<Vec<_>>()
         };
 
-        let mod_id = format!("mod-{:02}-{}", idx + 1, g.id);
         let inputs = make_ports(&in_map, &mut warnings, &mod_id);
         let outputs = make_ports(&out_map, &mut warnings, &mod_id);
         let unit_footprint = estimate_unit_footprint(&recipes, data);
+        let tiled_width = checked_add_i64(
+            checked_mul_i64(unit_footprint.width, copies)?,
+            checked_mul_i64(2, copies - 1)?,
+        )?;
         let tiled_footprint = Footprint {
-            width: unit_footprint.width * copies + 2 * (copies - 1),
+            width: tiled_width,
             height: unit_footprint.height,
         };
         let grid_cells = GridCells {
@@ -621,10 +721,16 @@ pub fn plan_modular_subfactory(req: &ModularPlanRequest, data: &GameData) -> Res
             rows: (unit_footprint.height + req.grid_unit - 1) / req.grid_unit,
         };
         let mod_total_power = unit_power * copies as f64;
+        let mod_total_machines = checked_mul_i64(unit_machines, copies)?;
+        let mod_area = checked_mul_i64(tiled_footprint.width, tiled_footprint.height)?;
+        let mod_grid_cells = checked_mul_i64(
+            checked_mul_i64(grid_cells.cols, grid_cells.rows)?,
+            copies,
+        )?;
         total_power_kw += mod_total_power;
-        estimated_area_tiles += tiled_footprint.width * tiled_footprint.height;
-        total_instances += copies;
-        total_grid_cells += grid_cells.cols * grid_cells.rows * copies;
+        estimated_area_tiles = checked_add_i64(estimated_area_tiles, mod_area)?;
+        total_instances = checked_add_i64(total_instances, copies)?;
+        total_grid_cells = checked_add_i64(total_grid_cells, mod_grid_cells)?;
 
         modules.push(ModuleBlock {
             id: mod_id,
@@ -640,7 +746,7 @@ pub fn plan_modular_subfactory(req: &ModularPlanRequest, data: &GameData) -> Res
                 .map(|(k, v)| (k, py_round(v, 4)))
                 .collect(),
             unit_machines,
-            total_machines: unit_machines * copies,
+            total_machines: mod_total_machines,
             unit_power_kw: py_round(unit_power, 1),
             total_power_kw: py_round(mod_total_power, 1),
             unit_footprint,
@@ -649,14 +755,26 @@ pub fn plan_modular_subfactory(req: &ModularPlanRequest, data: &GameData) -> Res
         });
     }
 
-    // Build explicit inter-module logistics links.
+    let mut external_raw = solved.raw_inputs;
+    for (fuel_item, fuel_rate) in solved.fuel {
+        if fuel_rate > EPS {
+            *external_raw.entry(fuel_item).or_insert(0.0) += fuel_rate;
+        }
+    }
+
+    // Build explicit inter-module logistics links, deducting external/imported supply
+    // so emitted producer links never overstate module output.
     let mut producers_by_item: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
+    let mut consumers_by_item: BTreeMap<String, f64> = BTreeMap::new();
     for m in &modules {
         for out in &m.outputs {
             producers_by_item
                 .entry(out.item.clone())
                 .or_default()
                 .push((m.id.clone(), out.total_rate));
+        }
+        for inp in &m.inputs {
+            *consumers_by_item.entry(inp.item.clone()).or_insert(0.0) += inp.total_rate;
         }
     }
     let mut links = Vec::new();
@@ -666,14 +784,21 @@ pub fn plan_modular_subfactory(req: &ModularPlanRequest, data: &GameData) -> Res
                 continue;
             };
             let prod_sum: f64 = producers.iter().map(|(_, r)| *r).sum();
-            if prod_sum <= EPS {
+            let cons_sum = consumers_by_item.get(&inp.item).copied().unwrap_or(0.0);
+            if prod_sum <= EPS || cons_sum <= EPS {
                 continue;
             }
+            let imported = external_raw.get(&inp.item).copied().unwrap_or(0.0);
+            let module_supplied_total = (cons_sum - imported).max(0.0).min(prod_sum);
+            if module_supplied_total <= EPS {
+                continue;
+            }
+            let consumer_from_modules = inp.total_rate * (module_supplied_total / cons_sum);
             for (from_id, from_rate) in producers {
                 if from_id == &consumer.id {
                     continue;
                 }
-                let share = inp.total_rate * (*from_rate / prod_sum);
+                let share = consumer_from_modules * (*from_rate / prod_sum);
                 if share <= EPS {
                     continue;
                 }
@@ -692,8 +817,7 @@ pub fn plan_modular_subfactory(req: &ModularPlanRequest, data: &GameData) -> Res
         }
     }
 
-    let external_inputs = solved
-        .raw_inputs
+    let external_inputs = external_raw
         .into_iter()
         .map(|(k, v)| (k, py_round(v, 4)))
         .collect();
@@ -955,8 +1079,45 @@ mod tests {
         bad.goals.insert("iron-plate".into(), 1.0);
         bad.max_belt_utilization = 1.5;
         assert!(plan_modular_subfactory(&bad, &data).is_err());
+        bad.max_belt_utilization = 1e-300;
+        assert!(plan_modular_subfactory(&bad, &data).is_err());
         bad.max_belt_utilization = 0.9;
+        bad.goals.insert("iron-plate".into(), 1e12);
+        assert!(plan_modular_subfactory(&bad, &data).is_err());
+        bad.goals.insert("iron-plate".into(), 1.0);
         bad.grid_unit = 4;
         assert!(plan_modular_subfactory(&bad, &data).is_err());
+    }
+
+    #[test]
+    fn includes_burner_fuel_and_respects_small_machine_cap() {
+        let data = bundled();
+        let mut req = ModularPlanRequest::new(IndexMap::from([("iron-plate".into(), 4.0)]));
+        req.solve.furnace = "stone-furnace".into();
+        let plan = plan_modular_subfactory(&req, &data).unwrap();
+        assert!(
+            plan.external_inputs.get("coal").copied().unwrap_or(0.0) > 0.0,
+            "burner smelting must include coal in external_inputs: {:?}",
+            plan.external_inputs
+        );
+        let smelt = &plan.modules[0];
+        assert!(
+            smelt.inputs.iter().any(|p| p.item == "coal" && p.total_rate > 0.0),
+            "burner smelting module must declare a coal input port: {:?}",
+            smelt.inputs
+        );
+        assert!(
+            smelt.unit_power_kw > 0.0 && plan.summary.total_power_kw > 0.0,
+            "burner machines should report non-zero thermal power"
+        );
+
+        // When max_machines_per_module=1, co-location and oil grouping split so every module respects the cap.
+        let mut tiny = ModularPlanRequest::new(IndexMap::from([("electronic-circuit".into(), 1.0)]));
+        tiny.solve.assembler = Assembler::Name("assembling-machine-2".into());
+        tiny.solve.inputs = vec!["iron-plate".into(), "copper-plate".into()];
+        tiny.max_machines_per_module = 1;
+        let tiny_plan = plan_modular_subfactory(&tiny, &data).unwrap();
+        assert_eq!(tiny_plan.modules.len(), 2);
+        assert!(tiny_plan.modules.iter().all(|m| m.unit_machines <= 1));
     }
 }

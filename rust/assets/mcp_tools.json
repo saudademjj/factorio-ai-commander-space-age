@@ -887,7 +887,7 @@
             "type": "null"
            }
           ],
-          "description": "[module] 指定机器名或速度倍率"
+          "description": "[module/modular_plan] 指定机器名或速度倍率"
          },
          "belt_tier": {
           "anyOf": [
@@ -899,7 +899,7 @@
             "type": "null"
            }
           ],
-          "description": "[module] 指定单带吞吐量（件/秒）"
+          "description": "[module/modular_plan] 指定单带吞吐量（件/秒）"
          },
          "machines": {
           "anyOf": [
@@ -1010,9 +1010,9 @@
          },
          "max_belt_utilization": {
           "type": "number",
-          "exclusiveMinimum": 0,
+          "minimum": 0.05,
           "maximum": 1,
-          "description": "[modular_plan] 单个标准模块端口允许的最大传送带利用率（默认 0.95），超出自动增大 copies"
+          "description": "[modular_plan] 单个标准模块端口允许的最大传送带利用率（0.05..1，默认 0.95），超出自动增大 copies"
          },
          "copies": {
           "anyOf": [
