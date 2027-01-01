@@ -1,6 +1,13 @@
 -- Factorio AI Bridge 原生 Mod 设置（设置 → Mod 设置 → 地图，支持运行时实时生效）
 data:extend({
   {
+    type = "bool-setting",
+    name = "fai-agent-belt-immunity",
+    setting_type = "startup",
+    default_value = true,
+    order = "b-e",
+  },
+  {
     type = "string-setting",
     name = "fai-build-mode",
     setting_type = "runtime-global",

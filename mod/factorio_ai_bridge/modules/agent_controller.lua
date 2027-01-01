@@ -8,6 +8,7 @@ local Q = require("modules.event_queue")
 local B = require("modules.builder")
 
 local A = {}
+local ENGINEER = "fai-engineer"
 
 local NATURAL_TYPES = { "tree", "plant", "simple-entity" }
 local CONTAINER_TYPES = { "container", "logistic-container", "infinity-container" }
@@ -344,9 +345,9 @@ function A.spawn(args)
   local force = util.force()
   local has_explicit_pos = (args.position ~= nil) or (args.x ~= nil) or (args.y ~= nil)
   local want = util.pos(args.position or (has_explicit_pos and { args.x or 0, args.y or 0 }) or (old and old.home) or { 0, 0 })
-  local p = surf.find_non_colliding_position("character", want, 32, 0.5)
+  local p = surf.find_non_colliding_position(ENGINEER, want, 32, 0.5)
   if not p then error("附近找不到可站立的位置") end
-  local c = surf.create_entity { name = "character", position = p, force = force }
+  local c = surf.create_entity { name = ENGINEER, position = p, force = force }
   if not c then error("生成角色失败") end
   c.color = cfg().agent_color
   local gcfg = cfg() or {}
@@ -2579,9 +2580,9 @@ local function respawn_agent(a)
   local force = game.forces[storage.config.force]
   if not force then return false end
   local want = util.pos(a.home or { 0, 0 })
-  local p = surf.find_non_colliding_position("character", want, 32, 0.5)
+  local p = surf.find_non_colliding_position(ENGINEER, want, 32, 0.5)
   if not p then return false end
-  local c = surf.create_entity { name = "character", position = p, force = force }
+  local c = surf.create_entity { name = ENGINEER, position = p, force = force }
   if not c then return false end
   c.color = cfg().agent_color
   local gcfg = cfg() or {}
@@ -2779,6 +2780,7 @@ function A.status(id)
   if a.area ~= nil then s.area = a.area end
   if a.task then s.task = a.task.kind; s.job = a.task.job end
   if alive then
+    s.belt_immunity = c.name == ENGINEER and settings.startup["fai-agent-belt-immunity"].value
     s.pos = { x = util.round(c.position.x, 1), y = util.round(c.position.y, 1) }
     local ok_hp, hp = pcall(function()
       return (c.max_health and c.max_health > 0) and util.round(c.health / c.max_health, 2) or 1

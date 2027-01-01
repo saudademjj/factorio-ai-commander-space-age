@@ -7,10 +7,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Upgrading from 0.3.1
 
-- Replace the program and the mod together. The mod is now `factorio_ai_bridge` 0.2.9, and the Windows launcher refuses to connect to a server that still runs 0.2.8. Run `fai setup`, or put `factorio_ai_bridge_0.2.9.zip` in the `mods` folder. Either way, delete any `factorio_ai_bridge_0.2.8.zip` left there. In multiplayer, every player needs the same mod version.
+- Upgrade Commander and its bundled bridge together. Run `fai setup` or install `factorio_ai_bridge_0.2.10.zip` in the Factorio mods folder. Keep one bridge version installed. The Windows launcher and every multiplayer client must match the server.
 
 ### Added
 
+- AI engineers now ignore transport belt movement by default. Change **AI engineer belt immunity** in startup settings to disable it. Existing engineers created with the ordinary character prototype adopt this behavior on respawn. Player characters are unchanged. Check `agent_status` for each engineer's `belt_immunity` flag.
 - Nauvis production-science and utility-science districts now get their own planned sites. Ground is held for both once the orbital district has its site, and each site is checked again when its district is built. The cost of a site includes the belt that carries its science packs to the orbital bus. Blue-science, military and orbital sites are still chosen first, without regard to the late ones.
 - `world_context(create_district)` takes an optional `width` and `depth`: the free tiles the automatic site must have east and south of the bus origin. When a plan does not fit its district, the error states both. On Vulcanus, once cliff explosives are available, a site with cliffs is accepted when no clear ground of that size is near.
 - On Fulgora, `check_mines` checks whether the accumulators carry the factory through the day. Lightning strikes only around the night, so they feed the grid alone for about 115 of the 180 seconds of a day, and a factory that has outgrown them lost power every day without a word. The result now lists the load, the storage and the missing megawatts in `lightning_storage`. With repair and instant building, a lightning power station that closes the gap is built and joined to the grid of the factory, on free ground of the same island that no district has reserved. Without repair, or in another build mode, the row names the call that plans one.
