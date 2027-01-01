@@ -21,6 +21,7 @@ pub(crate) mod hooks;
 pub(crate) mod placement;
 pub(crate) mod plan_run;
 pub(crate) mod planning;
+pub(crate) mod research_projection;
 pub(crate) mod power;
 mod power_site;
 mod lightning_storage;

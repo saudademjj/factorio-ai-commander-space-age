@@ -72,7 +72,12 @@ pub(super) fn run(rt: &Runtime, a: &Parsed) -> Result<Json> {
         "research_bottleneck" => {
             let mut raw = ctx.bridge().call("research_supply", json!({"surface": surface}))?;
             attach_lab_blocks(&mut raw, ctx, surface);
-            Ok(analyze_research_bottleneck(&raw, &ctx.tech(), surface).to_json())
+            let report = analyze_research_bottleneck(&raw, &ctx.tech(), surface);
+            let mut out = report.to_json();
+            if let Some(forecast) = crate::execution::research_projection::research(&report, &ctx.data()) {
+                out["consumer_projection"] = forecast;
+            }
+            Ok(out)
         }
         "lane_spare" => lane_measure::report(ctx, a.p("samples").as_i64(), a.p("interval_s").as_f64()),
         "hazard_status" => Ok(perception.hazard_status(Some(surface))),

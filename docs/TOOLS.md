@@ -18,6 +18,10 @@ Complete or verify trigger technologies (mine, build, craft and similar triggers
 
 ## `world_observe`
 
+On Nauvis, `world_observe(scope="research_bottleneck")` includes a read-only `consumer_projection` for positive red or red-and-green pack demand. It uses the research report's required rates, including any adjustments for lab blocks. A single joint solve shares intermediate recipes. Output lists input demand by consuming recipe, whole assembler counts and installed assembly power for the current target and a scenario at twice that rate.
+
+This is a reference build using assembling machine 1, no modules and supplied plates. Rates are per minute. Inputs at different stages overlap and must not be summed into a raw resource total. The forecast excludes labs, inserters, mining, smelting and unrelated loads. It is neither an incremental construction order nor a measurement of grid headroom. Check existing capacity and routes before building. No projection is included without positive demand or for other surfaces and pack sets. A solver error leaves the observed rates available.
+
 Factory and planet observation: a dashboard of at most about 500 tokens, plus focused queries.
 
 | Parameter | Type | Required | Values |
